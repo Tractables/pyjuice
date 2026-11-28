@@ -288,7 +288,16 @@ def sample_leaves(desc, layer, samples, node_flows, kwargs: dict) -> None:
     er = evidence_rows(kwargs)
     cand = records.get(("top_k_cand", id(layer)))
     read = [t for t, n in enumerate(plan["nodes"]) if n["K"]] if cand is not None else []
-    if read:
+    cm = _walk_module() if _kernels_serve(node_flows) else None
+    if read and cm is not None and samples.dtype == torch.long and samples.is_contiguous() and \
+            cand.dtype == torch.int32 and ids.dtype == torch.long and ids.is_contiguous():
+        # (the CUDA kernel's: one launch for every read vector -- MEASURED 87 us of torch ops a draw)
+        tab = plan.get("_read_tab")
+        if tab is None or tab.device != dev:
+            tab = plan["_read_tab"] = torch.tensor(
+                [[t, int(plan["vars"][t]), int(plan["nv_lvid"][t])] for t in read], dtype = torch.long, device = dev)
+        cm.top_k_leaf_tokens(samples, cand, tab, ids, _EMPTY_I64.get(dev) if er is None else er.long())
+    elif read:
         tr = plan.get("_read_index")
         if tr is None or tr.device != dev:
             tr = plan["_read_index"] = torch.tensor(read, dtype = torch.long, device = dev)
@@ -305,6 +314,13 @@ def sample_leaves(desc, layer, samples, node_flows, kwargs: dict) -> None:
         ns = n["ns"]
         U, D = staged[ns]
         place = forward_places(layer, ns, B) if conditional else None
+        if cm is not None and _kernels_serve(U, D, layer.params) and cm.top_k_leaf_draw(
+                samples, n["v"], node_flows, n["s"], n["e"] - n["s"], layer.params, plan["tables"][n["tab"]],
+                ids.long(), lp if lp.dtype == torch.float32 else lp.float(), int(er is not None), n["lvid"],
+                U if U.dtype == torch.float32 else U.float(), D if D.dtype == torch.float32 else D.float(),
+                ns.parameterization.top_k, _EMPTY_I64.get(dev) if emap is None else emap.long(),
+                _EMPTY_I64.get(dev) if place is None else place.long(), random.randint(0, 2 ** 31 - 1)):
+            continue                                               # (the CUDA kernel's draw)
         if _kernels_serve(node_flows, U, D, layer.params) and ids.size(2) <= 1024 and n["e"] - n["s"] <= 8192:
             U, D = (x if x.dtype == torch.float32 else x.float() for x in (U, D))
             none_l = torch.empty(0, dtype = torch.long, device = dev)
@@ -423,20 +439,72 @@ def _walk_module():
     return get_top_k_walk_module()
 
 
-def _cluster_rows(t) -> bool:
-    """whether a level's B or G [rows, ., N] serves the cluster walk's 16-B copies (`top_k_walk_cluster`): every row
-    contiguous and 16-B aligned"""
-    return t.stride(2) == 1 and t.stride(1) % 4 == 0 and (t.stride(0) % 4 == 0 or t.size(0) == 1) and \
-        t.data_ptr() % 16 == 0
+def _walk_static(pc, layer_id: int, levels: list) -> dict:
+    """What of the walk's tables no draw changes (`walk`), kept with its levels: `stat` [L, 7] int64 (host) each level's
+    frontier row, first node, nodes, children, the leaf's top_k, its variable, the sum's top_k; `sptr` [L, 8] int64
+    (numpy) with the children's tables' addresses (columns 3-5; the rest the draw's); the node vectors each level reads
+    the tensors of (the sum's, the leaf's); its parameters' sources (their log theta a draw's) and its leaf layers
+    (their tables, records and places a draw's), each with the levels it serves."""
+    from . import top_k_leaf_fused
+    cache = pc.__dict__.setdefault("_tk_walk_static", {})
+    key = (layer_id, pc.params.device)
+    hit = cache.get(key)
+    if hit is not None and hit["levels"] is levels:
+        return hit
+    L = len(levels)
+    stat, sptr = np.zeros((L, 7), dtype = np.int64), np.zeros((L, 8), dtype = np.int64)
+    pairs, srcs, leaves = [], {}, {}
+    for l, lv in enumerate(levels):
+        sl, ns_info, sib = lv["sl"], lv["ns_info"], lv["sib"]
+        leaf_layer, leaf_ns = sib["layer"], sib["ns"]
+        lplan = top_k_leaf_fused._plan(leaf_layer)
+        t_leaf = lplan["index"][id(leaf_ns)]
+        n = lplan["nodes"][t_leaf]
+        stat[l] = (lv["row"], ns_info.nid_start, ns_info.nid_end - ns_info.nid_start, lv["eid"].numel(),
+                   leaf_ns.parameterization.top_k, n["lvid"], sl.parameterization.top_k)
+        sptr[l, 3:6] = (lv["eid"].data_ptr(), lv["cn"].data_ptr(), lv["cr"].data_ptr())
+        pairs.append((ns_info.ns, leaf_ns))
+        src = ns_info.ns.get_source_ns() if ns_info.ns.is_tied() else ns_info.ns
+        srcs.setdefault(id(src), (src, lv["geo"], sl, []))[3].append(l)
+        leaves.setdefault(id(leaf_layer), (leaf_layer, [], [], []))
+        leaves[id(leaf_layer)][1].append(l)
+        leaves[id(leaf_layer)][2].append(t_leaf)
+        leaves[id(leaf_layer)][3].append(n["tab"])
+    hit = cache[key] = dict(
+        levels = levels, stat = torch.from_numpy(stat), sptr = sptr, pairs = pairs,
+        srcs = [(src, geo, sl, np.array(ix)) for src, geo, sl, ix in srcs.values()],
+        leaves = [(layer, np.array(ix), np.array(tl), tb) for layer, ix, tl, tb in leaves.values()],
+        E_P = levels[0]["cn"].size(1))
+    return hit
+
+
+def _log_theta(pc, src, geo, sl, records: dict) -> torch.Tensor:
+    """`[M, N]` float32 log theta of the node vectors tied to `src` (the walk's; a draw's record): kept across draws
+    while the circuit's parameters are the same tensor (held weakly: a replaced one not kept alive) at the same
+    version -- MEASURED 25 us a draw made anew."""
+    import weakref
+    key = ("top_k_ltheta", id(src))
+    lth = records.get(key)
+    if lth is not None:
+        return lth
+    kept = pc.__dict__.setdefault("_tk_ltheta", {})
+    params = pc.params
+    hit = kept.get(id(src))
+    if hit is not None and hit[0]() is params and hit[1] == params._version and hit[2] is src:
+        lth = hit[3]
+    else:
+        lth = sl.parameterization._dense_params(geo, params, dtype = torch.float32).log().contiguous()
+        kept[id(src)] = (weakref.ref(params), params._version, src, lth)
+    records[key] = lth
+    return lth
 
 
 def walk(pc, plan, layer_id: int, node_samples, seed_ptr, conditional: bool, kwargs: dict) -> int:
     """`SumParameterization.sample_levels` of `LowRank(top_k)`: the run of levels from group `layer_id` down
     (`walk_levels`) drawn by one kernel launch (`lowrank_top_k_walk.cu`'s, else `_tk_walk_kernel`) -- the groups it took
     (0: none, the scoped pass's own then)."""
-    import triton
     from pyjuice.layer.parameterized_sum_layer import QUERY_RECORDS_KWARG
-    from . import top_k_leaf_fused, top_k_query_kernels as qk
+    from . import top_k_leaf_fused
     if not WALK or not _kernels_serve(node_samples):
         return 0
     levels = walk_levels(pc, plan, layer_id)
@@ -447,76 +515,95 @@ def walk(pc, plan, layer_id: int, node_samples, seed_ptr, conditional: bool, kwa
         return 0
     B, dev = node_samples.size(1), node_samples.device
     records = kwargs[QUERY_RECORDS_KWARG]
-    emap = external_rows(kwargs)
     nm = pc.node_mars
     if conditional and not (nm.dtype == torch.float32 and nm.is_contiguous() and nm.size(1) == B):
         return 0
-    f32 = lambda t: t if t.dtype == torch.float32 else t.float()
-    lvi, lvp, keep, places, rows_ok = [], [], [], {}, True
-    for lv in levels:
-        sl, ns_info, sib = lv["sl"], lv["ns_info"], lv["sib"]
-        tensors, tilt = staged.get(ns_info.ns), staged.get(sib["ns"])
+    st = _walk_static(pc, layer_id, levels)
+    ext = []
+    for a, c in st["pairs"]:
+        tensors, tilt = staged.get(a), staged.get(c)
         if tensors is None or tilt is None:
             return 0
-        A, Bm, G = (f32(t) for t in tensors)
-        U, D = (f32(t) for t in tilt)
-        leaf_layer, leaf_ns = sib["layer"], sib["ns"]
+        ext += tensors
+        ext += tilt
+    # (the draw's addresses: each source's log theta -- made a draw, kept in its records --, each leaf layer's
+    # parameters, spid tables, candidates' record and the forward's places, at the levels each serves)
+    sptr, keep = st["sptr"].copy(), []
+    for src, geo, sl, ix in st["srcs"]:
+        sptr[ix, 0] = _log_theta(pc, src, geo, sl, records).data_ptr()
+    for leaf_layer, ix, tl, tabs in st["leaves"]:
         lplan = top_k_leaf_fused._plan(leaf_layer)
-        t_leaf = lplan["index"][id(leaf_ns)]
-        n = lplan["nodes"][t_leaf]
-        src = ns_info.ns.get_source_ns() if ns_info.ns.is_tied() else ns_info.ns
-        lth = records.get(("top_k_ltheta", id(src)))
-        if lth is None:
-            lth = records[("top_k_ltheta", id(src))] = \
-                sl.parameterization._dense_params(lv["geo"], pc.params, dtype = torch.float32).log().contiguous()
+        sptr[ix, 1] = leaf_layer.params.data_ptr()
+        ptr = {tb: lplan["tables"][tb].data_ptr() for tb in set(tabs)}
+        sptr[ix, 2] = [ptr[tb] for tb in tabs]
         cand = _cand_record(records, leaf_layer, B, dev)
-        place = 0
+        sptr[ix, 7] = cand.data_ptr() + tl * (cand.stride(0) * cand.element_size())
         if conditional:
-            if id(leaf_layer) not in places:
-                places[id(leaf_layer)] = forward_places_all(leaf_layer, B)
-            pa = places[id(leaf_layer)]
+            pa = forward_places_all(leaf_layer, B)
             if pa is None:
                 raise RuntimeError("A conditional draw of a `LowRank(top_k)` sum reads the tokens of the forward pass "
                                    "it conditions on: run that forward (at this batch) first.")
-            place = pa[t_leaf].data_ptr()
-        keep += [A, Bm, G, U, D, lth, cand]
-        rows_ok = rows_ok and _cluster_rows(Bm) and _cluster_rows(G) and lv["eid"].numel() % 4 == 0
-        lvi.append([lv["row"], ns_info.nid_start, ns_info.nid_end - ns_info.nid_start, lv["eid"].numel(), A.size(2),
-                    U.size(2), leaf_ns.parameterization.top_k, n["lvid"], sl.parameterization.top_k,
-                    *A.stride(), *Bm.stride(), *G.stride(), *U.stride(), *D.stride()])
-        lvp.append([A.data_ptr(), Bm.data_ptr(), G.data_ptr(), U.data_ptr(), D.data_ptr(), lth.data_ptr(),
-                    leaf_layer.params.data_ptr(), lplan["tables"][n["tab"]].data_ptr(), lv["eid"].data_ptr(),
-                    lv["cn"].data_ptr(), lv["cr"].data_ptr(), place, cand[t_leaf].data_ptr()])
-    # (both tables one tensor, one copy: the pointers' rows padded to the integers' width, read at that stride; numpy
-    # makes it -- `torch.tensor` of nested lists took 0.17 ms)
-    tab = np.zeros((2 * len(lvi), qk.WALK_NI), dtype = np.int64)
-    tab[:len(lvi)] = lvi
-    tab[len(lvi):, :qk.WALK_NP] = lvp
-    tabs = top_k_leaf_fused._to_device(torch.from_numpy(tab), dev)
-    L = len(levels)
+            keep.append(pa)
+            sptr[ix, 6] = pa.data_ptr() + tl * (pa.stride(0) * pa.element_size())
+    emap = external_rows(kwargs)
+    ev_mapped = int(evidence_rows(kwargs) is not None)
+    f32 = lambda t: t if t.dtype == torch.float32 else t.float()
+    cm = _walk_module()
+    if cm is not None:
+        go = lambda ext: cm.top_k_walk_go(
+            st["stat"], torch.from_numpy(sptr), ext, node_samples, nm if conditional else _EMPTY_F32.get(dev), ids.long(),
+            f32(lp).contiguous(), _EMPTY_I64.get(dev) if emap is None else emap.long(), ev_mapped, seed_ptr,
+            bool(conditional), st["E_P"], bool(WALK_CLUSTER), int(WALK_CLUSTER_WAVES))
+        took = go(ext)
+        if took < 0:                                               # (a tensor of another dtype: as float32)
+            took = go([f32(t) for t in ext])
+        if took > 0:
+            return 2 * len(levels)
+    return _walk_triton(levels, st, ext, sptr, node_samples, nm, ids, lp, emap, ev_mapped, seed_ptr, conditional, dev)
+
+
+class _Empty:
+    """An empty tensor of a dtype a device, made once (the walk's absent operands)."""
+    def __init__(self, dtype):
+        self.dtype, self.made = dtype, {}
+
+    def get(self, dev):
+        t = self.made.get(dev)
+        if t is None:
+            t = self.made[dev] = torch.empty(0, dtype = self.dtype, device = dev)
+        return t
+
+
+_EMPTY_F32, _EMPTY_I64 = _Empty(torch.float32), _Empty(torch.long)
+
+
+def _walk_triton(levels, st, ext, sptr, node_samples, nm, ids, lp, emap, ev_mapped, seed_ptr, conditional, dev) -> int:
+    """`walk` by the Triton kernel (`_tk_walk_kernel`: where the CUDA walk is not built or its sizes do not serve): its
+    tables made here."""
+    import triton
+    from . import top_k_leaf_fused, top_k_query_kernels as qk
+    f32 = lambda t: t if t.dtype == torch.float32 else t.float()
+    ext = [f32(t) for t in ext]
+    L, B = len(levels), node_samples.size(1)
+    lvi = np.zeros((L, qk.WALK_NI), dtype = np.int64)
+    lvp = np.zeros((L, qk.WALK_NI), dtype = np.int64)
+    for l in range(L):
+        A, Bm, G, U, D = ext[5 * l:5 * l + 5]
+        s = st["stat"][l].tolist()
+        lvi[l] = s[:4] + [A.size(2), U.size(2)] + s[4:] + [*A.stride(), *Bm.stride(), *G.stride(), *U.stride(),
+                                                          *D.stride()]
+        lvp[l, :qk.WALK_NP] = [A.data_ptr(), Bm.data_ptr(), G.data_ptr(), U.data_ptr(), D.data_ptr()] + \
+            sptr[l].tolist()
+    tabs = top_k_leaf_fused._to_device(torch.from_numpy(np.concatenate([lvi, lvp])), dev)
     lvi_t, lvp_t = tabs[:L], tabs[L:]
     K = max(lv["sl"].parameterization.top_k for lv in levels)
     maxN = max(lv["eid"].numel() for lv in levels)
-    none_l = torch.empty(0, dtype = torch.long, device = dev)
-    cm = _walk_module()
-    if cm is not None and ids.size(2) <= 512 and maxN <= 2048 and all(row[4] <= 128 and row[5] <= 128 for row in lvi):
-        # (the CUDA walk -- `lowrank_top_k_walk.cu` --: a cluster of CTAs a sample where its copies serve and its shared
-        # memory fits, else a CTA a sample)
-        args = (lvi_t, lvp_t, L, node_samples, nm if conditional else torch.empty(0, device = dev), ids.long(),
-                f32(lp).contiguous(), none_l if emap is None else emap.long(), int(evidence_rows(kwargs) is not None),
-                seed_ptr, bool(conditional), bool(conditional), levels[0]["cn"].size(1), maxN, max(ids.size(2), K + 1))
-        if not (WALK_CLUSTER and rows_ok and
-                cm.top_k_walk_cluster(*args, max(row[4] for row in lvi), K + 1, max(row[5] for row in lvi),
-                                      max(row[6] for row in lvi) + 1, int(WALK_CLUSTER_WAVES))):
-            cm.top_k_walk(*args)
-        return 2 * L
-    BLOCK_N = triton.next_power_of_2(maxN)
     qk._tk_walk_kernel[(B,)](
-        lvi_t, lvp_t, L, node_samples, nm if conditional else torch.empty(0, dtype = torch.float32, device = dev), B,
-        ids, f32(lp), int(evidence_rows(kwargs) is not None), ids.size(1), ids.size(2),
-        none_l if emap is None else emap, int(emap is not None), seed_ptr,
-        NI = qk.WALK_NI, NP = qk.WALK_NI, COND = bool(conditional), HAS_PLACE = bool(conditional), BLOCK_N = BLOCK_N,
+        lvi_t, lvp_t, L, node_samples, nm if conditional else _EMPTY_F32.get(dev), B,
+        ids, f32(lp), ev_mapped, ids.size(1), ids.size(2), _EMPTY_I64.get(dev) if emap is None else emap,
+        int(emap is not None), seed_ptr, NI = qk.WALK_NI, NP = qk.WALK_NI, COND = bool(conditional),
+        HAS_PLACE = bool(conditional), BLOCK_N = triton.next_power_of_2(maxN),
         BLOCK_C = triton.next_power_of_2(max(ids.size(2), K + 1)), RB = WALK_TILES[0], SB = WALK_TILES[1],
         BLOCK_RE = triton.next_power_of_2(max(lv["sib"]["ns"].parameterization.rank for lv in levels)),
-        E_P = levels[0]["cn"].size(1), num_warps = WALK_TILES[2])
+        E_P = st["E_P"], num_warps = WALK_TILES[2])
     return 2 * L

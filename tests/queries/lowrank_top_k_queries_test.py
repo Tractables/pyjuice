@@ -352,18 +352,15 @@ def _draws_by(path):
             pytest.skip("the CUDA walk module did not build (its build log: why)")
         if cuda_walk is not None:
             class _Walks:                                         # (which of the module's kernels walked)
-                def top_k_walk(self, *args):
-                    called.add("cta")
-                    return cuda_walk.top_k_walk(*args)
-
-                def top_k_walk_cluster(self, *args):
-                    took = cuda_walk.top_k_walk_cluster(*args)
-                    if took:
-                        called.add("cluster")
+                def top_k_walk_go(self, *args):
+                    took = cuda_walk.top_k_walk_go(*args)
+                    called.update({2: ("cuda", "cluster"), 1: ("cuda", "cta")}.get(took, ()))
                     return took
+
+                def __getattr__(self, name):                      # (the module's other kernels: the leaves')
+                    return getattr(cuda_walk, name)
             walks = _Walks()
-            mp.setattr(top_k_queries, "_walk_module",
-                       lambda: (called.add("cuda"), walks)[1] if top_k_queries.WALK_CUDA else None)
+            mp.setattr(top_k_queries, "_walk_module", lambda: walks if top_k_queries.WALK_CUDA else None)
         if path == "walk":                                    # (the cluster walk at any batch: many waves of it too)
             mp.setattr(top_k_queries, "WALK_CLUSTER_WAVES", 0)
         if path == "walk-cta":
