@@ -518,6 +518,45 @@ def test_the_fused_leaf_is_the_torch_passes(C):
         assert _rel(a, r_) < 1e-4, (name, _rel(a, r_))
 
 
+@pytest.mark.parametrize("N, C", [(128, 40), (1024, 72)])
+@pytest.mark.parametrize("by_row", [False, True])
+def test_the_leaf_forward_is_the_same_at_any_share_of_the_nodes(N, C, by_row):
+    """The leaves' forward with the tilts made in it (`tk_leaf_forward_kernel`, INL) at each share of a tile's nodes a
+    warp takes -- KC chunks of 16 (`top_k_leaf_fw_kc`: 8, 4, 2, 1; 0 the batch's) -- the same bits: the log-likelihoods,
+    every node value, the leaf's normalizers, bulk sums, rest-slot tilts and slots' log-weights; a sample a CTA, and
+    (`by_row`) the samples of a row of evidence one CTA (its evidence the rows' batch, read through the map)."""
+    import pyjuice.parameterizations.lowrank.top_k_leaf_fused as tlf
+    mod = tlf.module()
+    if mod is None or not hasattr(mod, "top_k_leaf_fw_kc"):
+        pytest.skip("the CUDA module did not build")
+    T, K, r, re, b, V2 = 4, 64, 20, 8, 3, 300
+    tab = _tables(N, 31, V2)
+    pc, _, leaves = _hmm_pc(T, N, K, r, re, tab, V2)
+    ext, ids, lp, x, miss = _batch(b, T, N, C, K, r, re, 32, V = V2)
+    kw = dict(external_params = _pc_ext(ext, T, N), categorical_evidence_logp = lp.float(), soft_evidence_cat_ids = ids)
+    if by_row:
+        rows = torch.arange(b, device = DEV).repeat(2)
+        kw["external_params_rows"] = rows
+        x, miss = x[rows], miss[rows]
+    layer = pc.input_layer_group[0]
+    got = {}
+    try:
+        for kc in (8, 4, 2, 1, 0):
+            mod.top_k_leaf_fw_kc(kc)
+            with torch.no_grad():
+                ll = pc(x, missing_mask = miss, **kw).view(-1)
+            st = layer.__dict__[tlf._STATE]
+            assert st["tau"] is None                                     # (the tilts made in the forward)
+            assert (st["ord"].numel() > 0) == by_row, st["ord"]          # (by_row: a row's samples a CTA)
+            got[kc] = [ll.clone(), pc.node_mars.clone()] + [st[k].clone() for k in ("lz", "lb", "tauK", "logw")]
+    finally:
+        mod.top_k_leaf_fw_kc(0)
+    names = ("ll", "node values", "lz", "lb", "tauK", "logw")
+    for kc in (4, 2, 1, 0):
+        for name, a, w_ in zip(names, got[kc], got[8]):
+            assert torch.equal(a, w_), (kc, name, float((a - w_).abs().nan_to_num().max()))
+
+
 @pytest.mark.parametrize("re, S, layout, T", [(64, 65, "groups", 4), (20, 9, "groups", 4), (6, 65, "ranks strided", 4),
                                               (8, 33, "slots strided", 70)])
 def test_the_tilt_kernels_are_the_products(re, S, layout, T):
