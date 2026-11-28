@@ -406,9 +406,14 @@ def walk_levels(pc, plan, layer_id: int) -> list:
 #: the walk kernel's ranks a tile, slots a tile and warps (the Triton walk's)
 WALK_TILES = (16, 16, 8)
 
-#: whether a run of levels is walked by one kernel (`walk`; else the scoped pass's per-layer draws, `sample_sums`), and
-#: by the CUDA kernel where it serves (else the Triton one)
-WALK, WALK_CUDA = True, True
+#: whether a run of levels is walked by one kernel (`walk`; else the scoped pass's per-layer draws, `sample_sums`), by
+#: the CUDA kernel where it serves (else the Triton one), and by its cluster form where that serves (else a CTA a sample)
+WALK, WALK_CUDA, WALK_CLUSTER = True, True, True
+
+#: the most waves of clusters (the clusters a sample each the device runs at once) the cluster walk is taken for, 0 any
+#: -- past them a CTA a sample is the faster walk: MEASURED at the Codpula head (31 levels, 16-CTA clusters) 0.24 ms a
+#: wave, 1.36-1.64 ms a CTA a sample up to 188 samples
+WALK_CLUSTER_WAVES = 6
 
 
 def _walk_module():
@@ -418,9 +423,17 @@ def _walk_module():
     return get_top_k_walk_module()
 
 
+def _cluster_rows(t) -> bool:
+    """whether a level's B or G [rows, ., N] serves the cluster walk's 16-B copies (`top_k_walk_cluster`): every row
+    contiguous and 16-B aligned"""
+    return t.stride(2) == 1 and t.stride(1) % 4 == 0 and (t.stride(0) % 4 == 0 or t.size(0) == 1) and \
+        t.data_ptr() % 16 == 0
+
+
 def walk(pc, plan, layer_id: int, node_samples, seed_ptr, conditional: bool, kwargs: dict) -> int:
     """`SumParameterization.sample_levels` of `LowRank(top_k)`: the run of levels from group `layer_id` down
-    (`walk_levels`) drawn by `_tk_walk_kernel` in one launch -- the groups it took (0: none, the scoped pass's own then)."""
+    (`walk_levels`) drawn by one kernel launch (`lowrank_top_k_walk.cu`'s, else `_tk_walk_kernel`) -- the groups it took
+    (0: none, the scoped pass's own then)."""
     import triton
     from pyjuice.layer.parameterized_sum_layer import QUERY_RECORDS_KWARG
     from . import top_k_leaf_fused, top_k_query_kernels as qk
@@ -439,7 +452,7 @@ def walk(pc, plan, layer_id: int, node_samples, seed_ptr, conditional: bool, kwa
     if conditional and not (nm.dtype == torch.float32 and nm.is_contiguous() and nm.size(1) == B):
         return 0
     f32 = lambda t: t if t.dtype == torch.float32 else t.float()
-    lvi, lvp, keep, places = [], [], [], {}
+    lvi, lvp, keep, places, rows_ok = [], [], [], {}, True
     for lv in levels:
         sl, ns_info, sib = lv["sl"], lv["ns_info"], lv["sib"]
         tensors, tilt = staged.get(ns_info.ns), staged.get(sib["ns"])
@@ -467,6 +480,7 @@ def walk(pc, plan, layer_id: int, node_samples, seed_ptr, conditional: bool, kwa
                                    "it conditions on: run that forward (at this batch) first.")
             place = pa[t_leaf].data_ptr()
         keep += [A, Bm, G, U, D, lth, cand]
+        rows_ok = rows_ok and _cluster_rows(Bm) and _cluster_rows(G) and lv["eid"].numel() % 4 == 0
         lvi.append([lv["row"], ns_info.nid_start, ns_info.nid_end - ns_info.nid_start, lv["eid"].numel(), A.size(2),
                     U.size(2), leaf_ns.parameterization.top_k, n["lvid"], sl.parameterization.top_k,
                     *A.stride(), *Bm.stride(), *G.stride(), *U.stride(), *D.stride()])
@@ -486,11 +500,15 @@ def walk(pc, plan, layer_id: int, node_samples, seed_ptr, conditional: bool, kwa
     none_l = torch.empty(0, dtype = torch.long, device = dev)
     cm = _walk_module()
     if cm is not None and ids.size(2) <= 512 and maxN <= 2048 and all(row[4] <= 128 and row[5] <= 128 for row in lvi):
-        # (the CUDA walk: a CTA a sample, a warp a slot -- `lowrank_top_k_walk.cu`)
-        cm.top_k_walk(lvi_t, lvp_t, L, node_samples, nm if conditional else torch.empty(0, device = dev), ids.long(),
-                      f32(lp).contiguous(), none_l if emap is None else emap.long(), int(evidence_rows(kwargs) is not None),
-                      seed_ptr, bool(conditional), bool(conditional), levels[0]["cn"].size(1), maxN,
-                      max(ids.size(2), K + 1))
+        # (the CUDA walk -- `lowrank_top_k_walk.cu` --: a cluster of CTAs a sample where its copies serve and its shared
+        # memory fits, else a CTA a sample)
+        args = (lvi_t, lvp_t, L, node_samples, nm if conditional else torch.empty(0, device = dev), ids.long(),
+                f32(lp).contiguous(), none_l if emap is None else emap.long(), int(evidence_rows(kwargs) is not None),
+                seed_ptr, bool(conditional), bool(conditional), levels[0]["cn"].size(1), maxN, max(ids.size(2), K + 1))
+        if not (WALK_CLUSTER and rows_ok and
+                cm.top_k_walk_cluster(*args, max(row[4] for row in lvi), K + 1, max(row[5] for row in lvi),
+                                      max(row[6] for row in lvi) + 1, int(WALK_CLUSTER_WAVES))):
+            cm.top_k_walk(*args)
         return 2 * L
     BLOCK_N = triton.next_power_of_2(maxN)
     qk._tk_walk_kernel[(B,)](

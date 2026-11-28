@@ -323,16 +323,16 @@ def _seeded():
     torch.manual_seed(DRAW_SEED)
 
 
-#: the draws' paths: the run of levels walked by one kernel -- CUDA (the default) or Triton --, the scoped pass's
-#: per-layer Triton draws, torch (`_kernels_serve` refused)
-DRAW_PATHS = ["walk", "walk-triton", "layers", "torch"]
+#: the draws' paths: the run of levels walked by one kernel -- CUDA, by a cluster of CTAs a sample (the default) or a
+#: CTA a sample, or Triton --, the scoped pass's per-layer Triton draws, torch (`_kernels_serve` refused)
+DRAW_PATHS = ["walk", "walk-cta", "walk-triton", "layers", "torch"]
 
 
 @contextlib.contextmanager
 def _draws_by(path):
-    """The draws by `path` (`DRAW_PATHS`) -- and that path alone ran: the walk took its levels (by the CUDA module or
-    not), or the per-layer draws ran (by their kernels, or by torch: `sample_sums_reference` and the leaves'
-    `_leaf_logq` both called)."""
+    """The draws by `path` (`DRAW_PATHS`) -- and that path alone ran: the walk took its levels (by the CUDA module's
+    cluster kernel, its CTA kernel, or Triton), or the per-layer draws ran (by their kernels, or by torch:
+    `sample_sums_reference` and the leaves' `_leaf_logq` both called)."""
     called = set()
 
     def spy(name, fn, ret = False):
@@ -348,9 +348,26 @@ def _draws_by(path):
             mp.setattr(top_k_queries, name, spy(name, getattr(top_k_queries, name)))
         mp.setattr(top_k_queries, "walk", spy("walk", top_k_queries.walk, ret = True))
         cuda_walk = top_k_queries._walk_module()
+        if cuda_walk is None and path in ("walk", "walk-cta"):
+            pytest.skip("the CUDA walk module did not build (its build log: why)")
         if cuda_walk is not None:
+            class _Walks:                                         # (which of the module's kernels walked)
+                def top_k_walk(self, *args):
+                    called.add("cta")
+                    return cuda_walk.top_k_walk(*args)
+
+                def top_k_walk_cluster(self, *args):
+                    took = cuda_walk.top_k_walk_cluster(*args)
+                    if took:
+                        called.add("cluster")
+                    return took
+            walks = _Walks()
             mp.setattr(top_k_queries, "_walk_module",
-                       lambda: (called.add("cuda"), cuda_walk)[1] if top_k_queries.WALK_CUDA else None)
+                       lambda: (called.add("cuda"), walks)[1] if top_k_queries.WALK_CUDA else None)
+        if path == "walk":                                    # (the cluster walk at any batch: many waves of it too)
+            mp.setattr(top_k_queries, "WALK_CLUSTER_WAVES", 0)
+        if path == "walk-cta":
+            mp.setattr(top_k_queries, "WALK_CLUSTER", False)
         if path == "walk-triton":
             mp.setattr(top_k_queries, "WALK_CUDA", False)
         if path == "layers":
@@ -358,7 +375,8 @@ def _draws_by(path):
         if path == "torch":
             mp.setattr(top_k_queries, "_kernels_serve", lambda *ts: False)
         yield
-    want = {"walk": {"walk", "cuda"} if cuda_walk is not None else {"walk"}, "walk-triton": {"walk"},
+    want = {"walk": {"walk", "cuda", "cluster"} if cuda_walk is not None else {"walk"},
+            "walk-cta": {"walk", "cuda", "cta"} if cuda_walk is not None else {"walk"}, "walk-triton": {"walk"},
             "layers": {"sample_sums"}, "torch": {"sample_sums", "sample_sums_reference", "_leaf_logq"}}[path]
     assert called == want, (path, called)
 
@@ -531,6 +549,35 @@ def test_draws_through_the_rows_map(N, path, cond):
         observed = {1: int((ids[r, 1] == x[r, 1]).nonzero()[0, 0])} if cond else None
         tuples, log_p = _joint(tab, tuple(t[r:r + 1] for t in ext), ids[r:r + 1], lp[r:r + 1], K, observed)
         _assert_draws_follow(_places(s[rows == r], ids[r])[:, keep], tuples[:, keep], log_p, f"row {r}")
+
+
+@pytest.mark.parametrize("N, C, K", [(4, 4, 2), (128, 4, 2), (128, 72, 64), (512, 4, 2), (512, 72, 64), (1024, 72, 64)])
+@pytest.mark.parametrize("cond, rows", [(False, False), (True, False), (True, True)])
+def test_the_cluster_walk_draws_the_cta_walks_draws(N, C, K, cond, rows):
+    """The cluster walk (`lowrank_top_k_walk_cluster.cuh`: CL = 1, 2, 8, 16 CTAs a sample here; 3 and 65 slots) draws the
+    CTA walk's samples, seed for seed: the same Gumbel keys and children's scores to the bit, the slots' scores but
+    for the order of their adds (a draw apart only where two slots tie to the last bits) -- unconditionally and
+    conditioned on a forward, through the rows map too."""
+    _needs_kernels(128)
+    T, n = 4, 24
+    pc, tab, ext, ids, lp, x, miss = _case(N, C, K, 3 if rows else n, DRAW_CASE, T = T, scale = 1.5, V = max(V, 2 * C))
+    if rows:
+        r = torch.arange(n, device = DEV) % 3
+        kw, x, miss = _kw(ext, ids, lp, N, external_params_rows = r), x[r], miss[r]
+    else:
+        kw = _kw(ext, ids, lp, N)
+    got = {}
+    for path in ("walk", "walk-cta"):
+        draws = []
+        for seed in range(3):
+            with _draws_by(path), torch.no_grad():
+                if cond:
+                    marginal(pc, x, missing_mask = miss, **kw)
+                random.seed(seed)                                 # (after the forward: its first call's own draws)
+                torch.manual_seed(seed)
+                draws.append(sample(pc, conditional = True, **kw) if cond else sample(pc, num_samples = n, **kw))
+        got[path] = torch.stack(draws)
+    assert torch.equal(got["walk"], got["walk-cta"]), (got["walk"] != got["walk-cta"]).nonzero()[:8]
 
 
 @pytest.mark.parametrize("N", [4, 128])
