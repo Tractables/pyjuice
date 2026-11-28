@@ -577,6 +577,35 @@ def test_the_cluster_walk_draws_the_cta_walks_draws(N, C, K, cond, rows):
     assert torch.equal(got["walk"], got["walk-cta"]), (got["walk"] != got["walk-cta"]).nonzero()[:8]
 
 
+@pytest.mark.parametrize("path", ["walk", "walk-triton"])
+@pytest.mark.parametrize("scope", [False, True])
+def test_draws_after_a_write_of_the_parameters_read_the_written_ones(path, scope):
+    """A circuit's draws after a write of its parameters through `params.data` (an EM step's way: no version counter
+    moves) are the draws of the same circuit given those parameters before it drew at all -- seed for seed; with
+    `scope`, its first draws in a `fast_inference` scope (the walk's log theta kept for it), the write after the
+    scope, the draws in another."""
+    import pyjuice as juice
+    _needs_kernels(128)
+    N, C, K, T, n = 128, 4, 2, 3, 64
+    pc, tab, ext, ids, lp, _, _ = _case(N, C, K, 1, DRAW_CASE, T = T, scale = 1.5)
+    fresh = _case(N, C, K, 1, DRAW_CASE, T = T, scale = 1.5)[0]
+    other = _case(N, C, K, 1, DRAW_CASE + 1, T = T, scale = 1.5)[0].params.detach()     # (another tables' parameters)
+    kw = _repeated(ext, ids, lp, n, N)
+    scoped = (lambda: juice.fast_inference()) if scope else contextlib.nullcontext
+
+    def draws(circuit):
+        _seeded()
+        with _draws_by(path), torch.no_grad(), scoped():
+            return sample(circuit, num_samples = n, **kw)
+
+    before = draws(pc)
+    pc.params.data.copy_(other)
+    fresh.params.data.copy_(other)
+    after = draws(pc)
+    assert torch.equal(after, draws(fresh)), (after != draws(fresh)).nonzero()[:8]
+    assert not torch.equal(after, before)                       # (the write moves these draws)
+
+
 @pytest.mark.parametrize("N", [4, 128])
 @pytest.mark.parametrize("C, K", [(4, 2), (3, 4)])
 def test_the_chi_square_rejects_draws_blind_to_the_slot(N, C, K):

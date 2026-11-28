@@ -478,23 +478,45 @@ def _walk_static(pc, layer_id: int, levels: list) -> dict:
     return hit
 
 
+class _KeptLogTheta:
+    """The walk's log theta kept for a `pyjuice.fast_inference` scope that allows parameter copies (its contract: the
+    parameters do not change in it) -- dropped at its exit (`register_layer`), as the leaves' kept tables are. Outside
+    one nothing is kept: an EM step writes the parameters through a raw pointer, which no version counter sees."""
+
+    def __init__(self):
+        self.kept = {}
+
+    def _release_fast_inference_params(self, poison: bool = False):
+        if poison:
+            for hit in self.kept.values():
+                hit[3].fill_(float("nan"))
+        self.kept = {}
+
+
 def _log_theta(pc, src, geo, sl, records: dict) -> torch.Tensor:
-    """`[M, N]` float32 log theta of the node vectors tied to `src` (the walk's; a draw's record): kept across draws
-    while the circuit's parameters are the same tensor (held weakly: a replaced one not kept alive) at the same
-    version -- MEASURED 25 us a draw made anew."""
+    """`[M, N]` float32 log theta of the node vectors tied to `src` (the walk's; a draw's record): made a draw, or kept
+    for a `fast_inference` scope while the circuit's parameters are the same tensor (held weakly: a replaced one not
+    kept alive) -- MEASURED 25 us a draw made anew."""
     import weakref
+    from pyjuice.utils.fast_inference import param_copies_allowed, register_layer
     key = ("top_k_ltheta", id(src))
     lth = records.get(key)
     if lth is not None:
         return lth
-    kept = pc.__dict__.setdefault("_tk_ltheta", {})
-    params = pc.params
-    hit = kept.get(id(src))
-    if hit is not None and hit[0]() is params and hit[1] == params._version and hit[2] is src:
-        lth = hit[3]
-    else:
+    params, holder = pc.params, None
+    if param_copies_allowed():
+        holder = pc.__dict__.get("_tk_ltheta")
+        if not isinstance(holder, _KeptLogTheta):
+            holder = pc.__dict__["_tk_ltheta"] = _KeptLogTheta()
+        hit = holder.kept.get(id(src))
+        if hit is not None and hit[0]() is params and hit[1] == params.data_ptr() and hit[2] is src:
+            lth = hit[3]
+    if lth is None:
         lth = sl.parameterization._dense_params(geo, params, dtype = torch.float32).log().contiguous()
-        kept[id(src)] = (weakref.ref(params), params._version, src, lth)
+        if holder is not None:
+            if not holder.kept:
+                register_layer(holder)
+            holder.kept[id(src)] = (weakref.ref(params), params.data_ptr(), src, lth)
     records[key] = lth
     return lth
 
