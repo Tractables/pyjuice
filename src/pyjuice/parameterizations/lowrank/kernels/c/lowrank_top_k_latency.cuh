@@ -17,26 +17,36 @@
 //   that the chain's W of a chunk is made of the same fp16 operands to the bit -- U and Z alike rounded (MEASURED,
 //   every token masked, each likelihood 1: Z's W at another reference than U's, the log-likelihoods' error 5e-5
 //   against 1e-6); observed: its slot by fp32 sums (W at a lazy reference: fp32 sums alike either way) -- and the
-//   reference (h, log2) the sums end at.
-// * ON the chain, one launch a position (`tk_lat_step_kernel`, PDL: the launch after it starts as soon as this one's
-//   chain-free part is done), a CTA a (chunk of 64 children, tile of 128 nodes, sample): before the wait for the
-//   position below, W of its chunk (the logits' MMAs) at the chunk's reference (masked: R; observed: h); after it, its
-//   children's values (shifted by their largest in the chunk: no position-wide maximum), W exp(c) -- masked: in fp16
-//   into the slots' MMAs, as the throughput mode makes U --, and at once its share of the value's sum, R_i = sum_s
-//   q_is U_is (Z complete: off the chain; U at the chunk's reference, times 2^(R - h)) -- one float a node. The
-//   tile's last CTA (a count) adds its 16 shares (their shifts to the largest, in the chunks' order: no atomics on
-//   values) into the values.
+//   reference (h, log2) the sums end at. What the chain reads of it, in the chain step's threads' order (a warp's
+//   lanes side by side: whole lines a load) -- the slots' weights over their sums q = exp(logw) / Z (masked: every
+//   slot; observed: 1 / Z) and A's fp16 fragments. MEASURED (the Codpula head, b 2: a position 12.0 us -> 6.4, with
+//   the shares' sum one round of loads and the trigger at the start): read where they are kept -- Z and logw after
+//   the wait in 32-byte runs (half the L2's rate), A's fp32 rows before it by each of the 16 chunks -- those loads
+//   were most of a position.
+// * ON the chain, one launch a position (`tk_lat_step_kernel`, PDL: the launch after it may start at once, its wait
+//   this whole grid's), a CTA a (chunk of 64 children, tile of 128 nodes, sample): before the wait for the position
+//   below, W of its chunk (the logits' MMAs) at the chunk's reference (masked: R; observed: h), its q, its children's
+//   places; after it, its children's values (shifted by their largest in the chunk: no position-wide maximum),
+//   W exp(c) -- masked: in fp16 into the slots' MMAs, as the throughput mode makes U --, and at once its share of the
+//   value's sum, R_i = sum_s q_is U_is (Z complete: off the chain; U at the chunk's reference, times 2^(R - h)) -- one
+//   float a node. The tile's last CTA (a count) adds its 16 shares (their shifts to the largest, in the chunks'
+//   order: no atomics on values) into the values.
 //
 // The same operands and roundings as the throughput mode's (the fp16 factors, W and W exp(c) as fp16 MMA operands for
 // the masked slots, fp32 sums elsewhere); the sums reassociated (U a chunk at a time, each chunk's children shifted by
-// its own largest). Every sample's own work items (a sample a CTA: no tile shared by the samples reading a row).
+// its own largest; exp(logw) U / Z as q U). Every sample's own work items (a sample a CTA: no tile shared by the
+// samples reading a row).
 
 // a position's slot sums off the chain: each reader's operands (`TopKStackPlan`)
 struct LatZh {
-    const float* A; long sA; const __half* BP; const __half* E16; const uint2* LTh;
+    const float* A; long sA; const __half* BP; const __half* E16; const uint2* LTh; const float* logw;
     float* h;                          // [B, M] the sums' reference (log2)
-    float* Z;                          // [B, M, SP] masked: slots 0 .. 64; observed: [0]
     float* R;                          // [B, N / TN, M] masked: each chunk's W's reference (log2)
+    // (the chain step's operands in its threads' order, a warp's 32 lanes side by side -- whole lines a load: per (sample,
+    // tile, warp) block wb) the slots' weights over their sums q_s = exp(logw_s) / Z_s (0 where Z_s is), float4 [wb][sn]
+    // [lane] = q of (row g: slots 8 sn + 2t, +1; row g + 8: the same); the rest slot's (masked) or the sample's slot's
+    // 1 / Z (observed), float2 [wb][lane] = (row g, row g + 8); A's fp16 fragments, uint4 [wb][ks][lane]
+    float4* Q4; float2* Q2; uint4* AF;
     int r, M, N, S, t;                 // t: its leaf's place among the layer's (`wrow`, `slot32` rows)
 };
 
@@ -86,6 +96,9 @@ __global__ void __launch_bounds__(NW * 32) tk_lat_zh_kernel(const LatZh* __restr
 
     unsigned af[NK][4];
     a_frags<NK>(af, a.A + (long)e * a.sA + (long)node0 * a.r, a.r, t);
+    const long wb = ((long)b * (a.M / TM) + x) * NW + warp;
+    #pragma unroll
+    for (int ks = 0; ks < NK; ++ks) a.AF[(wb * NK + ks) * 32 + lane] = make_uint4(af[ks][0], af[ks][1], af[ks][2], af[ks][3]);
     const uint2* ltp = a.LTh + ((long)(x * NW + warp) * nchunks * 8) * 32 + lane;
     uint2 lt[8];
     const unsigned hoff = (((lane & 7) + ((lane >> 4) << 3)) * BROW + ((lane >> 3) & 1) * 8) * 2;
@@ -162,25 +175,46 @@ __global__ void __launch_bounds__(NW * 32) tk_lat_zh_kernel(const LatZh* __restr
         }
     }
     zr0 = quad_sum(zr0); zr1 = quad_sum(zr1);
-    float* z0 = a.Z + ((long)b * a.M + node0) * SP;
-    float* z1 = z0 + 8L * SP;
+    // (fast math: a sum below 2^-126 is 0 -- q at most 2^126, logw <= 0)
     if (masked) {
+        const float* lw0 = a.logw + ((long)wr * a.M + node0) * SP;
+        const float* lw1 = lw0 + 8L * SP;
         #pragma unroll
         for (int sn = 0; sn < NS8; ++sn) {
-            *reinterpret_cast<float2*>(z0 + sn * 8 + 2 * t) = make_float2(Zc[sn][0], Zc[sn][1]);
-            *reinterpret_cast<float2*>(z1 + sn * 8 + 2 * t) = make_float2(Zc[sn][2], Zc[sn][3]);
+            const float2 wa = __ldg(reinterpret_cast<const float2*>(lw0 + sn * 8 + 2 * t));
+            const float2 wc = __ldg(reinterpret_cast<const float2*>(lw1 + sn * 8 + 2 * t));
+            a.Q4[(wb * NS8 + sn) * 32 + lane] = make_float4(
+                Zc[sn][0] > 0.f ? __expf(wa.x) / Zc[sn][0] : 0.f, Zc[sn][1] > 0.f ? __expf(wa.y) / Zc[sn][1] : 0.f,
+                Zc[sn][2] > 0.f ? __expf(wc.x) / Zc[sn][2] : 0.f, Zc[sn][3] > 0.f ? __expf(wc.y) / Zc[sn][3] : 0.f);
         }
+        a.Q2[wb * 32 + lane] = make_float2(zr0 > 0.f ? __expf(__ldg(lw0 + 8 * NS8)) / zr0 : 0.f,
+                                           zr1 > 0.f ? __expf(__ldg(lw1 + 8 * NS8)) / zr1 : 0.f);
+    } else {
+        a.Q2[wb * 32 + lane] = make_float2(zr0 > 0.f ? 1.f / zr0 : 0.f, zr1 > 0.f ? 1.f / zr1 : 0.f);
     }
     if (t == 0) {
-        z0[masked ? 8 * NS8 : 0] = zr0; z1[masked ? 8 * NS8 : 0] = zr1;
         a.h[(long)b * a.M + node0] = m0; a.h[(long)b * a.M + node1] = m1;
     }
 }
 
+#ifdef LAT_PROF
+// (a profiling build's stamps, globaltimer ns, per position t: [t][0..4] CTA (0,0,0)'s start, pre-wait done, wait
+// returned, its share computed, its count added; [t][5..6] tile 0's last CTA (sample 0): its reduction's start and end;
+// [t][7] the earliest wait return over the step's CTAs (atomicMin), [t][8] the latest finish (atomicMax))
+__device__ unsigned long long g_lat_prof[64 * 16];
+__device__ __forceinline__ unsigned long long lat_now() {
+    unsigned long long t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); return t;
+}
+#define LAT_STAMP(t, k, cond) do { if ((cond) && (t) < 64) g_lat_prof[(t) * 16 + (k)] = lat_now(); } while (0)
+#else
+#define LAT_STAMP(t, k, cond) do {} while (0)
+#endif
+
 // a position's chain step: its reader's operands (`TopKStackPlan::forward`)
 struct LatStep {
-    const float* A; long sA; const __half* BP; const __half* E16; const uint2* LTh;
-    const float* h; const float* Z; const float* R; const float* logw;
+    const __half* BP; const __half* E16; const uint2* LTh;
+    const float* h; const float* R;
+    const float4* Q4; const float2* Q2; const uint4* AF;      // (`LatZh`'s: the threads' order)
     ChildValues cv; const bool* has;   // the children's values (element values at eid, or their products': pairs)
     float* out; long nid0, ostride;    // the node values (the circuit's buffer)
     int r, M, N, S, t;
@@ -204,11 +238,24 @@ __global__ void __launch_bounds__(NW * 32, 2) tk_lat_step_kernel(const LatStep a
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
     const int N = a.N, j0 = c * TN;
     const int node0 = x * TM + warp * 16 + g, node1 = node0 + 8;
+    const long wb = ((long)b * tiles + x) * NW + warp;                    // (the warp's block of `LatZh`'s outputs)
+    const bool first = c == 0 && x == 0 && b == 0 && tid == 0;
+    LAT_STAMP(a.t, 0, first);
+#ifdef LAT_PROF
+    if (tid == 0 && a.t < 64) atomicMax(g_lat_prof + a.t * 16 + 9, lat_now());          // (the latest start)
+#endif
 
     // ---- before the wait: what the tensors alone make (no launch of the chain writes any of it)
+    // (the next position's launch may start at once -- its CTAs' own chain-free part beside this one's; its wait still
+    // this whole grid's)
+    cudaTriggerProgrammaticLaunchCompletion();
     lat_load<KP>(smem_u32(smem), a.BP, a.E16, e, a.S, N, j0, masked, sl, tid);
     unsigned af[NK][4];
-    a_frags<NK>(af, a.A + (long)e * a.sA + (long)node0 * a.r, a.r, t);
+    #pragma unroll
+    for (int ks = 0; ks < NK; ++ks) {
+        const uint4 v = __ldg(a.AF + (wb * NK + ks) * 32 + lane);
+        af[ks][0] = v.x; af[ks][1] = v.y; af[ks][2] = v.z; af[ks][3] = v.w;
+    }
     const uint2* ltp = a.LTh + ((long)(x * NW + warp) * nchunks * 8 + c * 8) * 32 + lane;
     uint2 lt[8];
     #pragma unroll
@@ -220,6 +267,10 @@ __global__ void __launch_bounds__(NW * 32, 2) tk_lat_step_kernel(const LatStep a
         const float* rk = a.R + ((long)b * nchunks + c) * a.M + node0;
         cr0 = __ldg(rk); cr1 = __ldg(rk + 8);
     }
+    // (the chunk's children: a lane two of them, every warp all 64 -- where their values are, the plan's)
+    const int ja = j0 + 2 * lane;
+    const bool in0 = a.has == nullptr || a.has[ja], in1 = a.has == nullptr || a.has[ja + 1];
+    const int2 rf0 = a.cv.ref(ja), rf1 = a.cv.ref(ja + 1);
     cp_wait<0>();
     __syncthreads();
     float Sx[8][4];
@@ -233,16 +284,27 @@ __global__ void __launch_bounds__(NW * 32, 2) tk_lat_step_kernel(const LatStep a
             Sx[nt][2] = exp2f(Sx[nt][2] - h1); Sx[nt][3] = exp2f(Sx[nt][3] - h1);
         }
     }
-    cudaTriggerProgrammaticLaunchCompletion();
+    // (the slots' weights over their sums, off the chain: the thread's own, side by side with its warp's)
+    float4 q4[NS8];
+    if (masked) {
+        #pragma unroll
+        for (int sn = 0; sn < NS8; ++sn) q4[sn] = __ldg(a.Q4 + (wb * NS8 + sn) * 32 + lane);
+    }
+    const float2 q2 = __ldg(a.Q2 + wb * 32 + lane);
+    LAT_STAMP(a.t, 1, first);
+#ifdef LAT_PROF
+    if (tid == 0 && a.t < 64) atomicMax(g_lat_prof + a.t * 16 + 10, lat_now());         // (the latest pre-wait end)
+#endif
     cudaGridDependencySynchronize();
+    LAT_STAMP(a.t, 2, first);
+#ifdef LAT_PROF
+    if (tid == 0 && a.t < 64) atomicMin(g_lat_prof + a.t * 16 + 7, lat_now());
+    if (tid == 0 && a.t < 64) atomicMax(g_lat_prof + a.t * 16 + 11, lat_now());         // (the latest wait return)
+#endif
 
-    // ---- after it: the chunk's children (a lane two of them, every warp all 64: their largest each warp's own)
-    const int ja = j0 + 2 * lane;
-    const float v0 = (a.has == nullptr || a.has[ja]) ? a.cv.at(a.cv.ref(ja), b) : NEG;
-    const float v1 = (a.has == nullptr || a.has[ja + 1]) ? a.cv.at(a.cv.ref(ja + 1), b) : NEG;
-    // (the slots' weights over their sums, fp32: loaded beside the children's values)
-    const float* z0 = a.Z + ((long)b * a.M + node0) * SP;
-    const float* z1 = z0 + 8L * SP;
+    // ---- after it: the chunk's children's values (their largest each warp's own)
+    const float v0 = in0 ? a.cv.at(rf0, b) : NEG;
+    const float v1 = in1 ? a.cv.at(rf1, b) : NEG;
     const float mc = warp_max(fmaxf(v0, v1));
     const float shv = mc == NEG ? 0.f : mc;
     const float e0 = __expf(v0 - shv), e1 = __expf(v1 - shv);
@@ -255,16 +317,11 @@ __global__ void __launch_bounds__(NW * 32, 2) tk_lat_step_kernel(const LatStep a
     const __half* Hs = reinterpret_cast<const __half*>(smem + G::B_BYTES);
     float R0, R1;
     if (masked) {
-        const float* lw0 = a.logw + ((long)wr * a.M + node0) * SP;
-        const float* lw1 = lw0 + 8L * SP;
-        float Uc[NS8][4];
-        #pragma unroll
-        for (int sn = 0; sn < NS8; ++sn)
-            #pragma unroll
-            for (int k = 0; k < 4; ++k) Uc[sn][k] = 0.f;
-        float ur0 = 0.f, ur1 = 0.f;
+        // W exp(c): fp16 operands of the slots' MMAs (the throughput mode's), the rest slot's sum in fp32
         const __half* Rs = Hs + 8 * NS8 * BROW;
         const unsigned hb = smem_u32(Hs) + (((lane & 7) + ((lane >> 4) << 3)) * BROW + ((lane >> 3) & 1) * 8) * 2;
+        unsigned au[TN / 16][4];
+        float ur0 = 0.f, ur1 = 0.f;
         #pragma unroll
         for (int ks = 0; ks < TN / 16; ++ks) {
             float u[2][4];
@@ -274,15 +331,8 @@ __global__ void __launch_bounds__(NW * 32, 2) tk_lat_step_kernel(const LatStep a
                 u[hh][0] = Sx[2 * ks + hh][0] * ec.x; u[hh][1] = Sx[2 * ks + hh][1] * ec.y;
                 u[hh][2] = Sx[2 * ks + hh][2] * ec.x; u[hh][3] = Sx[2 * ks + hh][3] * ec.y;
             }
-            const unsigned au[4] = {sat_h2(u[0][0], u[0][1]), sat_h2(u[0][2], u[0][3]), sat_h2(u[1][0], u[1][1]),
-                                    sat_h2(u[1][2], u[1][3])};
-            #pragma unroll
-            for (int q = 0; q < NS8 / 2; ++q) {
-                unsigned bf[4];
-                ldsm4(bf, hb + (q * 16 * BROW + ks * 16) * 2);
-                mma_f16(Uc[2 * q], au, bf[0], bf[1]);
-                mma_f16(Uc[2 * q + 1], au, bf[2], bf[3]);
-            }
+            au[ks][0] = sat_h2(u[0][0], u[0][1]); au[ks][1] = sat_h2(u[0][2], u[0][3]);
+            au[ks][2] = sat_h2(u[1][0], u[1][1]); au[ks][3] = sat_h2(u[1][2], u[1][3]);
             #pragma unroll
             for (int hh = 0; hh < 2; ++hh) {
                 const int nt = 2 * ks + hh;
@@ -291,24 +341,26 @@ __global__ void __launch_bounds__(NW * 32, 2) tk_lat_step_kernel(const LatStep a
                 ur1 += u[hh][2] * rr.x + u[hh][3] * rr.y;
             }
         }
-        // R = sum_s exp(logw_s) U_s / Z_s over the thread's slots, then the quad's (and the rest slot's)
+        // R = sum_s q_s U_s over the thread's slots (16 at a time: each U complete, then weighed), then the quad's and
+        // the rest slot's
         float p0 = 0.f, p1 = 0.f;
         #pragma unroll
-        for (int sn = 0; sn < NS8; ++sn) {
-            const float2 wa = __ldg(reinterpret_cast<const float2*>(lw0 + sn * 8 + 2 * t));
-            const float2 wb = __ldg(reinterpret_cast<const float2*>(lw1 + sn * 8 + 2 * t));
-            const float2 za = __ldg(reinterpret_cast<const float2*>(z0 + sn * 8 + 2 * t));
-            const float2 zb = __ldg(reinterpret_cast<const float2*>(z1 + sn * 8 + 2 * t));
-            if (za.x > 0.f) p0 += __expf(wa.x) * (Uc[sn][0] / za.x);
-            if (za.y > 0.f) p0 += __expf(wa.y) * (Uc[sn][1] / za.y);
-            if (zb.x > 0.f) p1 += __expf(wb.x) * (Uc[sn][2] / zb.x);
-            if (zb.y > 0.f) p1 += __expf(wb.y) * (Uc[sn][3] / zb.y);
+        for (int q = 0; q < NS8 / 2; ++q) {
+            float U0[4] = {0.f, 0.f, 0.f, 0.f}, U1[4] = {0.f, 0.f, 0.f, 0.f};
+            #pragma unroll
+            for (int ks = 0; ks < TN / 16; ++ks) {
+                unsigned bf[4];
+                ldsm4(bf, hb + (q * 16 * BROW + ks * 16) * 2);
+                mma_f16(U0, au[ks], bf[0], bf[1]);
+                mma_f16(U1, au[ks], bf[2], bf[3]);
+            }
+            const float4 qa = q4[2 * q], qb = q4[2 * q + 1];
+            p0 += qa.x * U0[0]; p0 += qa.y * U0[1]; p1 += qa.z * U0[2]; p1 += qa.w * U0[3];
+            p0 += qb.x * U1[0]; p0 += qb.y * U1[1]; p1 += qb.z * U1[2]; p1 += qb.w * U1[3];
         }
         R0 = quad_sum(p0); R1 = quad_sum(p1);
         ur0 = quad_sum(ur0); ur1 = quad_sum(ur1);
-        const float zra = __ldg(z0 + 8 * NS8), zrb = __ldg(z1 + 8 * NS8);
-        if (zra > 0.f) R0 += __expf(__ldg(lw0 + 8 * NS8)) * (ur0 / zra);
-        if (zrb > 0.f) R1 += __expf(__ldg(lw1 + 8 * NS8)) * (ur1 / zrb);
+        R0 += q2.x * ur0; R1 += q2.y * ur1;
         // (U at the chunk's reference, Z at the sums' last: the share times 2^(cr - h), at most 1)
         R0 *= cr0 == NEG ? 0.f : exp2f(cr0 - hm0);
         R1 *= cr1 == NEG ? 0.f : exp2f(cr1 - hm1);
@@ -322,11 +374,13 @@ __global__ void __launch_bounds__(NW * 32, 2) tk_lat_step_kernel(const LatStep a
             u1 += Sx[nt][2] * er0 + Sx[nt][3] * er1;
         }
         u0 = quad_sum(u0); u1 = quad_sum(u1);
-        const float za = __ldg(z0), zb = __ldg(z1);
-        R0 = za > 0.f ? u0 / za : 0.f;
-        R1 = zb > 0.f ? u1 / zb : 0.f;
+        R0 = u0 * q2.x; R1 = u1 * q2.y;
     }
     // the chunk's share, then the tile's last chunk adds the 16 (in the chunks' order) into the values
+    LAT_STAMP(a.t, 3, first);
+#ifdef LAT_PROF
+    if (tid == 0 && a.t < 64) atomicMax(g_lat_prof + a.t * 16 + 12, lat_now());         // (the latest share)
+#endif
     const long tb = (long)b * tiles + x;
     float* const share = a.part + tb * nchunks * TM;
     if (t == 0) {
@@ -334,23 +388,53 @@ __global__ void __launch_bounds__(NW * 32, 2) tk_lat_step_kernel(const LatStep a
         share[c * TM + node1 - x * TM] = R1;
     }
     if (tid == 0) a.pmax[tb * nchunks + c] = mc;
-    __threadfence();
+    __syncthreads();                         // (every share stored; one thread's fence then releases them all)
+    if (tid == 0) {
+        __threadfence();
+        s_last = atomicAdd(a.cnt + tb, 1) == nchunks - 1;
+    }
     __syncthreads();
-    if (tid == 0) s_last = atomicAdd(a.cnt + tb, 1) == nchunks - 1;
-    __syncthreads();
+    LAT_STAMP(a.t, 4, first);
+#ifdef LAT_PROF
+    if (!s_last && tid == 0 && a.t < 64) atomicMax(g_lat_prof + a.t * 16 + 8, lat_now());
+    if (tid == 0 && a.t < 64) atomicMax(g_lat_prof + a.t * 16 + 13, lat_now());         // (the latest count)
+#endif
     if (!s_last) return;
+    LAT_STAMP(a.t, 5, x == 0 && b == 0 && tid == 0);
+#ifdef LAT_PROF
+    if (tid == 0 && a.t < 64) atomicMax(g_lat_prof + a.t * 16 + 14, lat_now());         // (the latest reduction start)
+#endif
     __threadfence();
     if (tid < TM) {
+        // (16 chunks' shifts and shares a round of loads, all in flight; the shares over their largest shift, in the
+        // chunks' order)
+        constexpr int RB = 16;
         const float* pm = a.pmax + tb * nchunks;
-        float M = NEG;
-        for (int k = 0; k < nchunks; ++k) M = fmaxf(M, __ldcg(pm + k));
-        float R = 0.f;
-        if (M != NEG)
-            for (int k = 0; k < nchunks; ++k) {
-                const float mk = __ldcg(pm + k);
-                if (mk != NEG) R += __expf(mk - M) * __ldcg(share + k * TM + tid);
+        float M = NEG, R = 0.f;
+        for (int k0 = 0; k0 < nchunks; k0 += RB) {
+            float pk[RB], sk[RB];
+            #pragma unroll
+            for (int q = 0; q < RB; ++q) {
+                const bool in = k0 + q < nchunks;
+                pk[q] = in ? __ldcg(pm + k0 + q) : NEG;
+                sk[q] = in ? __ldcg(share + (k0 + q) * TM + tid) : 0.f;
             }
+            float Mb = M;
+            #pragma unroll
+            for (int q = 0; q < RB; ++q) Mb = fmaxf(Mb, pk[q]);
+            if (Mb != NEG) {
+                R = M == NEG ? 0.f : R * __expf(M - Mb);
+                #pragma unroll
+                for (int q = 0; q < RB; ++q)
+                    if (pk[q] != NEG) R += __expf(pk[q] - Mb) * sk[q];
+                M = Mb;
+            }
+        }
         a.out[(a.nid0 + (long)x * TM + tid) * a.ostride + b] = (R > 0.f && M != NEG) ? M + __logf(R) : NEG;
     }
     if (tid == 0) a.cnt[tb] = 0;                                             // (for the next position's)
+    LAT_STAMP(a.t, 6, x == 0 && b == 0 && tid == 0);
+#ifdef LAT_PROF
+    if (tid == 0 && a.t < 64) atomicMax(g_lat_prof + a.t * 16 + 8, lat_now());
+#endif
 }

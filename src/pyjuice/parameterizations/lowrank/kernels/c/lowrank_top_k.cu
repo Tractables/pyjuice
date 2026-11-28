@@ -3202,9 +3202,13 @@ class TopKStackPlan {
                 TORCH_CHECK(emap32.numel() == B_, "top_k stack: emap [B]");
             }
             const int tiles = M / TM, nch = N / TN;
+            const int NKl = pos_[0].KP / 16;
+            const long lanes = (long)B_ * tiles * NW * 32;           // (a reader's blocks of the threads' order)
             latH_ = torch::empty({(long)P * B_ * M}, f32);
-            latZ_ = torch::empty({(long)P * B_ * M * SP}, f32);
             latR_ = torch::empty({(long)P * B_ * nch * M}, f32);
+            latQ4_ = torch::empty({(long)P * lanes * NS8 * 4}, f32);
+            latQ2_ = torch::empty({(long)P * lanes * 2}, f32);
+            latAF_ = torch::empty({(long)P * lanes * NKl * 4}, i32);
             latPart_ = torch::empty({(long)B_ * tiles * nch * TM}, f32);
             latPmax_ = torch::empty({(long)B_ * tiles * nch}, f32);
             latCnt_ = torch::zeros({(long)B_ * tiles}, i32);
@@ -3213,15 +3217,17 @@ class TopKStackPlan {
                 Pos& q = pos_[i];
                 LatZh& z = zh[i];
                 z.A = q.args.A; z.sA = q.args.sA; z.BP = q.args.BP; z.E16 = q.args.E16; z.LTh = q.args.LTh;
+                z.logw = logw.data_ptr<float>();            // (the leaf's whole: a masked sample's row is its `wrow`)
                 z.h = latH_.data_ptr<float>() + (long)i * B_ * M;
-                z.Z = latZ_.data_ptr<float>() + (long)i * B_ * M * SP;
                 z.R = latR_.data_ptr<float>() + (long)i * B_ * nch * M;
+                z.Q4 = reinterpret_cast<float4*>(latQ4_.data_ptr<float>()) + (long)i * lanes * NS8;
+                z.Q2 = reinterpret_cast<float2*>(latQ2_.data_ptr<float>()) + (long)i * lanes;
+                z.AF = reinterpret_cast<uint4*>(latAF_.data_ptr<int>()) + (long)i * lanes * NKl;
                 z.r = q.r; z.M = M; z.N = N; z.S = q.S; z.t = q.t;
                 LatStep& st = q.lat;
                 st = LatStep{};
-                st.A = z.A; st.sA = z.sA; st.BP = z.BP; st.E16 = z.E16; st.LTh = z.LTh; st.h = z.h; st.Z = z.Z;
-                st.R = z.R;
-                st.logw = logw.data_ptr<float>();           // (the leaf's whole: a masked sample's row is its `wrow`)
+                st.BP = z.BP; st.E16 = z.E16; st.LTh = z.LTh; st.h = z.h; st.R = z.R;
+                st.Q4 = z.Q4; st.Q2 = z.Q2; st.AF = z.AF;
                 st.has = q.has; st.out = node_mars.data_ptr<float>(); st.nid0 = q.args.nid0; st.ostride = B_;
                 st.r = q.r; st.M = M; st.N = N; st.S = q.S; st.t = q.t;
                 st.wrow = wrow.data_ptr<int>(); st.slot32 = slot32.data_ptr<int>();
@@ -3425,7 +3431,7 @@ class TopKStackPlan {
             prep_d_ = torch::Tensor();
         mitems_ = oitems_ = noitems_ = slot32_ = logw_ = counts_ = torch::Tensor();
         AH_ = L2T_ = LTc_ = EF_ = fl_ = fmx_ = rows_ = torch::Tensor();
-        latH_ = latZ_ = latR_ = latPart_ = latPmax_ = latCnt_ = latZh_d_ = torch::Tensor();
+        latH_ = latR_ = latQ4_ = latQ2_ = latAF_ = latPart_ = latPmax_ = latCnt_ = latZh_d_ = torch::Tensor();
         theta_.clear();
         hold_.clear();
         nm_ = torch::Tensor();
@@ -3443,7 +3449,7 @@ class TopKStackPlan {
     };
     bool stash_, released_ = false, bw_ready_ = false, lat_ = false;
     int latNK_ = 0;
-    torch::Tensor latH_, latZ_, latR_, latPart_, latPmax_, latCnt_, latZh_d_;
+    torch::Tensor latH_, latR_, latQ4_, latQ2_, latAF_, latPart_, latPmax_, latCnt_, latZh_d_;
     int dev_ = 0, B_ = 0;
     const float* em_ = nullptr;
     long em_stride_ = 0;
@@ -3872,7 +3878,23 @@ void top_k_scatter_em(torch::Tensor FP, torch::Tensor FM, torch::Tensor params, 
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+#ifdef LAT_PROF
+torch::Tensor lat_prof(bool reset) {
+    auto out = torch::empty({64 * 16}, torch::dtype(torch::kLong));
+    C10_CUDA_CHECK(cudaMemcpyFromSymbol(out.data_ptr<int64_t>(), g_lat_prof, 64 * 16 * sizeof(unsigned long long)));
+    if (reset) {
+        std::vector<unsigned long long> init(64 * 16, 0ull);
+        for (int k = 0; k < 64; ++k) init[k * 16 + 7] = ~0ull;
+        C10_CUDA_CHECK(cudaMemcpyToSymbol(g_lat_prof, init.data(), init.size() * sizeof(unsigned long long)));
+    }
+    return out;
+}
+#endif
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+#ifdef LAT_PROF
+    m.def("lat_prof", &lat_prof, "the profiling build's stamps (reset: cleared after the read)");
+#endif
     m.def("top_k_prep", &top_k_prep, "a LowRank(top_k) sum node vector's operands and work items for `top_k_forward`");
     m.def("top_k_items", &top_k_items, "the paired work items of the node vectors reading a leaf layer, one launch");
     m.def("top_k_items_slices", &top_k_items_slices, "each leaf's slices of `top_k_items`' buffers");
