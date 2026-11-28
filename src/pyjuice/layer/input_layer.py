@@ -276,6 +276,9 @@ class InputLayer(Layer, nn.Module):
         # `fast_inference(allow_bf16_params = True)`. Declared here for the same reason -- so the
         # attribute always exists and the two derived copies are visibly one family.
         self._gemm_bf16_params = None
+        # And the copies a parameterization of the layer's nodes derives from `params` inside the scope (the
+        # `LowRank(top_k)` leaves' category-major log tables), by name: the same family, dropped with the others.
+        self._fast_inference_extras = dict()
 
         # Whether the JIT-built Triton kernels have been constructed yet. Separate from whether they are
         # non-None: a distribution may legitimately have no kernel for a stage, and we must not retry.
@@ -362,6 +365,15 @@ class InputLayer(Layer, nn.Module):
         if poison and bf16 is not None:
             bf16.fill_(float("nan"))
             self._poisoned_gemm_bf16_params = bf16
+
+        # (the copies a parameterization of the layer's nodes holds: on the same terms)
+        extras = self.__dict__.get("_fast_inference_extras")
+        if extras:
+            self._fast_inference_extras = dict()
+            if poison:
+                for t in extras.values():
+                    t.fill_(float("nan"))
+                self._poisoned_fast_inference_extras = extras
 
         derived = self._fast_inference_params
         if derived is None:

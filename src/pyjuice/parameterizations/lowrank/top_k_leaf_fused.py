@@ -132,11 +132,12 @@ def leaf_forward(desc, layer, data: torch.Tensor, node_mars: torch.Tensor, kwarg
             kwargs.get("missing_mask"), kwargs.get("_batch_first", True), kwargs["soft_evidence_cat_ids"],
             kwargs["categorical_evidence_logp"], data, external_rows(kwargs))
     tau = None
-    got = mod.top_k_leaf_pass(*args, None, tA, tB, node_mars, V, K, tB[0].size(2), M)
+    kept = _kept_tables(layer, plan, V, M, dev)
+    got = mod.top_k_leaf_pass(*args, None, tA, tB, node_mars, V, K, tB[0].size(2), M, *kept)
     if not got:
         tau = torch.empty(T, tA[0].size(0), tB[0].size(2), M, dtype = torch.float32, device = dev)
         _tilts(tilts, tau)
-        got = mod.top_k_leaf_pass(*args, tau, [], [], node_mars, V, K, tau.size(2), M)
+        got = mod.top_k_leaf_pass(*args, tau, [], [], node_mars, V, K, tau.size(2), M, *kept)
     tab, tauK, emap32, ids, lp, lz, lb, place, wrow, logw, rows, ord_, rank, rowstart, crow, offs = got
     layer.__dict__[_STATE] = dict(B = B, K = K, S = tB[0].size(2), tab = tab, tau = tau, tauK = None if tau is not None
                                   else tauK, emap = emap32, ids = ids, lp = lp, lz = lz, lb = lb, place = place,
@@ -209,6 +210,27 @@ def sum_parts(sib: dict, K: int, batch_size: int, emap, cache: dict):
         items = leaf_work_items(st, emap, cache)
         got = parts[id(sib["ns"])] = (*_slot_views(st, t, K), items[t], st["offs"][t + 1] - st["offs"][t], t)
     return got
+
+
+def _kept_tables(layer, plan: dict, V: int, M: int, dev):
+    """`(tables, rows)`: the leaf layer's log2 theta^T of EVERY category, `[ntab, V, M]` (`top_k_leaf_table` of all V,
+    the values the pass's own tables take), and their rows (the identity) -- made at the first forward of a
+    `pyjuice.fast_inference` scope that allows parameter copies (its contract: the parameters do not change in it) and
+    kept for the scope (`InputLayer._fast_inference_extras`: freed at its exit and at any write of the parameters), so
+    that no pass makes its own; `(None, None)` outside one. The size of the parameters' table itself (V M floats a
+    source)."""
+    from pyjuice.utils.fast_inference import param_copies_allowed, register_layer
+    extras = layer.__dict__.get("_fast_inference_extras")
+    if extras is None or not param_copies_allowed():
+        return None, None
+    tab = extras.get("lr_top_k_tables")
+    if tab is None or tab.device != dev or tab.size(1) != V or tab.size(2) != M:
+        rows = torch.arange(V, dtype = torch.int32, device = dev)
+        tabs = [module().top_k_leaf_table(layer.params, spids, V, rows, V) for spids in plan["tables"]]
+        extras["lr_top_k_tables"] = tab = tabs[0].unsqueeze(0) if len(tabs) == 1 else torch.stack(tabs)
+        extras["lr_top_k_rows"] = rows
+        register_layer(layer)
+    return tab, extras["lr_top_k_rows"]
 
 
 def work_items(st: dict, emap, cache: dict):

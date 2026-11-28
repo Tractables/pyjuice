@@ -29,6 +29,8 @@ import random
 import pytest
 import torch
 
+import pyjuice as juice
+
 from pyjuice.parameterizations.lowrank import top_k_queries, top_k_query_kernels
 from pyjuice.queries import conditional, marginal, sample
 
@@ -470,10 +472,14 @@ def test_unconditional_draws_follow_the_joint(N, path, C, K):
 
 @pytest.mark.parametrize("N", [4, 128])
 @pytest.mark.parametrize("path", DRAW_PATHS)
-def test_conditional_draws_follow_the_posterior(N, path):
+@pytest.mark.parametrize("scope", [False, True])
+def test_conditional_draws_follow_the_posterior(N, path, scope):
     """`marginal` then `sample(conditional = True)`: the missing tokens jointly follow P(x_miss | x_obs) of the exact
     joint and the observed ones are returned as they are -- none observed; one, its place in the rest slot of the sum
-    reading it, in a slot of its own, or at the last position (no sum reads it); all."""
+    reading it, in a slot of its own, or at the last position (no sum reads it); all. Inside a `fast_inference` scope
+    too: the leaves' tables kept for it, a category's row the category itself (`top_k_leaf_fused._kept_tables`)."""
+    if scope and N != 128:
+        pytest.skip("the kept tables: the kernels' leaves alone")
     _needs_kernels(N)
     from pyjuice.parameterizations.lowrank import top_k_leaf_fused
     T, C, K, n = 3, 4, 2, NUM_DRAWS
@@ -485,7 +491,8 @@ def test_conditional_draws_follow_the_posterior(N, path):
     for observed in ([], [0], [1], [2], [0, 1, 2]):
         m0 = torch.ones(T, dtype = torch.bool, device = DEV)
         m0[observed] = False
-        with _draws_by(path), torch.no_grad():
+        scoped = juice.fast_inference() if scope else contextlib.nullcontext()
+        with _draws_by(path), torch.no_grad(), scoped:
             marginal(pc, x0[None].expand(n, -1).contiguous(), missing_mask = m0[None].expand(n, -1).contiguous(), **kw)
             # (the tokens' places from the kernels' forward state at 128 nodes; from the torch forward's record at 4)
             assert (top_k_leaf_fused._state(pc.input_layer_group[0], n) is not None) == (N == 128)

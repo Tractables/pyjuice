@@ -2051,15 +2051,18 @@ torch::Tensor top_k_leaf_backward(torch::Tensor tab, torch::Tensor nv_tab, torch
 // synchronization); the tables (from the categories' list where few are taken: `top_k_leaf_table_rows`); the kernel
 // (`top_k_leaf_forward`). `missing` the caller's mask ([B, nvars] where `batch_first`, else [nvars, B]; [nvars]; None:
 // none missing); `tau` [T, Bx, S, M] the tilts made outside (None: made in the kernel from `tiltA`, `tiltB` [Bx, M, re],
-// [Bx, re, S] a position -- an empty result where it cannot: the caller makes tau then). Returns (tab, tauK, emap32,
-// ids32, lp32, lz, lb, place, wrow, logw, rows, ord, rank, rowstart, crow, offs [T + 1] int64 on the host).
+// [Bx, re, S] a position -- an empty result where it cannot: the caller makes tau then); `kept`, `kept_crow`: every
+// category's tables [ntab, V, M] (`top_k_leaf_table` of all V) and their rows (the identity) a caller keeps -- the
+// pass's tables then not made, the rows the categories themselves. Returns (tab, tauK, emap32, ids32, lp32, lz, lb,
+// place, wrow, logw, rows, ord, rank, rowstart, crow, offs [T + 1] int64 on the host).
 std::vector<torch::Tensor> top_k_leaf_pass(torch::Tensor params, std::vector<torch::Tensor> tables, torch::Tensor nv_tab,
                                            torch::Tensor nv_lvid, torch::Tensor nv_row0, torch::Tensor vars,
                                            torch::Tensor read, std::optional<torch::Tensor> missing, bool batch_first,
                                            torch::Tensor ids_in, torch::Tensor lp_in, torch::Tensor data,
                                            std::optional<torch::Tensor> emap, std::optional<torch::Tensor> tau,
                                            std::vector<torch::Tensor> tiltA, std::vector<torch::Tensor> tiltB,
-                                           torch::Tensor node_mars, int64_t V, int64_t K, int64_t S, int64_t M) {
+                                           torch::Tensor node_mars, int64_t V, int64_t K, int64_t S, int64_t M,
+                                           std::optional<torch::Tensor> kept, std::optional<torch::Tensor> kept_crow) {
     const at::cuda::CUDAGuard guard(node_mars.device());
     const auto dev = node_mars.device();
     const int64_t T = nv_tab.size(0), B = node_mars.size(1);
@@ -2157,6 +2160,14 @@ std::vector<torch::Tensor> top_k_leaf_pass(torch::Tensor params, std::vector<tor
         slp = torch::gather(lp.narrow(2, H, nt), 2, std::get<1>(sorted)).contiguous();
         trow = crow.index({sids.to(torch::kInt64)}).contiguous();
     }
+    // (the tables kept: a category's row the category itself -- the scan's rows the compact table's, unread)
+    const bool keep = kept.has_value();
+    if (keep) {
+        check(*kept, at::kFloat, "the kept tables"); check(*kept_crow, at::kInt, "the kept tables' rows");
+        TORCH_CHECK(kept->dim() == 3 && kept->size(0) == (int64_t)tables.size() && kept->size(1) == V &&
+                    kept->size(2) == M && kept_crow->numel() == V, "top_k leaf pass: the kept tables [ntab, V, M]");
+        trow = sids;
+    }
     // the host's integers: the copy started here, waited on after the work that needs none of it
     auto meta_h = torch::empty({3 + T}, torch::dtype(torch::kInt32).pinned_memory(true));
     C10_CUDA_CHECK(cudaMemcpyAsync(meta_h.data_ptr<int>(), meta, (3 + T) * sizeof(int), cudaMemcpyDeviceToHost, stream));
@@ -2189,13 +2200,19 @@ std::vector<torch::Tensor> top_k_leaf_pass(torch::Tensor params, std::vector<tor
     int64_t* const op = offs.data_ptr<int64_t>();
     for (int64_t t = 0; t <= T; ++t) op[t] = hm[2 + t];
     const int64_t R = op[T];
-    std::vector<torch::Tensor> tabs;
-    if (4 * nr < V) {
-        for (const auto& spids : tables) tabs.push_back(top_k_leaf_table_rows(params, spids, uids, nr));
+    torch::Tensor tab;
+    if (keep) {
+        tab = *kept;
+        crow = *kept_crow;
     } else {
-        for (const auto& spids : tables) tabs.push_back(top_k_leaf_table(params, spids, V, crow, nr));
+        std::vector<torch::Tensor> tabs;
+        if (4 * nr < V) {
+            for (const auto& spids : tables) tabs.push_back(top_k_leaf_table_rows(params, spids, uids, nr));
+        } else {
+            for (const auto& spids : tables) tabs.push_back(top_k_leaf_table(params, spids, V, crow, nr));
+        }
+        tab = tabs.size() == 1 ? tabs[0].unsqueeze(0) : torch::stack(tabs);
     }
-    auto tab = tabs.size() == 1 ? tabs[0].unsqueeze(0) : torch::stack(tabs);
     auto rows = rows_all.narrow(0, 0, R);
     auto none = torch::empty({0}, torch::dtype(torch::kFloat32).device(dev));
     auto got = top_k_leaf_forward(tab, nv_tab, tau.has_value() ? *tau : none, emap32, ids, lp, nv_lvid, nv_row0, tok,
