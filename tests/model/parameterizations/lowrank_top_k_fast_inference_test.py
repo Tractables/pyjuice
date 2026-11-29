@@ -10,12 +10,14 @@ conditional's and the gradients up to the order of their adds; the draws followi
 import contextlib
 import importlib.util
 import os
+import random
+import sys
 
 import pytest
 import torch
 
 import pyjuice as juice
-from pyjuice.queries import conditional, marginal
+from pyjuice.queries import conditional, marginal, sample
 
 # (the stack tests' circuits and batches, loaded by path: the suite's importlib mode puts no test directory on
 # `sys.path`)
@@ -311,4 +313,72 @@ def test_a_replayed_forward_leaves_an_eager_backward_its_state(monkeypatch):
     with _graph_counts() as counts:
         got = _queries(pc, calls, True)
     assert counts[1] >= 2 * (len(calls) - 2), counts     # (the forwards replayed, the backwards eager)
+    _same(got, want)
+
+
+def _draws(pc, calls, graphs: bool, cond: bool, seen = None) -> list:
+    """every call's draw inside a scope (`allow_cudagraph = graphs`), a seed a call: a conditional one after the call's
+    marginal, else an unconditional one of its samples; `seen`: each call's draws' graphs, after it"""
+    out = []
+    with torch.no_grad(), juice.fast_inference(allow_cudagraph = graphs):
+        for k, (x, miss, kw) in enumerate(calls):
+            if cond:
+                marginal(pc, x, missing_mask = miss, **kw)
+            random.seed(k)
+            torch.manual_seed(k)
+            out.append(sample(pc, conditional = True, **kw).clone() if cond else
+                       sample(pc, num_samples = x.size(0), **kw).clone())
+            if seen is not None:
+                seen.append(tuple(st["graph"] for st in pc.__dict__.get("_sample_scoped_states", {}).values()))
+    return out
+
+
+@pytest.mark.parametrize("b, rows, cluster", [(1, None, True), (2, None, True), (6, None, True), (16, None, True),
+                                              (3, [0, 2, 2, 1], True), (2, None, False)])
+@pytest.mark.parametrize("cond", [False, True])
+def test_a_graph_scope_replays_the_draws(b, rows, cluster, cond, monkeypatch):
+    """Inside a scope that records CUDA graphs a draw's top-down pass is captured at its first call and replayed after
+    -- its `LowRank(top_k)` levels one walk prepared each call (`top_k_queries.prepare_walk`: its tables kept for the
+    scope, re-pointed at the call's tensors): over calls whose tensors, evidence, tokens and masks are all new, every
+    draw the scope's without graphs, seed for seed -- conditional (after the call's marginal) or not, a sample its own
+    row or the rows map, by the cluster walk or a CTA a sample --; one graph call after call, gone with the scope."""
+    S._modules()
+    from pyjuice.parameterizations.lowrank import top_k_queries
+    if top_k_queries._walk_module() is None:
+        pytest.skip("the CUDA walk module did not build (its build log: why)")
+    monkeypatch.setattr(top_k_queries, "WALK_CLUSTER", cluster)
+    pc = S._case(b, 0.5, rows = rows)[0]
+    calls = [_call(b, k, rows) for k in range(5)]
+    want = _draws(pc, calls, False, cond)
+    seen = []
+    got = _draws(pc, calls, True, cond, seen)
+    assert len(seen[0]) == 1 and seen[0][0] is not None and all(g == seen[0] for g in seen), seen
+    assert not pc.__dict__.get("_sample_scoped_states")                # (gone with the scope)
+    _same(got, want)
+    assert not all(torch.equal(want[0], w) for w in want[1:])          # (the seeds' draws differ)
+
+
+def test_a_draw_whose_levels_are_not_walked_stays_eager(monkeypatch):
+    """Where no walk draws a draw's `LowRank(top_k)` levels (here: the walk off) the scoped pass draws them layer by
+    layer, reading the call's tensors by address: no graph is captured (`top_k_stack.graph_safe_layers`), the draws
+    eager's; and were the per-call check to let such a pass through, its capture would fail (`sample_sums` vetoes it,
+    a warning) and the pass run eagerly, the draws again eager's."""
+    tkf, tlf, tks = S._modules()
+    from pyjuice.parameterizations.lowrank import top_k_queries
+    monkeypatch.setattr(top_k_queries, "WALK", False)
+    b = 2
+    pc = S._case(b, 0.5)[0]
+    calls = [_call(b, k, None) for k in range(3)]
+    want = _draws(pc, calls, False, True)
+    seen = []
+    got = _draws(pc, calls, True, True, seen)
+    assert all(g == () for g in seen), seen
+    _same(got, want)
+    real = tks.graph_safe_layers
+    monkeypatch.setattr(tks, "graph_safe_layers",
+                        lambda layers, kind, B, options: kind == "sample" or real(layers, kind, B, options))
+    seen = []
+    with pytest.warns(RuntimeWarning, match = "could not capture a draw"):
+        got = _draws(pc, calls, True, True, seen)
+    assert all(len(g) == 1 and g[0] is None for g in seen), seen
     _same(got, want)

@@ -247,6 +247,14 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameteriza
         from .lowrank import top_k_queries
         return top_k_queries.walk(pc, plan, layer_id, node_samples, seed_ptr, conditional, kwargs)
 
+    def prepare_sample_levels(self, pc, plan, layer_id: int, num_samples: int, conditional: bool, kwargs: dict):
+        """With `top_k`: that walk's tables written, for a draw's CUDA graph, into device tables a scope keeps, re-pointed
+        at this call's tensors (`lowrank/top_k_queries.prepare_walk`)."""
+        if self.top_k is None:
+            return 0, None, ()
+        from .lowrank import top_k_queries
+        return top_k_queries.prepare_walk(pc, plan, layer_id, num_samples, conditional, kwargs)
+
     def sample_layer(self, layer, ns_tensors, node_mars, element_mars, params, node_samples, element_samples, rows,
                      erows, seed_ptr, conditional: bool = False, **kwargs) -> None:
         """With `top_k`: each selected node's slot and child drawn together (`lowrank/top_k_queries.py`)."""

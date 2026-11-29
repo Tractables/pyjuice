@@ -143,10 +143,14 @@ __device__ __forceinline__ void cw_gargmax(float& v, int& k, int n) {
 template <bool COND>
 __global__ void __launch_bounds__(CW_NT, 1) tk_walk_cluster_kernel(
         const long* __restrict__ lvi, const long* __restrict__ lvp, int L, long* node_samples,
-        const float* __restrict__ node_mars, int B, const long* __restrict__ ids, const float* __restrict__ lp,
-        int ev_mapped, int nvars, int C, const long* __restrict__ emap, const int* __restrict__ seed_ptr,
+        const float* __restrict__ node_mars, int B, int ev_mapped, int nvars, int C, const int* __restrict__ seed_ptr,
         int has_place, int CL, int NCW, CwDims dims) {
     extern __shared__ __align__(16) float sm[];
+    // (the evidence's addresses: the tables' header row, after the levels' -- `walk_tables`)
+    const long* hdr = lvp + (long)L * NI;
+    const long* ids = reinterpret_cast<const long*>(hdr[0]);
+    const float* lp = reinterpret_cast<const float*>(hdr[1]);
+    const long* emap = reinterpret_cast<const long*>(hdr[2]);
     const CwLayout Y = cw_layout(dims);
     const int E_P = dims.E_P, maxC = dims.maxC, maxS = dims.maxS, SO = Y.SO;
     float* Bs = sm + Y.Bs;

@@ -395,6 +395,11 @@ def _draws_by(path):
                     called.update({2: ("cuda", "cluster"), 1: ("cuda", "cta")}.get(took, ()))
                     return took
 
+                def top_k_walk_prepare(self, *args):              # (a draw a scope's CUDA graph may capture: its
+                    cfg = cuda_walk.top_k_walk_prepare(*args)     # kernel decided here, `top_k_queries.prepare_walk`)
+                    called.update({2: ("cuda", "cluster"), 1: ("cuda", "cta")}.get(cfg[0], ()))
+                    return cfg
+
                 def __getattr__(self, name):                      # (the module's other kernels: the leaves')
                     return getattr(cuda_walk, name)
             walks = _Walks()

@@ -166,10 +166,14 @@ def sample_sums(desc, layer, ns_tensors, element_mars, params, node_samples, ele
     """A `LowRank(top_k)` sum layer's draw against the structural frontier layout (`SumParameterization.sample_layer`):
     for every live sample of the rows `rows`, its node's slot and child together (the child at `erows`) and the leaf's
     candidate within that slot, recorded for the leaf's draw (`_cand_record`) -- by `_tk_sample_sum_kernel`, else
-    `sample_sums_reference`."""
+    `sample_sums_reference`. Never under a CUDA graph's capture: it reads this call's tensors by address (a draw's graph
+    needs its `LowRank(top_k)` layers walked as prepared: `prepare_walk`)."""
     from pyjuice.layer.parameterized_sum_layer import QUERY_RECORDS_KWARG
     from . import top_k_leaf_fused, top_k_query_kernels as qk
     import triton
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("A `LowRank(top_k)` sum layer's own draw reads this call's tensors by address: it is not "
+                           "captured into a CUDA graph (a draw's graph walks its levels as prepared: `prepare_walk`).")
     records = kwargs[QUERY_RECORDS_KWARG]
     sibs = layer.__dict__["_sibling_leaves"]
     B, dev = node_samples.size(1), node_samples.device
@@ -470,11 +474,16 @@ def _walk_static(pc, layer_id: int, levels: list) -> dict:
         leaves[id(leaf_layer)][1].append(l)
         leaves[id(leaf_layer)][2].append(t_leaf)
         leaves[id(leaf_layer)][3].append(n["tab"])
+    # (a prepared walk's: the node vectors whose tensors it re-points -- the levels' sums, every vector of their leaf
+    # layers: `prepare_walk` --, the layers it draws)
+    nodes = tuple(a for a, _ in pairs) + tuple(n["ns"] for layer, _, _, _ in leaves.values()
+                                               for n in top_k_leaf_fused._plan(layer)["nodes"])
     hit = cache[key] = dict(
         levels = levels, stat = torch.from_numpy(stat), sptr = sptr, pairs = pairs,
         srcs = [(src, geo, sl, np.array(ix)) for src, geo, sl, ix in srcs.values()],
         leaves = [(layer, np.array(ix), np.array(tl), tb) for layer, ix, tl, tb in leaves.values()],
-        E_P = levels[0]["cn"].size(1))
+        E_P = levels[0]["cn"].size(1), max_n = max(lv["eid"].numel() for lv in levels), nodes = nodes,
+        layers = frozenset(id(lv["sl"]) for lv in levels))
     return hit
 
 
@@ -521,35 +530,34 @@ def _log_theta(pc, src, geo, sl, records: dict) -> torch.Tensor:
     return lth
 
 
-def walk(pc, plan, layer_id: int, node_samples, seed_ptr, conditional: bool, kwargs: dict) -> int:
-    """`SumParameterization.sample_levels` of `LowRank(top_k)`: the run of levels from group `layer_id` down
-    (`walk_levels`) drawn by one kernel launch (`lowrank_top_k_walk.cu`'s, else `_tk_walk_kernel`) -- the groups it took
-    (0: none, the scoped pass's own then)."""
+def _walk_args(pc, plan, layer_id: int, B: int, conditional: bool, kwargs: dict):
+    """What the walk from group `layer_id` (`walk_levels`) is launched with for `B` samples -- `(st, ext, sptr, ids, lp,
+    emap, ev_mapped, keep)`: its static tables (`_walk_static`), the levels' external tensors (A, B, G, U, D each), its
+    draw's addresses (each source's log theta, each leaf layer's parameters, spid tables, candidates' record and the
+    forward's places, at the levels each serves), the evidence (int64 ids, float32 lp), the rows map, the tensors the
+    addresses point into that this call made (alive until the launch) --, or None where it does not serve."""
     from pyjuice.layer.parameterized_sum_layer import QUERY_RECORDS_KWARG
     from . import top_k_leaf_fused
-    if not WALK or not _kernels_serve(node_samples):
-        return 0
     levels = walk_levels(pc, plan, layer_id)
     staged = _staged(kwargs)
     lp, ids = kwargs.get("categorical_evidence_logp"), kwargs.get("soft_evidence_cat_ids")
-    if not levels or staged is None or ids is None or lp is None or not node_samples.is_cuda or \
-            node_samples.stride(1) != 1 or ids.size(2) > 1024 or any(lv["eid"].numel() > 4096 for lv in levels):
-        return 0
-    B, dev = node_samples.size(1), node_samples.device
+    if not levels or staged is None or ids is None or lp is None or ids.size(2) > 1024:
+        return None
+    st = _walk_static(pc, layer_id, levels)
+    if st["max_n"] > 4096:
+        return None
+    dev = pc.params.device
     records = kwargs[QUERY_RECORDS_KWARG]
     nm = pc.node_mars
     if conditional and not (nm.dtype == torch.float32 and nm.is_contiguous() and nm.size(1) == B):
-        return 0
-    st = _walk_static(pc, layer_id, levels)
+        return None
     ext = []
     for a, c in st["pairs"]:
         tensors, tilt = staged.get(a), staged.get(c)
         if tensors is None or tilt is None:
-            return 0
+            return None
         ext += tensors
         ext += tilt
-    # (the draw's addresses: each source's log theta -- made a draw, kept in its records --, each leaf layer's
-    # parameters, spid tables, candidates' record and the forward's places, at the levels each serves)
     sptr, keep = st["sptr"].copy(), []
     for src, geo, sl, ix in st["srcs"]:
         sptr[ix, 0] = _log_theta(pc, src, geo, sl, records).data_ptr()
@@ -568,20 +576,113 @@ def walk(pc, plan, layer_id: int, node_samples, seed_ptr, conditional: bool, kwa
             keep.append(pa)
             sptr[ix, 6] = pa.data_ptr() + tl * (pa.stride(0) * pa.element_size())
     emap = external_rows(kwargs)
-    ev_mapped = int(evidence_rows(kwargs) is not None)
-    f32 = lambda t: t if t.dtype == torch.float32 else t.float()
+    lp = (lp if lp.dtype == torch.float32 else lp.float()).contiguous()
+    ids = ids.long().contiguous()
+    emap = _EMPTY_I64.get(dev) if emap is None else emap.long().contiguous()
+    keep += [lp, ids, emap]
+    return st, ext, sptr, ids, lp, emap, int(evidence_rows(kwargs) is not None), keep
+
+
+#: the key of a draw's prepared walk in its records (`prepare_walk`: by the walk's first group), and the layers prepared
+#: walks draw (`top_k_stack.graph_safe_layers`' kind "sample")
+_PREPARED, _PREPARED_LAYERS = "top_k_walk", "top_k_walk_layers"
+
+
+class _WalkTables:
+    """The walks' device tables kept for a `pyjuice.fast_inference` scope that records CUDA graphs (`prepare_walk`: the
+    address a captured walk reads), by (first group, samples, conditional, device) -- dropped at its exit
+    (`register_layer`), with the draws' graphs."""
+
+    def __init__(self):
+        self.kept = {}
+
+    def _release_fast_inference_params(self, poison: bool = False):
+        self.kept = {}
+
+
+def prepare_walk(pc, plan, layer_id: int, num_samples: int, conditional: bool, kwargs: dict):
+    """`SumParameterization.prepare_sample_levels` of `LowRank(top_k)`: the walk from group `layer_id` (`walk`) made
+    ready for a draw that a CUDA graph may capture -- its tables written, by a copy on the current stream, into device
+    tables kept for the scope (`_WalkTables`: the address the captured launch reads) and re-pointed at this call's
+    tensors (the levels' external tensors, the evidence and its rows map, the candidates' record, the forward's
+    places), its launch decided (`top_k_walk_prepare`) and recorded for the pass (`walk` launches it: nothing uploaded,
+    nothing decided). `(groups, token, nodes)`: the groups it takes, the graph's key for it (the tables' address, the
+    launch's sizes), the node vectors whose tensors it re-pointed; `(0, None, ())` where it does not serve -- the
+    scoped pass's draws of those groups then, and no graph (`top_k_stack.graph_safe_layers`)."""
+    from pyjuice.layer.parameterized_sum_layer import QUERY_RECORDS_KWARG
+    from pyjuice.utils.fast_inference import register_layer
+    cm = _walk_module()
+    if not WALK or cm is None or pc.device.type != "cuda" or not _kernels_serve(pc.params):
+        return 0, None, ()
+    args = _walk_args(pc, plan, layer_id, num_samples, conditional, kwargs)
+    if args is None:
+        return 0, None, ()
+    st, ext, sptr, ids, lp, emap, ev_mapped, keep = args
+    L, dev = len(st["levels"]), pc.params.device
+    holder = pc.__dict__.get("_tk_walk_tables")
+    if not isinstance(holder, _WalkTables):
+        holder = pc.__dict__["_tk_walk_tables"] = _WalkTables()
+    if not holder.kept:
+        register_layer(holder)
+    key = (layer_id, int(num_samples), bool(conditional), dev)
+    tabs = holder.kept.get(key)
+    if tabs is None:
+        from .top_k_query_kernels import WALK_NI                   # (the CUDA walk's row too)
+        tabs = holder.kept[key] = torch.empty((2 * L + 1, WALK_NI), dtype = torch.long, device = dev)
+    prep = lambda ext: cm.top_k_walk_prepare(
+        tabs, st["stat"], torch.from_numpy(sptr), ext, int(num_samples), ids, lp, emap, ev_mapped, bool(conditional),
+        st["E_P"], bool(WALK_CLUSTER), int(WALK_CLUSTER_WAVES))
+    cfg = prep(ext)
+    if cfg[0] < 0:                                                 # (a tensor of another dtype: as float32)
+        ext = [t if t.dtype == torch.float32 else t.float() for t in ext]
+        cfg = prep(ext)
+    if cfg[0] <= 0:
+        return 0, None, ()
+    records = kwargs[QUERY_RECORDS_KWARG]
+    records[(_PREPARED, layer_id)] = dict(tabs = tabs, cfg = cfg, taken = 2 * L, keep = (ext, keep))
+    drawn = records.get(_PREPARED_LAYERS)
+    records[_PREPARED_LAYERS] = st["layers"] if drawn is None else drawn | st["layers"]
+    # (the levels' sums, and EVERY node vector of their leaf layers -- `_walk_static`'s `nodes`: a captured pass reads a
+    # leaf's tensors only through these tables -- its sums all walked as prepared, `top_k_stack.graph_safe_layers` --,
+    # a vector beside no level's nowhere in it: the leaves' own draws, after the pass, `sample_leaves`)
+    return 2 * L, (tabs.data_ptr(), tuple(cfg)), st["nodes"]
+
+
+def walk(pc, plan, layer_id: int, node_samples, seed_ptr, conditional: bool, kwargs: dict) -> int:
+    """`SumParameterization.sample_levels` of `LowRank(top_k)`: the run of levels from group `layer_id` down
+    (`walk_levels`) drawn by one kernel launch (`lowrank_top_k_walk.cu`'s, else `_tk_walk_kernel`) -- the groups it took
+    (0: none, the scoped pass's own then). As prepared where `prepare_walk` was (a draw a CUDA graph may capture: the
+    launch alone); never otherwise under a capture (its tables are uploaded from a temporary buffer)."""
+    from pyjuice.layer.parameterized_sum_layer import QUERY_RECORDS_KWARG
+    prep = kwargs[QUERY_RECORDS_KWARG].get((_PREPARED, layer_id))
+    if prep is not None and node_samples.size(1) == prep["cfg"][1]:
+        nm = pc.node_mars if conditional else _EMPTY_F32.get(node_samples.device)
+        _walk_module().top_k_walk_launch(prep["tabs"], prep["cfg"], node_samples, nm, seed_ptr)
+        return prep["taken"]
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("A `LowRank(top_k)` walk is captured into a CUDA graph only as prepared (`prepare_walk`): "
+                           "its tables are uploaded from a temporary buffer otherwise.")
+    if not WALK or not _kernels_serve(node_samples) or not node_samples.is_cuda or node_samples.stride(1) != 1:
+        return 0
+    B, dev = node_samples.size(1), node_samples.device
+    args = _walk_args(pc, plan, layer_id, B, conditional, kwargs)
+    if args is None:
+        return 0
+    st, ext, sptr, ids, lp, emap, ev_mapped, keep = args
+    levels = st["levels"]
+    nm = pc.node_mars
     cm = _walk_module()
     if cm is not None:
         go = lambda ext: cm.top_k_walk_go(
-            st["stat"], torch.from_numpy(sptr), ext, node_samples, nm if conditional else _EMPTY_F32.get(dev), ids.long(),
-            f32(lp).contiguous(), _EMPTY_I64.get(dev) if emap is None else emap.long(), ev_mapped, seed_ptr,
-            bool(conditional), st["E_P"], bool(WALK_CLUSTER), int(WALK_CLUSTER_WAVES))
+            st["stat"], torch.from_numpy(sptr), ext, node_samples, nm if conditional else _EMPTY_F32.get(dev), ids, lp,
+            emap, ev_mapped, seed_ptr, bool(conditional), st["E_P"], bool(WALK_CLUSTER), int(WALK_CLUSTER_WAVES))
         took = go(ext)
         if took < 0:                                               # (a tensor of another dtype: as float32)
-            took = go([f32(t) for t in ext])
+            took = go([t if t.dtype == torch.float32 else t.float() for t in ext])
         if took > 0:
             return 2 * len(levels)
-    return _walk_triton(levels, st, ext, sptr, node_samples, nm, ids, lp, emap, ev_mapped, seed_ptr, conditional, dev)
+    return _walk_triton(levels, st, ext, sptr, node_samples, nm, ids, lp, None if emap.numel() == 0 else emap,
+                        ev_mapped, seed_ptr, conditional, dev)
 
 
 class _Empty:

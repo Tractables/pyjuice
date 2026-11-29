@@ -537,7 +537,13 @@ def graph_safe_call(desc, layer, kind: str, B: int, options: dict) -> bool:
 def graph_safe_layers(layers, kind: str, B: int, options: dict) -> bool:
     """`graph_safe_call` of every one of `layers` (`LowRank.cuda_graph_safe_layers`, a pass's every layer at once):
     the pass's part once (`_pass_safe`), each layer's node vectors among the rebound, the backward's forward stacks
-    once a leaf layer."""
+    once a leaf layer. A draw's top-down pass (kind "sample"): every layer drawn by a walk this call prepared
+    (`top_k_queries.prepare_walk`: its launch reads every tensor through its kept tables, re-pointed each call)."""
+    if kind == "sample":
+        from pyjuice.layer.parameterized_sum_layer import QUERY_RECORDS_KWARG
+        from .top_k_queries import _PREPARED_LAYERS
+        drawn = (options.get(QUERY_RECORDS_KWARG) or {}).get(_PREPARED_LAYERS)
+        return drawn is not None and all(id(layer) in drawn for layer in layers)
     rebound = _pass_safe(kind, B, options)
     if rebound is None:
         return False
