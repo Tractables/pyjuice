@@ -133,6 +133,16 @@ class StagedExternalParams(dict):
     """
     fresh = False
     fold = None
+    #: The nodes whose tensors no launch a CUDA graph captures reads where they lie, this call: their
+    #: parameterization's captured launches read the tensors' addresses from device arguments it rewrote eagerly
+    #: before the pass, or read them not at all -- keyed in a graph by their layout, not their address
+    #: (`TensorCircuit._graph_key_options`). Marked a call by the parameterization (`LowRank(top_k)`'s leaf pass:
+    #: `lowrank/top_k_stack.repoint`); none by default.
+    rebound = frozenset()
+    #: With :attr:`rebound`, what a graph's key holds of those nodes instead of their tensors, set with them: what
+    #: makes the captured launches' arguments this call's (`LowRank(top_k)`: the persistent stacks that took this call's
+    #: tensors -- kept while a graph that baked them lives, their identities its own --, the nodes marked).
+    rebound_key = None
 
     def claim(self, tensors) -> bool:
         """Whether the caller is the first writer, in this backward, of the destination `tensors` (a node's

@@ -184,3 +184,131 @@ def test_a_graph_scope_keeps_the_latency_plans_and_the_leaf_buffers(rows):
         marginal(pc2, x, missing_mask = miss, **kw)
         assert not _leaf(pc2).__dict__.get(tlf._GRAPH)
     assert made == [False], made
+
+
+@contextlib.contextmanager
+def _graph_counts():
+    """yields `[recordings, replays]` of the circuits' CUDA graphs over the block"""
+    from pyjuice.model.cuda_graphs import _CudaGraphsMixin
+    counts = [0, 0]
+    record, replay = _CudaGraphsMixin._record_inner_pass, torch.cuda.CUDAGraph.replay
+
+    def recording(self, *args, **kwargs):
+        counts[0] += 1
+        return record(self, *args, **kwargs)
+
+    def replaying(self):
+        counts[1] += 1
+        return replay(self)
+    _CudaGraphsMixin._record_inner_pass, torch.cuda.CUDAGraph.replay = recording, replaying
+    try:
+        yield counts
+    finally:
+        _CudaGraphsMixin._record_inner_pass, torch.cuda.CUDAGraph.replay = record, replay
+
+
+def _queries(pc, calls, graphs: bool) -> list:
+    """every call's marginal and conditional inside a scope (`allow_cudagraph = graphs`): the log-likelihoods, every
+    node value, the conditionals, every node flow"""
+    out = []
+    with torch.no_grad(), juice.fast_inference(allow_cudagraph = graphs):
+        for x, miss, kw in calls:
+            out += [marginal(pc, x, missing_mask = miss, **kw).clone(), pc.node_mars.clone()]
+            out += [conditional(pc, x, missing_mask = miss, target_vars = list(range(T)), **kw).clone(),
+                    pc.node_flows.clone()]
+    return out
+
+
+def _same(got, want) -> None:
+    for k, (g, w) in enumerate(zip(got, want)):
+        assert torch.equal(g, w), (k, float((g - w).abs().nan_to_num().max()))
+
+
+def _close(got, want) -> None:
+    """the throughput mode's answers (past `LATENCY_MAX_B`): its conditional's backward adds its shares in no fixed
+    order -- MEASURED, two eager runs 1.5e-8 apart in the conditionals, 1e-6 in the node flows --, so within that"""
+    for k, (g, w) in enumerate(zip(got, want)):
+        assert torch.allclose(g, w, rtol = 1e-5, atol = 1e-5), (k, float((g - w).abs().nan_to_num().max()))
+
+
+@pytest.mark.parametrize("b, rows", [(1, None), (2, None), (4, None), (6, None), (3, [0, 2, 2, 1])])
+@pytest.mark.parametrize("tied, fuses", [(True, False), (False, False), (True, True)])
+def test_a_graph_scope_replays_the_latency_passes(b, rows, tied, fuses):
+    """Inside a scope that records CUDA graphs, at the batches the latency mode takes, the sums' passes -- a marginal's
+    forward, a conditional's forward and its flows-only backward -- are recorded once their persistent stacks exist
+    and replayed after, each call's leaf pass re-pointing the stacks at its tensors (read in place: no staging copy):
+    over calls whose tensors, evidence, tokens and masks are all new -- tied or untied parameters, a sample its own row
+    or the rows map, the product layer groups handed to the sums or not --, every answer the scope's without graphs,
+    bit for bit."""
+    S._modules()
+    pc = S._case(b, 0.5, tied = tied, rows = rows, fuses = fuses)[0]
+    calls = [_call(b, k, rows) for k in range(6)]
+    want = _queries(pc, calls, False)
+    with _graph_counts() as counts:
+        got = _queries(pc, calls, True)
+    assert counts[1] >= 3 * (len(calls) - 2), counts     # (from the third call on, its three passes replayed)
+    _same(got, want)
+
+
+def test_graphs_go_with_the_scope_and_the_latency_batches():
+    """No graph outside a scope that records them, nor past the latency mode's batches (`LATENCY_MAX_B`: the
+    throughput mode, eager); the scope's exit frees what it recorded, and a new scope records again -- every answer
+    eager's."""
+    tkf, tlf, tks = S._modules()
+    b = 2
+    pc = S._case(b, 0.5)[0]
+    calls = [_call(b, k, None) for k in range(4)]
+    want = _queries(pc, calls, False)
+    with _graph_counts() as counts, torch.no_grad():
+        for x, miss, kw in calls:
+            marginal(pc, x, missing_mask = miss, **kw)
+    assert counts == [0, 0], counts
+    for _ in range(2):                                   # (a scope, its exit, another)
+        with _graph_counts() as counts:
+            got = _queries(pc, calls, True)
+        assert counts[0] > 0 and counts[1] > 0 and not pc._recorded_cuda_graphs, counts
+        _same(got, want)
+    nb = tks.LATENCY_MAX_B + 1
+    pc2 = S._case(nb, 0.5)[0]
+    calls2 = [_call(nb, k, None) for k in range(3)]
+    want2 = _queries(pc2, calls2, False)
+    with _graph_counts() as counts:
+        got2 = _queries(pc2, calls2, True)
+    assert counts == [0, 0], counts
+    _close(got2, want2)
+
+
+def test_a_pass_the_vetoes_stop_stays_eager(monkeypatch):
+    """A pass the per-call check would wrongly let through -- here every pass past the latency mode's batches: the
+    throughput mode's stacks, a pass's own -- is stopped under the capture by the stacks' vetoes (`_make`,
+    `settled_forward`, `top_k.sum_backward`): the capture fails, the pass runs eagerly (a warning), no graph is
+    replayed, the answers eager's."""
+    tkf, tlf, tks = S._modules()
+    monkeypatch.setattr(tks, "graph_safe_layers", lambda layers, kind, B, options: True)
+    nb = tks.LATENCY_MAX_B + 1
+    pc = S._case(nb, 0.5)[0]
+    calls = [_call(nb, k, None) for k in range(3)]
+    want = _queries(pc, calls, False)
+    with pytest.warns(RuntimeWarning, match = "could not capture"):
+        with _graph_counts() as counts:
+            got = _queries(pc, calls, True)
+    assert counts[0] > 0 and counts[1] == 0, counts
+    _close(got, want)
+
+
+def test_a_replayed_forward_leaves_an_eager_backward_its_state(monkeypatch):
+    """A replay runs no Python: what the forward's left for the passes after it -- its stack in the leaf's pass cache,
+    the counts' rows its kernels wrote -- is put back after it (`top_k_stack.graph_restore_layers`): conditionals whose
+    forward is replayed and whose backward runs eagerly (declined here) answer as eager."""
+    tkf, tlf, tks = S._modules()
+    real = tks.graph_safe_layers
+    monkeypatch.setattr(tks, "graph_safe_layers",
+                        lambda layers, kind, B, options: kind == "forward" and real(layers, kind, B, options))
+    b = 2
+    pc = S._case(b, 0.5)[0]
+    calls = [_call(b, k, None) for k in range(5)]
+    want = _queries(pc, calls, False)
+    with _graph_counts() as counts:
+        got = _queries(pc, calls, True)
+    assert counts[1] >= 2 * (len(calls) - 2), counts     # (the forwards replayed, the backwards eager)
+    _same(got, want)

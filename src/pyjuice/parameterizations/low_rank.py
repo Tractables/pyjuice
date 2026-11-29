@@ -299,6 +299,42 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameteriza
         """With `top_k` (sum nodes and leaves): the passes read each sample's rows through the map (`lowrank/top_k.py`)."""
         return self.top_k is not None
 
+    def cuda_graph_safe_call(self, layer, kind: str, batch_size: int, options: dict) -> bool:
+        """A `LowRank(top_k)` sum layer's passes inside a `fast_inference` scope that records CUDA graphs, at the
+        batches its sums' latency mode takes: captured where the scope's persistent stack serves them, its tensors
+        re-pointed by each call's leaf pass (`lowrank/top_k_stack.graph_safe_call`) -- read in place, no staging copy
+        (the leaf pass's re-pointing is what a replay reads); every other pass of `LowRank` eager."""
+        if self.top_k is None:
+            return False
+        from .lowrank import top_k_stack
+        return top_k_stack.graph_safe_call(self, layer, kind, batch_size, options)
+
+    def cuda_graph_state(self, layer):
+        """A `LowRank(top_k)` sum layer's: the persistent stack its forward ran (`top_k_stack.graph_state`)."""
+        if self.top_k is None:
+            return None
+        from .lowrank import top_k_stack
+        return top_k_stack.graph_state(layer)
+
+    def restore_cuda_graph_state(self, layer, state) -> None:
+        """What a replayed pass's Python would have left on the layer and its leaf (`top_k_stack.graph_restore`)."""
+        if self.top_k is not None and state is not None:
+            from .lowrank import top_k_stack
+            top_k_stack.graph_restore(layer, state)
+
+    def cuda_graph_safe_layers(self, layers, kind: str, batch_size: int, options: dict) -> bool:
+        """`cuda_graph_safe_call` of the layers at once (`top_k_stack.graph_safe_layers`: what they share, once)."""
+        if self.top_k is None:
+            return False
+        from .lowrank import top_k_stack
+        return top_k_stack.graph_safe_layers(layers, kind, batch_size, options)
+
+    def restore_cuda_graph_states(self, layer_states) -> None:
+        """`restore_cuda_graph_state` of the layers at once (`top_k_stack.graph_restore_layers`)."""
+        if self.top_k is not None:
+            from .lowrank import top_k_stack
+            top_k_stack.graph_restore_layers(layer_states)
+
     def reads_in_place(self, ns) -> bool:
         """The forward's staging hands the layers the caller's tensors themselves (no copy): `"sum_exp"` where the
         virtual batch can serve it (the CUDA extension built: `lowrank/virtual.py`); `"exp_sum"` where its fused

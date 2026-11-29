@@ -75,6 +75,7 @@ LATENCY_BACKWARD = True
 
 _CACHE_KEY = "stack"               # (its entry in the leaf's pass cache: a SumStack, or False -- none serves this pass)
 _SETTLED = "_lr_top_k_settled"     # (a layer's record for its settled calls: its node vectors and their leaves)
+_SETTLED_NODES = "_lr_top_k_settled_nodes"     # (its node vectors, a frozenset: `graph_safe_call`)
 
 _MODS = {}
 
@@ -93,11 +94,13 @@ class SumStack:
     it, and what a call must be to be one of its pass."""
 
     __slots__ = ("plan", "index", "keep", "node_mars", "element_mars", "staged", "emap", "precision", "grad", "alone",
-                 "flows", "taken", "left", "persistent")
+                 "flows", "taken", "left", "persistent", "readers", "ts")
 
-    def __init__(self, plan, index: dict, keep: bool, node_mars, element_mars, kwargs: dict, persistent: bool = False):
+    def __init__(self, plan, index: dict, keep: bool, node_mars, element_mars, kwargs: dict, persistent: bool = False,
+                 readers: tuple = (), ts: tuple = ()):
         top_k = _mods()[0]
         self.plan, self.index, self.keep, self.persistent = plan, index, keep, persistent
+        self.readers, self.ts = readers, ts      # (its node vectors in the plan's order, their leaves' places)
         self.node_mars, self.element_mars = node_mars, element_mars
         # (the call's options a stack's launches were made for: `serves`)
         self.staged, self.emap = top_k._staged(kwargs), top_k.external_rows(kwargs)
@@ -272,6 +275,9 @@ def _make(leaf_layer, B: int, kwargs: dict, node_mars, element_mars, params, cac
     leaf's forward state their slots, weights and work items --, its prep launched (where a backward may follow, the
     backward's too); None where none serves."""
     from pyjuice.layer.parameterized_sum_layer import StagedExternalParams
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("top_k stack: a stack made under a CUDA-graph capture is no recorded pass's work (a "
+                           "captured pass runs the stack its eager run made: the pass stays eager)")
     top_k, top_k_backward = _mods()
     st = top_k_leaf_fused._state(leaf_layer, B)
     staged = top_k._staged(kwargs)
@@ -293,12 +299,12 @@ def _make(leaf_layer, B: int, kwargs: dict, node_mars, element_mars, params, cac
     if gb is not None:
         given = [(r, t) for r in cands if (t := staged.get(r.ns)) is not None]
         if given:
-            got = gb.stacks.get(_persistent_key(kwargs, emap, given))
-            if got is not None and got.plan is not None and got.node_mars is node_mars and \
-                    got.element_mars is element_mars and got.rebind(kwargs, [t for _, t in given]):
-                if got.keep:
-                    _written(st, given)
-                return got
+            for got in gb.stacks.get(_persistent_key(kwargs, emap, given), ()):
+                if got.plan is not None and got.node_mars is node_mars and got.element_mars is element_mars and \
+                        got.rebind(kwargs, [t for _, t in given]):
+                    if got.keep:
+                        _written(st, given)
+                    return got
     picked = []                                  # (the readers the kernels take at this call, their tensors)
     for r in cands:
         tensors = staged.get(r.ns)
@@ -351,17 +357,25 @@ def _make(leaf_layer, B: int, kwargs: dict, node_mars, element_mars, params, cac
         plan.prepare_backward([r.geo["cols"] for r, _ in picked], [r.geo["kids"] for r, _ in picked],  # host-bound
                               st["rows"])
     got = SumStack(plan, {id(r.ns): i for i, (r, _) in enumerate(picked)}, keep, node_mars, element_mars, kwargs,
-                   persistent = persistent)
+                   persistent = persistent, readers = tuple(r.ns for r, _ in picked),
+                   ts = tuple(r.t for r, _ in picked))
     if persistent:
-        gb.stacks[key] = got
+        # (never one dropped: a recorded pass replays the stack it baked in, which the leaf pass re-points while kept
+        # here -- `repoint`; a key's next one only where this call's tensors do not fit the earlier, another layout)
+        gb.stacks.setdefault(key, []).append(got)
     return got
 
 
 def _written(st: dict, readers) -> None:
     """The readers' positions whose masked rows the sums' kernels write the leaf's counts of (`st["written"]`, the
     counts made), `readers` `(reader, tensors)` pairs."""
+    _written_at(st, [r.t for r, _ in readers])
+
+
+def _written_at(st: dict, positions) -> None:
+    """`_written` of the leaf positions `positions`."""
     offs = st["offs"]
-    ts = [r.t for r, _ in readers if offs[r.t + 1] > offs[r.t]]
+    ts = [t for t in positions if offs[t + 1] > offs[t]]
     if ts:
         top_k_leaf_fused._counts(st)
         st["written"].update(ts)
@@ -385,6 +399,7 @@ def settle(layer, taken) -> None:
     """Put the settled forward and backward on `layer` (`settled_forward`, `settled_backward`), every node vector of it
     a stack took: `taken` their `(ns, sib)`."""
     layer.__dict__[_SETTLED] = tuple(taken)
+    layer.__dict__[_SETTLED_NODES] = frozenset(ns for ns, _ in taken)
     layer.__dict__["_settled_forward"] = settled_forward
     layer.__dict__["_settled_backward"] = settled_backward
 
@@ -405,6 +420,9 @@ def settled_forward(layer, node_mars, element_mars, params, propagation_alg, op_
         if stack is None or not stack.takes(ns):
             return False
         stacks.append(stack)
+    if torch.cuda.is_current_stream_capturing() and not all(s.persistent and s.plan.latency() for s in stacks):
+        raise RuntimeError("top_k stack: a pass captured into a CUDA graph is a persistent latency stack's alone "
+                           "(`graph_safe_call`): the pass stays eager")
     layer.__dict__["_lr_state"] = dict()
     layer.__dict__["_lr_topk_batch"] = B
     sc = kwargs.get("stream_children")
@@ -445,6 +463,10 @@ def settled_backward(layer, node_flows, element_flows, node_mars, element_mars, 
         if (gviews is not None and gviews.get(ns) is not None) or stack is None or not stack.keeps(ns):
             return False
         stacks.append(stack)
+    if torch.cuda.is_current_stream_capturing() and \
+            not all(s.persistent and s.plan.latency_backward() for s in stacks):
+        raise RuntimeError("top_k stack: a backward captured into a CUDA graph is a persistent latency stack's alone "
+                           "(`graph_safe_call`): the pass stays eager")
     # (`top_k.sum_backward`'s: the children's element flows each node vector's alone, else filled first and added into
     # -- with the product layer group below, the full path's: the element flows added up, then the children's)
     desc = layer.parameterization
@@ -467,3 +489,147 @@ def settled_backward(layer, node_flows, element_flows, node_mars, element_mars, 
         stack.backward(ns, node_flows, element_flows, alone, top_k_fused.child_pairs(layer, ns, sc))
     layer.__dict__.update(_NO_BW_HOOKS)
     return True
+
+
+# ---------------------------------------------------------------------------------------------- CUDA graphs
+
+def repoint(gb, staged, kwargs: dict, leaf_nodes) -> None:
+    """A CUDA-graph scope's leaf pass (`top_k_leaf_fused.leaf_forward`, eager every call): every persistent stack its
+    buffers keep (`GraphBuffers.stacks`) re-pointed at this call's tensors (`SumStack.rebind`) -- a replayed pass's
+    launches read the stacks' arguments where this rewrote them --, and the nodes no captured launch reads where they
+    lie marked on the staging (`StagedExternalParams.rebound`: keyed in a graph by their layout): the readers of every
+    stack that took this call's tensors, and with them the leaf's node vectors (`leaf_nodes`: their tensors the eager
+    passes' alone -- the leaf pass, the read-out --; a captured pass reads the leaf's buffers)."""
+    marked, took, lists = [], [], {}
+    for stacks in gb.stacks.values():
+        for stack in stacks:
+            if stack.plan is None:
+                continue
+            tensors = lists.get(stack.readers)
+            if tensors is None:
+                tensors = lists[stack.readers] = [staged.get(ns) for ns in stack.readers]
+            if all(t is not None for t in tensors) and stack.rebind(kwargs, tensors):
+                marked.extend(stack.readers)
+                took.append(id(stack))
+    if marked:
+        staged.rebound = rebound = frozenset(staged.rebound).union(marked, leaf_nodes)
+        # (`StagedExternalParams.rebound_key`: every stack the scope keeps -- none dropped in it: a pass recorded before
+        # its stack was made never matches after --, those that took this call's tensors, and the nodes marked. A
+        # recorded pass replays the stack its eager run took, which then took this call's: the same stacks taking
+        # them. The stacks live while a graph that baked them does -- its states, `graph_state` --, their identities
+        # their own)
+        every = tuple(id(stack) for stacks in gb.stacks.values() for stack in stacks)
+        staged.rebound_key = (every, tuple(took), rebound)
+
+
+def graph_safe_call(desc, layer, kind: str, B: int, options: dict) -> bool:
+    """`LowRank.cuda_graph_safe_call` of a `LowRank(top_k)` sum layer: whether this pass is a persistent latency
+    stack's (`TopKStackPlan`'s `persistent`: a `fast_inference` scope's that records graphs, at most `LATENCY_MAX_B`
+    samples), every node vector of the layer settled on it (`settle`) and re-pointed at this call's tensors by the leaf
+    pass (`repoint`) -- the forward of a query that runs no backward, or of a conditional (a flows-only backward
+    follows); that conditional's backward (the node flows alone, in log space; no parameter flows, no gradients) on the
+    stack with its posteriors. Such a pass's launches read every tensor through the stack's arguments, the leaf's
+    buffers and the circuit's -- nothing launched once, nothing uploaded --; any other pass of the layer is eager (and
+    raises under a capture: `settled_forward`, `top_k.sum_forward`)."""
+    return graph_safe_layers((layer,), kind, B, options)
+
+
+def graph_safe_layers(layers, kind: str, B: int, options: dict) -> bool:
+    """`graph_safe_call` of every one of `layers` (`LowRank.cuda_graph_safe_layers`, a pass's every layer at once):
+    the pass's part once (`_pass_safe`), each layer's node vectors among the rebound, the backward's forward stacks
+    once a leaf layer."""
+    rebound = _pass_safe(kind, B, options)
+    if rebound is None:
+        return False
+    leaves = {}
+    for layer in layers:
+        nodes = layer.__dict__.get(_SETTLED_NODES)
+        if nodes is None or not nodes <= rebound:
+            return False
+        if kind == "backward":
+            for _, sib in layer.__dict__[_SETTLED]:
+                ok = leaves.get(id(sib["layer"]))
+                if ok is None:
+                    stack = stack_made(sib, B)
+                    ok = leaves[id(sib["layer"])] = stack is not None and stack.persistent and \
+                        stack.plan.latency_backward()
+                if not ok:
+                    return False
+    return True
+
+
+def _pass_safe(kind: str, B: int, options: dict):
+    """`graph_safe_call`'s part no layer changes: the rebound nodes of the pass's staging where the scope, the batch
+    and the pass's options let a persistent latency stack's launches be captured, else None."""
+    from pyjuice.utils.fast_inference import cudagraphs_allowed
+    from pyjuice.layer.parameterized_sum_layer import EXTERNAL_PARAMS_KWARG, StagedExternalParams
+    if not (STACKED and LATENCY and B <= LATENCY_MAX_B and cudagraphs_allowed()):
+        return None
+    staged = options.get(EXTERNAL_PARAMS_KWARG)
+    if not isinstance(staged, StagedExternalParams) or not staged.rebound or options.get("propagation_alg") != "LL" or \
+            options.get("partition_runs") is not None or options.get("precision", "auto") == "fp32":
+        return None
+    if kind == "forward":
+        if options.get("_grad_enabled", False):
+            ok = LATENCY_BACKWARD and bool(options.get("_flows_only_backward", False))
+        else:
+            ok = bool(options.get("_no_backward", False))
+    else:
+        ok = kind == "backward" and options.get("param_flows") is None and bool(options.get("logspace_flows", False)) \
+            and not options.get("allow_modify_flows", False) and not options.get("negate_pflows", False) and \
+            _mods()[0]._grads_kw(options)[0] is None
+    return staged.rebound if ok else None
+
+
+def graph_state(layer):
+    """`LowRank.cuda_graph_state` of a `LowRank(top_k)` sum layer: the persistent stack its last forward ran -- every
+    node vector of the layer the same stack's (a leaf layer's readers one stack), the same object call after call (a
+    backward's graph is keyed on it) --, or None."""
+    rec = layer.__dict__.get(_SETTLED)
+    B = layer.__dict__.get("_lr_topk_batch")
+    if rec is None or B is None:
+        return None
+    got = None
+    for _, sib in rec:
+        stack = stack_made(sib, B)
+        if stack is None or not stack.persistent or (got is not None and stack is not got):
+            return None
+        got = stack
+    return got
+
+
+def graph_restore(layer, stack) -> None:
+    """`LowRank.restore_cuda_graph_state`: `graph_restore_layers` of the one layer."""
+    graph_restore_layers(((layer, stack),))
+
+
+def graph_restore_layers(layer_states) -> None:
+    """`LowRank.restore_cuda_graph_states`: after a replayed pass, what its Python would have left -- each layer's
+    settings (`settled_forward`'s), and once a stack the stack in this call's pass cache of its leaf layer
+    (`stack_of`'s: an eager pass after it reads the stack there) and the leaf positions whose counts' rows its kernels
+    wrote (`_make`'s `written`: the read-out reads them). `layer_states` `(layer, stack)` pairs."""
+    done = set()
+    for layer, stack in layer_states:
+        if stack is None:
+            continue
+        rec = layer.__dict__.get(_SETTLED)
+        if rec is None:
+            continue
+        B = stack.node_mars.size(1)
+        d = layer.__dict__
+        if d.get("_lr_topk_batch") != B or not isinstance(d.get("_lr_state"), dict):
+            d["_lr_state"] = dict()                 # (a replay's: the latency forward's empty, as the recording's)
+            d["_lr_topk_batch"] = B
+        if id(stack) in done:
+            continue
+        done.add(id(stack))
+        sib = rec[0][1]
+        st = top_k_leaf_fused._state(sib["layer"], B)
+        if st is None:
+            continue
+        cache = st.get("shared")
+        if cache is not None and cache.get(_CACHE_KEY) is stack:
+            continue
+        st.setdefault("shared", {})[_CACHE_KEY] = stack
+        if stack.keep:
+            _written_at(st, stack.ts)

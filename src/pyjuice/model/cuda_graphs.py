@@ -24,11 +24,19 @@ _BUFFER_SHRINK_RATIO = 4
 
 def _graph_option(value):
     """An option of a captured pass as a hashable signature entry: tensors by the memory a capture bakes
-    in (`cuda_graph_key`), mappings and sequences elementwise, anything else as it is."""
+    in (`cuda_graph_key`), mappings and sequences elementwise, anything else as it is -- but the entries of a
+    mapping's `rebound` keys (`StagedExternalParams.rebound`: tensors no captured launch reads where they lie, this
+    call) by their layout alone (`_graph_layout`)."""
     if isinstance(value, torch.Tensor):
         return cuda_graph_key(value)
     if isinstance(value, dict):
-        return tuple((k, _graph_option(v)) for k, v in value.items())
+        rebound = getattr(value, "rebound", ())
+        if not rebound:
+            return tuple((k, _graph_option(v)) for k, v in value.items())
+        token = getattr(value, "rebound_key", None)
+        if token is not None:                    # (the rebound nodes by the token their parameterization set)
+            return (("rebound", token),) + tuple((k, _graph_option(v)) for k, v in value.items() if k not in rebound)
+        return tuple((k, ("layout", _graph_layout(v)) if k in rebound else _graph_option(v)) for k, v in value.items())
     if isinstance(value, (list, tuple)):
         return tuple(_graph_option(v) for v in value)
     return value
@@ -38,6 +46,43 @@ def _graph_option(value):
 # tokens a sum reads (`TensorCircuit.forward`'s `_inputs`) and the map of rows (`external_params_rows`): copied to one
 # address where a graph may be recorded or replayed (`_CudaGraphsMixin._fix_graph_inputs`)
 _GRAPH_INPUTS = ("_inputs", "external_params_rows")
+
+
+def _owner(layer, method: str):
+    """The parameterization a parameterized sum layer's per-layer graph hook `method` delegates to (asked a batch of
+    layers at once: `SumParameterization.cuda_graph_safe_layers`, `restore_cuda_graph_states`), else None (the layer's
+    own hook, asked alone)."""
+    from pyjuice.layer.parameterized_sum_layer import ParameterizedSumLayer
+    if isinstance(layer, ParameterizedSumLayer) and \
+            getattr(type(layer), method) is getattr(ParameterizedSumLayer, method):
+        return layer.parameterization
+    return None
+
+
+def _grouped(layers, method: str) -> tuple:
+    """`layers` as `(owner, layers)` groups (`_owner`): a parameterization's in one group, in the layers' order of
+    first appearance; a layer with its own hook a group of its own (owner None)."""
+    groups, index = [], {}
+    for layer in layers:
+        owner = _owner(layer, method)
+        if owner is None:
+            groups.append((None, [layer]))
+            continue
+        k = index.get(id(owner))
+        if k is None:
+            k = index[id(owner)] = len(groups)
+            groups.append((owner, []))
+        groups[k][1].append(layer)
+    return tuple((owner, tuple(ls)) for owner, ls in groups)
+
+
+def _graph_layout(value):
+    """A tensor's layout -- shape, strides, dtype, device -- without its address (elementwise through sequences)."""
+    if isinstance(value, torch.Tensor):
+        return (tuple(value.shape), value.stride(), value.dtype, value.device)
+    if isinstance(value, (list, tuple)):
+        return tuple(_graph_layout(v) for v in value)
+    return value
 
 
 def _decides_per_call(layer) -> bool:
@@ -77,8 +122,8 @@ class _RecordedPass:
 
     def __init__(self, graph, layer_states, keepalive):
         self.graph = graph
-        # `(layer, state)` as the recording left them, put back after every replay (the Python that set
-        # them does not run)
+        # `(owner, ((layer, state), ...))` as the recording left them, put back after every replay (the Python that
+        # set them does not run) -- a parameterization's layers by it at once (owner None: each by itself)
         self.layer_states = layer_states
         # Everything the inner layers owned at capture time, so no pointer the graph baked in can be freed
         # while it lives -- e.g. by a layer evicting a cached plan -- and the forward states its key names
@@ -209,8 +254,12 @@ class _CudaGraphsMixin:
         if entry is not None and apply:
             graphs.move_to_end(signature)
             entry.graph.replay()
-            for layer, state in entry.layer_states:
-                layer.restore_cuda_graph_state(state)
+            for owner, pairs in entry.layer_states:     # (a parameterization's layers at once: `_grouped`)
+                if owner is not None:
+                    owner.restore_cuda_graph_states(pairs)
+                else:
+                    for layer, state in pairs:
+                        layer.restore_cuda_graph_state(state)
         elif entry is None and record and self._may_record_cuda_graph(signature, record_on_repeat):
             self._record_inner_pass(signature, run, states)
         else:
@@ -234,8 +283,10 @@ class _CudaGraphsMixin:
         if not self._cuda_graphs_statically_usable(record):
             return False
         opts = {} if options is None else options
-        return all(layer.cuda_graph_safe_call(kind, batch_size, opts)
-                   for layer in self.__dict__.get("_cuda_graph_per_call", ()))
+        # (a parameterization's layers asked at once: `SumParameterization.cuda_graph_safe_layers`)
+        return all(owner.cuda_graph_safe_layers(layers, kind, batch_size, opts) if owner is not None else
+                   layers[0].cuda_graph_safe_call(kind, batch_size, opts)
+                   for owner, layers in self.__dict__.get("_cuda_graph_per_call", ()))
 
     def _cuda_graphs_statically_usable(self, warn: bool = False) -> bool:
         """`_cuda_graphs_usable`'s part no call's options change: the device, the caller's own capture, the inner
@@ -254,7 +305,7 @@ class _CudaGraphsMixin:
                     elif not layer.cuda_graph_safe:
                         static.add(type(layer.parameterization).__name__)
             unsafe = self.__dict__["_cuda_graph_unsafe"] = sorted(static)
-            self.__dict__["_cuda_graph_per_call"] = tuple(per_call)
+            self.__dict__["_cuda_graph_per_call"] = _grouped(per_call, "cuda_graph_safe_call")
         if unsafe:
             if warn:
                 self._warn_cuda_graph_once("unsafe",
@@ -343,7 +394,10 @@ class _CudaGraphsMixin:
                 f"({type(failure).__name__}: {str(failure).splitlines()[0][:200]}); it runs eagerly.")
             return
 
-        layer_states = [(layer, layer.cuda_graph_state()) for layer in self._cuda_graph_stateful_layers()]
+        # (by owner: a parameterization's layers restored at once after a replay, `_grouped`)
+        groups = _grouped(self._cuda_graph_stateful_layers(), "restore_cuda_graph_state")
+        layer_states = tuple((owner, tuple((layer, layer.cuda_graph_state()) for layer in layers))
+                             for owner, layers in groups)
         graphs = self._recorded_cuda_graphs
         graphs[signature] = _RecordedPass(graph, layer_states, (states, self._inner_layer_refs()))
         while len(graphs) > max(self.max_cuda_graphs, 1):

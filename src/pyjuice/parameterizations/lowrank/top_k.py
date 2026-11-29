@@ -310,6 +310,9 @@ def sum_forward(desc, layer, ns_tensors, node_mars, element_mars, params, kwargs
     (its `(table, first_row)`, the circuit's `stream_children`: its forward not run) -- the kernels read each child's
     value as its product's, the passes here have the element values formed first."""
     top_k_fused, top_k_stack = _kernel_modules()[2], _stack_module()
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("`LowRank(top_k)`: a sum's pass captured into a CUDA graph is a persistent latency stack's "
+                           "alone (`top_k_stack.graph_safe_call`): the pass stays eager")
     sibs = layer.__dict__.get("_sibling_leaves")
     assert sibs is not None, "A `LowRank(top_k)` sum layer compiled without its leaves (`_resolve_top_k_siblings`)."
     assert "_inputs" in kwargs, "A `LowRank(top_k)` sum layer reads the tokens; the circuit's forward passes them."
@@ -408,6 +411,9 @@ def sum_backward(desc, layer, ns_tensors, ns_grad_tensors, node_flows, element_f
     gradient (summed over i), the tilt's, and the leaf's EM statistics there, F+ += rho, F- += f P_b(c | i).
     """
     top_k_leaf_fused, top_k_backward, top_k_fused = _kernel_modules()
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("`LowRank(top_k)`: a sum's backward captured into a CUDA graph is a persistent latency "
+                           "stack's alone (`top_k_stack.graph_safe_call`): the pass stays eager")
     dev = node_flows.device
     sibs = layer.__dict__["_sibling_leaves"]
     gviews, fresh = _grads_kw(kwargs)

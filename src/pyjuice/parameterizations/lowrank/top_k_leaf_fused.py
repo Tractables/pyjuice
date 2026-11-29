@@ -205,6 +205,11 @@ def leaf_forward(desc, layer, data: torch.Tensor, node_mars: torch.Tensor, kwarg
                                   wrow = wrow, logw = logw, offs = offs, rows = rows,
                                   counts = counts, ord = ord_, rank = rank, rowstart = rowstart, crow = crow,
                                   graph = gb, **({} if written is None else dict(written = written)))
+    if gb is not None and gb.stacks:
+        # (the scope's persistent stacks re-pointed at this call's tensors, eagerly: what a replayed pass of the sums
+        # reads -- `top_k_stack.repoint`)
+        from . import top_k_stack
+        top_k_stack.repoint(gb, staged, kwargs, [n["ns"] for n in nodes])
     return True
 
 

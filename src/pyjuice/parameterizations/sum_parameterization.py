@@ -167,6 +167,23 @@ class SumParameterization():
         """
         return self.cuda_graph_safe
 
+    def cuda_graph_safe_layers(self, layers, kind: str, batch_size: int, options: dict) -> bool:
+        """
+        :func:`cuda_graph_safe_call` of every one of `layers` -- the circuit's inner layers of this parameterization
+        that decide call by call --, asked once a pass that may record or replay a graph: True where every one is
+        graph-safe for it. The default asks each; a parameterization whose layers' answers share their work overrides
+        this.
+        """
+        return all(self.cuda_graph_safe_call(layer, kind, batch_size, options) for layer in layers)
+
+    def restore_cuda_graph_states(self, layer_states) -> None:
+        """
+        :func:`restore_cuda_graph_state` of every `(layer, state)` of `layer_states` -- the circuit's stateful inner
+        layers of this parameterization --, after a replay, at once. The default restores each.
+        """
+        for layer, state in layer_states:
+            self.restore_cuda_graph_state(layer, state)
+
     def stages_by_copy(self, ns, batch_size: int) -> bool:
         """
         Whether this call's forward copies `ns`'s external tensors into the staging buffer -- at one

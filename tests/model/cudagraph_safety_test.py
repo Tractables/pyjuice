@@ -261,7 +261,9 @@ def test_inner_layers_never_read_an_input_only_kwarg():
                 found.append((f.name, node.lineno, node.arg))
     # Two readers by design, neither inside a recorded pass: `LowRank(top_k)` reads the evidence of the leaf beside its
     # sum (and its own leaves' -- the leaves' passes by its kernels too, `top_k_leaf_fused.py`; the queries' draws and
-    # read-out, `top_k_queries.py`), and `LowRank` is not `cuda_graph_safe` -- its layers always run eagerly; and the
+    # read-out, `top_k_queries.py`), and `LowRank` is not `cuda_graph_safe` -- its sums' passes are captured only as a
+    # graph scope's persistent latency stacks (`LowRank.cuda_graph_safe_call`), which read the leaf's buffers its eager
+    # pass wrote, every other path refusing a capture (`top_k_stack.settled_forward`, `top_k.sum_forward`); and the
     # descriptor's INPUT-layer hooks (`input_forward` / `input_backward`) take the input layer's own keywords.
     from pyjuice.parameterizations import LowRank
     assert LowRank.cuda_graph_safe is False
