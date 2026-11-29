@@ -939,9 +939,10 @@ class _ExternalParamsMixin:
         rest, taken, versions = {}, {}, []
         for key, tensors in ns2tensors.items():
             nodes = self.external_params_groups[key][0] if isinstance(key, str) else (key,)
-            # (never a graph-safe parameterization's: a replay reads the addresses the capture saw)
-            if not all(ns.parameterization.reads_in_place(ns) and not ns.parameterization.cuda_graph_safe
-                       for ns in nodes):
+            # (never where a graph may capture the node's pass: a replay reads the addresses the capture saw --
+            # `SumParameterization.stages_by_copy`)
+            if not all(ns.parameterization.reads_in_place(ns) and
+                       not ns.parameterization.stages_by_copy(ns, batch_size) for ns in nodes):
                 rest[key] = tensors
                 continue
             if isinstance(key, str):

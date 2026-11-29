@@ -266,6 +266,10 @@ class ParameterizedSumLayer(SumLayer):
         """Delegated to the descriptor: only a parameterization that declares it is captured."""
         return self.parameterization.cuda_graph_safe
 
+    def cuda_graph_safe_call(self, kind: str, batch_size: int, options: dict) -> bool:
+        """Delegated to the descriptor (:func:`SumParameterization.cuda_graph_safe_call`)."""
+        return self.parameterization.cuda_graph_safe_call(self, kind, batch_size, options)
+
     def cuda_graph_state(self):
         """Delegated to the descriptor, which owns what its forward hands to its backward."""
         return self.parameterization.cuda_graph_state(self)

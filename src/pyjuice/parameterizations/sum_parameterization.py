@@ -151,6 +151,32 @@ class SumParameterization():
     #: being refreshed. Host syncs are fine (the capture fails and the pass stays eager).
     cuda_graph_safe: bool = False
 
+    def cuda_graph_safe_call(self, layer, kind: str, batch_size: int, options: dict) -> bool:
+        """
+        Whether a circuit may capture THIS pass of `layer` -- `kind` "forward" or "backward", at `batch_size`
+        samples, its inner layers called with `options` (the pass's keyed options: the buffers aside, the
+        input layers' per-call evidence left out, `Distribution.call_kwargs`) -- in a CUDA graph. Asked on
+        every pass that may record or replay one, a False keeping that pass eager; a parameterization whose
+        passes are graph-safe only in some calls overrides this. The default, :attr:`cuda_graph_safe`.
+
+        A True is the contract of :attr:`cuda_graph_safe` for that pass -- its hooks leave nothing on the
+        host but :func:`cuda_graph_state`, nothing launched once -- and more: every tensor its captured
+        launches read either keyed (the pass's buffers and options, by address) or refreshed IN PLACE each
+        call by what runs eagerly (the input layers; the staging, whose copy this parameterization asks
+        for where it may be captured: :func:`stages_by_copy`), so that a replay reads this call's values.
+        """
+        return self.cuda_graph_safe
+
+    def stages_by_copy(self, ns, batch_size: int) -> bool:
+        """
+        Whether this call's forward copies `ns`'s external tensors into the staging buffer -- at one
+        address call after call, which a replayed CUDA graph reads -- where they could be handed to the
+        layers in place (:func:`reads_in_place`): True wherever a pass of `ns`'s layer may be captured at
+        this batch size (:func:`cuda_graph_safe_call`; a False there costs only the copy). The default,
+        :attr:`cuda_graph_safe`.
+        """
+        return self.cuda_graph_safe
+
     def cuda_graph_state(self, layer):
         """
         The host-side state a pass of `layer` leaves for a later pass to read, or None (see

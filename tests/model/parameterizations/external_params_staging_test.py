@@ -559,6 +559,37 @@ def test_lowrank_params_reaches_kernels(form):
             assert (staged_tensor.data_ptr() == tensor.data_ptr()) == in_place
 
 
+def test_a_parameterization_asking_for_the_copy_is_staged_by_copy(monkeypatch):
+    """`SumParameterization.stages_by_copy`: a parameterization that reads its tensors in place but whose passes may be
+    captured in a CUDA graph at this call asks for the staging copy -- a replay reads the addresses its capture saw,
+    which only the buffer keeps --; the layers then read the buffer's copies of the caller's values, to the same
+    answer."""
+    device = torch.device("cuda:0")
+    batch_size = 8
+    pc, root_ns, trans_ns = _compiled(LowRank(rank = RANK, form = "exp_sum"))
+    data = torch.randint(0, 5, [batch_size, 4]).to(device)
+    torch.manual_seed(5)
+    tensors = {ns: tuple(0.3 * torch.randn(shape, device = device)
+                         for shape in ns.parameterization.tensor_shapes(ns, batch_size))
+               for ns in pc.external_params_nodes}
+    if not any(ns.parameterization.reads_in_place(ns) for ns in tensors):
+        pytest.skip("no node read in place here (the fused kernels' extension did not build)")
+
+    def staged_in_place():
+        return {ns: [s.data_ptr() == t.data_ptr() for s, t in zip(pc._staged_external_params[ns], tensors[ns])]
+                for ns in tensors}
+
+    lls = pc(data, sum_external_params = tensors).clone()
+    assert any(all(v) for v in staged_in_place().values())
+    monkeypatch.setattr(LowRank, "stages_by_copy", lambda self, ns, batch_size: True)
+    copied = pc(data, sum_external_params = tensors).clone()
+    assert not any(any(v) for v in staged_in_place().values()), "a node read in place though it asked for the copy"
+    for ns in tensors:
+        for staged_tensor, tensor in zip(pc._staged_external_params[ns], tensors[ns]):
+            assert torch.equal(staged_tensor, tensor)
+    assert torch.allclose(copied, lls, rtol = 1e-6, atol = 1e-6)
+
+
 if __name__ == "__main__":
     test_external_params_layout()
     test_external_params_buffers_init()

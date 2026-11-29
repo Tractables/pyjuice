@@ -34,6 +34,23 @@ def _graph_option(value):
     return value
 
 
+# What the inner layers are handed a call that no buffer of the circuit holds and they read through a capture -- the
+# tokens a sum reads (`TensorCircuit.forward`'s `_inputs`) and the map of rows (`external_params_rows`): copied to one
+# address where a graph may be recorded or replayed (`_CudaGraphsMixin._fix_graph_inputs`)
+_GRAPH_INPUTS = ("_inputs", "external_params_rows")
+
+
+def _decides_per_call(layer) -> bool:
+    """Whether `layer` decides call by call whether a pass of it may be captured (`Layer.cuda_graph_safe_call`
+    overridden -- for a parameterized sum layer, its parameterization's `SumParameterization.cuda_graph_safe_call`),
+    rather than by its static `cuda_graph_safe` alone."""
+    from pyjuice.layer.parameterized_sum_layer import ParameterizedSumLayer
+    from pyjuice.parameterizations.sum_parameterization import SumParameterization
+    if isinstance(layer, ParameterizedSumLayer):
+        return type(layer.parameterization).cuda_graph_safe_call is not SumParameterization.cuda_graph_safe_call
+    return type(layer).cuda_graph_safe_call is not Layer.cuda_graph_safe_call
+
+
 def _graph_signature(pass_id, buffers, options, states = ()):
     """
     The key a recorded inner-layer pass is stored and looked up under: the buffers it bakes in, by
@@ -178,7 +195,9 @@ class _CudaGraphsMixin:
         forward's, see `Layer.cuda_graph_state`); their identity is then part of its key.
         """
         graphs = self._recorded_cuda_graphs
-        if not (record or (apply and graphs)) or not self._cuda_graphs_usable(record):
+        kind = "backward" if pass_id else "forward"
+        if not (record or (apply and graphs)) or \
+                not self._cuda_graphs_usable(record, kind, buffers[0].size(1), options):
             run()
             return
 
@@ -197,31 +216,79 @@ class _CudaGraphsMixin:
         else:
             run()
 
-    def _cuda_graphs_usable(self, record: bool) -> bool:
+    def _cuda_graphs_usable(self, record: bool, kind: str = "forward", batch_size: int = 0,
+                            options: Optional[dict] = None) -> bool:
         """
-        Whether this pass may replay or record a graph at all; if not, it simply runs eagerly.
+        Whether this pass -- `kind` "forward" or "backward", at `batch_size` samples, the inner layers called
+        with `options` (its keyed options) -- may replay or record a graph at all; if not, it simply runs
+        eagerly.
 
         Not on the CPU, where there is nothing to capture. Not while the current stream is ALREADY being
         captured -- the caller's own `torch.cuda.graph`, say -- where the inner layers must run eagerly
-        so that they become part of the caller's graph (a nested capture fails). And not when an inner
+        so that they become part of the caller's graph (a nested capture fails). Not when an inner
         layer's external parameterization does not declare itself graph-safe
-        (`SumParameterization.cuda_graph_safe`): its per-call Python would run twice on a recording call
-        and never on a replay.
+        (`SumParameterization.cuda_graph_safe`) and does not decide call by call: its per-call Python
+        would run twice on a recording call and never on a replay (a warning, once). And not when an
+        inner layer that decides call by call (`Layer.cuda_graph_safe_call`) declines this pass.
         """
+        if not self._cuda_graphs_statically_usable(record):
+            return False
+        opts = {} if options is None else options
+        return all(layer.cuda_graph_safe_call(kind, batch_size, opts)
+                   for layer in self.__dict__.get("_cuda_graph_per_call", ()))
+
+    def _cuda_graphs_statically_usable(self, warn: bool = False) -> bool:
+        """`_cuda_graphs_usable`'s part no call's options change: the device, the caller's own capture, the inner
+        layers whose safety is static (`warn`: name the unsafe parameterizations, once)."""
         if self.device.type != "cuda" or torch.cuda.is_current_stream_capturing():
             return False
         unsafe = self.__dict__.get("_cuda_graph_unsafe")
         if unsafe is None:
-            unsafe = self.__dict__["_cuda_graph_unsafe"] = sorted({
-                type(layer.parameterization).__name__ for layer_group in self.inner_layer_groups
-                for layer in layer_group if not layer.cuda_graph_safe})
+            # (decided once: the layers whose safety is static -- the unsafe ones named --, and those that
+            # decide call by call)
+            static, per_call = set(), []
+            for layer_group in self.inner_layer_groups:
+                for layer in layer_group:
+                    if _decides_per_call(layer):
+                        per_call.append(layer)
+                    elif not layer.cuda_graph_safe:
+                        static.add(type(layer.parameterization).__name__)
+            unsafe = self.__dict__["_cuda_graph_unsafe"] = sorted(static)
+            self.__dict__["_cuda_graph_per_call"] = tuple(per_call)
         if unsafe:
-            if record:
+            if warn:
                 self._warn_cuda_graph_once("unsafe",
                     f"not recording CUDA graphs: the external parameterization(s) {unsafe} do not set "
                     f"`cuda_graph_safe = True`, so the inner layers always run eagerly.")
             return False
         return True
+
+    def _fix_graph_inputs(self, options: dict, record: bool, apply: bool) -> None:
+        """
+        Where a pass may record or replay a graph (`record`, or `apply` with graphs kept; the inner layers' static
+        safety): the tensors the inner layers are handed a call that no buffer of the circuit holds -- the tokens a
+        sum reads (`_inputs`) and the map of rows (`external_params_rows`) -- copied into buffers the circuit keeps
+        (one a name, shape and dtype), the copies handed over in `options` instead. Keyed by address, a fresh
+        tensor every call would keep every graph from replaying; the copy, made eagerly before the pass, is what a
+        replay reads.
+        """
+        if not (record or (apply and self._recorded_cuda_graphs)) or not self._cuda_graphs_statically_usable():
+            return
+        bufs = self.__dict__.setdefault("_graph_input_buffers", {})
+        for name in _GRAPH_INPUTS:
+            t = options.get(name)
+            if not isinstance(t, torch.Tensor) or not t.is_cuda:
+                continue
+            key = (name, tuple(t.shape), t.dtype, t.device)
+            buf = bufs.get(key)
+            if buf is None:
+                if len(bufs) >= 32:
+                    # (a graph baked a dropped buffer's address: it replays only where this call's buffer lies
+                    # there again -- its key names the address --, reading this call's values)
+                    bufs.clear()
+                buf = bufs[key] = torch.empty(t.shape, dtype = t.dtype, device = t.device)
+            buf.copy_(t)
+            options[name] = buf
 
     def _record_inner_pass(self, signature: tuple, run: Callable, states: list) -> None:
         """

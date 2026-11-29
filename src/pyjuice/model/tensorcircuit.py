@@ -905,6 +905,9 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
             # (the product layer groups this pass leaves to the stream kernels of the sum group above: decided before
             # the pass, outside a capture)
             fused = self._stream_fusion_groups(B, sum_opts, propagation_alg, op_groups)
+            # (the tokens and the map of rows the inner layers read, at fixed addresses where a graph may serve the
+            # pass: `_fix_graph_inputs`)
+            self._fix_graph_inputs(sum_opts, record, apply_cudagraph)
             self._run_inner_pass(_run_inner_layers, 0, (self.node_mars, self.element_mars, self.params),
                                  self._graph_key_options(sum_opts, propagation_alg = propagation_alg,
                                                          param_operands = op_groups, stream_fusion = fused),
@@ -1240,7 +1243,15 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
             # mask of the parameter flows (the layers' masking is host work around their kernels)
             use_graphs = sum_layer_pre_backward_callback is None and sum_layer_post_backward_callback is None and \
                 pmask is None
-            record, on_repeat = (self.cuda_graphs, True) if record_cudagraph is None else (record_cudagraph, False)
+            # (as the forward: a `fast_inference` scope that allows graphs records them for the whole block -- the
+            # backward of its forward too)
+            from pyjuice.utils.fast_inference import cudagraphs_allowed, register_cudagraph_owner
+            if record_cudagraph or cudagraphs_allowed():
+                record, on_repeat = True, False
+            elif record_cudagraph is None:
+                record, on_repeat = self.cuda_graphs, True          # the circuit's default: OFF unless compiled with it
+            else:
+                record, on_repeat = False, False
             # The copy the forward made -- the parameters it computed the node values with -- else made here, before the
             # pass (outside a capture, so a replayed pass is preceded by it as an eager one is); for the groups that take
             # it at this batch size (`_param_operand_groups`), as its forward's did
@@ -1251,12 +1262,16 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
             # pass, outside a capture; not where the flows did not start at -inf -- buffers kept or loaded from a cache)
             fused_bk = (self._stream_fusion_bk_groups(B, sum_opts, propagation_alg, op_groups)
                         if use_graphs and not _disable_buffer_init and cache is None else frozenset())
+            if use_graphs:
+                self._fix_graph_inputs(sum_opts, record, apply_cudagraph)
             self._run_inner_pass(_run_inner_layers, 1,
                                  (self.node_flows, self.element_flows, self.node_mars, self.element_mars, self.params),
                                  self._graph_key_options(sum_opts, propagation_alg = propagation_alg,
                                                          param_operands = op_groups, stream_fusion_bk = fused_bk),
                                  record = use_graphs and record, apply = use_graphs and apply_cudagraph,
                                  record_on_repeat = on_repeat, reads_layer_states = True)
+            if use_graphs and record:
+                register_cudagraph_owner(self)
 
             # Compute backward pass for all input layers
             if not _inner_layers_only:
