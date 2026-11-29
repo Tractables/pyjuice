@@ -1174,6 +1174,18 @@ class SumParameterization():
         """
         return 0
 
+    def prepare_sample_levels(self, pc, plan, layer_id: int, num_samples: int, conditional: bool, kwargs: dict):
+        """
+        Before a draw's top-down pass that a CUDA graph may capture, eagerly (`juice.queries.sample` inside a
+        `fast_inference` scope that records graphs): what :func:`sample_levels` at group `layer_id` will read made
+        ready at addresses a replay reads, re-pointed at this call's tensors. Returns `(groups, token, nodes)`: the
+        groups that walk takes (0: none -- the default, nothing prepared), what a draw's graph is keyed on for what it
+        re-pointed, and the external nodes whose tensors its captured launches read through that (their addresses
+        out of the key). A draw of the walk's layers is graph-safe only where prepared (:func:`cuda_graph_safe_call`
+        with kind "sample").
+        """
+        return 0, None, ()
+
     def sample_layer_pairs(self, layer, ns_tensors, node_mars, element_mars, params, node_samples,
                            element_samples, ind_target, ind_n, ind_b, conditional: bool = False,
                            rnd = None, rnd_offset = 0, **kwargs) -> None:

@@ -533,16 +533,17 @@ def test_a_deep_gated_chain_replays_from_a_cuda_graph():
         gate = torch.randn([1, (T - 1) * num_node_gates, num_ch_gates], device = device)
         return evidence, tokens, observed, gate
 
-    # capture on one state
-    evidence, tokens, observed, gate = state(4)
-    _run_chain_forward(pc, tokens, evidence, observed, gate, batch)
-    juice.queries.sample(pc, conditional = True, _sample_input_ns = False, use_cudagraph = True)
+    with juice.fast_inference():
+        # capture on one state
+        evidence, tokens, observed, gate = state(4)
+        _run_chain_forward(pc, tokens, evidence, observed, gate, batch)
+        juice.queries.sample(pc, conditional = True, _sample_input_ns = False)
 
-    # now a DIFFERENT gate and different evidence, replayed through the graph
-    evidence, tokens, observed, gate = state(9)
-    _run_chain_forward(pc, tokens, evidence, observed, gate, batch)
-    frontier = juice.queries.sample(pc, conditional = True, _sample_input_ns = False,
-                                    use_cudagraph = True)
+        # now a DIFFERENT gate and different evidence, replayed through the graph
+        evidence, tokens, observed, gate = state(9)
+        _run_chain_forward(pc, tokens, evidence, observed, gate, batch)
+        frontier = juice.queries.sample(pc, conditional = True, _sample_input_ns = False)
+        assert pc.__dict__["_sample_scoped_states"][(batch, True)]["graph"] is not None
 
     posterior = _chain_exact_posterior(emits, transitions, root, gate, evidence, tokens, observed,
                                        K, device)

@@ -395,27 +395,29 @@ def test_the_caches_are_dropped_when_the_circuit_changes_device():
     root.init_parameters(perturbation = 2.0)
     pc = juice.compile(root, verbose = False).to(torch.device("cuda:0"))
 
-    juice.queries.sample(pc, num_samples = 256, use_cudagraph = True)
-    juice.queries.sample(pc, num_samples = 256, _use_scope_plan = False)
-    warm = _cached(pc)
-    assert all(value is not None for value in warm.values()), "the caches did not warm up"
+    # (inside a graph scope: the pinned frontier buffers are its draws', freed at its exit)
+    with juice.fast_inference():
+        juice.queries.sample(pc, num_samples = 256)
+        juice.queries.sample(pc, num_samples = 256, _use_scope_plan = False)
+        warm = _cached(pc)
+        assert all(value is not None for value in warm.values()), "the caches did not warm up"
 
-    # same device -> everything is REUSED, or the fix costs a rebuild per call
-    juice.queries.sample(pc, num_samples = 256, use_cudagraph = True)
-    assert pc.__dict__["_sample_scope_plan"] is warm["_sample_scope_plan"]
-    assert pc.__dict__["_sample_scoped_states"] is warm["_sample_scoped_states"]
+        # same device -> everything is REUSED, or the fix costs a rebuild per call
+        juice.queries.sample(pc, num_samples = 256)
+        assert pc.__dict__["_sample_scope_plan"] is warm["_sample_scope_plan"]
+        assert pc.__dict__["_sample_scoped_states"] is warm["_sample_scoped_states"]
 
-    # the circuit now reports a different device -> every cache holding its tensors must go
-    pc.__dict__["_sample_cache_device"] = torch.device("cuda:7")
-    juice.queries.sample(pc, num_samples = 256)
+        # the circuit now reports a different device -> every cache holding its tensors must go
+        pc.__dict__["_sample_cache_device"] = torch.device("cuda:7")
+        juice.queries.sample(pc, num_samples = 256)
 
-    assert pc.__dict__["_sample_scope_plan"] is not warm["_sample_scope_plan"], \
-        "the scope plan was reused across a device change"
-    assert pc.__dict__.get("_sample_scoped_states") is not warm["_sample_scoped_states"], \
-        "the pinned frontier buffers were reused across a device change"
-    assert pc.__dict__.get("_sample_plans") is not warm["_sample_plans"], \
-        "the recorded index plans were reused across a device change"
-    assert pc.__dict__["_sample_cache_device"] == pc.device
+        assert pc.__dict__["_sample_scope_plan"] is not warm["_sample_scope_plan"], \
+            "the scope plan was reused across a device change"
+        assert pc.__dict__.get("_sample_scoped_states") is not warm["_sample_scoped_states"], \
+            "the pinned frontier buffers were reused across a device change"
+        assert pc.__dict__.get("_sample_plans") is not warm["_sample_plans"], \
+            "the recorded index plans were reused across a device change"
+        assert pc.__dict__["_sample_cache_device"] == pc.device
 
 
 @cuda_only

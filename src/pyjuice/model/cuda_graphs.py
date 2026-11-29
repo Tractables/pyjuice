@@ -200,6 +200,15 @@ class _CudaGraphsMixin:
         if hasattr(self, "_tdp_cudagraph"):
             self._tdp_cudagraph.clear()
 
+    def _release_scope_graphs(self):
+        """What a `fast_inference` scope's exit frees of the circuit: the recorded inner-layer graphs, and the draws'
+        (`queries.sample`'s top-down passes, with the buffers they pinned). (A buffer that moves drops only the former:
+        a draw's graph is keyed by the buffers it reads, `_graph_bindings`, and recaptured when they move.)"""
+        self._clear_inner_graphs()
+        if "_sample_scoped_states" in self.__dict__ or "_sample_plans" in self.__dict__:
+            from pyjuice.queries.sample import drop_draw_graphs
+            drop_draw_graphs(self)
+
     def _clear_inner_graphs(self):
         """Forget the recorded inner-layer graphs, and how many were recorded per buffer layout."""
         graphs = self.__dict__.get("_recorded_cuda_graphs")
