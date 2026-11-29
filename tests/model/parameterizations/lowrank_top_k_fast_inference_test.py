@@ -143,6 +143,33 @@ def _plans(tkf):
         mod.TopKStackPlan = real
 
 
+def test_a_graph_scope_takes_forwards_whose_tilts_come_made(monkeypatch):
+    """A graph scope's forwards call after call where the leaf's tilts come made by their own kernel (`tau`: a tilt
+    rank no multiple of 4) -- the leaf pass's workspace slots those calls take nothing from kept as tensors, which the
+    next call passes back (as None, a TypeError) --: each forward's values those of the same forward outside a scope."""
+    from pyjuice.parameterizations.lowrank import top_k_leaf_fused
+    if top_k_leaf_fused.module() is None:
+        pytest.skip("the leaf kernels did not build (their build log: why)")
+    N, K, C, Tn, r, re, b = 128, 4, 6, 3, 3, 2, 2
+    tab = H._tables(N, 0, H.V)
+    pc = H._hmm_pc(Tn, N, K, r, re, tab, H.V)[0]
+    calls = []
+    for k in range(3):
+        ext, ids, lp, x, miss = H._batch(b, Tn, N, C, K, r, re, 60 + k, V = H.V)
+        calls.append((x, miss, dict(external_params = H._pc_ext(ext, Tn, N), categorical_evidence_logp = lp.float(),
+                                    soft_evidence_cat_ids = ids)))
+    made = []
+    real = top_k_leaf_fused._tilts
+    monkeypatch.setattr(top_k_leaf_fused, "_tilts", lambda *a: (made.append(1), real(*a))[1])
+    with torch.no_grad():
+        want = [marginal(pc, x, missing_mask = miss, **kw).clone() for x, miss, kw in calls]
+        with juice.fast_inference():
+            got = [marginal(pc, x, missing_mask = miss, **kw).clone() for x, miss, kw in calls]
+    assert len(made) == 2 * len(calls), made                           # (the tilts' own kernel: every forward's)
+    for g, w in zip(got, want):
+        assert torch.allclose(g, w, atol = 1e-5, rtol = 0), float((g - w).abs().max())
+
+
 @pytest.mark.parametrize("rows", [None, [0, 2, 2, 1]])
 def test_a_graph_scope_keeps_the_latency_plans_and_the_leaf_buffers(rows):
     """Inside a scope that records CUDA graphs (`allow_cudagraph`, on by default) the sums' latency mode keeps ONE plan a

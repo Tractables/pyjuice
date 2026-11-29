@@ -2377,7 +2377,13 @@ std::vector<torch::Tensor> top_k_leaf_pass(torch::Tensor params, std::vector<tor
     }
     std::vector<torch::Tensor> res = {tab, tauK, emap32, ids, lp, got[0], got[1], got[2], wrow, got[3], rows, ord, rank,
                                       rowstart, crow, offs};
-    if (ws_new) res.insert(res.end(), ws.begin(), ws.end());
+    if (ws_new) {
+        // (a slot this call took nothing from -- tauK where the tilts came made, `tau`; ids where they came int32 -- an
+        // empty placeholder: the caller's list holds tensors alone, passed back as they are)
+        for (auto& t : ws)
+            if (!t.defined()) t = torch::empty({0}, i32);
+        res.insert(res.end(), ws.begin(), ws.end());
+    }
     return res;
 }
 
