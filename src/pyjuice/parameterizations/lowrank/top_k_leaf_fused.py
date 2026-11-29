@@ -111,7 +111,8 @@ class GraphBuffers:
     call's at one address, which a replayed launch reads. The masked rows' map `wrow` [T, B] (int32), the observed
     tokens' slots `slot32` [T, B] (int32: `top_k_items`'), the rows each sample reads `emap` [B] (int32), the slots'
     log-weights `logw` and their posterior counts `counts` [T B, M, 72] (a call's R masked rows the first R of them:
-    the layout the passes take, `offs`); and the reading sums' plans kept across calls (`stacks`, `top_k_stack`) with
+    the layout the passes take, `offs`); the leaf pass's own buffers (`ws`: `top_k_leaf_pass`'s workspace, made by it
+    where the call's shapes change); and the reading sums' plans kept across calls (`stacks`, `top_k_stack`) with
     their parameters' tables (`theta`: the scope's parameters do not change). Dropped at the scope's exit
     (`register_layer`)."""
 
@@ -123,6 +124,7 @@ class GraphBuffers:
         self.emap = torch.empty(B, **i32)
         self.logw = torch.empty(T * B, M, COUNTS_STRIDE, **f32)
         self.counts = torch.empty(T * B, M, COUNTS_STRIDE, **f32)
+        self.ws = []
         self.stacks, self.theta = {}, {}
 
     def _release_fast_inference_params(self, poison: bool = False):
@@ -134,6 +136,7 @@ class GraphBuffers:
                 t.fill_(float("nan"))
             for t in (self.wrow, self.slot32, self.emap):
                 t.fill_(-(1 << 30))
+        self.ws = []
         self.stacks, self.theta = {}, {}
 
 
@@ -182,24 +185,24 @@ def leaf_forward(desc, layer, data: torch.Tensor, node_mars: torch.Tensor, kwarg
             kwargs["categorical_evidence_logp"], data, external_rows(kwargs))
     tau = None
     kept = _kept_tables(layer, plan, V, M, dev)
-    # (a CUDA-graph scope's: the buffers a recorded pass of the sums reads, written in place -- `GraphBuffers`)
+    # (a CUDA-graph scope's: the buffers a recorded pass of the sums reads, written in place -- the masked rows' map,
+    # the slots' log-weights, the observed tokens' slots, the rows map --, and the pass's own workspace: `GraphBuffers`)
     gb = graph_buffers(layer, B, T, M, dev)
-    outs = (None, None) if gb is None else (gb.wrow, gb.logw)
+    outs = (None, None, None, None, None) if gb is None else (gb.wrow, gb.logw, gb.slot32, gb.emap, gb.ws)
     got = mod.top_k_leaf_pass(*args, None, tA, tB, node_mars, V, K, tB[0].size(2), M, *kept, *outs)
     if not got:
         tau = torch.empty(T, tA[0].size(0), tB[0].size(2), M, dtype = torch.float32, device = dev)
         _tilts(tilts, tau)
         got = mod.top_k_leaf_pass(*args, tau, [], [], node_mars, V, K, tau.size(2), M, *kept, *outs)
-    tab, tauK, emap32, ids, lp, lz, lb, place, wrow, logw, rows, ord_, rank, rowstart, crow, offs = got
+    if len(got) > 16:                                   # (the workspace made anew for these shapes: kept)
+        gb.ws = list(got[16:])
+    tab, tauK, emap32, ids, lp, lz, lb, place, wrow, logw, rows, ord_, rank, rowstart, crow, offs = got[:16]
     offs = offs.tolist()
     counts = written = None
     if gb is not None:
         R = offs[-1]
         logw = logw.narrow(0, 0, R)                     # (the call's masked rows: the passes' layout)
         counts, written = gb.counts.narrow(0, 0, R), set()
-        torch.clamp(place, 0, K, out = gb.slot32)       # (the observed tokens' slots: `top_k_items`' slot32)
-        if emap32.numel() > 0:
-            emap32 = gb.emap.copy_(emap32)
     layer.__dict__[_STATE] = dict(B = B, K = K, S = tB[0].size(2), tab = tab, tau = tau, tauK = None if tau is not None
                                   else tauK, emap = emap32, ids = ids, lp = lp, lz = lz, lb = lb, place = place,
                                   wrow = wrow, logw = logw, offs = offs, rows = rows,
