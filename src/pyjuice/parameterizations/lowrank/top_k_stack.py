@@ -94,7 +94,7 @@ class SumStack:
     it, and what a call must be to be one of its pass."""
 
     __slots__ = ("plan", "index", "keep", "node_mars", "element_mars", "staged", "emap", "precision", "grad", "alone",
-                 "flows", "taken", "left", "persistent", "readers", "ts", "_group_rows")
+                 "flows", "taken", "left", "persistent", "readers", "ts", "_group_rows", "_forward_q", "scoped")
 
     def __init__(self, plan, index: dict, keep: bool, node_mars, element_mars, kwargs: dict, persistent: bool = False,
                  readers: tuple = (), ts: tuple = ()):
@@ -110,6 +110,11 @@ class SumStack:
         self.taken = set()          # (the readers whose kept operands a backward took: once)
         self.left = set(index.values())     # (the readers not launched yet: where no backward follows, the buffers
                                             #  are given back after the last -- the unstacked forward's footprint)
+        self._forward_q = {}
+        # (in a `fast_inference` scope the latency mode's buffers are kept past the last reader -- until the next
+        #  forward makes its own stack: a conditional draw reads the forward's q, `forward_q`)
+        from pyjuice.utils.fast_inference import is_active
+        self.scoped = bool(is_active()) and plan.latency()
 
     def serves(self, node_mars, element_mars, kwargs: dict) -> bool:
         """Whether a call is one of the pass the stack was made for: its buffers, staged tensors, map of rows, options."""
@@ -138,10 +143,22 @@ class SumStack:
         else:
             self.plan.forward(i, pairs)
         self.left.discard(i)
-        if not self.left and not self.keep and not self.persistent:
+        if not self.left and not self.keep and not self.persistent and not self.scoped:
             self.plan.release()
             self.plan = None
         return True
+
+    def forward_q(self, ns) -> tuple:
+        """`TopKStackPlan.lat_q` of the node vector `ns`'s reader -- its forward's slots' weights over their sums and
+        E16's shifts, (Q4, Q2, samples, shifts) addresses --, () where the stack has none (no reader of it; its plan's
+        buffers given back; not the latency mode). Kept with the stack: its buffers do not move while it holds them."""
+        if self.plan is None:
+            return ()
+        got = self._forward_q.get(id(ns))
+        if got is None:
+            i = self.index.get(id(ns))
+            got = self._forward_q[id(ns)] = () if i is None else tuple(self.plan.lat_q(i))
+        return got
 
     def group_rows(self, staged):
         """`(A, B, G, starts)` where every reader's tensors are slices of one external-parameter group not read yet

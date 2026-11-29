@@ -430,10 +430,21 @@ WALK_TILES = (16, 16, 8)
 #: the CUDA kernel where it serves (else the Triton one), and by its cluster form where that serves (else a CTA a sample)
 WALK, WALK_CUDA, WALK_CLUSTER = True, True, True
 
+#: whether the cluster walk takes its ONE-ROUND form where that serves (`lowrank_top_k_walk_one.cuh`: a level's draw one
+#: exchange between the cluster's CTAs, not two) -- unconditionally the two-round form's draws to the bit; conditioning
+#: where every level's sums' forward kept its slots' weights over their sums (the latency mode's stack: `_forward_q`),
+#: draws of the same distribution, not the same draws
+WALK_ONE_ROUND = True
+
 #: the most waves of clusters (the clusters a sample each the device runs at once) the cluster walk is taken for, 0 any
 #: -- past them a CTA a sample is the faster walk: MEASURED at the Codpula head (31 levels, 16-CTA clusters) 0.24 ms a
 #: wave, 1.36-1.64 ms a CTA a sample up to 188 samples
 WALK_CLUSTER_WAVES = 6
+
+
+def _cluster_mode() -> int:
+    """the CUDA walk's `cluster` argument (`walk_tables`): 0 a CTA a sample, 1 the cluster walk, 2 its one-round form"""
+    return 0 if not WALK_CLUSTER else 2 if WALK_ONE_ROUND else 1
 
 
 def _walk_module():
@@ -564,6 +575,26 @@ def _walk_groups(staged, st):
     return cats, xs
 
 
+def _forward_q(st, B: int, node_mars):
+    """`[L, 3]` int64 (numpy) each level's forward q -- the addresses of its sums' slots' weights over their sums as
+    the forward of these draws made them and of the shifts they carry (`TopKStackPlan.lat_q`: the latency mode's stack,
+    kept by the leaf's forward state with the pass; at `B` samples, into `node_mars`) --, or None where a level has
+    none (the two-round walk)."""
+    from . import top_k_stack
+    out = np.zeros((len(st["levels"]), 3), dtype = np.int64)
+    stacks = {}                                                    # (a leaf layer's stack: its levels' one)
+    for l, lv in enumerate(st["levels"]):
+        sib = lv["sib"]
+        stack = stacks.get(id(sib["layer"]), False)
+        if stack is False:
+            stack = stacks[id(sib["layer"])] = top_k_stack.stack_made(sib, B)
+        q = () if stack is None or stack.node_mars is not node_mars else stack.forward_q(lv["ns_info"].ns)
+        if len(q) != 4 or q[2] != B:
+            return None
+        out[l] = (q[0], q[1], q[3])
+    return out
+
+
 def _walk_args(pc, plan, layer_id: int, B: int, conditional: bool, kwargs: dict):
     """What the walk from group `layer_id` (`walk_levels`) is launched with for `B` samples -- `(st, ext, xs, sptr, ids,
     lp, emap, ev_mapped, keep)`: its static tables (`_walk_static`), the levels' external tensors (A, B, G, U, D each;
@@ -614,6 +645,10 @@ def _walk_args(pc, plan, layer_id: int, B: int, conditional: bool, kwargs: dict)
                                    "it conditions on: run that forward (at this batch) first.")
             keep.append(pa)
             sptr[ix, 6] = pa.data_ptr() + tl * (pa.stride(0) * pa.element_size())
+    if conditional and WALK_CLUSTER and WALK_ONE_ROUND:     # (the one-round walk's: the forward's q, where kept)
+        fq = _forward_q(st, B, nm)
+        if fq is not None:
+            sptr = np.concatenate([sptr, fq], axis = 1)
     emap = external_rows(kwargs)
     lp = (lp if lp.dtype == torch.float32 else lp.float()).contiguous()
     ids = ids.long().contiguous()
@@ -670,7 +705,7 @@ def prepare_walk(pc, plan, layer_id: int, num_samples: int, conditional: bool, k
         tabs = holder.kept[key] = torch.empty((2 * L + 1, WALK_NI), dtype = torch.long, device = dev)
     prep = lambda ext: cm.top_k_walk_prepare(
         tabs, st["stat"], torch.from_numpy(sptr), ext, xs, int(num_samples), ids, lp, emap, ev_mapped,
-        bool(conditional), st["E_P"], bool(WALK_CLUSTER), int(WALK_CLUSTER_WAVES))
+        bool(conditional), st["E_P"], _cluster_mode(), int(WALK_CLUSTER_WAVES))
     cfg = prep(ext)
     if cfg[0] < 0:                                                 # (a tensor of another dtype: as float32)
         ext = [t if t.dtype == torch.float32 else t.float() for t in ext]
@@ -714,7 +749,7 @@ def walk(pc, plan, layer_id: int, node_samples, seed_ptr, conditional: bool, kwa
     if cm is not None:
         go = lambda ext: cm.top_k_walk_go(
             st["stat"], torch.from_numpy(sptr), ext, xs, node_samples, nm if conditional else _EMPTY_F32.get(dev), ids,
-            lp, emap, ev_mapped, seed_ptr, bool(conditional), st["E_P"], bool(WALK_CLUSTER), int(WALK_CLUSTER_WAVES))
+            lp, emap, ev_mapped, seed_ptr, bool(conditional), st["E_P"], _cluster_mode(), int(WALK_CLUSTER_WAVES))
         took = go(ext)
         if took < 0:                                               # (a tensor of another dtype: as float32)
             took = go([t if t.dtype == torch.float32 else t.float() for t in ext])
@@ -758,7 +793,7 @@ def _walk_triton(levels, st, ext, sptr, node_samples, nm, ids, lp, emap, ev_mapp
         lvi[l] = s[:4] + [A.size(2), U.size(2)] + s[4:] + [*A.stride(), *Bm.stride(), *G.stride(), *U.stride(),
                                                           *D.stride()]
         lvp[l, :qk.WALK_NP] = [A.data_ptr(), Bm.data_ptr(), G.data_ptr(), U.data_ptr(), D.data_ptr()] + \
-            sptr[l].tolist()
+            sptr[l, :8].tolist()                               # (not the forward's q: the CUDA one-round walk's)
     tabs = top_k_leaf_fused._to_device(torch.from_numpy(np.concatenate([lvi, lvp])), dev)
     lvi_t, lvp_t = tabs[:L], tabs[L:]
     K = max(lv["sl"].parameterization.top_k for lv in levels)

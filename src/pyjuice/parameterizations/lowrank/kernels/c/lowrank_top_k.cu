@@ -1095,15 +1095,17 @@ __device__ __forceinline__ void prep_bp(const float* Bm, long sB, __half* BP, in
     }
 }
 
-// E = exp(G - max) in TF32, kept in fp16 times 2^E_OFF (E16): a warp a row of [Bx, S]
+// E = exp(G - max) in TF32, kept in fp16 times 2^E_OFF (E16): a warp a row of [Bx, S]; each row's max into `Esh`
+// where given (a stack's: the latency mode's q = w / Z carries it, which a reader of q alone takes out -- the walk)
 __device__ __forceinline__ void prep_e16(const float* Gt, long sG, __half* E16, int Bx, int S, int N, long wid,
-                                         long nwarp, int lane) {
+                                         long nwarp, int lane, float* Esh = nullptr) {
     for (long row = wid; row < (long)Bx * S; row += nwarp) {
         const float2* gr = reinterpret_cast<const float2*>(Gt + (row / S) * sG + (row % S) * N);
         float mx = NEG;
         for (int j = lane; j < N / 2; j += 32) { const float2 v = gr[j]; mx = fmaxf(mx, fmaxf(v.x, v.y)); }
         mx = warp_max(mx);
         const float sh = isfinite(mx) ? mx : 0.f;
+        if (Esh != nullptr && lane == 0) Esh[row] = sh;
         auto e16 = [&](float v) {
             const unsigned u = __float_as_uint(__expf(v - sh));
             return __uint_as_float((u + 0x1000u) & ~0x1FFFu) * (float)(1 << E_OFF_I);
@@ -1219,7 +1221,7 @@ __global__ void tk_prep_kernel(
 // A stack's reader as its prep reads it (`TopKStackPlan`): its B and G (a row of tensors each), its operands' places
 // in the stack's buffers, theta and its table where this reader makes its source's (null: another reader does)
 struct StackPrep {
-    const float* Bm; long sB; const float* Gt; long sG; __half* BP; __half* E16;
+    const float* Bm; long sB; const float* Gt; long sG; __half* BP; __half* E16; float* Esh;
     const float* theta; uint2* LTh;
     int Bx, KP, N, r, S, M;
 };
@@ -1232,7 +1234,7 @@ __global__ void tk_stack_prep_kernel(const StackPrep* __restrict__ readers) {
     const long tid0 = (long)blockIdx.x * blockDim.x + threadIdx.x, nth = (long)gridDim.x * blockDim.x;
     const int lane = threadIdx.x & 31;
     if (blockIdx.y == 0) prep_bp(p.Bm, p.sB, p.BP, p.Bx, p.KP, p.N, p.r, tid0, nth);
-    else if (blockIdx.y == 1) prep_e16(p.Gt, p.sG, p.E16, p.Bx, p.S, p.N, tid0 >> 5, nth >> 5, lane);
+    else if (blockIdx.y == 1) prep_e16(p.Gt, p.sG, p.E16, p.Bx, p.S, p.N, tid0 >> 5, nth >> 5, lane, p.Esh);
     else if (p.theta != nullptr) prep_lth(p.theta, p.LTh, p.M, p.N, lane);
 }
 
@@ -3114,7 +3116,7 @@ class TopKStackPlan {
         // the readers' shapes and the buffers' places
         const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
         auto f32 = node_mars.options(), f16 = f32.dtype(at::kHalf), i32 = f32.dtype(at::kInt);
-        long nbp = 0, ne16 = 0, nstash = 0;
+        long nbp = 0, ne16 = 0, nstash = 0, nesh = 0;
         int maxP = 2;
         pos_.resize(P);
         for (int i = 0; i < P; ++i) {
@@ -3139,6 +3141,7 @@ class TopKStackPlan {
             q.split = fw_split(q.M, q.Rm, ocap, sms);
             q.bp = nbp; nbp += (long)q.Bx * q.KP * q.N;
             q.e16 = ne16; ne16 += (long)q.Bx * q.S * q.N;
+            q.esh = nesh; nesh += (long)q.Bx * q.S;
             q.so = nstash; nstash += std::max(q.Rm, 1);
             q.mo = mo[q.t]; q.oo = oo[q.t]; q.r0 = offs[q.t];
             maxP = std::max(maxP, q.P);
@@ -3151,7 +3154,7 @@ class TopKStackPlan {
             check(th, at::kFloat, "theta");
             TORCH_CHECK(th.size(0) == M && th.size(1) == N, "top_k stack: theta [M, N]");
         }
-        BP_ = torch::empty({nbp}, f16); E16_ = torch::empty({ne16}, f16);
+        BP_ = torch::empty({nbp}, f16); E16_ = torch::empty({ne16}, f16); Esh_ = torch::empty({nesh}, f32);
         LTh_ = torch::empty({(long)theta.size() * M * N / 2}, i32);
         ev_ = torch::empty({(long)P * B_ * N}, f32); cmax_ = torch::empty({(long)P * B_}, f32);
         flags_ = torch::empty({2 * maxP}, i32);
@@ -3198,6 +3201,7 @@ class TopKStackPlan {
             d.Bm = Bm[i].data_ptr<float>(); d.sB = Bm[i].stride(0); d.Gt = G[i].data_ptr<float>(); d.sG = G[i].stride(0);
             d.BP = reinterpret_cast<__half*>(BP_.data_ptr<at::Half>()) + q.bp;
             d.E16 = reinterpret_cast<__half*>(E16_.data_ptr<at::Half>()) + q.e16;
+            d.Esh = Esh_.data_ptr<float>() + q.esh;
             d.theta = made[q.src] ? nullptr : theta[q.src].data_ptr<float>();             // (a source's table once)
             d.LTh = reinterpret_cast<uint2*>(LTh_.data_ptr<int>() + (long)q.src * M * N / 2);
             made[q.src] = true;
@@ -3461,6 +3465,20 @@ class TopKStackPlan {
     bool latency() const { return lat_; }
     bool latency_backward() const { return latbw_; }
 
+    // the latency mode's q of reader `i` -- `tk_lat_zh_kernel`'s Q4 and Q2 addresses: its forward's slots' weights over
+    // their sums, in its threads' order, each slot's times exp(its row's G max: E16's shift, `prep_e16`) -- the samples
+    // they are made for, and the address of those shifts ([Bx, S] float32, the reader's tensors' rows): a conditional
+    // walk's (`top_k_queries._walk_args`); empty where the plan has none (not the latency mode; its buffers given back)
+    std::vector<int64_t> lat_q(int64_t i) const {
+        if (!lat_ || released_ || !latQ4_.defined() || !latQ2_.defined() || !Esh_.defined() || i < 0 ||
+            i >= (int64_t)pos_.size())
+            return {};
+        const int64_t P = (int64_t)pos_.size();
+        return {reinterpret_cast<int64_t>(latQ4_.data_ptr<float>()) + i * (latQ4_.numel() / P) * 4,
+                reinterpret_cast<int64_t>(latQ2_.data_ptr<float>()) + i * (latQ2_.numel() / P) * 4, (int64_t)B_,
+                reinterpret_cast<int64_t>(Esh_.data_ptr<float>() + pos_[i].esh)};
+    }
+
     // the slots' posterior of every reader's masked samples into the leaf's counts (a query's backward in the latency
     // mode): one launch, by the forward's last reader after its step -- every reader's children's values kept, read
     // after the chain's end; made by every pass that runs the last reader (the forward decisions' trials run readers
@@ -3680,7 +3698,7 @@ class TopKStackPlan {
     // stream it was made on, which the side stream's launches are joined into (`sk_launch`)
     void release() {
         released_ = true;
-        BP_ = E16_ = LTh_ = ev_ = cmax_ = flags_ = ws_ = alpha16_ = beta16_ = invd_ = acnt0_ = ao_ = bo_ = hrow_ =
+        BP_ = E16_ = Esh_ = LTh_ = ev_ = cmax_ = flags_ = ws_ = alpha16_ = beta16_ = invd_ = acnt0_ = ao_ = bo_ = hrow_ =
             prep_d_ = torch::Tensor();
         mitems_ = oitems_ = noitems_ = slot32_ = logw_ = counts_ = torch::Tensor();
         AH_ = L2T_ = LTc_ = EF_ = fl_ = fmx_ = rows_ = torch::Tensor();
@@ -3701,7 +3719,7 @@ class TopKStackPlan {
         const long* eid; const bool* has; float* ev; float* cmax;
         const long* cols = nullptr; const long* kids = nullptr; int nk = 0;
         int Bx, M, r, N, S, KP, t, src, Rm, P, split;
-        long bp, e16, so, mo, oo, r0, ah = 0;
+        long bp, e16, so, mo, oo, r0, ah = 0, esh = 0;
     };
     bool stash_, persistent_ = false, released_ = false, bw_ready_ = false, lat_ = false, latbw_ = false;
     long prep_items_ = 0;                            // (the prep's work items: its grid)
@@ -3720,7 +3738,7 @@ class TopKStackPlan {
     long em_stride_ = 0;
     torch::Tensor nm_;                              // (the node values: `forward`'s with `pairs`)
     std::vector<Pos> pos_;
-    torch::Tensor BP_, E16_, LTh_, ev_, cmax_, flags_, ws_, alpha16_, beta16_, invd_, acnt0_, ao_, bo_, hrow_, prep_d_;
+    torch::Tensor BP_, E16_, Esh_, LTh_, ev_, cmax_, flags_, ws_, alpha16_, beta16_, invd_, acnt0_, ao_, bo_, hrow_, prep_d_;
     torch::Tensor mitems_, oitems_, noitems_, slot32_, logw_, counts_;
     torch::Tensor AH_, L2T_, LTc_, EF_, fl_, fmx_, rows_;
     std::vector<torch::Tensor> theta_;
@@ -4173,6 +4191,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("latency", &TopKStackPlan::latency, "whether its forward is the latency mode's")
         .def("latency_backward", &TopKStackPlan::latency_backward,
              "whether a query's backward follows in the latency mode (`backward`)")
+        .def("lat_q", &TopKStackPlan::lat_q,
+             "the latency mode's q of a reader (its forward's slots' weights over their sums, times exp of E16's "
+             "shifts): (Q4, Q2 addresses, samples, the shifts' address), empty where none")
         .def("rebind", &TopKStackPlan::rebind,
              "a persistent plan's readers' tensors this call (A, B, G each): re-pointed where they moved (1; 0 none "
              "moved; -1 they do not fit the plan, nothing changed)")

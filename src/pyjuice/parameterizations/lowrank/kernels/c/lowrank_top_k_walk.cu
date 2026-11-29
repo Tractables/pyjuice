@@ -365,6 +365,7 @@ __global__ void __launch_bounds__(NT) tk_walk_kernel(
 }
 
 #include "lowrank_top_k_walk_cluster.cuh"
+#include "lowrank_top_k_walk_one.cuh"
 
 // ---- the leaves' draws (`top_k_queries.sample_leaves`)
 
@@ -436,10 +437,10 @@ __global__ void __launch_bounds__(NT) tk_leaf_draw_kernel(
 // log-probabilities `lp` (float32) [rows of evidence, nvars, C], of the external tensors' rows where `ev_mapped`,
 // through `emap` [B] (int64; 0: a sample its own row).
 
-// What a walk launches with but its tables' contents (`walk_tables`), its kernel first -- 2 the cluster walk, 1 a CTA
-// a sample, 0 neither (sizes: the caller's Triton walk), -1 none (a tensor no float32 CUDA tensor of 3 dimensions)
-// --: a CUDA graph's key for the launch (`top_k_walk_prepare`). `CL` the cluster's CTAs (the CTA walk's children a
-// thread), `smem` the shared memory's bytes.
+// What a walk launches with but its tables' contents (`walk_tables`), its kernel first -- 3 the one-round cluster walk
+// (`lowrank_top_k_walk_one.cuh`), 2 the cluster walk, 1 a CTA a sample, 0 neither (sizes: the caller's Triton walk),
+// -1 none (a tensor no float32 CUDA tensor of 3 dimensions) --: a CUDA graph's key for the launch
+// (`top_k_walk_prepare`). `CL` the cluster's CTAs (the CTA walk's children a thread), `smem` the shared memory's bytes.
 struct WalkCfg { int64_t kind, B, C, nvars, ev_mapped, cond, L, E_P, maxN, maxC, maxR, maxS, maxRe, maxDS, CL, smem; };
 constexpr int WALK_CFG_N = 16;
 
@@ -473,12 +474,14 @@ cudaLaunchConfig_t cw_config(const WalkCfg& c, cudaLaunchAttribute* attr, cudaSt
     return cfg;
 }
 
-// Whether the cluster walk serves `c` -- a cluster of ceil(maxN / 64) CTAs a sample (a power of two up to 16), a CTA
-// 64 children (`lowrank_top_k_walk_cluster.cuh`) --: its sizes, the device's shared memory, a cluster fitting, at
-// most `max_waves` waves of them (0: any; past them a CTA a sample is the faster walk:
-// `top_k_queries.WALK_CLUSTER_WAVES`); its cluster and shared memory into `c`. The kernel's attributes set here
-// (the largest shared memory a device asked, never lowered; the clusters fitting found once a size): not at a launch.
-bool cluster_serves(WalkCfg& c, int64_t max_waves) {
+// Whether a cluster walk serves `c` -- a cluster of ceil(maxN / 64) CTAs a sample (a power of two up to 16), a CTA
+// 64 children (`lowrank_top_k_walk_cluster.cuh`; `one`: its one-round form, `lowrank_top_k_walk_one.cuh` -- a
+// conditional walk's only where every level has the forward's q: the caller's) --: its sizes, the device's shared
+// memory, a cluster fitting, at most `max_waves` waves of them (0:
+// any; past them a CTA a sample is the faster walk: `top_k_queries.WALK_CLUSTER_WAVES`); its kind, cluster and shared
+// memory into `c`. The kernel's attributes set here (the largest shared memory a device asked, never lowered; the
+// clusters fitting found once a size): not at a launch.
+bool cluster_serves(WalkCfg& c, int64_t max_waves, bool one) {
     if (cw_leaf_warps(c) > 8 || c.maxR > 128 || c.maxRe > 128 || c.maxS > 129 || c.maxS > c.maxC + 1 || c.E_P > 16 ||
         c.E_P < 1 || c.maxN > CW_MAXCL * CW_SL)
         return false;
@@ -486,15 +489,18 @@ bool cluster_serves(WalkCfg& c, int64_t max_waves) {
     while (CL * CW_SL < c.maxN) CL *= 2;
     WalkCfg t = c;
     t.CL = CL;
-    const size_t smem = (size_t)cw_layout(cw_dims(t)).total * sizeof(float);
+    t.kind = one ? 3 : 2;
+    const size_t smem = (size_t)(one ? cw1_layout(cw_dims(t)).total : cw_layout(cw_dims(t)).total) * sizeof(float);
     t.smem = (int64_t)smem;
     int dev = 0;
     C10_CUDA_CHECK(cudaGetDevice(&dev));
-    auto kern = t.cond ? tk_walk_cluster_kernel<true> : tk_walk_cluster_kernel<false>;
+    auto kern = one ? (t.cond ? tk_walk1_kernel<true> : tk_walk1_kernel<false>)
+                    : (t.cond ? tk_walk_cluster_kernel<true> : tk_walk_cluster_kernel<false>);
     static std::mutex mu;
-    static std::map<std::tuple<int, bool, size_t, int>, int> fits_of;
-    static std::map<std::pair<int, bool>, size_t> smem_set;
-    const auto fkey = std::make_tuple(dev, (bool)t.cond, smem, CL);
+    static std::map<std::tuple<int, int, size_t, int>, int> fits_of;
+    static std::map<std::pair<int, int>, size_t> smem_set;
+    const int which = (one ? 2 : 0) + (int)(bool)t.cond;         // (the kernel)
+    const auto fkey = std::make_tuple(dev, which, smem, CL);
     int fits = -1;
     {
         std::lock_guard<std::mutex> lock(mu);
@@ -508,7 +514,7 @@ bool cluster_serves(WalkCfg& c, int64_t max_waves) {
         if ((long)smem <= most) {
             {
                 std::lock_guard<std::mutex> lock(mu);
-                size_t& set = smem_set[std::make_pair(dev, (bool)t.cond)];
+                size_t& set = smem_set[std::make_pair(dev, which)];
                 if (smem > set) {
                     C10_CUDA_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)smem));
                     set = smem;
@@ -534,21 +540,24 @@ bool cluster_serves(WalkCfg& c, int64_t max_waves) {
 // The walk's tables into `h` [2 L + 1, 24] (host) from its levels' tensors, and its launch decided: `stat` [L, 7]
 // int64 (host) each level's frontier row, first node, nodes, children, the leaf's top_k, its variable, the sum's
 // top_k; `sptr` [L, 8] int64 (host) its addresses of log theta, the leaf's parameters, its spid table, the children's
-// element ids, their children, those children's rows, the forward's places (0: none), the candidates' record; `ext`
+// element ids, their children, those children's rows, the forward's places (0: none), the candidates' record -- or
+// [L, 11], then also the forward's q of the level's sums (`tk_lat_zh_kernel`'s Q4, Q2 and E16's shifts,
+// `TopKStackPlan.lat_q`: a conditional walk's, 0 none);
+// `ext`
 // [5 L] its A, B, G, U, D -- or, `xs` not empty, the levels' groups' five concatenations, level l's rows of them
 // xs[5 l .. 5 l + 4] (`StagedExternalParams.group_slice`'s starts: the caller's to check their extents); `B` the
-// samples. The cluster walk where it serves and `cluster` (`cluster_serves`), else a CTA a sample (its attribute set
-// here too).
+// samples. `cluster`: 0 a CTA a sample, 1 the cluster walk where it serves (`cluster_serves`), 2 its one-round form
+// where that serves, else as 1; else a CTA a sample (its attribute set here too).
 WalkCfg walk_tables(int64_t* h, const torch::Tensor& stat, const torch::Tensor& sptr,
                     const std::vector<torch::Tensor>& ext, const std::vector<int64_t>& xs, const torch::Tensor& ids,
                     const torch::Tensor& lp,
-                    const torch::Tensor& emap, int64_t ev_mapped, int64_t B, bool cond, int64_t E_P, bool cluster,
+                    const torch::Tensor& emap, int64_t ev_mapped, int64_t B, bool cond, int64_t E_P, int64_t cluster,
                     int64_t max_waves) {
     const int64_t L = stat.size(0);
     const bool grouped = !xs.empty();
     TORCH_CHECK(stat.device().is_cpu() && sptr.device().is_cpu() && stat.scalar_type() == at::kLong &&
                 sptr.scalar_type() == at::kLong && stat.is_contiguous() && sptr.is_contiguous() && stat.size(1) == 7 &&
-                sptr.size(0) == L && sptr.size(1) == 8 && L > 0 &&
+                sptr.size(0) == L && (sptr.size(1) == 8 || sptr.size(1) == 11) && L > 0 &&
                 (grouped ? (ext.size() == 5 && (int64_t)xs.size() == 5 * L) : (int64_t)ext.size() == 5 * L),
                 "top_k walk: the levels' tables");
     TORCH_CHECK(ids.scalar_type() == at::kLong && ids.is_contiguous() && ids.dim() == 3 && lp.scalar_type() == at::kFloat &&
@@ -566,6 +575,8 @@ WalkCfg walk_tables(int64_t* h, const torch::Tensor& stat, const torch::Tensor& 
         return x.stride(2) == 1 && x.stride(1) % 4 == 0 && (x.stride(0) % 4 == 0 || x.size(0) == 1) && ptr % 16 == 0;
     };
     bool rows_ok = true;
+    const int64_t SW = sptr.size(1);
+    bool has_q = SW == 11;                               // (every level's q, its sums the latency mode's shapes)
     int64_t maxN = 0, maxR = 0, maxRe = 0, maxDS = 0, K = 0;
     for (int64_t l = 0; l < L; ++l) {
         const torch::Tensor* lv = grouped ? ext.data() : ext.data() + 5 * l;       // A, B, G, U, D
@@ -584,7 +595,9 @@ WalkCfg walk_tables(int64_t* h, const torch::Tensor& stat, const torch::Tensor& 
             for (int d = 0; d < 3; ++d) qi[9 + 3 * k + d] = lv[k].stride(d);
             qp[k] = reinterpret_cast<int64_t>(lv[k].data_ptr()) + (grouped ? xs[5 * l + k] * lv[k].stride(1) * 4 : 0);
         }
-        for (int k = 0; k < 8; ++k) qp[5 + k] = sp[8 * l + k];
+        for (int k = 0; k < SW; ++k) qp[5 + k] = sp[SW * l + k];
+        has_q = has_q && qp[13] != 0 && qp[14] != 0 && qp[15] != 0 && qp[13] % 16 == 0 && qp[14] % 8 == 0 &&
+                qp[15] % 4 == 0 && s[6] == C1_QS8 * 8 && s[2] % C1_QT == 0;
         rows_ok = rows_ok && rows16(lv[1], qp[1]) && rows16(lv[2], qp[2]) && s[3] % 4 == 0;
         maxN = std::max(maxN, s[3]); maxR = std::max(maxR, qi[4]); maxRe = std::max(maxRe, qi[5]);
         maxDS = std::max(maxDS, s[4] + 1); K = std::max(K, s[6]);
@@ -597,7 +610,8 @@ WalkCfg walk_tables(int64_t* h, const torch::Tensor& stat, const torch::Tensor& 
     c.B = B; c.C = C; c.nvars = ids.size(1); c.ev_mapped = ev_mapped; c.cond = cond; c.L = L; c.E_P = E_P;
     c.maxN = maxN; c.maxC = std::max<int64_t>(C, K + 1); c.maxR = maxR; c.maxS = K + 1; c.maxRe = maxRe; c.maxDS = maxDS;
     if (C > NT || maxN > 4 * NT || maxR > 128 || maxRe > 128 || c.maxC < C || E_P > NT) { c.kind = 0; return c; }
-    if (cluster && rows_ok && cluster_serves(c, max_waves)) { c.kind = 2; return c; }
+    if (cluster >= 2 && rows_ok && (!cond || has_q) && cluster_serves(c, max_waves, true)) return c;
+    if (cluster >= 1 && rows_ok && cluster_serves(c, max_waves, false)) return c;
     c.kind = 1;
     c.CL = maxN <= NT ? 1 : (maxN <= 2 * NT ? 2 : 4);
     c.smem = (int64_t)((2 * maxN + 2 * c.maxC + 1 + 256 + 2 * NWARP) * sizeof(float));
@@ -618,10 +632,11 @@ void walk_launch(const long* tabs, const WalkCfg& c, torch::Tensor& node_samples
     const long* lvp = tabs + c.L * NI;
     const float* nm = c.cond ? node_mars.data_ptr<float>() : nullptr;
     auto stream = at::cuda::getCurrentCUDAStream();
-    if (c.kind == 2) {
+    if (c.kind == 2 || c.kind == 3) {
         cudaLaunchAttribute attr[1];
         const cudaLaunchConfig_t cfg = cw_config(c, attr, stream);
-        auto kern = c.cond ? tk_walk_cluster_kernel<true> : tk_walk_cluster_kernel<false>;
+        auto kern = c.kind == 3 ? (c.cond ? tk_walk1_kernel<true> : tk_walk1_kernel<false>)
+                                : (c.cond ? tk_walk_cluster_kernel<true> : tk_walk_cluster_kernel<false>);
         C10_CUDA_CHECK(cudaLaunchKernelEx(&cfg, kern, lvi, lvp, (int)c.L, node_samples.data_ptr<long>(), nm, (int)c.B,
                                           (int)c.ev_mapped, (int)c.nvars, (int)c.C, (const int*)seed.data_ptr<int>(),
                                           (int)c.cond, (int)c.CL, CW_NWARP - cw_leaf_warps(c), cw_dims(c)));
@@ -653,12 +668,12 @@ void check_walk_operands(const torch::Tensor& node_samples, const torch::Tensor&
 
 // The walk made from its levels' tensors and launched (`top_k_queries.walk`: the tables' integers and addresses read
 // here, not one tensor at a time in Python -- MEASURED 0.28 ms a draw there, 31 levels): `walk_tables`' operands, at
-// `node_samples`' samples. Which walked (`WalkCfg`'s kind: 2 the cluster walk, 1 a CTA a sample, 0 neither -- the
-// caller's Triton walk --, -1 none: a tensor no float32 CUDA tensor of 3 dimensions).
+// `node_samples`' samples. Which walked (`WalkCfg`'s kind: 3 the one-round cluster walk, 2 the cluster walk, 1 a CTA a
+// sample, 0 neither -- the caller's Triton walk --, -1 none: a tensor no float32 CUDA tensor of 3 dimensions).
 int64_t top_k_walk_go(torch::Tensor stat, torch::Tensor sptr, std::vector<torch::Tensor> ext, std::vector<int64_t> xs,
                       torch::Tensor node_samples,
                       torch::Tensor node_mars, torch::Tensor ids, torch::Tensor lp, torch::Tensor emap, int64_t ev_mapped,
-                      torch::Tensor seed, bool cond, int64_t E_P, bool cluster, int64_t max_waves) {
+                      torch::Tensor seed, bool cond, int64_t E_P, int64_t cluster, int64_t max_waves) {
     check_walk_operands(node_samples, node_mars, seed, cond);
     const c10::cuda::CUDAGuard guard(node_samples.device());
     const int64_t L = stat.size(0);
@@ -678,7 +693,7 @@ int64_t top_k_walk_go(torch::Tensor stat, torch::Tensor sptr, std::vector<torch:
 std::vector<int64_t> top_k_walk_prepare(torch::Tensor tabs, torch::Tensor stat, torch::Tensor sptr,
                                         std::vector<torch::Tensor> ext, std::vector<int64_t> xs, int64_t B,
                                         torch::Tensor ids, torch::Tensor lp,
-                                        torch::Tensor emap, int64_t ev_mapped, bool cond, int64_t E_P, bool cluster,
+                                        torch::Tensor emap, int64_t ev_mapped, bool cond, int64_t E_P, int64_t cluster,
                                         int64_t max_waves) {
     const int64_t L = stat.size(0);
     TORCH_CHECK(tabs.is_cuda() && tabs.scalar_type() == at::kLong && tabs.is_contiguous() && tabs.dim() == 2 &&

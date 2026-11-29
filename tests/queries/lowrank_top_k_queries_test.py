@@ -361,17 +361,23 @@ def _seeded():
     torch.manual_seed(DRAW_SEED)
 
 
-#: the draws' paths: the run of levels walked by one kernel -- CUDA, by a cluster of CTAs a sample (the default) or a
-#: CTA a sample, or Triton --, the scoped pass's per-layer Triton draws, torch (`_kernels_serve` refused)
-DRAW_PATHS = ["walk", "walk-cta", "walk-triton", "layers", "torch"]
+#: the draws' paths: the run of levels walked by one kernel -- CUDA, by a cluster of CTAs a sample (the default: its
+#: one-round form where that serves, unconditionally), its two-round form alone, or a CTA a sample, or Triton --, the
+#: scoped pass's per-layer Triton draws, torch (`_kernels_serve` refused)
+DRAW_PATHS = ["walk", "walk-2r", "walk-cta", "walk-triton", "layers", "torch"]
+
+#: the CUDA walk's kernels by `WalkCfg`'s kind (`lowrank_top_k_walk.cu`)
+_WALK_KINDS = {3: "one-round", 2: "two-round", 1: "cta"}
 
 
 @contextlib.contextmanager
-def _draws_by(path):
+def _draws_by(path, kept_q = False):
     """The draws by `path` (`DRAW_PATHS`) -- and that path alone ran: the walk took its levels (by the CUDA module's
-    cluster kernel, its CTA kernel, or Triton), or the per-layer draws ran (by their kernels, or by torch:
-    `sample_sums_reference` and the leaves' `_leaf_logq` both called)."""
-    called = set()
+    cluster kernels -- "walk": the one-round one every unconditional walk, and every conditional one where `kept_q`
+    (the forward kept its slots' weights: the latency mode's stack), else the two-round one --, its CTA kernel, or
+    Triton), or the per-layer draws ran (by their kernels, or by torch: `sample_sums_reference` and the leaves'
+    `_leaf_logq` both called)."""
+    called, kinds = set(), []
 
     def spy(name, fn, ret = False):
         def wrapped(*args, **kwargs):
@@ -389,23 +395,29 @@ def _draws_by(path):
         if cuda_walk is None and path in ("walk", "walk-cta"):
             pytest.skip("the CUDA walk module did not build (its build log: why)")
         if cuda_walk is not None:
-            class _Walks:                                         # (which of the module's kernels walked)
-                def top_k_walk_go(self, *args):
+            class _Walks:                                         # (which of the module's kernels walked, whether
+                def top_k_walk_go(self, *args):                   #  conditioning: their `cond`)
                     took = cuda_walk.top_k_walk_go(*args)
-                    called.update({2: ("cuda", "cluster"), 1: ("cuda", "cta")}.get(took, ()))
+                    if took in _WALK_KINDS:
+                        called.add("cuda")
+                        kinds.append((bool(args[11]), _WALK_KINDS[took]))
                     return took
 
                 def top_k_walk_prepare(self, *args):              # (a draw a scope's CUDA graph may capture: its
                     cfg = cuda_walk.top_k_walk_prepare(*args)     # kernel decided here, `top_k_queries.prepare_walk`)
-                    called.update({2: ("cuda", "cluster"), 1: ("cuda", "cta")}.get(cfg[0], ()))
+                    if cfg[0] in _WALK_KINDS:
+                        called.add("cuda")
+                        kinds.append((bool(args[10]), _WALK_KINDS[cfg[0]]))
                     return cfg
 
                 def __getattr__(self, name):                      # (the module's other kernels: the leaves')
                     return getattr(cuda_walk, name)
             walks = _Walks()
             mp.setattr(top_k_queries, "_walk_module", lambda: walks if top_k_queries.WALK_CUDA else None)
-        if path == "walk":                                    # (the cluster walk at any batch: many waves of it too)
+        if path in ("walk", "walk-2r"):                       # (the cluster walk at any batch: many waves of it too)
             mp.setattr(top_k_queries, "WALK_CLUSTER_WAVES", 0)
+        if path == "walk-2r":
+            mp.setattr(top_k_queries, "WALK_ONE_ROUND", False)
         if path == "walk-cta":
             mp.setattr(top_k_queries, "WALK_CLUSTER", False)
         if path == "walk-triton":
@@ -415,10 +427,14 @@ def _draws_by(path):
         if path == "torch":
             mp.setattr(top_k_queries, "_kernels_serve", lambda *ts: False)
         yield
-    want = {"walk": {"walk", "cuda", "cluster"} if cuda_walk is not None else {"walk"},
-            "walk-cta": {"walk", "cuda", "cta"} if cuda_walk is not None else {"walk"}, "walk-triton": {"walk"},
+    cuda = path in ("walk", "walk-2r", "walk-cta") and cuda_walk is not None
+    want = {"walk": {"walk"}, "walk-2r": {"walk"}, "walk-cta": {"walk"}, "walk-triton": {"walk"},
             "layers": {"sample_sums"}, "torch": {"sample_sums", "sample_sums_reference", "_leaf_logq"}}[path]
-    assert called == want, (path, called)
+    assert called == (want | {"cuda"} if cuda else want), (path, called)
+    if cuda:
+        kind = {"walk": lambda cond: "two-round" if cond and not kept_q else "one-round",
+                "walk-2r": lambda cond: "two-round", "walk-cta": lambda cond: "cta"}[path]
+        assert kinds and all(k == kind(cond) for cond, k in kinds), (path, kinds)
 
 
 def _repeated(ext, ids, lp, n, N):
@@ -561,6 +577,145 @@ def test_conditional_draws_follow_the_posterior(N, path, scope):
             _assert_draws_follow(_places(s, ids[0])[:, m0], tuples[:, m0], log_p, f"observed {observed}")
 
 
+#: the latency batches' draws (`test_conditional_draws_at_the_latency_batches`): top_k 64, 66 candidates (the last
+#: two sharing the rest slot), two positions -- 66 ** 2 tuples, every one scored --, a batch of 6
+LAT_T, LAT_C, LAT_K, LAT_B = 2, 66, 64, 6
+
+
+def _latency_draws(pc, x0, m0, kw, n, b = LAT_B):
+    """`n` conditional draws in batches of `b` inside a `fast_inference` scope (CUDA graphs recorded, the sums' stack
+    the latency mode's: its forward's q kept): a marginal of `x0` under the mask `m0` each batch (`[T]` every sample's,
+    or `[b, T]` a sample's own), then the draw."""
+    x = (x0[None].expand(b, -1) if x0.dim() == 1 else x0).contiguous()
+    m = (m0[None].expand(b, -1) if m0.dim() == 1 else m0).contiguous()
+    out = []
+    with juice.fast_inference():
+        for _ in range((n + b - 1) // b):
+            marginal(pc, x, missing_mask = m, **kw)
+            out.append(sample(pc, conditional = True, **kw))
+    return torch.cat(out)[:n]
+
+
+@pytest.mark.parametrize("path", ["walk", "walk-2r"])
+@pytest.mark.parametrize("observed", [[], [0], [1], [0, 1]])
+def test_conditional_draws_at_the_latency_batches(path, observed):
+    """Conditional draws in a `fast_inference` scope at the latency mode's batches (b <= 6, top_k 64): the one-round
+    walk's (`lowrank_top_k_walk_one.cuh`, the forward's q and noise of its own) and the two-round walk's follow
+    P(x_miss | x_obs) of the exact joint, the observed tokens returned as they are -- none observed (the rest slot's
+    two candidates drawn too), the first (its token in the rest slot), the second (the children's values), both."""
+    _needs_kernels(128, sums = True)
+    T, C, K, n, N = LAT_T, LAT_C, LAT_K, NUM_DRAWS, 128
+    pc, tab, ext, ids, lp, _, _ = _case(N, C, K, 1, DRAW_CASE, T = T, scale = 1.5, V = max(V, 2 * C))
+    places0 = [65, 3]                                             # (position 0's token in the rest slot)
+    x0 = ids[0, torch.arange(T, device = DEV), torch.tensor(places0, device = DEV)]
+    m0 = torch.ones(T, dtype = torch.bool, device = DEV)
+    m0[observed] = False
+    kw = _repeated(ext, ids, lp, LAT_B, N)
+    _seeded()
+    with _draws_by(path, kept_q = True), torch.no_grad():
+        s = _latency_draws(pc, x0, m0, kw, n)
+    assert s.shape == (n, T) and bool((s[:, ~m0] == x0[~m0]).all()), observed
+    if m0.any():
+        tuples, log_p = _joint(tab, ext, ids, lp, K, observed = {t: places0[t] for t in observed})
+        _assert_draws_follow(_places(s, ids[0])[:, m0], tuples[:, m0], log_p, f"observed {observed}")
+
+
+def _marginal_of(tab, ext, ids, lp, K, x0, m0, ts):
+    """`(tuples [m, len(ts)], log p [m])`: the exact posterior of the places at positions `ts` (missing ones) given the
+    evidence `x0`, `m0` of a batch of one -- every tuple of their places scored by the float64 HMM with them observed
+    too (the other missing positions summed out)."""
+    C = ids.size(2)
+    tuples = torch.tensor(list(itertools.product(range(C), repeat = len(ts))), device = DEV)
+    out = []
+    for c0 in range(0, tuples.size(0), 256):                     # (the reference's transitions [m, N, S, N] a chunk)
+        tup = tuples[c0:c0 + 256]
+        m = tup.size(0)
+        rep = lambda t: t.expand(m, *t.shape[1:]).contiguous()
+        x, miss = x0[None].repeat(m, 1), m0[None].repeat(m, 1)
+        for k, t in enumerate(ts):
+            x[:, t] = ids[0, t][tup[:, k]]
+            miss[:, t] = False
+        out.append(H._ref_hmm(tab, tuple(rep(t) for t in ext), rep(ids), rep(lp), x, miss, K))
+    return tuples, torch.cat(out)
+
+
+@pytest.mark.parametrize("observed", [[], [1], [1, 3]])
+def test_conditional_draws_at_the_latency_batches_over_levels(observed):
+    """As `test_conditional_draws_at_the_latency_batches` (the one-round walk), over three levels (four positions):
+    every missing position's places and every adjacent missing pair's follow their exact posterior -- none observed;
+    the second token observed, in the rest slot (the levels below it drawn given it, the one above through the
+    children's values); the second and the last (the observed level's child drawn through the values below it)."""
+    _needs_kernels(128, sums = True)
+    T, C, K, n, N = 4, LAT_C, LAT_K, NUM_DRAWS, 128
+    pc, tab, ext, ids, lp, _, _ = _case(N, C, K, 1, DRAW_CASE, T = T, scale = 1.5, V = max(V, 2 * C))
+    places0 = [5, 65, 3, 64]
+    x0 = ids[0, torch.arange(T, device = DEV), torch.tensor(places0, device = DEV)]
+    m0 = torch.ones(T, dtype = torch.bool, device = DEV)
+    m0[observed] = False
+    kw = _repeated(ext, ids, lp, LAT_B, N)
+    _seeded()
+    with _draws_by("walk", kept_q = True), torch.no_grad():
+        s = _latency_draws(pc, x0, m0, kw, n)
+    assert bool((s[:, ~m0] == x0[~m0]).all()), observed
+    places = _places(s, ids[0])
+    miss = [t for t in range(T) if bool(m0[t])]
+    checks = [[t] for t in miss] + [[t, t + 1] for t in miss if t + 1 in miss]
+    for ts in checks:
+        tuples, log_p = _marginal_of(tab, ext, ids, lp, K, x0, m0, ts)
+        _assert_draws_follow(places[:, ts], tuples, log_p, f"observed {observed}, positions {ts}")
+
+
+def test_conditional_draws_at_the_latency_batches_through_the_rows_map():
+    """The one-round walk at the latency batches with `external_params_rows` -- samples reading one of two rows of the
+    tensors and of the evidence, each row its own mask (the second token observed in one, none in the other: a batch
+    of both kinds of levels) --: each row's draws follow its own exact posterior over three levels (every missing
+    position's places, every adjacent missing pair's)."""
+    _needs_kernels(128, sums = True)
+    T, C, K, n, N = 4, LAT_C, LAT_K, NUM_DRAWS, 128
+    pc, tab, ext, ids, lp, _, _ = _case(N, C, K, 2, DRAW_CASE, T = T, scale = 1.5, V = max(V, 2 * C))
+    places0 = torch.tensor([5, 65, 3, 64], device = DEV)
+    x0 = ids[:, torch.arange(T, device = DEV), places0]                          # [rows, T]
+    m0 = torch.ones(2, T, dtype = torch.bool, device = DEV)
+    m0[0, 1] = False
+    rows = torch.arange(LAT_B, device = DEV) % 2
+    kw = _kw(ext, ids, lp, N, external_params_rows = rows)
+    _seeded()
+    with _draws_by("walk", kept_q = True), torch.no_grad():
+        s = _latency_draws(pc, x0[rows], m0[rows], kw, n)
+    srows = rows.repeat(n // LAT_B + 1)[:n]
+    for r in range(2):
+        sr, mr = s[srows == r], m0[r]
+        assert bool((sr[:, ~mr] == x0[r, ~mr]).all()), r
+        places = _places(sr, ids[r])
+        ext_r = tuple(t[r:r + 1] for t in ext)
+        miss = [t for t in range(T) if bool(mr[t])]
+        for ts in [[t] for t in miss] + [[t, t + 1] for t in miss if t + 1 in miss]:
+            tuples, log_p = _marginal_of(tab, ext_r, ids[r:r + 1], lp[r:r + 1], K, x0[r], mr, ts)
+            _assert_draws_follow(places[:, ts], tuples, log_p, f"row {r}, positions {ts}")
+
+
+def test_the_one_round_walk_draws_the_two_round_walks_draws_where_observed():
+    """At the latency batches, every token a sum reads observed (its slot fixed: the one-round walk's draw of the
+    child alone, `lowrank_top_k_walk_one.cuh`), the last one missing: the one-round walk's draws are the two-round
+    walk's, seed for seed -- the same noise, values and argmax to the bit."""
+    _needs_kernels(128, sums = True)
+    T, C, K, N = 4, LAT_C, LAT_K, 128
+    pc, tab, ext, ids, lp, _, _ = _case(N, C, K, 1, DRAW_CASE, T = T, scale = 1.5, V = max(V, 2 * C))
+    x0 = ids[0, torch.arange(T, device = DEV), torch.tensor([5, 65, 3, 64], device = DEV)]
+    m0 = torch.tensor([False, False, False, True], device = DEV)
+    kw = _repeated(ext, ids, lp, LAT_B, N)
+    for path in ("walk", "walk-2r"):                                   # (the forward's first calls: their own plans)
+        with _draws_by(path, kept_q = True), torch.no_grad():
+            _latency_draws(pc, x0, m0, kw, 4 * LAT_B)
+    got = {}
+    for path in ("walk", "walk-2r"):
+        _seeded()
+        with _draws_by(path, kept_q = True), torch.no_grad():
+            got[path] = _latency_draws(pc, x0, m0, kw, 600)
+    assert torch.equal(got["walk"], got["walk-2r"]), (got["walk"] != got["walk-2r"]).nonzero()[:8]
+    assert len(set(got["walk"][:, 3].tolist())) > 1                     # (the draws vary)
+
+
 @pytest.mark.parametrize("N", [4, 128])
 @pytest.mark.parametrize("path", DRAW_PATHS)
 @pytest.mark.parametrize("cond", [False, True])
@@ -594,10 +749,10 @@ def test_draws_through_the_rows_map(N, path, cond):
 @pytest.mark.parametrize("N, C, K", [(4, 4, 2), (128, 4, 2), (128, 72, 64), (512, 4, 2), (512, 72, 64), (1024, 72, 64)])
 @pytest.mark.parametrize("cond, rows", [(False, False), (True, False), (True, True)])
 def test_the_cluster_walk_draws_the_cta_walks_draws(N, C, K, cond, rows):
-    """The cluster walk (`lowrank_top_k_walk_cluster.cuh`: CL = 1, 2, 8, 16 CTAs a sample here; 3 and 65 slots) draws the
-    CTA walk's samples, seed for seed: the same Gumbel keys and children's scores to the bit, the slots' scores but
-    for the order of their adds (a draw apart only where two slots tie to the last bits) -- unconditionally and
-    conditioned on a forward, through the rows map too."""
+    """The cluster walks (`lowrank_top_k_walk_cluster.cuh`: CL = 1, 2, 8, 16 CTAs a sample here; 3 and 65 slots; and its
+    one-round form, `lowrank_top_k_walk_one.cuh`, unconditionally) draw the CTA walk's samples, seed for seed: the same
+    Gumbel keys and children's scores to the bit, the slots' scores but for the order of their adds (a draw apart only
+    where two slots tie to the last bits) -- unconditionally and conditioned on a forward, through the rows map too."""
     _needs_kernels(128)
     T, n = 4, 24
     pc, tab, ext, ids, lp, x, miss = _case(N, C, K, 3 if rows else n, DRAW_CASE, T = T, scale = 1.5, V = max(V, 2 * C))
@@ -607,7 +762,7 @@ def test_the_cluster_walk_draws_the_cta_walks_draws(N, C, K, cond, rows):
     else:
         kw = _kw(ext, ids, lp, N)
     got = {}
-    for path in ("walk", "walk-cta"):
+    for path in ("walk", "walk-2r", "walk-cta"):
         draws = []
         for seed in range(3):
             with _draws_by(path), torch.no_grad():
@@ -617,7 +772,8 @@ def test_the_cluster_walk_draws_the_cta_walks_draws(N, C, K, cond, rows):
                 torch.manual_seed(seed)
                 draws.append(sample(pc, conditional = True, **kw) if cond else sample(pc, num_samples = n, **kw))
         got[path] = torch.stack(draws)
-    assert torch.equal(got["walk"], got["walk-cta"]), (got["walk"] != got["walk-cta"]).nonzero()[:8]
+    for path in ("walk", "walk-2r"):
+        assert torch.equal(got[path], got["walk-cta"]), (path, (got[path] != got["walk-cta"]).nonzero()[:8])
 
 
 @pytest.mark.parametrize("path", ["walk", "walk-triton"])
