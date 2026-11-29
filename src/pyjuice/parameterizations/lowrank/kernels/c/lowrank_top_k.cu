@@ -3226,16 +3226,13 @@ class TopKStackPlan {
         for (const auto& q : pos_)
             prep_items_ = std::max({prep_items_, ((long)q.Bx * q.KP * (N / 2) + 255) / 256, ((long)q.Bx * q.S + 7) / 8,
                                     (long)M / 16});
-        if (persistent) {
-            prep_h_ = prep;
-            first_ = last_ = 0;                              // (the readers in the passes' order: by their rows)
-            for (int i = 1; i < P; ++i) {
-                if (nid0[i] < nid0[first_]) first_ = i;
-                if (nid0[i] > nid0[last_]) last_ = i;
-            }
-        } else {
-            launch_prep(at::cuda::getCurrentCUDAStream());
+        first_ = last_ = 0;                                  // (the readers in the passes' order: by their rows)
+        for (int i = 1; i < P; ++i) {
+            if (nid0[i] < nid0[first_]) first_ = i;
+            if (nid0[i] > nid0[last_]) last_ = i;
         }
+        if (persistent) prep_h_ = prep;
+        else launch_prep(at::cuda::getCurrentCUDAStream());
         // the latency mode: every reader's slot sums made here (one launch, after the prep), each reader's chain step
         // one launch (`forward`) -- every reader of one padded rank (one launch's kernel)
         lat_ = latency && !stash;
@@ -3422,8 +3419,12 @@ class TopKStackPlan {
     bool latency_backward() const { return latbw_; }
 
     // the slots' posterior of every reader's masked samples into the leaf's counts (a query's backward in the latency
-    // mode): one launch, by the backward's first call -- after every reader's forward, their children's values kept:
-    // the forward decisions' trials run readers before the pass's own, on values the pass has not made yet
+    // mode): one launch, by the forward's last reader after its step -- every reader's children's values kept, read
+    // after the chain's end; made by every pass that runs the last reader (the forward decisions' trials run readers
+    // before the pass's own, on values the pass has not made yet: the pass's own launch makes them again, nothing
+    // launched once). Off the backward's chain: it runs while the host goes from the forward to the backward (MEASURED,
+    // the Codpula head at 2 samples: 75 us, the GPU idle ~90 us between the passes; no wall change while the backward
+    // is host-paced -- its launches hid it --, for a replayed one)
     void posteriors() const {
         TORCH_CHECK(latbw_ && !released_, "top_k stack: the posteriors of a latency mode's query backward");
         const c10::cuda::CUDAGuard guard(dev_);
@@ -3437,7 +3438,6 @@ class TopKStackPlan {
             case 8: lat_u_launch<8>(ud, P, M, latW_, latS_, latE_, B_, dev_, stream); break;
             default: TORCH_CHECK(false, "top_k: ranks padded to 32, 64, 96 or 128");
         }
-        post_done_ = true;
     }
 
     // reader i's forward: its chain-dependent operands, then its sums' launches (the values; the stash where kept) --
@@ -3465,6 +3465,7 @@ class TopKStackPlan {
                 case 8: lat_step_launch<8>(st, stream); break;
                 default: TORCH_CHECK(false, "top_k: ranks padded to 32, 64, 96 or 128");
             }
+            if (latbw_ && i == last_) posteriors();          // (a query's backward follows: its posteriors, `posteriors`)
             return;
         }
         launch_pdl(tk_ev_kernel, dim3((unsigned)B_), dim3(EV_T), 0, at::cuda::getCurrentCUDAStream(), cv, q.has, q.ev,
@@ -3583,9 +3584,7 @@ class TopKStackPlan {
         if (latbw_) {                                        // (one launch: `tk_lat_bw_kernel`)
             TORCH_CHECK(q.args.nid0 + q.M <= node_flows.size(0), "top_k stack: the reader's rows of the node flows");
             const c10::cuda::CUDAGuard guard(dev_);
-            // (the slots' posterior: a plan of one pass once; a persistent plan's every backward pass, by its first
-            // reader -- the passes' and the decisions' trials' alike: what is launched here is what a pass needs)
-            if (persistent_ ? i == last_ : !post_done_) posteriors();
+            // (the slots' posterior: made by the forward's last reader, `posteriors`)
             const int2* pr = scatter_pairs(pairs, q.N, node_flows, store);
             LatBw w = q.latbw;
             w.cv = ChildValues{nullptr, 0, q.eid, pr};       // (its children's rows: where their flows go)
@@ -3662,9 +3661,8 @@ class TopKStackPlan {
         long bp, e16, so, mo, oo, r0, ah = 0;
     };
     bool stash_, persistent_ = false, released_ = false, bw_ready_ = false, lat_ = false, latbw_ = false;
-    mutable bool post_done_ = false;                 // (`posteriors` launched)
     long prep_items_ = 0;                            // (the prep's work items: its grid)
-    int first_ = 0, last_ = 0;                       // (a persistent plan's first readers forward, backward)
+    int first_ = 0, last_ = 0;                       // (the first reader of a forward pass, its last)
     std::vector<StackPrep> prep_h_;                  // (a persistent plan's arguments, as `rebind` keeps them)
     std::vector<LatZh> zh_h_;
     std::vector<LatU> u_h_;
