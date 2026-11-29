@@ -22,6 +22,19 @@ import triton
 import triton.language as tl
 
 LOG2E = 1.4426950408889634
+# the read-out by its CUDA kernels where they serve (`kernels/c/lowrank_top_k_readout.cu`: the sums split over the nodes,
+# the tilt made in the kernel -- MEASURED, the Codpula head at 2 samples: 84 us of GPU for the Triton kernel, 21 for its
+# tilts), else the Triton kernel below; a switch for the tests (the two against each other)
+READOUT_CUDA = True
+_ONCE = {}
+
+
+def readout_module():
+    """The read-out's CUDA module, or None (its Triton kernel then)."""
+    if "readout" not in _ONCE:
+        from .kernels.c import get_top_k_readout_module
+        _ONCE["readout"] = get_top_k_readout_module()
+    return _ONCE["readout"]
 
 
 @triton.jit
@@ -113,6 +126,19 @@ def conditional(st: dict, plan: dict, node_flows: torch.Tensor, staged, targets,
     written = st.get("written") or set()
     counts = st["counts"]
     has_cnt = [counts is not None and t in written for t, _ in targets]
+    nf = node_flows if node_flows.dtype == torch.float32 and node_flows.is_contiguous() else \
+        node_flows.float().contiguous()
+    # the CUDA read-out: its tilts made in its kernel from the leaves' tensors where the leaf pass made them in its own
+    # (no tau kept); None back where it cannot take the state's tensors
+    if st["tau"] is None and READOUT_CUDA and dev.type == "cuda" and readout_module() is not None:
+        tilts = [staged[nodes[t]["ns"]] for t, _ in targets]
+        got = readout_module().top_k_readout(
+            nf, st["lz"], st["lb"], st["tauK"], st["tab"], st["crow"], st["ids"], st["lp"], st["emap"],
+            counts if counts is not None else nf.new_empty(0), st["wrow"], plan["nv_tab"], plan["nv_lvid"],
+            plan["nv_row0"], [t for t, _ in targets], [r for _, r in targets], [int(hc) for hc in has_cnt],
+            [x[0] for x in tilts], [x[1] for x in tilts], K, S, num_rows, num_cats, not over_candidates)
+        if got is not None:
+            return got
     # (the targets with a flows pair -- a sample not among the counts' rows -- need the tilt at every slot)
     need = [t for (t, _), hc in zip(targets, has_cnt) if not hc or st["offs"][t + 1] - st["offs"][t] < B]
     tf_of = {}
@@ -127,13 +153,14 @@ def conditional(st: dict, plan: dict, node_flows: torch.Tensor, staged, targets,
     else:
         tauf = torch.empty(0, dtype = torch.float32, device = dev)
     tauk = st["tauK"] if st["tauK"] is not None else tau[:, :, S - 1, :].contiguous()
-    i32 = lambda xs: torch.tensor(xs, dtype = torch.int32, device = dev)
-    tg = i32([[t, r, int(hc), tf_of.get(t, -1)] for (t, r), hc in zip(targets, has_cnt)]).t().contiguous()
+    # (the targets' rows [4, n] from pinned memory, copied asynchronously -- `torch.tensor` onto the device waits for
+    # the stream: the backward's every launch before it)
+    tg = torch.tensor([[t for t, _ in targets], [r for _, r in targets], [int(hc) for hc in has_cnt],
+                       [tf_of.get(t, -1) for t, _ in targets]], dtype = torch.int32, pin_memory = dev.type == "cuda")
+    tg = tg.to(dev, non_blocking = True)
     ids, lp, emap = st["ids"], st["lp"], st["emap"]
     C = ids.size(2)
     out = torch.zeros(B, num_rows, C if over_candidates else num_cats, dtype = torch.float32, device = dev)
-    nf = node_flows if node_flows.dtype == torch.float32 and node_flows.is_contiguous() else \
-        node_flows.float().contiguous()
     cnt = counts if counts is not None else torch.empty(0, dtype = torch.float32, device = dev)
     _tk_conditional_kernel[(len(targets) * B,)](
         out, out.stride(0), out.stride(1), nf, st["lz"], st["lb"], tauk, tauf, st["tab"], st["crow"], ids, lp,

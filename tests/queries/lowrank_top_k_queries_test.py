@@ -291,6 +291,44 @@ def test_conditional_over_candidates_is_the_dense_answer_at_the_candidates(N, ma
     assert readout == [_READOUT[N]] * 2, readout
 
 
+@pytest.mark.parametrize("C, K, re", [(5, 2, 4), (40, 64, 8), (70, 64, 8)])  # (no sum's counts; the sums' counts:
+@pytest.mark.parametrize("mapped", [False, True])                           #  fewer candidates than slots, a shared
+@pytest.mark.parametrize("over", [False, True])                             #  slot)
+def test_the_cuda_readout_answers_as_the_triton_kernel(C, K, re, mapped, over, monkeypatch):
+    """The read-out by its CUDA kernels (`top_k_readout`: the sums split over the nodes, an observed token's tilt made in
+    the kernel -- where the leaf pass made its tilts in its own, ranks a multiple of 4) answers as the Triton kernel on
+    the same pass -- every target, missing and observed tokens, a sample's own row of tensors or the rows map, dense or
+    over the candidates, a target listed twice --, within fp32 rounding (MEASURED 9e-8 at the Codpula head), and it
+    served."""
+    _needs_kernels(128, sums = K == 64)
+    mod = top_k_query_kernels.readout_module()
+    if mod is None:
+        pytest.skip("the read-out's CUDA module did not build")
+    served = []
+    real = mod.top_k_readout
+    monkeypatch.setattr(mod, "top_k_readout", lambda *a: (lambda got: (served.append(got is not None), got)[1])(real(*a)))
+    T, N, V2 = 3, 128, 80
+    if mapped:
+        pc, tab, ext, ids, lp, _, _ = _case(N, C, K, 3, 7, T = T, V = V2, r = 8, re = re)
+        rows = torch.tensor([2, 0, 0, 1, 2, 2, 1], device = DEV)
+        g = torch.Generator().manual_seed(3)
+        x = ids[rows].gather(2, torch.randint(0, C, (rows.numel(), T), generator = g).to(DEV)[..., None])[..., 0]
+        miss = (torch.rand(rows.numel(), T, generator = g) < 0.5).to(DEV)
+        kw = _kw(ext, ids, lp, N, external_params_rows = rows)
+    else:
+        pc, tab, ext, ids, lp, x, _ = _case(N, C, K, 6, 7, T = T, V = V2, r = 8, re = re)
+        miss = _half_masked(T)
+        kw = _kw(ext, ids, lp, N)
+    got = {}
+    for cuda in (True, False):
+        monkeypatch.setattr(top_k_query_kernels, "READOUT_CUDA", cuda)
+        got[cuda] = conditional(pc, x, missing_mask = miss, target_vars = [T - 1, 0, T - 1, 1], over_candidates = over,
+                                **kw)
+    assert served == [True], served
+    assert got[True].shape == got[False].shape and bool(torch.isfinite(got[True]).all())
+    assert float((got[True] - got[False]).abs().max()) < 1e-6, float((got[True] - got[False]).abs().max())
+
+
 @pytest.mark.parametrize("N", [4, 128])
 def test_conditional_refuses_a_value_mask(N):
     """`soft_evidence_value_mask` (a free position's p w) has no answer under the parameterization: refused."""

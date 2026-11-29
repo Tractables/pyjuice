@@ -387,8 +387,11 @@ def _vec(*ts) -> bool:
 
 def _tilts(tilts, tau: torch.Tensor) -> None:
     """tau [T, Bx, S, M] = log2 e (A B)^T of each position's tensors `(A [Bx, M, re], B [Bx, re, S])`: one launch a run
-    of positions whose tensors share their strides (`top_k_leaf_tau`), else cuBLAS's product (the scale on B)."""
+    of positions whose tensors share their strides (`top_k_leaf_tau`; the fp32 tensors' checks and runs in one call,
+    `top_k_leaf_tau_tensors`), else cuBLAS's product (the scale on B)."""
     tm = tilt_module()
+    if tm is not None and tm.top_k_leaf_tau_tensors(tau, [tl[0] for tl in tilts], [tl[1] for tl in tilts]):
+        return
     ops = [tuple(x.float() for x in tl) for tl in tilts]
     # (tau's rows the tensors': the kernel reads that many rows of each -- more would read past their ends)
     assert all(A.size(0) == tau.size(1) and Bt.size(0) == tau.size(1) for A, Bt in ops), \
