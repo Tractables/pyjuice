@@ -94,7 +94,7 @@ class SumStack:
     it, and what a call must be to be one of its pass."""
 
     __slots__ = ("plan", "index", "keep", "node_mars", "element_mars", "staged", "emap", "precision", "grad", "alone",
-                 "flows", "taken", "left", "persistent", "readers", "ts")
+                 "flows", "taken", "left", "persistent", "readers", "ts", "_group_rows")
 
     def __init__(self, plan, index: dict, keep: bool, node_mars, element_mars, kwargs: dict, persistent: bool = False,
                  readers: tuple = (), ts: tuple = ()):
@@ -143,12 +143,46 @@ class SumStack:
             self.plan = None
         return True
 
+    def group_rows(self, staged):
+        """`(A, B, G, starts)` where every reader's tensors are slices of one external-parameter group not read yet
+        (`StagedExternalParams.group_slice`) -- the group's concatenations and each reader's rows of them, a list a
+        tensor --, else None. Kept with the stack (a group's slices are static: the same objects call after call)."""
+        gs = getattr(staged, "group_slice", None)
+        if gs is None:
+            return None
+        first = gs(self.readers[0])
+        if first is None or len(first[0]) != 3:
+            return None
+        cats, sl0 = first
+        hit = getattr(self, "_group_rows", None)
+        if hit is not None and hit[0] is sl0:
+            return (*cats, hit[1])
+        starts = ([], [], [])
+        for ns in self.readers:
+            g = gs(ns)
+            if g is None or g[0] is not cats:
+                return None
+            for k in range(3):
+                starts[k].append(g[1].starts[k])
+        self._group_rows = (sl0, starts)
+        return (*cats, starts)
+
     def rebind(self, kwargs: dict, tensors) -> bool:
         """A persistent stack's call (`_make`): its readers' tensors this call (`tensors`: (A, B, G) a reader, in the
         plan's order) re-pointed where they moved, and the call's staged tensors and map of rows the ones it serves --
         True; False where they do not fit the plan (the shapes it was made for: nothing changed)."""
         top_k = _mods()[0]
         if self.plan.rebind([t[0] for t in tensors], [t[1] for t in tensors], [t[2] for t in tensors]) < 0:
+            return False
+        self.staged, self.emap = top_k._staged(kwargs), top_k.external_rows(kwargs)
+        return True
+
+    def rebind_groups(self, kwargs: dict, rows) -> bool:
+        """`rebind` from the readers' group (`group_rows`): its concatenations and each reader's rows of them -- none of
+        the group's views made."""
+        top_k = _mods()[0]
+        A, B, G, (sa, sb, sg) = rows
+        if self.plan.rebind_groups(A, B, G, sa, sb, sg) < 0:
             return False
         self.staged, self.emap = top_k._staged(kwargs), top_k.external_rows(kwargs)
         return True
@@ -504,6 +538,12 @@ def repoint(gb, staged, kwargs: dict, leaf_nodes) -> None:
     for stacks in gb.stacks.values():
         for stack in stacks:
             if stack.plan is None:
+                continue
+            # (the readers' group where they are one's slices: no view of it made -- `group_rows` --, else each one's)
+            rows = stack.group_rows(staged)
+            if rows is not None and stack.rebind_groups(kwargs, rows):
+                marked.extend(stack.readers)
+                took.append(id(stack))
                 continue
             tensors = lists.get(stack.readers)
             if tensors is None:

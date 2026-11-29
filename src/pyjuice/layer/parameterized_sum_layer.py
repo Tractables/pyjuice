@@ -112,6 +112,20 @@ class ExternalNodeInfo():
                f"buffers={self.buffer_names})"
 
 
+class GroupSlice:
+    """A node's tensors staged in place as slices of its external-parameter group's concatenated tensors -- made into
+    views where first read (`StagedExternalParams`): the group's `key`, the node's place among the group's members
+    (`index`), and along each of its tensors' group axis (dim 1) where its slice `starts` and how far it extends
+    (`sizes`); every member's extents (`all_sizes`, a tensor's list each). Static: kept per group and batch size."""
+    __slots__ = ("key", "index", "starts", "sizes", "all_sizes")
+
+    def __init__(self, key, index, starts, sizes, all_sizes):
+        self.key, self.index, self.starts, self.sizes, self.all_sizes = key, index, tuple(starts), tuple(sizes), all_sizes
+
+
+_ABSENT = object()
+
+
 class StagedExternalParams(dict):
     """
     An `{ns: tensors}` mapping whose tensors are views into the PC's external-parameter staging
@@ -143,6 +157,73 @@ class StagedExternalParams(dict):
     #: makes the captured launches' arguments this call's (`LowRank(top_k)`: the persistent stacks that took this call's
     #: tensors -- kept while a graph that baked them lives, their identities its own --, the nodes marked).
     rebound_key = None
+    #: The groups staged in place whole, by key: their tensors this call. Their nodes' entries are `GroupSlice`s until
+    #: read -- a node's views made then (`__getitem__`, `get`, `items`, `values`): its own for a group's first few
+    #: reads, after them every member's at once, by one split a tensor (one view a call is ~1 us, a split's ~0.4 us a
+    #: view) --, so a call makes the views it reads (MEASURED, the Codpula head at 2 samples: 157 views a forward, 66
+    #: us of its host time, read by no kernel's launch); :func:`group_slice` reads an entry without making any (a
+    #: parameterization whose launches read the groups).
+    group_cats = None
+    #: A group's reads one by one before the rest of it is made at once
+    GROUP_READS_ALONE = 3
+
+    def _made(self, ns, value):
+        if type(value) is not GroupSlice:
+            return value
+        key, cats = value.key, self.group_cats[value.key]
+        reads = self.__dict__.setdefault("_group_reads", {})
+        reads[key] = reads.get(key, 0) + 1
+        if reads[key] <= self.GROUP_READS_ALONE:
+            made = tuple(t.narrow(1, s, n) for t, s, n in zip(cats, value.starts, value.sizes))
+            dict.__setitem__(self, ns, made)
+            return made
+        splits = [torch.split(t, sizes, dim = 1) for t, sizes in zip(cats, value.all_sizes)]
+        for other, entry in list(dict.items(self)):
+            if type(entry) is GroupSlice and entry.key == key:
+                dict.__setitem__(self, other, tuple(sp[entry.index] for sp in splits))
+        return dict.__getitem__(self, ns)
+
+    def __getitem__(self, ns):
+        return self._made(ns, dict.__getitem__(self, ns))
+
+    def get(self, ns, default = None):
+        value = dict.get(self, ns, _ABSENT)
+        return default if value is _ABSENT else self._made(ns, value)
+
+    def items(self):
+        return [(ns, self._made(ns, value)) for ns, value in list(dict.items(self))]
+
+    def values(self):
+        return [self._made(ns, value) for ns, value in list(dict.items(self))]
+
+    def pop(self, ns, *default):
+        if dict.__contains__(self, ns):
+            value = self[ns]
+            dict.__delitem__(self, ns)
+            return value
+        if default:
+            return default[0]
+        raise KeyError(ns)
+
+    def popitem(self):
+        ns = next(reversed(dict.keys(self)))
+        return ns, self.pop(ns)
+
+    def setdefault(self, ns, default = None):
+        if dict.__contains__(self, ns):
+            return self[ns]
+        dict.__setitem__(self, ns, default)
+        return default
+
+    def copy(self):
+        """A plain dict of the entries, every one made (`dict.copy`'s type)."""
+        return {ns: value for ns, value in self.items()}
+
+    def group_slice(self, ns):
+        """`(the group's tensors, its GroupSlice)` of a node staged in place with its group and not read yet, else
+        None -- nothing made."""
+        value = dict.get(self, ns)
+        return (self.group_cats[value.key], value) if type(value) is GroupSlice else None
 
     def claim(self, tensors) -> bool:
         """Whether the caller is the first writer, in this backward, of the destination `tensors` (a node's

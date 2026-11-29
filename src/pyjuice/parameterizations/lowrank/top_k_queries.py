@@ -530,9 +530,44 @@ def _log_theta(pc, src, geo, sl, records: dict) -> torch.Tensor:
     return lth
 
 
+def _walk_groups(staged, st):
+    """`(the five concatenations, each level's rows of them)` where every level's sum tensors are slices of one
+    external-parameter group and its leaf's of another, not read yet (`StagedExternalParams.group_slice`) -- A, B, G
+    then U, D, a level's five starts after the level before --, else None. The starts kept with the walk's static
+    tables (a group's slices are static: the same objects call after call), every slice's extents checked there."""
+    from . import top_k_leaf_fused
+    gs = getattr(staged, "group_slice", None)
+    if gs is None:
+        return None
+    pairs = st["pairs"]
+    a0, c0 = gs(pairs[0][0]), gs(pairs[0][1])
+    if a0 is None or c0 is None or len(a0[0]) != 3 or len(c0[0]) != 2:
+        return None
+    cats = [*a0[0], *c0[0]]
+    hit = st.get("_groups")
+    if hit is not None and hit[0] is a0[1] and hit[1] is c0[1]:
+        return cats, hit[2]
+    if any(t.dim() != 3 for t in cats):
+        return None
+    r, re = cats[0].size(2), cats[3].size(2)
+    xs = []
+    for (a, c), lv, srow in zip(pairs, st["levels"], st["stat"].tolist()):
+        ga, gc = gs(a), gs(c)
+        if ga is None or gc is None or ga[0] is not a0[0] or gc[0] is not c0[0]:
+            return None
+        lplan = top_k_leaf_fused._plan(lv["sib"]["layer"])
+        n = lplan["nodes"][lplan["index"][id(c)]]
+        if ga[1].sizes != (srow[2], r, srow[6] + 1) or gc[1].sizes != (n["e"] - n["s"], re):
+            return None
+        xs += [*ga[1].starts, *gc[1].starts]
+    st["_groups"] = (a0[1], c0[1], xs)
+    return cats, xs
+
+
 def _walk_args(pc, plan, layer_id: int, B: int, conditional: bool, kwargs: dict):
-    """What the walk from group `layer_id` (`walk_levels`) is launched with for `B` samples -- `(st, ext, sptr, ids, lp,
-    emap, ev_mapped, keep)`: its static tables (`_walk_static`), the levels' external tensors (A, B, G, U, D each), its
+    """What the walk from group `layer_id` (`walk_levels`) is launched with for `B` samples -- `(st, ext, xs, sptr, ids,
+    lp, emap, ev_mapped, keep)`: its static tables (`_walk_static`), the levels' external tensors (A, B, G, U, D each;
+    or, `xs` not empty, their groups' five concatenations and each level's rows of them: `_walk_groups`), its
     draw's addresses (each source's log theta, each leaf layer's parameters, spid tables, candidates' record and the
     forward's places, at the levels each serves), the evidence (int64 ids, float32 lp), the rows map, the tensors the
     addresses point into that this call made (alive until the launch) --, or None where it does not serve."""
@@ -551,13 +586,17 @@ def _walk_args(pc, plan, layer_id: int, B: int, conditional: bool, kwargs: dict)
     nm = pc.node_mars
     if conditional and not (nm.dtype == torch.float32 and nm.is_contiguous() and nm.size(1) == B):
         return None
-    ext = []
-    for a, c in st["pairs"]:
-        tensors, tilt = staged.get(a), staged.get(c)
-        if tensors is None or tilt is None:
-            return None
-        ext += tensors
-        ext += tilt
+    grp = _walk_groups(staged, st)
+    if grp is not None:
+        ext, xs = grp
+    else:
+        ext, xs = [], []
+        for a, c in st["pairs"]:
+            tensors, tilt = staged.get(a), staged.get(c)
+            if tensors is None or tilt is None:
+                return None
+            ext += tensors
+            ext += tilt
     sptr, keep = st["sptr"].copy(), []
     for src, geo, sl, ix in st["srcs"]:
         sptr[ix, 0] = _log_theta(pc, src, geo, sl, records).data_ptr()
@@ -580,7 +619,7 @@ def _walk_args(pc, plan, layer_id: int, B: int, conditional: bool, kwargs: dict)
     ids = ids.long().contiguous()
     emap = _EMPTY_I64.get(dev) if emap is None else emap.long().contiguous()
     keep += [lp, ids, emap]
-    return st, ext, sptr, ids, lp, emap, int(evidence_rows(kwargs) is not None), keep
+    return st, ext, xs, sptr, ids, lp, emap, int(evidence_rows(kwargs) is not None), keep
 
 
 #: the key of a draw's prepared walk in its records (`prepare_walk`: by the walk's first group), and the layers prepared
@@ -617,7 +656,7 @@ def prepare_walk(pc, plan, layer_id: int, num_samples: int, conditional: bool, k
     args = _walk_args(pc, plan, layer_id, num_samples, conditional, kwargs)
     if args is None:
         return 0, None, ()
-    st, ext, sptr, ids, lp, emap, ev_mapped, keep = args
+    st, ext, xs, sptr, ids, lp, emap, ev_mapped, keep = args
     L, dev = len(st["levels"]), pc.params.device
     holder = pc.__dict__.get("_tk_walk_tables")
     if not isinstance(holder, _WalkTables):
@@ -630,8 +669,8 @@ def prepare_walk(pc, plan, layer_id: int, num_samples: int, conditional: bool, k
         from .top_k_query_kernels import WALK_NI                   # (the CUDA walk's row too)
         tabs = holder.kept[key] = torch.empty((2 * L + 1, WALK_NI), dtype = torch.long, device = dev)
     prep = lambda ext: cm.top_k_walk_prepare(
-        tabs, st["stat"], torch.from_numpy(sptr), ext, int(num_samples), ids, lp, emap, ev_mapped, bool(conditional),
-        st["E_P"], bool(WALK_CLUSTER), int(WALK_CLUSTER_WAVES))
+        tabs, st["stat"], torch.from_numpy(sptr), ext, xs, int(num_samples), ids, lp, emap, ev_mapped,
+        bool(conditional), st["E_P"], bool(WALK_CLUSTER), int(WALK_CLUSTER_WAVES))
     cfg = prep(ext)
     if cfg[0] < 0:                                                 # (a tensor of another dtype: as float32)
         ext = [t if t.dtype == torch.float32 else t.float() for t in ext]
@@ -668,19 +707,22 @@ def walk(pc, plan, layer_id: int, node_samples, seed_ptr, conditional: bool, kwa
     args = _walk_args(pc, plan, layer_id, B, conditional, kwargs)
     if args is None:
         return 0
-    st, ext, sptr, ids, lp, emap, ev_mapped, keep = args
+    st, ext, xs, sptr, ids, lp, emap, ev_mapped, keep = args
     levels = st["levels"]
     nm = pc.node_mars
     cm = _walk_module()
     if cm is not None:
         go = lambda ext: cm.top_k_walk_go(
-            st["stat"], torch.from_numpy(sptr), ext, node_samples, nm if conditional else _EMPTY_F32.get(dev), ids, lp,
-            emap, ev_mapped, seed_ptr, bool(conditional), st["E_P"], bool(WALK_CLUSTER), int(WALK_CLUSTER_WAVES))
+            st["stat"], torch.from_numpy(sptr), ext, xs, node_samples, nm if conditional else _EMPTY_F32.get(dev), ids,
+            lp, emap, ev_mapped, seed_ptr, bool(conditional), st["E_P"], bool(WALK_CLUSTER), int(WALK_CLUSTER_WAVES))
         took = go(ext)
         if took < 0:                                               # (a tensor of another dtype: as float32)
             took = go([t if t.dtype == torch.float32 else t.float() for t in ext])
         if took > 0:
             return 2 * len(levels)
+    if xs:                                                         # (the Triton walk: each level's tensors)
+        staged = _staged(kwargs)
+        ext = [t for a, c in st["pairs"] for t in (*staged[a], *staged[c])]
     return _walk_triton(levels, st, ext, sptr, node_samples, nm, ids, lp, None if emap.numel() == 0 else emap,
                         ev_mapped, seed_ptr, conditional, dev)
 

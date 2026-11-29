@@ -302,9 +302,11 @@ def _graph_bindings(pc, conditional: bool, staged = None, fused: bool = False, p
         staged = getattr(pc, "_staged_external_params", None)
     staged = staged or {}
     covered = frozenset().union(*(nodes for _, nodes in prepared)) if prepared else frozenset()
+    # (the covered nodes' entries not read: a staged mapping makes a group's views where read --
+    # `StagedExternalParams.group_cats`)
     external = tuple(sorted(
-        (id(ns), tuple(t.data_ptr() for t in tensors))
-        for ns, tensors in staged.items() if ns not in covered
+        (id(ns), tuple(t.data_ptr() for t in staged[ns]))
+        for ns in staged.keys() if ns not in covered
     ))
 
     # `fused` is in the signature because the two passes are DIFFERENT kernel sequences captured into

@@ -3393,6 +3393,49 @@ class TopKStackPlan {
         return 1;
     }
 
+    // `rebind` where the readers' tensors are slices of their external-parameter group's concatenations (`A` [Bx, *, r],
+    // `Bm` [Bx, *, N], `G` [Bx, *, S'], the group axis the second): reader i's at rows `sa[i]`, `sb[i]`, `sg[i]` of
+    // them (`StagedExternalParams.group_slice`'s starts) -- nothing made of them one by one; -1 where they do not fit
+    // (the plan's shapes, or rows not contiguous and 16-B aligned: the caller's per-reader `rebind` then)
+    int rebind_groups(torch::Tensor A, torch::Tensor Bm, torch::Tensor G, std::vector<int64_t> sa,
+                      std::vector<int64_t> sb, std::vector<int64_t> sg) {
+        TORCH_CHECK(persistent_ && !released_, "top_k stack: rebind is a persistent plan's");
+        const int P = (int)pos_.size();
+        TORCH_CHECK((int)sa.size() == P && (int)sb.size() == P && (int)sg.size() == P, "top_k stack: a reader's starts");
+        auto rows_ok = [](const torch::Tensor& t) {
+            return t.is_cuda() && t.dim() == 3 && t.scalar_type() == at::kFloat && t.stride(2) == 1 &&
+                   t.stride(1) == t.size(2) && t.stride(0) % 4 == 0 && reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0;
+        };
+        if (!rows_ok(A) || !rows_ok(Bm) || !rows_ok(G)) return -1;
+        for (int i = 0; i < P; ++i) {
+            const Pos& q = pos_[i];
+            if (!(A.size(0) == q.Bx && A.size(2) == q.r && sa[i] >= 0 && sa[i] + q.M <= A.size(1) &&
+                  Bm.size(0) == q.Bx && Bm.size(2) == q.N && sb[i] >= 0 && sb[i] + q.r <= Bm.size(1) &&
+                  G.size(0) == q.Bx && G.size(2) == q.N && sg[i] >= 0 && sg[i] + q.S <= G.size(1) &&
+                  (sa[i] * A.stride(1)) % 4 == 0 && (sb[i] * Bm.stride(1)) % 4 == 0 && (sg[i] * G.stride(1)) % 4 == 0))
+                return -1;
+        }
+        bool moved = false;
+        const float* a0 = A.data_ptr<float>(); const float* b0 = Bm.data_ptr<float>(); const float* g0 = G.data_ptr<float>();
+        for (int i = 0; i < P; ++i) {
+            StackPrep& d = prep_h_[i];
+            LatZh& z = zh_h_[i];
+            const float* a = a0 + sa[i] * A.stride(1); const float* b = b0 + sb[i] * Bm.stride(1);
+            const float* g = g0 + sg[i] * G.stride(1);
+            if (z.A != a || z.sA != A.stride(0) || d.Bm != b || d.sB != Bm.stride(0) || d.Gt != g || d.sG != G.stride(0)) {
+                moved = true;
+                z.A = a; z.sA = A.stride(0);
+                d.Bm = b; d.sB = Bm.stride(0); d.Gt = g; d.sG = G.stride(0);
+                if (latbw_) { u_h_[i].z.A = a; u_h_[i].z.sA = z.sA; }
+            }
+        }
+        bound_ = {A, Bm, G};                                    // (as long as they are read)
+        if (!moved) return 0;
+        const c10::cuda::CUDAGuard guard(dev_);
+        upload_args();
+        return 1;
+    }
+
     // a persistent plan's arguments to the device in one copy -- the prep's, the slot sums', the posteriors', 16-B
     // aligned parts of one buffer (made by the first: the same addresses after), written in place -- from a pinned
     // buffer the caching host allocator keeps until the copy is done
@@ -4133,6 +4176,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("rebind", &TopKStackPlan::rebind,
              "a persistent plan's readers' tensors this call (A, B, G each): re-pointed where they moved (1; 0 none "
              "moved; -1 they do not fit the plan, nothing changed)")
+        .def("rebind_groups", &TopKStackPlan::rebind_groups,
+             "`rebind` from the readers' groups' concatenated A, B, G and each reader's rows of them")
         .def("forward", &TopKStackPlan::forward, "reader i's launches", py::arg("i"), py::arg("pairs") = py::none())
         .def("kept", &TopKStackPlan::kept, "reader i's operands and stash (the backward's)")
         .def("lth", &TopKStackPlan::lth, "source s's l2t")

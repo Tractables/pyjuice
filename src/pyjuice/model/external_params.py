@@ -16,7 +16,7 @@ from pyjuice.nodes import CircuitNodes
 from pyjuice.layer import StagedExternalParams, EXTERNAL_PARAMS_KWARG, EXTERNAL_PARAMS_GRAD_KWARG, \
                           EXTERNAL_PARAMS_BUFFER_KWARG, EXTERNAL_PARAMS_GRAD_BUFFER_KWARG, EXTERNAL_PARAMS_ROWS_KWARG, \
                           EXTERNAL_PARAMS_GRAD_SIGNS_KWARG
-from pyjuice.layer.parameterized_sum_layer import validate_external_tensors
+from pyjuice.layer.parameterized_sum_layer import GroupSlice, validate_external_tensors
 from pyjuice.parameterizations.sum_parameterization import SumParameterization
 
 
@@ -750,7 +750,7 @@ class _ExternalParamsMixin:
         # draw, 3.7 GB.)
         in_place, in_place_versions = {}, []
         keys = frozenset(ns2tensors)
-        ns2tensors, in_place, in_place_versions = self._take_in_place(
+        ns2tensors, in_place, in_place_versions, group_cats = self._take_in_place(
             ns2tensors, batch_size, self._external_params_device())
         if in_place and not ns2tensors:
             # (every entry read in place: what the steps below make of it -- the nodes whose storage group was
@@ -768,9 +768,14 @@ class _ExternalParamsMixin:
                 pairs = tuple((ns, member[self._ext_ns_static(ns)[1]])
                               for ns in self._external_params_layout(batch_size)[1]
                               if self._ext_ns_static(ns)[1] in member)
+                # (where every entry is a group's slice -- static --, the mapping itself kept with the plan: a call
+                # copies it)
+                entries = {ns: in_place[m] for ns, m in pairs}
+                lazy = entries if all(type(v) is GroupSlice for v in entries.values()) else None
                 plan = memo[(keys, batch_size)] = (
-                    pairs, frozenset(member), all(ns.parameterization.initializes_grads(ns) for ns, _ in pairs))
-            views = StagedExternalParams({ns: in_place[m] for ns, m in plan[0]})
+                    pairs, frozenset(member), all(ns.parameterization.initializes_grads(ns) for ns, _ in pairs), lazy)
+            views = StagedExternalParams(plan[3] if plan[3] is not None else {ns: in_place[m] for ns, m in plan[0]})
+            views.group_cats = group_cats
             views.in_place_versions = in_place_versions
             views.in_place_owners = set(plan[1])
             views.in_place_plan = plan[0]
@@ -871,12 +876,14 @@ class _ExternalParamsMixin:
                 del views[ns]
 
         if in_place:
-            # (every node of an in-place node's storage group reads that node's tensors: one set for the group)
+            # (every node of an in-place node's storage group reads that node's tensors: one set for the group -- a
+            # group's slices made into views where read, `group_cats`)
             owned = {self._ext_ns_static(ns)[1]: tensors for ns, tensors in in_place.items()}
             for ns in views:
                 hit = owned.get(self._ext_ns_static(ns)[1])
                 if hit is not None:
                     views[ns] = hit
+            views.group_cats = group_cats
             views.in_place_versions = in_place_versions
             views.in_place_owners = set(owned)
 
@@ -885,14 +892,17 @@ class _ExternalParamsMixin:
         if owns_forward_state:
             self._staged_external_params = views
 
-    def _group_in_place_views(self, key: str, tensors, batch_size: int, device, aligned16: bool = False) -> Optional[dict]:
+    def _group_in_place_views(self, key: str, tensors, batch_size: int, device, aligned16: bool = False,
+                              lazy: bool = False):
         """`{ns: its views}` of a group's concatenated `tensors`, split along the group's axis -- where that is the first
         after the batch and each tensor is fp32 (values: or a dtype every member takes, `external_dtypes`) on `device`,
         of the concatenation's exact shape, every axis past the batch contiguous (so is each member's view) --, else
         None. The members' extents are kept per group and batch size: a call checks one tensor a slot and splits it (no
         node's tensors validated one by one). `aligned16`: and every member's view 16-byte aligned with a batch stride
         of a multiple of 4 floats (the concatenation's base and batch stride so, each member's offset a multiple of 4
-        floats: kept with the extents)."""
+        floats: kept with the extents). `lazy`: `(template, cats)` instead -- each member's `GroupSlice` (its starts and
+        extents, kept with the plan) and the group's tensors this call: no view made (`StagedExternalParams.group_cats`
+        makes them where read)."""
         memo = self.__dict__.setdefault("_ext_group_in_place", {})
         plan = memo.get((key, batch_size))
         if plan is None:
@@ -909,10 +919,15 @@ class _ExternalParamsMixin:
                 offs = itertools.accumulate([0] + [sz[1] * inner for sz in sizes[:-1]])
                 slots.append(((sizes[0][0], sum(sz[1] for sz in sizes)) + sizes[0][2:], [sz[1] for sz in sizes],
                               all(o % 4 == 0 for o in offs)))
-            plan = memo[(key, batch_size)] = (nodes, slots) if slots else False
+            if slots:
+                starts = [list(itertools.accumulate([0] + sizes[:-1])) for _, sizes, _ in slots]
+                all_sizes = tuple(list(sizes) for _, sizes, _ in slots)
+                template = {ns: GroupSlice(key, i, [st[i] for st in starts], [sl[1][i] for sl in slots], all_sizes)
+                            for i, ns in enumerate(nodes)}
+            plan = memo[(key, batch_size)] = (nodes, slots, template) if slots else False
         if plan is False:
             return None
-        nodes, slots = plan
+        nodes, slots, template = plan
         cats = (tensors,) if torch.is_tensor(tensors) else tuple(tensors) if isinstance(tensors, (tuple, list)) else ()
         if len(cats) != len(slots):
             return None
@@ -926,17 +941,21 @@ class _ExternalParamsMixin:
                 return None                     # (another dtype: values only, where every member's kernels read it)
             if aligned16 and not (starts4 and cat.data_ptr() % 16 == 0 and cat.stride(0) % 4 == 0):
                 return None
-            splits.append(torch.split(cat, sizes, dim = 1))
+            if not lazy:
+                splits.append(torch.split(cat, sizes, dim = 1))
+        if lazy:
+            return template, cats
         return dict(zip(nodes, zip(*splits)))
 
     def _take_in_place(self, ns2tensors: dict, batch_size: int, device) -> tuple:
-        """`(the rest of ns2tensors, {ns: its tensors}, [(tensor, version)])`: the entries whose nodes all read their
-        tensors in place taken out of `ns2tensors` -- a group's split along its axis into views, one set a node --,
+        """`(the rest of ns2tensors, {ns: its tensors}, [(tensor, version)], {group key: its tensors})`: the entries
+        whose nodes all read their tensors in place taken out of `ns2tensors` -- a group's split along its axis, a
+        member's entry its `GroupSlice` (made into views where read: `StagedExternalParams.group_cats`) --,
         each node's tensors validated (fp32, or a dtype its parameterization takes: `external_dtypes`) with every axis
         past the batch contiguous (an entry with a tensor that is not stays in the rest: it is copied), and the
         caller's tensors as handed over, with their versions now (a view shares its base's version: an in-place write
         to either shows)."""
-        rest, taken, versions = {}, {}, []
+        rest, taken, versions, cats_of = {}, {}, [], {}
         for key, tensors in ns2tensors.items():
             nodes = self.external_params_groups[key][0] if isinstance(key, str) else (key,)
             # (never where a graph may capture the node's pass: a replay reads the addresses the capture saw --
@@ -946,7 +965,11 @@ class _ExternalParamsMixin:
                 rest[key] = tensors
                 continue
             if isinstance(key, str):
-                mine = self._group_in_place_views(key, tensors, batch_size, device)
+                lazy = self._group_in_place_views(key, tensors, batch_size, device, lazy = True)
+                if lazy is not None:
+                    mine, cats_of[key] = lazy
+                else:
+                    mine = None
             else:
                 ts = validate_external_tensors(key, key.parameterization, tensors, batch_size, device,
                                                require_contiguous = False)
@@ -957,7 +980,7 @@ class _ExternalParamsMixin:
             taken.update(mine)
             for t in ((tensors,) if torch.is_tensor(tensors) else tensors):
                 versions.append((t, t._version))
-        return rest, taken, versions
+        return rest, taken, versions, cats_of
 
     def _ext_ns_static(self, ns) -> tuple:
         """`(rotates_batch, storage owner)` of an external-parameter node, both fixed by its parameterization: whether

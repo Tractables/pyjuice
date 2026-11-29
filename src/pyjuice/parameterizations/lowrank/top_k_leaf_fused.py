@@ -83,6 +83,36 @@ def _plan(layer) -> dict:
     return plan
 
 
+def _leaf_group(staged, plan):
+    """`(U, D, starts)` where every node vector's tilts are slices of one external-parameter group not read yet
+    (`StagedExternalParams.group_slice`: the group's two concatenations, M and re rows a vector) -- each vector's rows
+    of U, then of D --, else None. The starts kept with the plan (a group's slices are static: the same objects call
+    after call)."""
+    gs = getattr(staged, "group_slice", None)
+    if gs is None:
+        return None
+    nodes = plan["nodes"]
+    first = gs(nodes[0]["ns"])
+    if first is None or len(first[0]) != 2:
+        return None
+    cats, sl0 = first
+    hit = plan.get("_group_tilts")
+    if hit is not None and hit[0] is sl0:
+        return cats[0], cats[1], hit[1]
+    re = cats[0].size(2) if cats[0].dim() == 3 else -1
+    if sl0.sizes != (plan["M"][0], re):
+        return None
+    su, sd = [], []
+    for n in nodes:
+        g = gs(n["ns"])
+        if g is None or g[0] is not cats or g[1].sizes != sl0.sizes:
+            return None
+        su.append(g[1].starts[0])
+        sd.append(g[1].starts[1])
+    plan["_group_tilts"] = (sl0, su + sd)
+    return cats[0], cats[1], su + sd
+
+
 def serves(desc, layer, node_mars: torch.Tensor, kwargs: dict, staged) -> bool:
     """Whether the kernels take the layer's forward (and so its other passes): every node vector given a tilt, the
     same number of nodes (a multiple of 128) and one top_k for the sums that read them."""
@@ -98,6 +128,9 @@ def serves(desc, layer, node_mars: torch.Tensor, kwargs: dict, staged) -> bool:
     plan = _plan(layer)
     if len(plan["M"]) != 1 or plan["M"][0] % 128 != 0 or len(plan["Ks"]) > 1:
         return False
+    grp = _leaf_group(staged, plan)                     # (a group's slices: checked on the group, none read)
+    if grp is not None:
+        return grp[1].dim() == 3 and grp[1].size(2) == desc.top_k + 1
     for n in plan["nodes"]:
         t = staged.get(n["ns"])
         if t is None or len(t) != 2 or t[1].size(2) != desc.top_k + 1:
@@ -178,8 +211,14 @@ def leaf_forward(desc, layer, data: torch.Tensor, node_mars: torch.Tensor, kwarg
     # can (no tau [T, Bx, S, M] made, read, nor kept for the backward: its rest slot alone, tauK), else by their own
     # kernel first. The mask as the caller gave it (the prep reads it: [B, nvars] batch first, [nvars, B], [nvars])
     V = nodes[0]["ns"].dist.num_cats
-    tilts = [staged[n["ns"]] for n in nodes]
-    tA, tB = [t[0] for t in tilts], [t[1] for t in tilts]
+    # (the tilts: their group's two tensors and each vector's rows of them where they are one group's slices -- none
+    # of its views made, `StagedExternalParams.group_slice` --, else each vector's)
+    grp = _leaf_group(staged, plan)
+    if grp is not None:
+        tilts, tA, tB, tstarts = None, [grp[0]], [grp[1]], grp[2]
+    else:
+        tilts = [staged[n["ns"]] for n in nodes]
+        tA, tB, tstarts = [t[0] for t in tilts], [t[1] for t in tilts], []
     args = (layer.params, plan["tables"], plan["nv_tab"], plan["nv_lvid"], plan["nv_row0"], plan["vars"], plan["read"],
             kwargs.get("missing_mask"), kwargs.get("_batch_first", True), kwargs["soft_evidence_cat_ids"],
             kwargs["categorical_evidence_logp"], data, external_rows(kwargs))
@@ -189,11 +228,13 @@ def leaf_forward(desc, layer, data: torch.Tensor, node_mars: torch.Tensor, kwarg
     # the slots' log-weights, the observed tokens' slots, the rows map --, and the pass's own workspace: `GraphBuffers`)
     gb = graph_buffers(layer, B, T, M, dev)
     outs = (None, None, None, None, None) if gb is None else (gb.wrow, gb.logw, gb.slot32, gb.emap, gb.ws)
-    got = mod.top_k_leaf_pass(*args, None, tA, tB, node_mars, V, K, tB[0].size(2), M, *kept, *outs)
+    got = mod.top_k_leaf_pass(*args, None, tA, tB, tstarts, node_mars, V, K, tB[0].size(2), M, *kept, *outs)
     if not got:
+        if tilts is None:
+            tilts = [staged[n["ns"]] for n in nodes]
         tau = torch.empty(T, tA[0].size(0), tB[0].size(2), M, dtype = torch.float32, device = dev)
         _tilts(tilts, tau)
-        got = mod.top_k_leaf_pass(*args, tau, [], [], node_mars, V, K, tau.size(2), M, *kept, *outs)
+        got = mod.top_k_leaf_pass(*args, tau, [], [], [], node_mars, V, K, tau.size(2), M, *kept, *outs)
     if len(got) > 16:                                   # (the workspace made anew for these shapes: kept)
         gb.ws = list(got[16:])
     tab, tauK, emap32, ids, lp, lz, lb, place, wrow, logw, rows, ord_, rank, rowstart, crow, offs = got[:16]

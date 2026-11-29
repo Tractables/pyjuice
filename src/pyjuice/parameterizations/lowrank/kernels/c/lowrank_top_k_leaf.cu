@@ -2126,7 +2126,9 @@ torch::Tensor top_k_leaf_backward(torch::Tensor tab, torch::Tensor nv_tab, torch
 // synchronization); the tables (from the categories' list where few are taken: `top_k_leaf_table_rows`); the kernel
 // (`top_k_leaf_forward`). `missing` the caller's mask ([B, nvars] where `batch_first`, else [nvars, B]; [nvars]; None:
 // none missing); `tau` [T, Bx, S, M] the tilts made outside (None: made in the kernel from `tiltA`, `tiltB` [Bx, M, re],
-// [Bx, re, S] a position -- an empty result where it cannot: the caller makes tau then); `kept`, `kept_crow`: every
+// [Bx, re, S] a position -- or, `tstarts` not empty, `tiltA`, `tiltB` a group's two concatenations and position t's rows
+// of them tstarts[t], tstarts[T + t] (`StagedExternalParams.group_slice`) -- an empty result where it cannot: the
+// caller makes tau then); `kept`, `kept_crow`: every
 // category's tables [ntab, V, M] (`top_k_leaf_table` of all V) and their rows (the identity) a caller keeps -- the
 // pass's tables then not made, the rows the categories themselves. `slot32_out` [T, B] int32: the observed tokens' slots
 // written there too (`top_k_items`' slot32: the place clamped to [0, K]); `emap_out` [B] int32: the rows map converted
@@ -2140,6 +2142,7 @@ std::vector<torch::Tensor> top_k_leaf_pass(torch::Tensor params, std::vector<tor
                                            torch::Tensor ids_in, torch::Tensor lp_in, torch::Tensor data,
                                            std::optional<torch::Tensor> emap, std::optional<torch::Tensor> tau,
                                            std::vector<torch::Tensor> tiltA, std::vector<torch::Tensor> tiltB,
+                                           std::vector<int64_t> tstarts,
                                            torch::Tensor node_mars, int64_t V, int64_t K, int64_t S, int64_t M,
                                            std::optional<torch::Tensor> kept, std::optional<torch::Tensor> kept_crow,
                                            std::optional<torch::Tensor> wrow_out, std::optional<torch::Tensor> logw_out,
@@ -2169,7 +2172,30 @@ std::vector<torch::Tensor> top_k_leaf_pass(torch::Tensor params, std::vector<tor
     // multiple of 4, K = Kl <= 64 (S = K + 1), at most 64 positions -- else none made here)
     std::vector<int64_t> fptrs, fstrides;
     int64_t re = 0, tx = 0;                                  // (tx: the tilts' rows -- the tensors', not the evidence's)
-    if (!tau.has_value()) {
+    if (!tau.has_value() && !tstarts.empty()) {
+        // (the tilts a group's: `tiltA`, `tiltB` its two concatenations [Bx, T' M, re], [Bx, T' re, S], position t's at
+        // rows tstarts[t] of the first and tstarts[T + t] of the second -- `StagedExternalParams.group_slice`'s, each
+        // M and re rows: the caller's to check)
+        TORCH_CHECK(tiltA.size() == 1 && tiltB.size() == 1 && (int64_t)tstarts.size() == 2 * T,
+                    "top_k leaf pass: the tilts' groups and a position's starts");
+        const auto& UA = tiltA[0]; const auto& DB = tiltB[0];
+        if (UA.dim() != 3 || DB.dim() != 3) return {};
+        re = UA.size(2); tx = UA.size(0);
+        bool ok = T <= 64 && S == K + 1 && K <= 64 && re <= 64 && re % 4 == 0 && UA.is_cuda() && DB.is_cuda() &&
+                  UA.scalar_type() == at::kFloat && DB.scalar_type() == at::kFloat && UA.stride(2) == 1 &&
+                  UA.stride(0) % 4 == 0 && UA.stride(1) % 4 == 0 && DB.size(0) == tx && DB.size(2) == S;
+        const auto ua = reinterpret_cast<int64_t>(UA.data_ptr()), db = reinterpret_cast<int64_t>(DB.data_ptr());
+        for (int64_t t = 0; ok && t < T; ++t) {
+            const int64_t su = tstarts[t], sd = tstarts[T + t];
+            ok = su >= 0 && su + M <= UA.size(1) && sd >= 0 && sd + re <= DB.size(1) &&
+                 (ua + su * UA.stride(1) * 4) % 16 == 0;
+        }
+        if (!ok) return {};
+        for (int64_t t = 0; t < T; ++t) fptrs.push_back(ua + tstarts[t] * UA.stride(1) * 4);
+        for (int64_t t = 0; t < T; ++t) fptrs.push_back(db + tstarts[T + t] * DB.stride(1) * 4);
+        for (int k = 0; k < 3; ++k) fstrides.push_back(UA.stride(k));
+        for (int k = 0; k < 3; ++k) fstrides.push_back(DB.stride(k));
+    } else if (!tau.has_value()) {
         TORCH_CHECK((int64_t)tiltA.size() == T && (int64_t)tiltB.size() == T, "top_k leaf pass: a tilt a position");
         const auto& A0 = tiltA[0]; const auto& B0 = tiltB[0];
         re = A0.size(2); tx = A0.size(0);

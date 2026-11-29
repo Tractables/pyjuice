@@ -34,8 +34,9 @@ def _graph_option(value):
         if not rebound:
             return tuple((k, _graph_option(v)) for k, v in value.items())
         token = getattr(value, "rebound_key", None)
-        if token is not None:                    # (the rebound nodes by the token their parameterization set)
-            return (("rebound", token),) + tuple((k, _graph_option(v)) for k, v in value.items() if k not in rebound)
+        if token is not None:                    # (the rebound nodes by the token their parameterization set -- their
+            # entries not read: a staged mapping makes a group's views where read, `StagedExternalParams.group_cats`)
+            return (("rebound", token),) + tuple((k, _graph_option(value[k])) for k in value.keys() if k not in rebound)
         return tuple((k, ("layout", _graph_layout(v)) if k in rebound else _graph_option(v)) for k, v in value.items())
     if isinstance(value, (list, tuple)):
         return tuple(_graph_option(v) for v in value)

@@ -535,16 +535,21 @@ bool cluster_serves(WalkCfg& c, int64_t max_waves) {
 // int64 (host) each level's frontier row, first node, nodes, children, the leaf's top_k, its variable, the sum's
 // top_k; `sptr` [L, 8] int64 (host) its addresses of log theta, the leaf's parameters, its spid table, the children's
 // element ids, their children, those children's rows, the forward's places (0: none), the candidates' record; `ext`
-// [5 L] its A, B, G, U, D; `B` the samples. The cluster walk where it serves and `cluster` (`cluster_serves`), else a
-// CTA a sample (its attribute set here too).
+// [5 L] its A, B, G, U, D -- or, `xs` not empty, the levels' groups' five concatenations, level l's rows of them
+// xs[5 l .. 5 l + 4] (`StagedExternalParams.group_slice`'s starts: the caller's to check their extents); `B` the
+// samples. The cluster walk where it serves and `cluster` (`cluster_serves`), else a CTA a sample (its attribute set
+// here too).
 WalkCfg walk_tables(int64_t* h, const torch::Tensor& stat, const torch::Tensor& sptr,
-                    const std::vector<torch::Tensor>& ext, const torch::Tensor& ids, const torch::Tensor& lp,
+                    const std::vector<torch::Tensor>& ext, const std::vector<int64_t>& xs, const torch::Tensor& ids,
+                    const torch::Tensor& lp,
                     const torch::Tensor& emap, int64_t ev_mapped, int64_t B, bool cond, int64_t E_P, bool cluster,
                     int64_t max_waves) {
     const int64_t L = stat.size(0);
+    const bool grouped = !xs.empty();
     TORCH_CHECK(stat.device().is_cpu() && sptr.device().is_cpu() && stat.scalar_type() == at::kLong &&
                 sptr.scalar_type() == at::kLong && stat.is_contiguous() && sptr.is_contiguous() && stat.size(1) == 7 &&
-                sptr.size(0) == L && sptr.size(1) == 8 && (int64_t)ext.size() == 5 * L && L > 0,
+                sptr.size(0) == L && sptr.size(1) == 8 && L > 0 &&
+                (grouped ? (ext.size() == 5 && (int64_t)xs.size() == 5 * L) : (int64_t)ext.size() == 5 * L),
                 "top_k walk: the levels' tables");
     TORCH_CHECK(ids.scalar_type() == at::kLong && ids.is_contiguous() && ids.dim() == 3 && lp.scalar_type() == at::kFloat &&
                 lp.is_contiguous() && lp.sizes() == ids.sizes(), "top_k walk: ids int64, lp float32, [rows, nvars, C]");
@@ -557,25 +562,30 @@ WalkCfg walk_tables(int64_t* h, const torch::Tensor& stat, const torch::Tensor& 
     const int64_t* st = stat.data_ptr<int64_t>();
     const int64_t* sp = sptr.data_ptr<int64_t>();
     // (the cluster walk's 16-B copies: every row of B and G contiguous and 16-B aligned, the children a multiple of 4)
-    auto rows16 = [](const torch::Tensor& x) {
-        return x.stride(2) == 1 && x.stride(1) % 4 == 0 && (x.stride(0) % 4 == 0 || x.size(0) == 1) &&
-               reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 == 0;
+    auto rows16 = [](const torch::Tensor& x, int64_t ptr) {
+        return x.stride(2) == 1 && x.stride(1) % 4 == 0 && (x.stride(0) % 4 == 0 || x.size(0) == 1) && ptr % 16 == 0;
     };
     bool rows_ok = true;
     int64_t maxN = 0, maxR = 0, maxRe = 0, maxDS = 0, K = 0;
     for (int64_t l = 0; l < L; ++l) {
-        const torch::Tensor* lv = ext.data() + 5 * l;            // A, B, G, U, D
+        const torch::Tensor* lv = grouped ? ext.data() : ext.data() + 5 * l;       // A, B, G, U, D
         const int64_t* s = st + 7 * l;
         int64_t* qi = h + l * NI;
         int64_t* qp = h + (L + l) * NI;
         qi[0] = s[0]; qi[1] = s[1]; qi[2] = s[2]; qi[3] = s[3]; qi[4] = lv[0].size(2); qi[5] = lv[3].size(2);
         qi[6] = s[4]; qi[7] = s[5]; qi[8] = s[6];
+        if (grouped) {                                     // (a level's slices within its groups' bounds)
+            const int64_t* x = xs.data() + 5 * l;
+            const int64_t ext_rows[5] = {s[2], qi[4], s[6] + 1, 1, qi[5]};
+            for (int k = 0; k < 5; ++k)
+                TORCH_CHECK(x[k] >= 0 && x[k] + ext_rows[k] <= lv[k].size(1), "top_k walk: a level's rows of its groups");
+        }
         for (int k = 0; k < 5; ++k) {
             for (int d = 0; d < 3; ++d) qi[9 + 3 * k + d] = lv[k].stride(d);
-            qp[k] = reinterpret_cast<int64_t>(lv[k].data_ptr());
+            qp[k] = reinterpret_cast<int64_t>(lv[k].data_ptr()) + (grouped ? xs[5 * l + k] * lv[k].stride(1) * 4 : 0);
         }
         for (int k = 0; k < 8; ++k) qp[5 + k] = sp[8 * l + k];
-        rows_ok = rows_ok && rows16(lv[1]) && rows16(lv[2]) && s[3] % 4 == 0;
+        rows_ok = rows_ok && rows16(lv[1], qp[1]) && rows16(lv[2], qp[2]) && s[3] % 4 == 0;
         maxN = std::max(maxN, s[3]); maxR = std::max(maxR, qi[4]); maxRe = std::max(maxRe, qi[5]);
         maxDS = std::max(maxDS, s[4] + 1); K = std::max(K, s[6]);
     }
@@ -645,14 +655,15 @@ void check_walk_operands(const torch::Tensor& node_samples, const torch::Tensor&
 // here, not one tensor at a time in Python -- MEASURED 0.28 ms a draw there, 31 levels): `walk_tables`' operands, at
 // `node_samples`' samples. Which walked (`WalkCfg`'s kind: 2 the cluster walk, 1 a CTA a sample, 0 neither -- the
 // caller's Triton walk --, -1 none: a tensor no float32 CUDA tensor of 3 dimensions).
-int64_t top_k_walk_go(torch::Tensor stat, torch::Tensor sptr, std::vector<torch::Tensor> ext, torch::Tensor node_samples,
+int64_t top_k_walk_go(torch::Tensor stat, torch::Tensor sptr, std::vector<torch::Tensor> ext, std::vector<int64_t> xs,
+                      torch::Tensor node_samples,
                       torch::Tensor node_mars, torch::Tensor ids, torch::Tensor lp, torch::Tensor emap, int64_t ev_mapped,
                       torch::Tensor seed, bool cond, int64_t E_P, bool cluster, int64_t max_waves) {
     check_walk_operands(node_samples, node_mars, seed, cond);
     const c10::cuda::CUDAGuard guard(node_samples.device());
     const int64_t L = stat.size(0);
     auto host = torch::empty({2 * L + 1, NI}, torch::dtype(torch::kLong).pinned_memory(true));
-    const WalkCfg c = walk_tables(host.data_ptr<int64_t>(), stat, sptr, ext, ids, lp, emap, ev_mapped,
+    const WalkCfg c = walk_tables(host.data_ptr<int64_t>(), stat, sptr, ext, xs, ids, lp, emap, ev_mapped,
                                   node_samples.size(1), cond, E_P, cluster, max_waves);
     if (c.kind <= 0) return c.kind;
     auto tabs = torch::empty({2 * L + 1, NI}, torch::dtype(torch::kLong).device(node_samples.device()));
@@ -665,7 +676,8 @@ int64_t top_k_walk_go(torch::Tensor stat, torch::Tensor sptr, std::vector<torch:
 // launch reads, `top_k_queries.prepare_walk`) by a copy on the current stream, for `B` samples; its launch decided
 // (`walk_tables`) and returned (`WalkCfg`, kind first: nothing written where it is not 1 or 2) -- `top_k_walk_launch`'s.
 std::vector<int64_t> top_k_walk_prepare(torch::Tensor tabs, torch::Tensor stat, torch::Tensor sptr,
-                                        std::vector<torch::Tensor> ext, int64_t B, torch::Tensor ids, torch::Tensor lp,
+                                        std::vector<torch::Tensor> ext, std::vector<int64_t> xs, int64_t B,
+                                        torch::Tensor ids, torch::Tensor lp,
                                         torch::Tensor emap, int64_t ev_mapped, bool cond, int64_t E_P, bool cluster,
                                         int64_t max_waves) {
     const int64_t L = stat.size(0);
@@ -674,8 +686,8 @@ std::vector<int64_t> top_k_walk_prepare(torch::Tensor tabs, torch::Tensor stat, 
                 "top_k walk: the kept tables [2 L + 1, 24] int64 (16-B aligned)");
     const c10::cuda::CUDAGuard guard(tabs.device());
     auto host = torch::empty({2 * L + 1, NI}, torch::dtype(torch::kLong).pinned_memory(true));
-    const WalkCfg c = walk_tables(host.data_ptr<int64_t>(), stat, sptr, ext, ids, lp, emap, ev_mapped, B, cond, E_P,
-                                  cluster, max_waves);
+    const WalkCfg c = walk_tables(host.data_ptr<int64_t>(), stat, sptr, ext, xs, ids, lp, emap, ev_mapped, B, cond,
+                                  E_P, cluster, max_waves);
     if (c.kind > 0) tabs.copy_(host, /*non_blocking=*/true);
     return cfg_vector(c);
 }
