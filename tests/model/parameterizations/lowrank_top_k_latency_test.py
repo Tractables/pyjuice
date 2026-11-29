@@ -6,7 +6,10 @@ sums reassociated (the children a chunk at a time, each chunk shifted by its own
 (the unstacked path's launches): the values up to that reassociation, whatever the masks, the map of rows and the
 parameters' sources, and the same -inf entries; every token masked, each likelihood 1 (the slots' sums and the chain's
 made of the same fp16 operands); the same bits call to call, the pass whose product layer decisions ran sums before it
-included; an impossible sample's -inf; the mode taken where it serves and nowhere else.
+included; an impossible sample's -inf; the mode taken where it serves and nowhere else. A query's BACKWARD in the
+latency mode too, where the caller says it asks for the node flows alone (a conditional's: `_flows_only_backward`):
+against the throughput mode's stash, the conditional's answers and the node flows; the same bits call to call, a
+reader's backward run again by the decisions' trials included; a backward after it that asks for more recomputes.
 """
 
 import contextlib
@@ -51,6 +54,42 @@ def _modes(tks, latency = True, max_b = 8):
         yield got
     finally:
         tks.SumStack.forward, (tks.LATENCY, tks.LATENCY_MAX_B) = real, was
+
+
+@contextlib.contextmanager
+def _latency_backward(tks, on):
+    """`top_k_stack.LATENCY_BACKWARD` set to `on`"""
+    was = tks.LATENCY_BACKWARD
+    tks.LATENCY_BACKWARD = on
+    try:
+        yield
+    finally:
+        tks.LATENCY_BACKWARD = was
+
+
+@contextlib.contextmanager
+def _backwards(tks):
+    """yields each stack backward's `(the latency mode's, taken)` in call order"""
+    got, real = [], tks.SumStack.backward
+
+    def backward(self, ns, *args, **kwargs):
+        lat = self.plan is not None and self.plan.latency_backward()
+        taken = real(self, ns, *args, **kwargs)
+        got.append((lat, taken))
+        return taken
+
+    tks.SumStack.backward = backward
+    try:
+        yield got
+    finally:
+        tks.SumStack.backward = real
+
+
+def _conditional(pc, x, miss, kw):
+    """a conditional query of every position, and the node flows its backward left"""
+    with torch.no_grad():
+        probs = conditional(pc, x, missing_mask = miss, target_vars = list(range(T)), **kw)
+    return probs.clone(), pc.node_flows.clone()
 
 
 def _run(pc, x, miss, kw, calls = 2):
@@ -150,10 +189,12 @@ def test_an_impossible_sample_is_minus_infinity():
 
 def test_the_latency_mode_where_no_backward_follows():
     """Taken by a forward of at most `LATENCY_MAX_B` samples its caller says no backward follows (a marginal; any call
-    passing `_backward_follows = False`, as the queries do); not by a plain forward, which `backward` may follow -- its
-    recompute the throughput mode's, rounded its own way (`lowrank_top_k_test.py`'s
-    `test_masked_em_statistics_are_the_sub_batch`) --, nor a larger batch's, nor where a backward follows (the
-    conditional's forward, which keeps the stash; a differentiable forward), nor with it off."""
+    passing `_backward_follows = False`, as the queries do), or that the backward that follows asks for the node flows
+    alone (a conditional's: `_flows_only_backward` beside `_backward_follows = True`); not by a plain forward, which
+    `backward` may follow -- its recompute the throughput mode's, rounded its own way (`lowrank_top_k_test.py`'s
+    `test_masked_em_statistics_are_the_sub_batch`) --, nor a larger batch's, nor where any other backward follows (a
+    forward said to be followed by one, which keeps the stash; a differentiable forward), nor with it off (the
+    conditional's with the latency backward off: the stash), nor on the word alone (no backward said to follow)."""
     tkf, tlf, tks = S._modules()
     nb = tks.LATENCY_MAX_B
     pc, kw, x, miss = S._case(nb, 0.5)
@@ -171,6 +212,18 @@ def test_the_latency_mode_where_no_backward_follows():
     assert modes == [False] * (T - 1), modes
     with _modes(tks, max_b = None) as modes:
         conditional(pc, x, missing_mask = miss, **kw)
+    assert modes == [True] * (T - 1), modes
+    with _modes(tks, max_b = None) as modes, _latency_backward(tks, False):
+        conditional(pc, x, missing_mask = miss, **kw)
+    assert modes == [False] * (T - 1), modes
+    with _modes(tks, max_b = None) as modes, torch.no_grad():
+        pc(x, missing_mask = miss, _backward_follows = True, **kw)
+    assert modes == [False] * (T - 1), modes
+    with _modes(tks, max_b = None) as modes, torch.no_grad():
+        pc(x, missing_mask = miss, _backward_follows = True, _flows_only_backward = True, **kw)
+    assert modes == [True] * (T - 1), modes
+    with _modes(tks, max_b = None) as modes, torch.no_grad():
+        pc(x, missing_mask = miss, _flows_only_backward = True, **kw)
     assert modes == [False] * (T - 1), modes
     ts = {g: tuple(t.clone().requires_grad_(True) for t in v) for g, v in kw["external_params"].items()}
     with _modes(tks, max_b = None) as modes:
@@ -182,3 +235,89 @@ def test_the_latency_mode_where_no_backward_follows():
     with _modes(tks, max_b = None) as modes:
         _run(pc2, x2, miss2, kw2, calls = 1)
     assert modes == [False] * (T - 1), modes
+
+
+# MEASURED (the stack tests' circuit, b 1 .. 6, the maps and sources below): the largest |latency - throughput| of a
+# conditional's answers, 1.8e-7 every token observed, 1.0e-5 half of them masked, 3.2e-6 all of them; of its node flows
+# (log, where finite) 5.7e-6, 5.6e-4, 2.6e-4 -- the forward's values' own (each mode's sums rounded their own way)
+_BW_BOUNDS = {0.0: (1e-6, 3e-5), 0.5: (5e-5, 3e-3), 1.0: (2e-5, 1.5e-3)}
+
+
+@pytest.mark.parametrize("masked", [0.0, 0.5, 1.0])
+@pytest.mark.parametrize("rows", [None, [0, 2, 2, 1]])
+@pytest.mark.parametrize("tied", [True, False])
+def test_the_latency_backward_is_the_throughput_one(masked, rows, tied):
+    """A conditional (its backward the node flows alone) by the latency mode both ways -- the forward keeping each
+    step's children's values, the slots' posterior made after it into the leaf's counts, a backward launch a position
+    -- against the throughput mode's (the forward's stash): the answers, and the node flows up to the forward's values'
+    rounding, the same -inf entries; every reader's backward the stack's."""
+    tkf, tlf, tks = S._modules()
+    pc, kw, x, miss = S._case(3 if rows else 4, masked, tied = tied, rows = rows)
+    got = {}
+    for on in (False, True):
+        with _modes(tks) as modes, _backwards(tks) as bws, _latency_backward(tks, on):
+            got[on] = _conditional(pc, x, miss, kw)
+        assert modes == [on] * (T - 1), modes
+        assert bws == [(on, True)] * (T - 1), bws
+    bp, bf = _BW_BOUNDS[masked]
+    assert float((got[True][0] - got[False][0]).abs().max()) < bp, float((got[True][0] - got[False][0]).abs().max())
+    a, b = got[True][1], got[False][1]
+    fin = torch.isfinite(b)
+    assert torch.equal(torch.isfinite(a), fin)
+    assert float((a - b)[fin].abs().max()) < bf, float((a - b)[fin].abs().max())
+
+
+def test_the_latency_backward_is_the_same_call_to_call(monkeypatch):
+    """Three conditionals, the same bits (the tiles' shares added in their order: no atomics on flows) -- the second the
+    pass whose product layer decisions' trials ran its sums' passes before it, both ways (`_stream_fusion_groups`,
+    `_stream_fusion_bk_groups`: a reader's backward run again -- the latency mode's reads nothing it changes), the
+    third the fused passes'."""
+    import pyjuice.layer.kernels.autotune as autotune
+    real = autotune.pick
+
+    def pick(key, cands, bench, *a, **k):                           # (every candidate's trial, then the fused passes)
+        if key[0] not in ("prod_stream_fusion", "prod_stream_fusion_bk"):
+            return real(key, cands, bench, *a, **k)
+        for c in cands:
+            bench(c)
+        return "fused"
+    monkeypatch.setattr(autotune, "pick", pick)
+    tkf, tlf, tks = S._modules()
+    pc, kw, x, miss = S._case(4, 0.5, fuses = True)
+    with _modes(tks) as modes, _backwards(tks) as bws:
+        got = [_conditional(pc, x, miss, kw) for _ in range(3)]
+    assert modes and all(modes), modes
+    assert bws and all(lat and taken for lat, taken in bws), bws
+    assert len(bws) > 3 * (T - 1), len(bws)                         # (the trials' backwards beside the passes')
+    for probs, nf in got[1:]:
+        assert torch.equal(probs, got[0][0]), float((probs - got[0][0]).abs().max())
+        assert torch.equal(nf, got[0][1])
+
+
+# MEASURED: 4.0e-5 of the largest -- the latency mode's forward values (the statistics' recompute reads them) against
+# the throughput mode's
+_EM_AFTER_BOUND = 2e-4
+
+
+def test_a_backward_after_the_latency_conditional_recomputes():
+    """After a conditional by the latency mode, the circuit's backward of its forward asking for the EM statistics (the
+    stack takes no such backward, and the forward kept no stash: the unstacked passes recompute, from that forward's
+    values) is the backward after a plain forward's, up to the two modes' values' rounding."""
+    tkf, tlf, tks = S._modules()
+    pc, kw, x, miss = S._case(4, 0.5)
+
+    def em_backward():
+        pc.init_param_flows(flows_memory = 0.0)
+        pc.backward(x, missing_mask = miss, compute_param_flows = True, flows_memory = 1.0, logspace_flows = True,
+                    allow_modify_flows = False, **kw)
+        return pc.param_flows.clone(), pc.input_layer_group[0].param_flows.clone()
+
+    with torch.no_grad():
+        pc(x, missing_mask = miss, **kw)
+    want = em_backward()
+    with _modes(tks) as modes:
+        _conditional(pc, x, miss, kw)
+    assert modes == [True] * (T - 1), modes
+    got = em_backward()
+    for g, w in zip(got, want):
+        assert S.H._rel(g, w) < _EM_AFTER_BOUND, S.H._rel(g, w)

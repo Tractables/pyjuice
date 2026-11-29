@@ -40,9 +40,16 @@ def query(pc: TensorCircuit, inputs: torch.Tensor,
 
     # Run forward pass
     # (a backward follows: the layers may keep for it what it would make again -- MEASURED, the Codpula head's circuit, a
-    # conditional at 96 samples 27.9 -> 21.2 ms: the `LowRank(top_k)` sums' forward stash, made again under `no_grad`)
-    lls = pc.forward(inputs, input_layer_fn = fw_input_fn, _backward_follows = run_backward and fw_output_fn is None,
-                     **kwargs)
+    # conditional at 96 samples 27.9 -> 21.2 ms: the `LowRank(top_k)` sums' forward stash, made again under `no_grad` --;
+    # and where that backward asks for the node flows alone, in log space -- no parameter flows (a query's never), no
+    # external gradients, flows not modified: a conditional's --, the caller's word for it, what a layer may make for
+    # such a backward instead of a stash: `_flows_only_backward`)
+    backward = run_backward and fw_output_fn is None
+    hints = dict(_backward_follows = backward)
+    if backward and kwargs.get("logspace_flows", False) and not kwargs.get("allow_modify_flows", True) and \
+            not kwargs.get("compute_external_grads", False):
+        hints["_flows_only_backward"] = True
+    lls = pc.forward(inputs, input_layer_fn = fw_input_fn, **hints, **kwargs)
 
     if fw_output_fn is not None:
         return fw_output_fn(pc)

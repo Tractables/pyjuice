@@ -83,11 +83,12 @@ def _operand_columns(readers, batch_size: int) -> int:
 
 # The forward options a fused product forward serves (`_stream_fusion_groups`): the plain regime's, and the external
 # parameters' (a gated layer whose parameterization takes the fused forward, `fuses_stream_children`); and the call's
-# hints of what a layer may keep for a backward or make for this forward alone (`_grad_enabled`, `_no_backward`), which
-# the passes with or without the product layer honor alike. Any other option of a call: a pair fuses where every layer
-# of its sum group honors it (`SumLayer.stream_fusion_accepts`)
+# hints of what a layer may keep for a backward or make for this forward alone (`_grad_enabled`, `_no_backward`,
+# `_flows_only_backward`), which the passes with or without the product layer honor alike. Any other option of a call:
+# a pair fuses where every layer of its sum group honors it (`SumLayer.stream_fusion_accepts`)
 _STREAM_FUSION_FW_OPTS = frozenset(("precision", "pflow_temperature", "sum_external_params",
-                                    "sum_external_params_buffer", "_grad_enabled", "_no_backward"))
+                                    "sum_external_params_buffer", "_grad_enabled", "_no_backward",
+                                    "_flows_only_backward"))
 
 # The backward options of the plain regime a fused product backward serves (`_stream_fusion_bk_groups`); others as the
 # forward's
@@ -766,6 +767,10 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
         # mode, True or False; not given, a backward may follow: `backward` is called after a forward without grad)
         stated = kwargs.pop("_backward_follows", None)
         backward_follows = grad_enabled or bool(stated)
+        # (private, a query's too: the backward that follows asks for the node flows alone, in log space -- no parameter
+        # flows, no gradients, flows not modified --; honored where it says a backward follows, the forward not
+        # differentiable)
+        flows_only = bool(kwargs.pop("_flows_only_backward", False)) and bool(stated) and not differentiable
         self._num_runs = getattr(self, "_num_runs", 0) + 1
 
         with device_grad_controller(device = self.device, no_grad = True):
@@ -843,6 +848,11 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
                 # (the call made with grad on, or a query's that runs its backward: a backward of it may follow -- what a
                 # layer may keep for one)
                 sum_opts["_grad_enabled"] = True
+                if flows_only:
+                    # (the caller's word that the backward that follows -- a query's -- asks for the node flows alone,
+                    # in log space: what a layer may make for it instead of what it keeps for any backward -- the
+                    # `LowRank(top_k)` sums' latency mode both ways)
+                    sum_opts["_flows_only_backward"] = True
             elif stated is not None:
                 # (the caller's word that no backward of this forward follows -- a query's that runs none, grad off --:
                 # what a layer may make for this forward alone, its values to no backward's recompute -- the

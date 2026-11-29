@@ -607,6 +607,7 @@ class SumLayer(Layer, nn.Module):
         # option of its call)
         kwargs.pop("_grad_enabled", None)
         kwargs.pop("_no_backward", None)
+        kwargs.pop("_flows_only_backward", None)
 
         # A plain call -- LL, no tempering, whole partitions, nothing else passed -- whose every partition the full
         # dispatch below sent to a tuned CUDA tlmm kernel launches those kernels straight away (`_fw_fast_launch`, which

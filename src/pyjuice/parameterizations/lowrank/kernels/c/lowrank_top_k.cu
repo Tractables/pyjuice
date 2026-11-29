@@ -3017,6 +3017,23 @@ void lat_zh_launch(const LatZh* readers, int P, int M, const int* wrow, const in
 }
 
 template <int NK>
+void lat_u_launch(const LatU* readers, int P, int M, const int* wrow, const int* slot32, const int* emap, int B,
+                  int dev, cudaStream_t stream) {
+    static bool done[64] = {};
+    smem_attr(tk_lat_u_kernel<NK>, MaskedGeo<NK>::BYTES, dev, done);
+    tk_lat_u_kernel<NK><<<dim3((unsigned)(M / TM), (unsigned)B, (unsigned)P), NW * 32, MaskedGeo<NK>::BYTES, stream>>>(
+        readers, wrow, slot32, emap, B);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+template <int NK>
+void lat_bw_launch(const LatBw& a, cudaStream_t stream) {
+    launch_pdl(tk_lat_bw_kernel<NK>, dim3((unsigned)(a.N / TN), (unsigned)(a.M / TM), (unsigned)a.B), dim3(NW * 32),
+               MaskedGeo<NK>::STAGE, stream, a);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+template <int NK>
 void lat_step_launch(const LatStep& a, cudaStream_t stream) {
     launch_pdl(tk_lat_step_kernel<NK>, dim3((unsigned)(a.N / TN), (unsigned)(a.M / TM), (unsigned)a.B), dim3(NW * 32),
                MaskedGeo<NK>::STAGE, stream, a);
@@ -3039,13 +3056,16 @@ class TopKStackPlan {
     // four, every leaf's), its masked samples' slot weights `logw` [R, M, 72] and their rows' offsets `offs` [T + 1];
     // with `stash`, its counts' buffer `counts` [R, M, 72] (the stash's posterior there). The circuit's buffers.
     // `latency` (no stash): the latency mode (`lowrank_top_k_latency.cuh`) -- its leaf's masked rows `wrow` [T, B]
-    // (int32, -1 where observed) and the rows of tensors its samples read `emap32` [B] (empty: their own).
+    // (int32, -1 where observed) and the rows of tensors its samples read `emap32` [B] (empty: their own); with
+    // `lat_bw`, a query's backward follows (the node flows alone, in log space): its latency mode too, the slots'
+    // posterior into the leaf's `counts` [R, M, 72] (`posteriors`).
     TopKStackPlan(std::vector<torch::Tensor> A, std::vector<torch::Tensor> Bm, std::vector<torch::Tensor> G,
                   std::vector<torch::Tensor> eid, std::vector<torch::Tensor> has, std::vector<int64_t> nid0,
                   std::vector<int64_t> leaf, std::vector<int64_t> src, std::vector<torch::Tensor> theta,
                   torch::Tensor mitems, torch::Tensor oitems, torch::Tensor noitems, torch::Tensor slot32,
                   torch::Tensor logw, std::vector<int64_t> offs, torch::Tensor counts, torch::Tensor node_mars,
-                  torch::Tensor element_mars, bool stash, bool latency, torch::Tensor wrow, torch::Tensor emap32)
+                  torch::Tensor element_mars, bool stash, bool latency, bool lat_bw, torch::Tensor wrow,
+                  torch::Tensor emap32)
         : stash_(stash) {
         const int P = (int)A.size();
         TORCH_CHECK(P >= 1 && (int)Bm.size() == P && (int)G.size() == P && (int)eid.size() == P &&
@@ -3069,7 +3089,7 @@ class TopKStackPlan {
         check(slot32, at::kInt, "slot32");
         TORCH_CHECK(logw.dim() == 3 && logw.size(2) == SP && logw.size(0) == offs[T], "top_k stack: logw [R, M, 72]");
         check(logw, at::kFloat, "logw");
-        if (stash) {
+        if (stash || lat_bw) {
             TORCH_CHECK(offs[T] == 0 || (counts.dim() == 3 && counts.size(0) == offs[T] && counts.size(2) == SA),
                         "top_k stack: the leaf's counts [R, M, 72]");
             if (counts.numel() > 0) check(counts, at::kFloat, "counts");
@@ -3240,6 +3260,38 @@ class TopKStackPlan {
             latZh_d_ = zh_h.to(node_mars.device(), /*non_blocking=*/true);
             hold_.push_back(zh_h); hold_.push_back(wrow); hold_.push_back(emap32);
             latNK_ = pos_[0].KP / 16;
+            latW_ = wrow.data_ptr<int>(); latS_ = slot32.data_ptr<int>(); latE_ = mapped ? emap32.data_ptr<int>() : nullptr;
+            // a query's backward: each step's children's values kept (`ev_`, unused by this mode), the chunks' shares,
+            // each reader's backward step and posterior pass arguments
+            latbw_ = lat_bw;
+            if (latbw_) {
+                float* kc = counts.numel() > 0 ? counts.data_ptr<float>() : nullptr;
+                latBwPart_ = torch::empty({(long)B_ * nch * tiles * TN}, f32);
+                latBwMax_ = torch::empty({(long)B_ * nch * tiles}, f32);
+                latBwCnt_ = torch::zeros({(long)B_ * nch}, i32);
+                std::vector<LatU> us(P);
+                for (int i = 0; i < P; ++i) {
+                    Pos& q = pos_[i];
+                    q.lat.cvals = ev_.data_ptr<float>() + (long)i * B_ * N;
+                    LatU& u = us[i];
+                    u.z = zh[i]; u.cvals = q.lat.cvals; u.counts = kc;
+                    LatBw& w = q.latbw;
+                    w = LatBw{};
+                    w.BP = q.lat.BP; w.E16 = q.lat.E16; w.LTh = q.lat.LTh; w.h = q.lat.h; w.R = q.lat.R;
+                    w.Q4 = q.lat.Q4; w.Q2 = q.lat.Q2; w.AF = q.lat.AF;
+                    w.has = q.has; w.cvals = q.lat.cvals;
+                    w.nm = node_mars.data_ptr<float>(); w.nid0 = q.args.nid0; w.nld = node_mars.stride(0);
+                    w.counts = kc;
+                    w.r = q.r; w.M = M; w.N = N; w.S = q.S; w.t = q.t;
+                    w.wrow = latW_; w.slot32 = latS_; w.emap = latE_; w.B = B_;
+                    w.part = latBwPart_.data_ptr<float>(); w.pmax = latBwMax_.data_ptr<float>();
+                    w.cnt = latBwCnt_.data_ptr<int>();
+                }
+                auto u_h = torch::empty({(long)(P * sizeof(LatU))}, torch::dtype(torch::kUInt8).pinned_memory(true));
+                std::memcpy(u_h.data_ptr(), us.data(), P * sizeof(LatU));
+                latU_d_ = u_h.to(node_mars.device(), /*non_blocking=*/true);
+                hold_.push_back(u_h);
+            }
             const LatZh* zd = reinterpret_cast<const LatZh*>(latZh_d_.data_ptr());
             const int* wr = wrow.data_ptr<int>(), * sl = slot32.data_ptr<int>();
             const int* em = mapped ? emap32.data_ptr<int>() : nullptr;
@@ -3254,8 +3306,28 @@ class TopKStackPlan {
         }
     }
 
-    // whether the plan's forward is the latency mode's
+    // whether the plan's forward is the latency mode's; whether a query's backward follows in it too
     bool latency() const { return lat_; }
+    bool latency_backward() const { return latbw_; }
+
+    // the slots' posterior of every reader's masked samples into the leaf's counts (a query's backward in the latency
+    // mode): one launch, by the backward's first call -- after every reader's forward, their children's values kept:
+    // the forward decisions' trials run readers before the pass's own, on values the pass has not made yet
+    void posteriors() const {
+        TORCH_CHECK(latbw_ && !released_, "top_k stack: the posteriors of a latency mode's query backward");
+        const c10::cuda::CUDAGuard guard(dev_);
+        const int P = (int)pos_.size(), M = pos_[0].M;
+        const LatU* ud = reinterpret_cast<const LatU*>(latU_d_.data_ptr());
+        auto stream = at::cuda::getCurrentCUDAStream();
+        switch (latNK_) {
+            case 2: lat_u_launch<2>(ud, P, M, latW_, latS_, latE_, B_, dev_, stream); break;
+            case 4: lat_u_launch<4>(ud, P, M, latW_, latS_, latE_, B_, dev_, stream); break;
+            case 6: lat_u_launch<6>(ud, P, M, latW_, latS_, latE_, B_, dev_, stream); break;
+            case 8: lat_u_launch<8>(ud, P, M, latW_, latS_, latE_, B_, dev_, stream); break;
+            default: TORCH_CHECK(false, "top_k: ranks padded to 32, 64, 96 or 128");
+        }
+        post_done_ = true;
+    }
 
     // reader i's forward: its chain-dependent operands, then its sums' launches (the values; the stash where kept) --
     // its children's values the element values', or, `pairs` given (int32 [N, 2]: the product layer group below handed
@@ -3385,13 +3457,35 @@ class TopKStackPlan {
     // over: `top_k_scatter_ef`'s) the element flows stored as the products' children's node flows instead.
     void backward(int64_t i, torch::Tensor node_flows, torch::Tensor element_flows, bool store,
                   std::optional<torch::Tensor> pairs) const {
-        TORCH_CHECK(bw_ready_ && !released_ && i >= 0 && i < (int64_t)pos_.size(), "top_k stack: a backward's reader");
+        TORCH_CHECK((bw_ready_ || latbw_) && !released_ && i >= 0 && i < (int64_t)pos_.size(),
+                    "top_k stack: a backward's reader");
         TORCH_CHECK(node_flows.is_cuda() && node_flows.scalar_type() == at::kFloat && node_flows.dim() == 2 &&
                     node_flows.stride(1) == 1 && node_flows.size(1) == B_ && element_flows.is_cuda() &&
                     element_flows.scalar_type() == at::kFloat && element_flows.dim() == 2 &&
                     element_flows.stride(1) == 1 && element_flows.size(1) == B_,
                     "top_k stack: the flows, fp32 [rows, B], a sample a column");
         const Pos& q = pos_[i];
+        if (latbw_) {                                        // (one launch: `tk_lat_bw_kernel`)
+            TORCH_CHECK(q.args.nid0 + q.M <= node_flows.size(0), "top_k stack: the reader's rows of the node flows");
+            const c10::cuda::CUDAGuard guard(dev_);
+            if (!post_done_) posteriors();                   // (the slots' posterior: once, before any reads them)
+            const int2* pr = scatter_pairs(pairs, q.N, node_flows, store);
+            LatBw w = q.latbw;
+            w.cv = ChildValues{nullptr, 0, q.eid, pr};       // (its children's rows: where their flows go)
+            w.nf = node_flows.data_ptr<float>(); w.fld = node_flows.stride(0);
+            const torch::Tensor& out = pr != nullptr ? node_flows : element_flows;
+            w.out = out.data_ptr<float>(); w.old = out.stride(0);
+            w.pairs = pr != nullptr; w.store = store;
+            auto stream = at::cuda::getCurrentCUDAStream();
+            switch (latNK_) {
+                case 2: lat_bw_launch<2>(w, stream); break;
+                case 4: lat_bw_launch<4>(w, stream); break;
+                case 6: lat_bw_launch<6>(w, stream); break;
+                case 8: lat_bw_launch<8>(w, stream); break;
+                default: TORCH_CHECK(false, "top_k: ranks padded to 32, 64, 96 or 128");
+            }
+            return;
+        }
         TORCH_CHECK(q.args.nid0 + q.args.M <= node_flows.size(0), "top_k stack: the reader's rows of the node flows");
         const c10::cuda::CUDAGuard guard(dev_);
         auto stream = at::cuda::getCurrentCUDAStream();
@@ -3432,6 +3526,7 @@ class TopKStackPlan {
         mitems_ = oitems_ = noitems_ = slot32_ = logw_ = counts_ = torch::Tensor();
         AH_ = L2T_ = LTc_ = EF_ = fl_ = fmx_ = rows_ = torch::Tensor();
         latH_ = latR_ = latQ4_ = latQ2_ = latAF_ = latPart_ = latPmax_ = latCnt_ = latZh_d_ = torch::Tensor();
+        latBwPart_ = latBwMax_ = latBwCnt_ = latU_d_ = torch::Tensor();
         theta_.clear();
         hold_.clear();
         nm_ = torch::Tensor();
@@ -3442,14 +3537,18 @@ class TopKStackPlan {
         TkArgs args;
         BwArgs bw;                                   // (a query's backward: `prepare_backward`)
         LatStep lat;                                 // (the latency mode's chain step, its children's values a call's)
+        LatBw latbw;                                 // (its backward step where a query's follows: `backward`)
         const long* eid; const bool* has; float* ev; float* cmax;
         const long* cols = nullptr; const long* kids = nullptr; int nk = 0;
         int Bx, M, r, N, S, KP, t, src, Rm, P, split;
         long bp, e16, so, mo, oo, r0, ah = 0;
     };
-    bool stash_, released_ = false, bw_ready_ = false, lat_ = false;
+    bool stash_, released_ = false, bw_ready_ = false, lat_ = false, latbw_ = false;
+    mutable bool post_done_ = false;                 // (`posteriors` launched)
     int latNK_ = 0;
+    const int* latW_ = nullptr; const int* latS_ = nullptr; const int* latE_ = nullptr;   // (wrow, slot32, emap)
     torch::Tensor latH_, latR_, latQ4_, latQ2_, latAF_, latPart_, latPmax_, latCnt_, latZh_d_;
+    torch::Tensor latBwPart_, latBwMax_, latBwCnt_, latU_d_;
     int dev_ = 0, B_ = 0;
     const float* em_ = nullptr;
     long em_stride_ = 0;
@@ -3904,8 +4003,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
                       std::vector<torch::Tensor>, std::vector<torch::Tensor>, std::vector<int64_t>,
                       std::vector<int64_t>, std::vector<int64_t>, std::vector<torch::Tensor>, torch::Tensor,
                       torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, std::vector<int64_t>, torch::Tensor,
-                      torch::Tensor, torch::Tensor, bool, bool, torch::Tensor, torch::Tensor>())
+                      torch::Tensor, torch::Tensor, bool, bool, bool, torch::Tensor, torch::Tensor>())
         .def("latency", &TopKStackPlan::latency, "whether its forward is the latency mode's")
+        .def("latency_backward", &TopKStackPlan::latency_backward,
+             "whether a query's backward follows in the latency mode (`backward`)")
         .def("forward", &TopKStackPlan::forward, "reader i's launches", py::arg("i"), py::arg("pairs") = py::none())
         .def("kept", &TopKStackPlan::kept, "reader i's operands and stash (the backward's)")
         .def("lth", &TopKStackPlan::lth, "source s's l2t")

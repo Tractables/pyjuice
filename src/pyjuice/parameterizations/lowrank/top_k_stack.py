@@ -64,6 +64,15 @@ STACKED = True
 LATENCY = True
 LATENCY_MAX_B = 6
 
+#: a query's BACKWARD in the latency mode too (`kernels/c/lowrank_top_k_latency.cuh`: `tk_lat_bw_kernel`): where the
+#: caller says the backward that follows asks for the node flows alone, in log space (`_flows_only_backward`: a
+#: conditional's), the forward keeps no stash -- its latency mode, each step's children's values kept --, the slots'
+#: posterior made for the leaf's counts by the backward's first call (one launch), the backward a launch a position
+#: (its children's flows from the node flows, the rest made before the wait). Any other backward of that forward
+#: recomputes, as after a forward without a stash. MEASURED (the Codpula head, 31 positions, RTX PRO 6000): a
+#: conditional of every position 26%, 38%, 32%, 21% faster at 1, 2, 4, 6 samples (b=2 2.38 -> 1.47 ms: host-bound).
+LATENCY_BACKWARD = True
+
 _CACHE_KEY = "stack"               # (its entry in the leaf's pass cache: a SumStack, or False -- none serves this pass)
 _SETTLED = "_lr_top_k_settled"     # (a layer's record for its settled calls: its node vectors and their leaves)
 
@@ -84,7 +93,7 @@ class SumStack:
     it, and what a call must be to be one of its pass."""
 
     __slots__ = ("plan", "index", "keep", "node_mars", "element_mars", "staged", "emap", "precision", "grad", "alone",
-                 "taken", "left")
+                 "flows", "taken", "left")
 
     def __init__(self, plan, index: dict, keep: bool, node_mars, element_mars, kwargs: dict):
         top_k = _mods()[0]
@@ -94,6 +103,7 @@ class SumStack:
         self.staged, self.emap = top_k._staged(kwargs), top_k.external_rows(kwargs)
         self.precision, self.grad = kwargs.get("precision", "auto"), bool(kwargs.get("_grad_enabled", False))
         self.alone = bool(kwargs.get("_no_backward", False))
+        self.flows = bool(kwargs.get("_flows_only_backward", False))
         self.taken = set()          # (the readers whose kept operands a backward took: once)
         self.left = set(index.values())     # (the readers not launched yet: where no backward follows, the buffers
                                             #  are given back after the last -- the unstacked forward's footprint)
@@ -105,7 +115,8 @@ class SumStack:
                 top_k._staged(kwargs) is self.staged and top_k.external_rows(kwargs) is self.emap and
                 kwargs.get("precision", "auto") == self.precision and
                 bool(kwargs.get("_grad_enabled", False)) == self.grad and
-                bool(kwargs.get("_no_backward", False)) == self.alone)
+                bool(kwargs.get("_no_backward", False)) == self.alone and
+                bool(kwargs.get("_flows_only_backward", False)) == self.flows)
 
     def takes(self, ns) -> bool:
         """Whether the stack takes the node vector `ns`'s forward: one of its readers, its buffers not given back (after
@@ -133,7 +144,7 @@ class SumStack:
         """Whether the stack takes the node vector `ns`'s backward (`backward`): one of its readers, its stash kept and
         not taken yet."""
         i = self.index.get(id(ns))
-        return i is not None and self.keep and i not in self.taken and self.plan is not None
+        return i is not None and self.keep and self.plan is not None and (i not in self.taken or self.plan.latency())
 
     def backward(self, ns, node_flows, element_flows, store: bool, pairs = None) -> bool:
         """The node vector `ns`'s backward by its launches where it asks for no gradients nor EM statistics (a query's:
@@ -141,9 +152,10 @@ class SumStack:
         flows into `element_flows` (`store`: their one writer of the pass, not filled before) or, with `pairs` (the
         product layer group below handed over: `forward`'s; `store` then), stored as its products' children's node
         flows --, True; False where the stack does not take it (not a reader, nothing kept, or its stash taken already:
-        a second backward)."""
+        a second backward -- the latency mode's reads nothing it changes: any backward of its forward, as often as
+        called, as the decisions' trials call them)."""
         i = self.index.get(id(ns))
-        if i is None or not self.keep or i in self.taken or self.plan is None:
+        if i is None or not self.keep or self.plan is None or (i in self.taken and not self.plan.latency()):
             return False
         self.taken.add(i)
         if pairs is None:
@@ -156,8 +168,8 @@ class SumStack:
         """`(ops, stash)`: the forward's operands and stash of the reader `ns` as `top_k_fused.kept_of` hands them over
         (taken: a backward uses them once), or None (not one of the readers, nothing kept, or taken already)."""
         i = self.index.get(id(ns))
-        if i is None or not self.keep or i in self.taken or self.plan is None:
-            return None
+        if i is None or not self.keep or i in self.taken or self.plan is None or self.plan.latency():
+            return None                          # (a latency mode's forward keeps no stash: that backward recomputes)
         self.taken.add(i)
         got = self.plan.kept(i)
         return got[:11], got[11:]
@@ -274,18 +286,30 @@ def _make(leaf_layer, B: int, kwargs: dict, node_mars, element_mars, params, cac
         for r, _ in picked:                      # (their rows of the leaf's counts the sums' kernels' to write)
             if offs[r.t + 1] > offs[r.t]:
                 st["written"].add(r.t)
-    latency = LATENCY and not keep and B <= LATENCY_MAX_B and bool(kwargs.get("_no_backward", False))
+    # (the latency mode: where no backward follows, or a query's that asks for the node flows alone -- every reader of
+    # one padded rank, the mode's one kernel)
+    small = LATENCY and B <= LATENCY_MAX_B and len({_padded_rank(t[0].size(2)) for _, t in picked}) == 1
+    lat_bw = small and LATENCY_BACKWARD and keep and bool(kwargs.get("_flows_only_backward", False))
+    latency = small and ((not keep and bool(kwargs.get("_no_backward", False))) or lat_bw)
+    stash = keep and not lat_bw
     plan = top_k_fused.top_k_module().TopKStackPlan(
         [t[0] for _, t in picked], [t[1] for _, t in picked], [t[2] for _, t in picked],
         [r.geo["eid"] for r, _ in picked], [r.has for r, _ in picked], [r.nid0 for r, _ in picked],
         [r.t for r, _ in picked], src, [u["theta"] for u in tabs],
-        *flat, st["logw"], st["offs"], counts, node_mars, element_mars, keep, latency, st["wrow"], st["emap"])
+        *flat, st["logw"], st["offs"], counts, node_mars, element_mars, stash, latency, lat_bw, st["wrow"],
+        st["emap"])
+    assert plan.latency() == latency and plan.latency_backward() == lat_bw, "top_k stack: the plan's mode"
     for s, tab in enumerate(tabs):               # (the forward's table, for the readers the stack does not take)
         tab.setdefault("LTh", plan.lth(s))
-    if keep:                                     # (the backward's operands too: made while the pass's start is
+    if stash:                                    # (the backward's operands too: made while the pass's start is
         plan.prepare_backward([r.geo["cols"] for r, _ in picked], [r.geo["kids"] for r, _ in picked],  # host-bound
                               st["rows"])
     return SumStack(plan, {id(r.ns): i for i, (r, _) in enumerate(picked)}, keep, node_mars, element_mars, kwargs)
+
+
+def _padded_rank(r: int) -> int:
+    """the sums' kernels' padded rank of rank `r` (`padded_rank`: 32, 64, 96, 128)"""
+    return 32 if r <= 32 else 64 if r <= 64 else 96 if r <= 96 else 128
 
 
 def settle(layer, taken) -> None:
