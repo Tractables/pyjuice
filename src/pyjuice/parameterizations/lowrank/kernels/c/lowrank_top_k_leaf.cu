@@ -1829,7 +1829,7 @@ std::vector<torch::Tensor> top_k_leaf_forward(torch::Tensor tab, torch::Tensor n
                                               torch::Tensor node_mars, torch::Tensor ord, torch::Tensor rank,
                                               torch::Tensor sids, torch::Tensor slp, torch::Tensor crow,
                                               std::vector<int64_t> fptrs, std::vector<int64_t> fstrides, int64_t re,
-                                              torch::Tensor tauK) {
+                                              torch::Tensor tauK, std::optional<torch::Tensor> logw_out = std::nullopt) {
     const at::cuda::CUDAGuard guard(tab.device());
     const int64_t T = nv_tab.size(0), B = tok.size(1);
     FwArgs a;
@@ -1858,7 +1858,17 @@ std::vector<torch::Tensor> top_k_leaf_forward(torch::Tensor tab, torch::Tensor n
     auto f32 = tab.options();
     auto lz = torch::empty({T, B, M}, f32), lb = torch::empty({T, B, M}, f32);
     auto place = torch::empty({T, B}, tok.options());
-    auto logw = torch::empty({std::max<int64_t>(R, 0), M, std::max<int64_t>(K + 1, LW_STRIDE)}, f32);
+    // (the slots' log-weights: a caller's buffer of R rows at least -- a `fast_inference` scope's, kept across calls: the
+    // rows written here, the rest not read -- else made)
+    torch::Tensor logw;
+    if (logw_out.has_value()) {
+        check(*logw_out, at::kFloat, "logw_out");
+        TORCH_CHECK(logw_out->dim() == 3 && logw_out->size(0) >= R && logw_out->size(1) == M &&
+                    logw_out->size(2) == std::max<int64_t>(K + 1, LW_STRIDE), "top_k leaf: logw_out [>= R, M, 72]");
+        logw = *logw_out;
+    } else {
+        logw = torch::empty({std::max<int64_t>(R, 0), M, std::max<int64_t>(K + 1, LW_STRIDE)}, f32);
+    }
     a.tok = tok.data_ptr<int>(); a.miss = miss.data_ptr<uint8_t>(); a.node_mars = node_mars.data_ptr<float>();
     a.lz = lz.data_ptr<float>(); a.lb = lb.data_ptr<float>(); a.place = place.data_ptr<int>();
     a.wrow = nullptr; a.logw = nullptr; a.lws = (int)logw.size(2);
@@ -2124,7 +2134,8 @@ std::vector<torch::Tensor> top_k_leaf_pass(torch::Tensor params, std::vector<tor
                                            std::optional<torch::Tensor> emap, std::optional<torch::Tensor> tau,
                                            std::vector<torch::Tensor> tiltA, std::vector<torch::Tensor> tiltB,
                                            torch::Tensor node_mars, int64_t V, int64_t K, int64_t S, int64_t M,
-                                           std::optional<torch::Tensor> kept, std::optional<torch::Tensor> kept_crow) {
+                                           std::optional<torch::Tensor> kept, std::optional<torch::Tensor> kept_crow,
+                                           std::optional<torch::Tensor> wrow_out, std::optional<torch::Tensor> logw_out) {
     const at::cuda::CUDAGuard guard(node_mars.device());
     const auto dev = node_mars.device();
     const int64_t T = nv_tab.size(0), B = node_mars.size(1);
@@ -2186,7 +2197,17 @@ std::vector<torch::Tensor> top_k_leaf_pass(torch::Tensor params, std::vector<tor
     auto crow = buf.narrow(0, 0, V);
     auto uids = torch::empty({V}, i32);
     auto masks = torch::empty({2, T, B}, torch::dtype(torch::kUInt8).device(dev));     // (missing; a sum reads it)
-    auto tok = torch::empty({T, B}, i32), wrow = torch::empty({T, B}, i32);
+    // (`wrow_out`, `logw_out`: a `fast_inference` scope's buffers, kept across calls -- written in place; logw's R rows
+    // of its T B, the slots' log-weights' as `top_k_leaf_forward` takes them)
+    auto tok = torch::empty({T, B}, i32);
+    torch::Tensor wrow;
+    if (wrow_out.has_value()) {
+        check(*wrow_out, at::kInt, "wrow_out");
+        TORCH_CHECK(wrow_out->dim() == 2 && wrow_out->size(0) == T && wrow_out->size(1) == B, "top_k leaf: wrow_out [T, B]");
+        wrow = *wrow_out;
+    } else {
+        wrow = torch::empty({T, B}, i32);
+    }
     auto rows_all = torch::empty({T * B}, i64);
     auto tails = torch::empty({2, Bx, nvars, nt}, i32);                                    // (sids; their rows)
     auto slp = torch::empty({Bx, nvars, nt}, torch::dtype(torch::kFloat32).device(dev));
@@ -2279,7 +2300,7 @@ std::vector<torch::Tensor> top_k_leaf_pass(torch::Tensor params, std::vector<tor
     auto none = torch::empty({0}, torch::dtype(torch::kFloat32).device(dev));
     auto got = top_k_leaf_forward(tab, nv_tab, tau.has_value() ? *tau : none, emap32, ids, lp, nv_lvid, nv_row0, tok,
                                   masks.select(0, 0), wrow, R, S, K, node_mars, ord, rank, trow, slp, crow, fptrs,
-                                  fstrides, re, tau.has_value() ? none : tauK);
+                                  fstrides, re, tau.has_value() ? none : tauK, logw_out);
     return {tab, tauK, emap32, ids, lp, got[0], got[1], got[2], wrow, got[3], rows, ord, rank, rowstart, crow, offs};
 }
 

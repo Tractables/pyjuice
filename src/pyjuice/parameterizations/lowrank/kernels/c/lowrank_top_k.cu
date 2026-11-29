@@ -3058,15 +3058,19 @@ class TopKStackPlan {
     // `latency` (no stash): the latency mode (`lowrank_top_k_latency.cuh`) -- its leaf's masked rows `wrow` [T, B]
     // (int32, -1 where observed) and the rows of tensors its samples read `emap32` [B] (empty: their own); with
     // `lat_bw`, a query's backward follows (the node flows alone, in log space): its latency mode too, the slots'
-    // posterior into the leaf's `counts` [R, M, 72] (`posteriors`).
+    // posterior into the leaf's `counts` [R, M, 72] (`posteriors`). `persistent` (the latency mode alone): a plan kept
+    // across calls (a `fast_inference` scope's, `top_k_stack`): its leaf buffers the scope's -- `logw`, `counts` of
+    // T B rows at least, `slot32`, `wrow`, `emap32` written in place by each call's leaf pass; no work items --, the
+    // prep and the slot sums launched by its first reader's forward every pass (not here), the slots' posterior by its
+    // first reader's backward every backward pass, the readers' tensors re-pointed a call (`rebind`).
     TopKStackPlan(std::vector<torch::Tensor> A, std::vector<torch::Tensor> Bm, std::vector<torch::Tensor> G,
                   std::vector<torch::Tensor> eid, std::vector<torch::Tensor> has, std::vector<int64_t> nid0,
                   std::vector<int64_t> leaf, std::vector<int64_t> src, std::vector<torch::Tensor> theta,
                   torch::Tensor mitems, torch::Tensor oitems, torch::Tensor noitems, torch::Tensor slot32,
                   torch::Tensor logw, std::vector<int64_t> offs, torch::Tensor counts, torch::Tensor node_mars,
-                  torch::Tensor element_mars, bool stash, bool latency, bool lat_bw, torch::Tensor wrow,
-                  torch::Tensor emap32)
-        : stash_(stash) {
+                  torch::Tensor element_mars, bool stash, bool latency, bool lat_bw, bool persistent,
+                  torch::Tensor wrow, torch::Tensor emap32)
+        : stash_(stash), persistent_(persistent) {
         const int P = (int)A.size();
         TORCH_CHECK(P >= 1 && (int)Bm.size() == P && (int)G.size() == P && (int)eid.size() == P &&
                     (int)has.size() == P && (int)nid0.size() == P && (int)leaf.size() == P && (int)src.size() == P,
@@ -3083,25 +3087,30 @@ class TopKStackPlan {
         TORCH_CHECK(B_ <= 4096, "top_k stack: at most 4096 samples (the work items' scans)");
         em_ = element_mars.data_ptr<float>(); em_stride_ = element_mars.stride(0); nm_ = node_mars;
         const int T = (int)offs.size() - 1;
-        TORCH_CHECK(T >= 1 && slot32.dim() == 2 && slot32.size(0) == T && slot32.size(1) == B_ && noitems.numel() == T,
-                    "top_k stack: the leaf layer's items: slot32 [T, B], noitems [T]");
-        check(mitems, at::kInt, "mitems"); check(oitems, at::kInt, "oitems"); check(noitems, at::kInt, "noitems");
+        TORCH_CHECK(!persistent || (latency && !stash), "top_k stack: a persistent plan is the latency mode's");
+        TORCH_CHECK(T >= 1 && slot32.dim() == 2 && slot32.size(0) == T && slot32.size(1) == B_ &&
+                    (persistent || noitems.numel() == T), "top_k stack: the leaf layer's items: slot32 [T, B], noitems [T]");
         check(slot32, at::kInt, "slot32");
-        TORCH_CHECK(logw.dim() == 3 && logw.size(2) == SP && logw.size(0) == offs[T], "top_k stack: logw [R, M, 72]");
+        if (!persistent) {
+            check(mitems, at::kInt, "mitems"); check(oitems, at::kInt, "oitems"); check(noitems, at::kInt, "noitems");
+        }
+        // (a persistent plan's: the scope's buffers whole -- a later call's masked rows any of their T B)
+        const long Rw = persistent ? (long)T * B_ : offs[T];
+        TORCH_CHECK(logw.dim() == 3 && logw.size(2) == SP && logw.size(0) == Rw, "top_k stack: logw [R, M, 72]");
         check(logw, at::kFloat, "logw");
         if (stash || lat_bw) {
-            TORCH_CHECK(offs[T] == 0 || (counts.dim() == 3 && counts.size(0) == offs[T] && counts.size(2) == SA),
+            TORCH_CHECK(Rw == 0 || (counts.dim() == 3 && counts.size(0) == Rw && counts.size(2) == SA),
                         "top_k stack: the leaf's counts [R, M, 72]");
             if (counts.numel() > 0) check(counts, at::kFloat, "counts");
         }
-        // the items' places, a leaf's past the earlier leaves' (`top_k_items`' layout)
+        // the items' places, a leaf's past the earlier leaves' (`top_k_items`' layout; none in a persistent plan)
         std::vector<long> mo(T + 1, 0), oo(T + 1, 0);
-        for (int t = 0; t < T; ++t) {
+        for (int t = 0; !persistent && t < T; ++t) {
             const long rm = offs[t + 1] - offs[t];
             mo[t + 1] = mo[t] + std::max(rm, 1L);
             oo[t + 1] = oo[t] + 2 * std::max((B_ - rm + 1) / 2, 1L) + 1;
         }
-        TORCH_CHECK(mitems.size(0) == mo[T] && oitems.size(0) == oo[T], "top_k stack: the items' counts");
+        TORCH_CHECK(persistent || (mitems.size(0) == mo[T] && oitems.size(0) == oo[T]), "top_k stack: the items' counts");
         // the readers' shapes and the buffers' places
         const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
         auto f32 = node_mars.options(), f16 = f32.dtype(at::kHalf), i32 = f32.dtype(at::kInt);
@@ -3165,9 +3174,12 @@ class TopKStackPlan {
             a.LTh = reinterpret_cast<const uint2*>(LTh_.data_ptr<int>() + (long)q.src * M * N / 2);
             q.ev = ev_.data_ptr<float>() + (long)i * B_ * N; q.cmax = cmax_.data_ptr<float>() + (long)i * B_;
             a.ev = q.ev; a.cmax = q.cmax;
-            a.mitems = reinterpret_cast<const int4*>(mitems.data_ptr<int>()) + q.mo;
-            a.oitems = reinterpret_cast<const int4*>(oitems.data_ptr<int>()) + q.oo;
-            a.noitems = noitems.data_ptr<int>() + q.t; a.slot32 = slot32.data_ptr<int>() + (long)q.t * B_;
+            if (!persistent) {                               // (the throughput mode's work items: none persistent)
+                a.mitems = reinterpret_cast<const int4*>(mitems.data_ptr<int>()) + q.mo;
+                a.oitems = reinterpret_cast<const int4*>(oitems.data_ptr<int>()) + q.oo;
+                a.noitems = noitems.data_ptr<int>() + q.t;
+            }
+            a.slot32 = slot32.data_ptr<int>() + (long)q.t * B_;
             a.logw = logw.data_ptr<float>() + q.r0 * M * SP;
             a.ws = ws_.data_ptr<float>(); a.flags = flags_.data_ptr<int>();
             a.r = q.r; a.M = M; a.N = N; a.S = q.S; a.Rm = q.Rm; a.split = q.split;
@@ -3193,22 +3205,37 @@ class TopKStackPlan {
         }
         // (the tensors the launches read: kept as long as the plan)
         hold_ = {mitems, oitems, noitems, slot32, logw, counts, node_mars, element_mars};
-        for (int i = 0; i < P; ++i) { hold_.push_back(A[i]); hold_.push_back(Bm[i]); hold_.push_back(G[i]);
-                                      hold_.push_back(eid[i]); hold_.push_back(has[i]); }
+        for (int i = 0; i < P; ++i) {
+            auto& keep = persistent ? bound_ : hold_;        // (a persistent plan's: this call's, `rebind` the next's)
+            keep.push_back(A[i]); keep.push_back(Bm[i]); keep.push_back(G[i]);
+            hold_.push_back(eid[i]); hold_.push_back(has[i]);
+        }
         for (const auto& th : theta) hold_.push_back(th);
         theta_ = theta;
         mitems_ = mitems; oitems_ = oitems; noitems_ = noitems; slot32_ = slot32; logw_ = logw; counts_ = counts;
-        // the prep: its readers' arguments to the device (a pinned copy, kept until the plan goes), one launch
-        auto host = torch::empty({(long)(P * sizeof(StackPrep))}, torch::dtype(torch::kUInt8).pinned_memory(true));
-        std::memcpy(host.data_ptr(), prep.data(), P * sizeof(StackPrep));
-        prep_d_ = host.to(node_mars.device(), /*non_blocking=*/true);
-        hold_.push_back(host);
-        long items = 0;
+        // the prep: its readers' arguments to the device (a pinned copy, kept until the plan goes; a persistent plan's
+        // with its other arguments, `upload_args`), one launch -- a persistent plan's by its first reader's forward,
+        // every pass (`forward`)
+        if (!persistent) {
+            auto host = torch::empty({(long)(P * sizeof(StackPrep))}, torch::dtype(torch::kUInt8).pinned_memory(true));
+            std::memcpy(host.data_ptr(), prep.data(), P * sizeof(StackPrep));
+            prep_d_ = host.to(node_mars.device(), /*non_blocking=*/true);
+            hold_.push_back(host);
+        }
+        prep_items_ = 0;
         for (const auto& q : pos_)
-            items = std::max({items, ((long)q.Bx * q.KP * (N / 2) + 255) / 256, ((long)q.Bx * q.S + 7) / 8, (long)M / 16});
-        launch_pdl(tk_stack_prep_kernel, dim3((unsigned)std::max(1L, std::min(296L, items)), 3, P), dim3(256), 0,
-                   at::cuda::getCurrentCUDAStream(), reinterpret_cast<const StackPrep*>(prep_d_.data_ptr()));
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
+            prep_items_ = std::max({prep_items_, ((long)q.Bx * q.KP * (N / 2) + 255) / 256, ((long)q.Bx * q.S + 7) / 8,
+                                    (long)M / 16});
+        if (persistent) {
+            prep_h_ = prep;
+            first_ = last_ = 0;                              // (the readers in the passes' order: by their rows)
+            for (int i = 1; i < P; ++i) {
+                if (nid0[i] < nid0[first_]) first_ = i;
+                if (nid0[i] > nid0[last_]) last_ = i;
+            }
+        } else {
+            launch_prep(at::cuda::getCurrentCUDAStream());
+        }
         // the latency mode: every reader's slot sums made here (one launch, after the prep), each reader's chain step
         // one launch (`forward`) -- every reader of one padded rank (one launch's kernel)
         lat_ = latency && !stash;
@@ -3255,10 +3282,15 @@ class TopKStackPlan {
                 st.part = latPart_.data_ptr<float>(); st.pmax = latPmax_.data_ptr<float>();
                 st.cnt = latCnt_.data_ptr<int>();
             }
-            auto zh_h = torch::empty({(long)(P * sizeof(LatZh))}, torch::dtype(torch::kUInt8).pinned_memory(true));
-            std::memcpy(zh_h.data_ptr(), zh.data(), P * sizeof(LatZh));
-            latZh_d_ = zh_h.to(node_mars.device(), /*non_blocking=*/true);
-            hold_.push_back(zh_h); hold_.push_back(wrow); hold_.push_back(emap32);
+            if (persistent) {
+                zh_h_ = zh;
+            } else {
+                auto zh_h = torch::empty({(long)(P * sizeof(LatZh))}, torch::dtype(torch::kUInt8).pinned_memory(true));
+                std::memcpy(zh_h.data_ptr(), zh.data(), P * sizeof(LatZh));
+                latZh_d_ = zh_h.to(node_mars.device(), /*non_blocking=*/true);
+                hold_.push_back(zh_h);
+            }
+            hold_.push_back(wrow); hold_.push_back(emap32);
             latNK_ = pos_[0].KP / 16;
             latW_ = wrow.data_ptr<int>(); latS_ = slot32.data_ptr<int>(); latE_ = mapped ? emap32.data_ptr<int>() : nullptr;
             // a query's backward: each step's children's values kept (`ev_`, unused by this mode), the chunks' shares,
@@ -3287,23 +3319,102 @@ class TopKStackPlan {
                     w.part = latBwPart_.data_ptr<float>(); w.pmax = latBwMax_.data_ptr<float>();
                     w.cnt = latBwCnt_.data_ptr<int>();
                 }
-                auto u_h = torch::empty({(long)(P * sizeof(LatU))}, torch::dtype(torch::kUInt8).pinned_memory(true));
-                std::memcpy(u_h.data_ptr(), us.data(), P * sizeof(LatU));
-                latU_d_ = u_h.to(node_mars.device(), /*non_blocking=*/true);
-                hold_.push_back(u_h);
+                if (persistent) {
+                    u_h_ = us;
+                } else {
+                    auto u_h = torch::empty({(long)(P * sizeof(LatU))}, torch::dtype(torch::kUInt8).pinned_memory(true));
+                    std::memcpy(u_h.data_ptr(), us.data(), P * sizeof(LatU));
+                    latU_d_ = u_h.to(node_mars.device(), /*non_blocking=*/true);
+                    hold_.push_back(u_h);
+                }
             }
-            const LatZh* zd = reinterpret_cast<const LatZh*>(latZh_d_.data_ptr());
-            const int* wr = wrow.data_ptr<int>(), * sl = slot32.data_ptr<int>();
-            const int* em = mapped ? emap32.data_ptr<int>() : nullptr;
-            auto stream = at::cuda::getCurrentCUDAStream();
-            switch (latNK_) {
-                case 2: lat_zh_launch<2>(zd, P, M, wr, sl, em, B_, dev_, stream); break;
-                case 4: lat_zh_launch<4>(zd, P, M, wr, sl, em, B_, dev_, stream); break;
-                case 6: lat_zh_launch<6>(zd, P, M, wr, sl, em, B_, dev_, stream); break;
-                case 8: lat_zh_launch<8>(zd, P, M, wr, sl, em, B_, dev_, stream); break;
-                default: TORCH_CHECK(false, "top_k: ranks padded to 32, 64, 96 or 128");
-            }
+            if (!persistent) launch_zh(at::cuda::getCurrentCUDAStream());   // (a persistent plan's: `forward`)
         }
+        TORCH_CHECK(!persistent || lat_, "top_k stack: a persistent plan is the latency mode's (one padded rank)");
+        if (persistent) upload_args();
+    }
+
+    // the prep's one launch (every reader's chain-independent operands: `tk_stack_prep_kernel`)
+    void launch_prep(cudaStream_t stream) const {
+        launch_pdl(tk_stack_prep_kernel, dim3((unsigned)std::max(1L, std::min(296L, prep_items_)), 3, (unsigned)pos_.size()),
+                   dim3(256), 0, stream, reinterpret_cast<const StackPrep*>(prep_d_.data_ptr()));
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+
+    // the latency mode's slot sums, every reader's (`tk_lat_zh_kernel`: after the prep)
+    void launch_zh(cudaStream_t stream) const {
+        const LatZh* zd = reinterpret_cast<const LatZh*>(latZh_d_.data_ptr());
+        const int P = (int)pos_.size(), M = pos_[0].M;
+        switch (latNK_) {
+            case 2: lat_zh_launch<2>(zd, P, M, latW_, latS_, latE_, B_, dev_, stream); break;
+            case 4: lat_zh_launch<4>(zd, P, M, latW_, latS_, latE_, B_, dev_, stream); break;
+            case 6: lat_zh_launch<6>(zd, P, M, latW_, latS_, latE_, B_, dev_, stream); break;
+            case 8: lat_zh_launch<8>(zd, P, M, latW_, latS_, latE_, B_, dev_, stream); break;
+            default: TORCH_CHECK(false, "top_k: ranks padded to 32, 64, 96 or 128");
+        }
+    }
+
+    // a persistent plan's readers' tensors this call (A, B, G a reader): -1 where they do not fit the plan -- the shapes
+    // it was made for, checked before anything changes: the caller makes another --; else, where one lies elsewhere
+    // than the plan's arguments say, the prep's, the slot sums' and the posteriors' arguments re-pointed (their device
+    // copy written in place, one upload: the same addresses -- a recorded launch reads them there), 1; 0 where nothing
+    // moved
+    int rebind(std::vector<torch::Tensor> A, std::vector<torch::Tensor> Bm, std::vector<torch::Tensor> G) {
+        TORCH_CHECK(persistent_ && !released_, "top_k stack: rebind is a persistent plan's");
+        const int P = (int)pos_.size();
+        TORCH_CHECK((int)A.size() == P && (int)Bm.size() == P && (int)G.size() == P, "top_k stack: a reader's tensors");
+        for (int i = 0; i < P; ++i) {
+            const Pos& q = pos_[i];
+            if (!(A[i].dim() == 3 && Bm[i].dim() == 3 && G[i].dim() == 3 && A[i].size(0) == q.Bx &&
+                  A[i].size(1) == q.M && A[i].size(2) == q.r && Bm[i].size(0) == q.Bx && Bm[i].size(1) == q.r &&
+                  Bm[i].size(2) == q.N && G[i].size(0) == q.Bx && G[i].size(1) == q.S && G[i].size(2) == q.N))
+                return -1;
+        }
+        bool moved = false;
+        std::vector<torch::Tensor> bound;
+        bound.reserve(3 * P);
+        for (int i = 0; i < P; ++i) {
+            A[i] = as_rows(A[i]); Bm[i] = as_rows(Bm[i]); G[i] = as_rows(G[i]);      // (copies where they must)
+            check_rows(A[i], at::kFloat, "A"); check_rows(Bm[i], at::kFloat, "B"); check_rows(G[i], at::kFloat, "G");
+            StackPrep& d = prep_h_[i];
+            LatZh& z = zh_h_[i];
+            const float* a = A[i].data_ptr<float>(); const float* b = Bm[i].data_ptr<float>();
+            const float* g = G[i].data_ptr<float>();
+            if (z.A != a || z.sA != A[i].stride(0) || d.Bm != b || d.sB != Bm[i].stride(0) || d.Gt != g ||
+                d.sG != G[i].stride(0)) {
+                moved = true;
+                z.A = a; z.sA = A[i].stride(0);
+                d.Bm = b; d.sB = Bm[i].stride(0); d.Gt = g; d.sG = G[i].stride(0);
+                if (latbw_) { u_h_[i].z.A = a; u_h_[i].z.sA = z.sA; }
+            }
+            bound.push_back(A[i]); bound.push_back(Bm[i]); bound.push_back(G[i]);       // (as long as they are read)
+        }
+        bound_ = std::move(bound);
+        if (!moved) return 0;
+        const c10::cuda::CUDAGuard guard(dev_);
+        upload_args();
+        return 1;
+    }
+
+    // a persistent plan's arguments to the device in one copy -- the prep's, the slot sums', the posteriors', 16-B
+    // aligned parts of one buffer (made by the first: the same addresses after), written in place -- from a pinned
+    // buffer the caching host allocator keeps until the copy is done
+    void upload_args() {
+        const size_t P = pos_.size();
+        const size_t np = P * sizeof(StackPrep), nz = P * sizeof(LatZh), nu = latbw_ ? P * sizeof(LatU) : 0;
+        const size_t oz = (np + 15) / 16 * 16, ou = oz + (nz + 15) / 16 * 16, n = ou + nu;
+        auto host = torch::empty({(long)n}, torch::dtype(torch::kUInt8).pinned_memory(true));
+        uint8_t* const h = host.data_ptr<uint8_t>();
+        std::memcpy(h, prep_h_.data(), np);
+        std::memcpy(h + oz, zh_h_.data(), nz);
+        if (nu > 0) std::memcpy(h + ou, u_h_.data(), nu);
+        if (!args_d_.defined()) {
+            args_d_ = torch::empty({(long)n}, torch::dtype(torch::kUInt8).device(torch::kCUDA, dev_));
+            prep_d_ = args_d_.narrow(0, 0, (long)np);
+            latZh_d_ = args_d_.narrow(0, (long)oz, (long)nz);
+            if (nu > 0) latU_d_ = args_d_.narrow(0, (long)ou, (long)nu);
+        }
+        args_d_.copy_(host, /*non_blocking=*/true);
     }
 
     // whether the plan's forward is the latency mode's; whether a query's backward follows in it too
@@ -3343,6 +3454,10 @@ class TopKStackPlan {
             LatStep st = q.lat;
             st.cv = cv;
             auto stream = at::cuda::getCurrentCUDAStream();
+            if (persistent_ && i == first_) {                // (a persistent plan's pass: its operands made first)
+                launch_prep(stream);
+                launch_zh(stream);
+            }
             switch (latNK_) {
                 case 2: lat_step_launch<2>(st, stream); break;
                 case 4: lat_step_launch<4>(st, stream); break;
@@ -3468,7 +3583,9 @@ class TopKStackPlan {
         if (latbw_) {                                        // (one launch: `tk_lat_bw_kernel`)
             TORCH_CHECK(q.args.nid0 + q.M <= node_flows.size(0), "top_k stack: the reader's rows of the node flows");
             const c10::cuda::CUDAGuard guard(dev_);
-            if (!post_done_) posteriors();                   // (the slots' posterior: once, before any reads them)
+            // (the slots' posterior: a plan of one pass once; a persistent plan's every backward pass, by its first
+            // reader -- the passes' and the decisions' trials' alike: what is launched here is what a pass needs)
+            if (persistent_ ? i == last_ : !post_done_) posteriors();
             const int2* pr = scatter_pairs(pairs, q.N, node_flows, store);
             LatBw w = q.latbw;
             w.cv = ChildValues{nullptr, 0, q.eid, pr};       // (its children's rows: where their flows go)
@@ -3526,7 +3643,8 @@ class TopKStackPlan {
         mitems_ = oitems_ = noitems_ = slot32_ = logw_ = counts_ = torch::Tensor();
         AH_ = L2T_ = LTc_ = EF_ = fl_ = fmx_ = rows_ = torch::Tensor();
         latH_ = latR_ = latQ4_ = latQ2_ = latAF_ = latPart_ = latPmax_ = latCnt_ = latZh_d_ = torch::Tensor();
-        latBwPart_ = latBwMax_ = latBwCnt_ = latU_d_ = torch::Tensor();
+        latBwPart_ = latBwMax_ = latBwCnt_ = latU_d_ = args_d_ = torch::Tensor();
+        bound_.clear();
         theta_.clear();
         hold_.clear();
         nm_ = torch::Tensor();
@@ -3543,12 +3661,19 @@ class TopKStackPlan {
         int Bx, M, r, N, S, KP, t, src, Rm, P, split;
         long bp, e16, so, mo, oo, r0, ah = 0;
     };
-    bool stash_, released_ = false, bw_ready_ = false, lat_ = false, latbw_ = false;
+    bool stash_, persistent_ = false, released_ = false, bw_ready_ = false, lat_ = false, latbw_ = false;
     mutable bool post_done_ = false;                 // (`posteriors` launched)
+    long prep_items_ = 0;                            // (the prep's work items: its grid)
+    int first_ = 0, last_ = 0;                       // (a persistent plan's first readers forward, backward)
+    std::vector<StackPrep> prep_h_;                  // (a persistent plan's arguments, as `rebind` keeps them)
+    std::vector<LatZh> zh_h_;
+    std::vector<LatU> u_h_;
+    std::vector<torch::Tensor> bound_;               // (the readers' tensors this call: alive while read)
     int latNK_ = 0;
     const int* latW_ = nullptr; const int* latS_ = nullptr; const int* latE_ = nullptr;   // (wrow, slot32, emap)
     torch::Tensor latH_, latR_, latQ4_, latQ2_, latAF_, latPart_, latPmax_, latCnt_, latZh_d_;
     torch::Tensor latBwPart_, latBwMax_, latBwCnt_, latU_d_;
+    torch::Tensor args_d_;                           // (a persistent plan's arguments, one buffer: `upload_args`)
     int dev_ = 0, B_ = 0;
     const float* em_ = nullptr;
     long em_stride_ = 0;
@@ -4003,10 +4128,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
                       std::vector<torch::Tensor>, std::vector<torch::Tensor>, std::vector<int64_t>,
                       std::vector<int64_t>, std::vector<int64_t>, std::vector<torch::Tensor>, torch::Tensor,
                       torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, std::vector<int64_t>, torch::Tensor,
-                      torch::Tensor, torch::Tensor, bool, bool, bool, torch::Tensor, torch::Tensor>())
+                      torch::Tensor, torch::Tensor, bool, bool, bool, bool, torch::Tensor, torch::Tensor>())
         .def("latency", &TopKStackPlan::latency, "whether its forward is the latency mode's")
         .def("latency_backward", &TopKStackPlan::latency_backward,
              "whether a query's backward follows in the latency mode (`backward`)")
+        .def("rebind", &TopKStackPlan::rebind,
+             "a persistent plan's readers' tensors this call (A, B, G each): re-pointed where they moved (1; 0 none "
+             "moved; -1 they do not fit the plan, nothing changed)")
         .def("forward", &TopKStackPlan::forward, "reader i's launches", py::arg("i"), py::arg("pairs") = py::none())
         .def("kept", &TopKStackPlan::kept, "reader i's operands and stash (the backward's)")
         .def("lth", &TopKStackPlan::lth, "source s's l2t")

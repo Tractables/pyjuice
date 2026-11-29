@@ -93,11 +93,11 @@ class SumStack:
     it, and what a call must be to be one of its pass."""
 
     __slots__ = ("plan", "index", "keep", "node_mars", "element_mars", "staged", "emap", "precision", "grad", "alone",
-                 "flows", "taken", "left")
+                 "flows", "taken", "left", "persistent")
 
-    def __init__(self, plan, index: dict, keep: bool, node_mars, element_mars, kwargs: dict):
+    def __init__(self, plan, index: dict, keep: bool, node_mars, element_mars, kwargs: dict, persistent: bool = False):
         top_k = _mods()[0]
-        self.plan, self.index, self.keep = plan, index, keep
+        self.plan, self.index, self.keep, self.persistent = plan, index, keep, persistent
         self.node_mars, self.element_mars = node_mars, element_mars
         # (the call's options a stack's launches were made for: `serves`)
         self.staged, self.emap = top_k._staged(kwargs), top_k.external_rows(kwargs)
@@ -135,9 +135,19 @@ class SumStack:
         else:
             self.plan.forward(i, pairs)
         self.left.discard(i)
-        if not self.left and not self.keep:
+        if not self.left and not self.keep and not self.persistent:
             self.plan.release()
             self.plan = None
+        return True
+
+    def rebind(self, kwargs: dict, tensors) -> bool:
+        """A persistent stack's call (`_make`): its readers' tensors this call (`tensors`: (A, B, G) a reader, in the
+        plan's order) re-pointed where they moved, and the call's staged tensors and map of rows the ones it serves --
+        True; False where they do not fit the plan (the shapes it was made for: nothing changed)."""
+        top_k = _mods()[0]
+        if self.plan.rebind([t[0] for t in tensors], [t[1] for t in tensors], [t[2] for t in tensors]) < 0:
+            return False
+        self.staged, self.emap = top_k._staged(kwargs), top_k.external_rows(kwargs)
         return True
 
     def keeps(self, ns) -> bool:
@@ -246,6 +256,17 @@ def _readers(leaf_layer, dev) -> list:
     return out
 
 
+def _candidates(leaf_layer, dev, K: int) -> list:
+    """`_readers` whose kernels' forward takes their shapes (`fw`) with the leaf's slots (`K` their top_k): what no call
+    changes of `_make`'s choice, kept beside them."""
+    got = leaf_layer.__dict__.get("_lr_top_k_candidates")
+    if got is not None and got[0] == dev and got[1] == K:
+        return got[2]
+    out = [r for r in _readers(leaf_layer, dev) if r.fw and r.desc.top_k == K]
+    leaf_layer.__dict__["_lr_top_k_candidates"] = (dev, K, out)
+    return out
+
+
 def _make(leaf_layer, B: int, kwargs: dict, node_mars, element_mars, params, cache: dict) -> Optional[SumStack]:
     """The stack of the leaf layer's readers (`_readers`) whose kernels serve this call -- their tensors staged, the
     leaf's forward state their slots, weights and work items --, its prep launched (where a backward may follow, the
@@ -259,52 +280,100 @@ def _make(leaf_layer, B: int, kwargs: dict, node_mars, element_mars, params, cac
         return None
     dev, K = node_mars.device, st["K"]
     emap = top_k.external_rows(kwargs)
+    cands = _candidates(leaf_layer, dev, K)
+    # A CUDA-graph scope's latency mode (the leaf's `GraphBuffers`): ONE plan for every call of its kind -- the call's
+    # options, the readers, the rows of their tensors -- kept with the leaf's buffers, its readers' tensors re-pointed
+    # a call (`SumStack.rebind`, which checks them against the shapes the plan was made for: a call whose tensors do not
+    # fit makes another): what a recorded pass's launches read lies at one address call after call, and every launch a
+    # pass needs is made by the pass itself (`TopKStackPlan`'s `persistent`). Looked up first, by the readers given
+    # tensors: a plan's readers passed the checks below when it was made, and its `rebind` checks their shapes again --
+    # a hit's readers are the ones the checks pick, its mode theirs (MEASURED, the Codpula head at 2 samples: the
+    # look-up by every tensor's layout after the checks ~55 us a call, so ~15)
+    gb = st.get("graph")
+    if gb is not None:
+        given = [(r, t) for r in cands if (t := staged.get(r.ns)) is not None]
+        if given:
+            got = gb.stacks.get(_persistent_key(kwargs, emap, given))
+            if got is not None and got.plan is not None and got.node_mars is node_mars and \
+                    got.element_mars is element_mars and got.rebind(kwargs, [t for _, t in given]):
+                if got.keep:
+                    _written(st, given)
+                return got
     picked = []                                  # (the readers the kernels take at this call, their tensors)
-    for r in _readers(leaf_layer, dev):
+    for r in cands:
         tensors = staged.get(r.ns)
-        if (r.fw and r.desc.top_k == K and tensors is not None and tensors[0].size(2) <= 128 and
-                (emap is not None or tensors[0].size(0) == B)):
+        if tensors is not None and tensors[0].size(2) <= 128 and (emap is not None or tensors[0].size(0) == B):
             picked.append((r, tensors))
     if not picked:
         return None
     # (a backward may follow -- the call had grad on, or a query's -- and its kernels serve every reader: the stash kept)
     keep = bool(kwargs.get("_grad_enabled", False)) and top_k_backward.serves_call(B, dev, kwargs, False) and \
         all(r.bw for r, _ in picked)
-    # the parameters' sources (tied node vectors read one) -- their dense theta the pass's tables', shared with the
-    # backward (`top_k_fused.theta_tables`)
-    tabs, of_src, src = [], {}, []
-    for r, _ in picked:
-        s = of_src.get(r.src)
-        if s is None:
-            s = of_src[r.src] = len(tabs)
-            tabs.append(top_k_fused.theta_tables(r.desc, r.sib, r.ns, r.geo, params, B, cache))
-        src.append(s)
-    flat = top_k_leaf_fused.work_items(st, None if emap is None else emap.long().contiguous(), cache)
-    counts = top_k_leaf_fused._counts(st) if keep else torch.empty(0, device = dev)
     if keep:
-        offs = st["offs"]
-        for r, _ in picked:                      # (their rows of the leaf's counts the sums' kernels' to write)
-            if offs[r.t + 1] > offs[r.t]:
-                st["written"].add(r.t)
+        _written(st, picked)
     # (the latency mode: where no backward follows, or a query's that asks for the node flows alone -- every reader of
     # one padded rank, the mode's one kernel)
     small = LATENCY and B <= LATENCY_MAX_B and len({_padded_rank(t[0].size(2)) for _, t in picked}) == 1
     lat_bw = small and LATENCY_BACKWARD and keep and bool(kwargs.get("_flows_only_backward", False))
     latency = small and ((not keep and bool(kwargs.get("_no_backward", False))) or lat_bw)
     stash = keep and not lat_bw
+    persistent = gb is not None and latency
+    key = _persistent_key(kwargs, emap, picked) if persistent else None
+    # the parameters' sources (tied node vectors read one) -- their dense theta the pass's tables', shared with the
+    # backward (`top_k_fused.theta_tables`; a persistent plan's the scope's: its parameters do not change)
+    tabs, of_src, src = [], {}, []
+    for r, _ in picked:
+        s = of_src.get(r.src)
+        if s is None:
+            s = of_src[r.src] = len(tabs)
+            tabs.append(top_k_fused.theta_tables(r.desc, r.sib, r.ns, r.geo, params, B, gb.theta if persistent
+                                                 else cache))
+        src.append(s)
+    if persistent:                               # (no work items: the latency mode's kernels read slot32 alone)
+        none_i = torch.empty(0, dtype = torch.int32, device = dev)
+        flat = (none_i, none_i, none_i, gb.slot32)
+        logw, counts = gb.logw, gb.counts if keep else torch.empty(0, device = dev)
+        emap32 = gb.emap if emap is not None else st["emap"]
+    else:
+        flat = top_k_leaf_fused.work_items(st, None if emap is None else emap.long().contiguous(), cache)
+        logw, counts = st["logw"], top_k_leaf_fused._counts(st) if keep else torch.empty(0, device = dev)
+        emap32 = st["emap"]
     plan = top_k_fused.top_k_module().TopKStackPlan(
         [t[0] for _, t in picked], [t[1] for _, t in picked], [t[2] for _, t in picked],
         [r.geo["eid"] for r, _ in picked], [r.has for r, _ in picked], [r.nid0 for r, _ in picked],
         [r.t for r, _ in picked], src, [u["theta"] for u in tabs],
-        *flat, st["logw"], st["offs"], counts, node_mars, element_mars, stash, latency, lat_bw, st["wrow"],
-        st["emap"])
+        *flat, logw, st["offs"], counts, node_mars, element_mars, stash, latency, lat_bw, persistent, st["wrow"],
+        emap32)
     assert plan.latency() == latency and plan.latency_backward() == lat_bw, "top_k stack: the plan's mode"
     for s, tab in enumerate(tabs):               # (the forward's table, for the readers the stack does not take)
         tab.setdefault("LTh", plan.lth(s))
     if stash:                                    # (the backward's operands too: made while the pass's start is
         plan.prepare_backward([r.geo["cols"] for r, _ in picked], [r.geo["kids"] for r, _ in picked],  # host-bound
                               st["rows"])
-    return SumStack(plan, {id(r.ns): i for i, (r, _) in enumerate(picked)}, keep, node_mars, element_mars, kwargs)
+    got = SumStack(plan, {id(r.ns): i for i, (r, _) in enumerate(picked)}, keep, node_mars, element_mars, kwargs,
+                   persistent = persistent)
+    if persistent:
+        gb.stacks[key] = got
+    return got
+
+
+def _written(st: dict, readers) -> None:
+    """The readers' positions whose masked rows the sums' kernels write the leaf's counts of (`st["written"]`, the
+    counts made), `readers` `(reader, tensors)` pairs."""
+    offs = st["offs"]
+    ts = [r.t for r, _ in readers if offs[r.t + 1] > offs[r.t]]
+    if ts:
+        top_k_leaf_fused._counts(st)
+        st["written"].update(ts)
+
+
+def _persistent_key(kwargs: dict, emap, readers) -> tuple:
+    """A persistent stack's key (`_make`): the call's options and switches, whether a map of rows is given, the rows of
+    the readers' tensors, the readers (`(reader, tensors)` pairs, the plan's order)."""
+    return (emap is None, readers[0][1][0].size(0), kwargs.get("precision", "auto"),
+            bool(kwargs.get("_grad_enabled", False)), bool(kwargs.get("_no_backward", False)),
+            bool(kwargs.get("_flows_only_backward", False)), LATENCY, LATENCY_BACKWARD, LATENCY_MAX_B,
+            tuple(id(r.ns) for r, _ in readers))
 
 
 def _padded_rank(r: int) -> int:

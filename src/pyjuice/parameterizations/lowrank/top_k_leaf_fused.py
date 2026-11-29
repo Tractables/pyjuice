@@ -30,6 +30,7 @@ from . import top_k_fused
 
 _L2E = 1.0 / math.log(2.0)
 _STATE = "_lr_top_k_leaf"           # the forward's state on the input layer
+_GRAPH = "_lr_top_k_graph"          # a CUDA-graph scope's buffers on the input layer (`graph_buffers`), by batch size
 _ONCE = {}
 
 
@@ -104,6 +105,54 @@ def serves(desc, layer, node_mars: torch.Tensor, kwargs: dict, staged) -> bool:
     return True
 
 
+class GraphBuffers:
+    """A leaf layer's buffers at one batch size for a `pyjuice.fast_inference` scope that records CUDA graphs: what a
+    recorded pass of its reading sums reads of the leaf's forward, each call's leaf pass writing it IN PLACE -- every
+    call's at one address, which a replayed launch reads. The masked rows' map `wrow` [T, B] (int32), the observed
+    tokens' slots `slot32` [T, B] (int32: `top_k_items`'), the rows each sample reads `emap` [B] (int32), the slots'
+    log-weights `logw` and their posterior counts `counts` [T B, M, 72] (a call's R masked rows the first R of them:
+    the layout the passes take, `offs`); and the reading sums' plans kept across calls (`stacks`, `top_k_stack`) with
+    their parameters' tables (`theta`: the scope's parameters do not change). Dropped at the scope's exit
+    (`register_layer`)."""
+
+    def __init__(self, layer, B: int, T: int, M: int, dev):
+        i32, f32 = dict(dtype = torch.int32, device = dev), dict(dtype = torch.float32, device = dev)
+        self.layer, self.B = layer, B
+        self.wrow = torch.empty(T, B, **i32)
+        self.slot32 = torch.empty(T, B, **i32)
+        self.emap = torch.empty(B, **i32)
+        self.logw = torch.empty(T * B, M, COUNTS_STRIDE, **f32)
+        self.counts = torch.empty(T * B, M, COUNTS_STRIDE, **f32)
+        self.stacks, self.theta = {}, {}
+
+    def _release_fast_inference_params(self, poison: bool = False):
+        kept = self.layer.__dict__.get(_GRAPH)
+        if kept is not None and kept.get(self.B) is self:
+            del kept[self.B]
+        if poison:
+            for t in (self.logw, self.counts):
+                t.fill_(float("nan"))
+            for t in (self.wrow, self.slot32, self.emap):
+                t.fill_(-(1 << 30))
+        self.stacks, self.theta = {}, {}
+
+
+def graph_buffers(layer, B: int, T: int, M: int, dev):
+    """The layer's `GraphBuffers` at batch `B` -- made at the first forward of a `fast_inference` scope that records
+    CUDA graphs (`cudagraphs_allowed`) at a batch the sums' latency mode takes (`top_k_stack.LATENCY_MAX_B`), kept for
+    the scope --, or None elsewhere."""
+    from pyjuice.utils.fast_inference import cudagraphs_allowed, register_layer
+    from .top_k_stack import LATENCY_MAX_B
+    if not cudagraphs_allowed() or B > LATENCY_MAX_B:
+        return None
+    kept = layer.__dict__.setdefault(_GRAPH, {})
+    got = kept.get(B)
+    if got is None or got.wrow.device != dev or got.wrow.shape != (T, B) or got.logw.size(1) != M:
+        got = kept[B] = GraphBuffers(layer, B, T, M, dev)
+        register_layer(got)
+    return got
+
+
 def leaf_forward(desc, layer, data: torch.Tensor, node_mars: torch.Tensor, kwargs: dict) -> bool:
     """The layer's node values by the kernels (`top_k.leaf_forward`'s), its state kept for the passes that follow;
     False where they do not serve (the torch passes then, and no state)."""
@@ -133,16 +182,29 @@ def leaf_forward(desc, layer, data: torch.Tensor, node_mars: torch.Tensor, kwarg
             kwargs["categorical_evidence_logp"], data, external_rows(kwargs))
     tau = None
     kept = _kept_tables(layer, plan, V, M, dev)
-    got = mod.top_k_leaf_pass(*args, None, tA, tB, node_mars, V, K, tB[0].size(2), M, *kept)
+    # (a CUDA-graph scope's: the buffers a recorded pass of the sums reads, written in place -- `GraphBuffers`)
+    gb = graph_buffers(layer, B, T, M, dev)
+    outs = (None, None) if gb is None else (gb.wrow, gb.logw)
+    got = mod.top_k_leaf_pass(*args, None, tA, tB, node_mars, V, K, tB[0].size(2), M, *kept, *outs)
     if not got:
         tau = torch.empty(T, tA[0].size(0), tB[0].size(2), M, dtype = torch.float32, device = dev)
         _tilts(tilts, tau)
-        got = mod.top_k_leaf_pass(*args, tau, [], [], node_mars, V, K, tau.size(2), M, *kept)
+        got = mod.top_k_leaf_pass(*args, tau, [], [], node_mars, V, K, tau.size(2), M, *kept, *outs)
     tab, tauK, emap32, ids, lp, lz, lb, place, wrow, logw, rows, ord_, rank, rowstart, crow, offs = got
+    offs = offs.tolist()
+    counts = written = None
+    if gb is not None:
+        R = offs[-1]
+        logw = logw.narrow(0, 0, R)                     # (the call's masked rows: the passes' layout)
+        counts, written = gb.counts.narrow(0, 0, R), set()
+        torch.clamp(place, 0, K, out = gb.slot32)       # (the observed tokens' slots: `top_k_items`' slot32)
+        if emap32.numel() > 0:
+            emap32 = gb.emap.copy_(emap32)
     layer.__dict__[_STATE] = dict(B = B, K = K, S = tB[0].size(2), tab = tab, tau = tau, tauK = None if tau is not None
                                   else tauK, emap = emap32, ids = ids, lp = lp, lz = lz, lb = lb, place = place,
-                                  wrow = wrow, logw = logw, offs = offs.tolist(), rows = rows,
-                                  counts = None, ord = ord_, rank = rank, rowstart = rowstart, crow = crow)
+                                  wrow = wrow, logw = logw, offs = offs, rows = rows,
+                                  counts = counts, ord = ord_, rank = rank, rowstart = rowstart, crow = crow,
+                                  graph = gb, **({} if written is None else dict(written = written)))
     return True
 
 
