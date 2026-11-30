@@ -902,12 +902,13 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
             # (the copy's buffer made outside a capture; whether this pass makes the copy -- eagerly or replayed from a
             # graph, which runs none of `_run_inner_layers` -- kept for the backward that follows)
             made = bool(op_groups) and self._param_operands(B, refresh = False) is not None
+            # (the tokens and the map of rows the inner layers read, at fixed addresses where a graph may serve the
+            # pass: `_fix_graph_inputs` -- before the decisions below, whose trials run the layers on the pass's own
+            # tensors: what a layer keeps from a trial for the pass, the pass finds)
+            self._fix_graph_inputs(sum_opts, record, apply_cudagraph)
             # (the product layer groups this pass leaves to the stream kernels of the sum group above: decided before
             # the pass, outside a capture)
             fused = self._stream_fusion_groups(B, sum_opts, propagation_alg, op_groups)
-            # (the tokens and the map of rows the inner layers read, at fixed addresses where a graph may serve the
-            # pass: `_fix_graph_inputs`)
-            self._fix_graph_inputs(sum_opts, record, apply_cudagraph)
             self._run_inner_pass(_run_inner_layers, 0, (self.node_mars, self.element_mars, self.params),
                                  self._graph_key_options(sum_opts, propagation_alg = propagation_alg,
                                                          param_operands = op_groups, stream_fusion = fused),
@@ -1260,10 +1261,11 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
                 self._param_operands(B, refresh = None)
             # (the product layer groups whose forward and backward the sum group above takes over: decided before the
             # pass, outside a capture; not where the flows did not start at -inf -- buffers kept or loaded from a cache)
+            if use_graphs:
+                # (before the decisions, as the forward's: their trials run the layers on the pass's own tensors)
+                self._fix_graph_inputs(sum_opts, record, apply_cudagraph)
             fused_bk = (self._stream_fusion_bk_groups(B, sum_opts, propagation_alg, op_groups)
                         if use_graphs and not _disable_buffer_init and cache is None else frozenset())
-            if use_graphs:
-                self._fix_graph_inputs(sum_opts, record, apply_cudagraph)
             self._run_inner_pass(_run_inner_layers, 1,
                                  (self.node_flows, self.element_flows, self.node_mars, self.element_mars, self.params),
                                  self._graph_key_options(sum_opts, propagation_alg = propagation_alg,

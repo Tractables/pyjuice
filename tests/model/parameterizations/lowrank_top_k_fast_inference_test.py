@@ -279,6 +279,38 @@ def test_a_graph_scope_replays_the_latency_passes(b, rows, tied, fuses):
     _same(got, want)
 
 
+@pytest.mark.parametrize("b, rows", [(2, None), (1, [0, 0]), (3, [0, 2, 2, 1])])
+def test_the_decisions_trials_inside_a_graph_scope(b, rows, monkeypatch):
+    """Inside a scope that records CUDA graphs, the calls whose product layer decisions run their trials (every
+    candidate's, as a tuner with none stored: `TensorCircuit._stream_fusion_groups`, `_stream_fusion_bk_groups`) answer
+    as the calls of a circuit whose decisions ran none, bit for bit -- a sample its own row or the rows map. The trials
+    run the sums on the tensors the pass reads, the copies a graph bakes (`_fix_graph_inputs`, before the decisions): a
+    persistent stack re-bound to a trial's map of rows (the caller's) would not serve the pass's (the copy), whose sums
+    then ran unstacked while its backward read what the trials left in the stack (MEASURED, the trials before the
+    copies: the conditionals of that call 0.04 - 0.09 apart, every other call's the same)."""
+    import pyjuice.layer.kernels.autotune as autotune
+    real, trials = autotune.pick, []
+
+    def picker(run_trials):
+        def pick(key, cands, bench, *a, **k):
+            if key[0] != "prod_stream_fusion":
+                return real(key, cands, bench, *a, **k)
+            if run_trials:
+                for c in cands:
+                    bench(c)
+                trials.append(key)
+            return "fused"
+        return pick
+    S._modules()
+    calls = [_call(b, k, rows) for k in range(4)]
+    monkeypatch.setattr(autotune, "pick", picker(False))
+    want = _queries(S._case(b, 0.5, rows = rows, fuses = True)[0], calls, True)
+    monkeypatch.setattr(autotune, "pick", picker(True))
+    got = _queries(S._case(b, 0.5, rows = rows, fuses = True)[0], calls, True)
+    assert trials, trials                               # (the trials ran: the call after each query's first)
+    _same(got, want)
+
+
 def test_graphs_go_with_the_scope_and_the_latency_batches():
     """No graph outside a scope that records them, nor past the latency mode's batches (`LATENCY_MAX_B`: the
     throughput mode, eager); the scope's exit frees what it recorded, and a new scope records again -- every answer
