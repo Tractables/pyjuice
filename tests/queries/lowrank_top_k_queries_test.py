@@ -462,11 +462,15 @@ def _joint(tab, ext, ids, lp, K, observed = None):
     tuples = _all_tuples(T, C)
     for t, p in (observed or {}).items():
         tuples = tuples[tuples[:, t] == p]
-    m = tuples.size(0)
-    rep = lambda t: t.expand(m, *t.shape[1:]).contiguous()
-    x = rep(ids).gather(2, tuples[..., None])[..., 0]
-    none_missing = torch.zeros(m, T, dtype = torch.bool, device = DEV)
-    return tuples, H._ref_hmm(tab, tuple(rep(t) for t in ext), rep(ids), rep(lp), x, none_missing, K)
+    out = []
+    for c0 in range(0, tuples.size(0), 256):    # (the reference's transitions [m, N, S, N] a chunk: 66^2 tuples at once
+        tup = tuples[c0:c0 + 256]               #  71 GiB)
+        m = tup.size(0)
+        rep = lambda t: t.expand(m, *t.shape[1:]).contiguous()
+        x = rep(ids).gather(2, tup[..., None])[..., 0]
+        none_missing = torch.zeros(m, T, dtype = torch.bool, device = DEV)
+        out.append(H._ref_hmm(tab, tuple(rep(t) for t in ext), rep(ids), rep(lp), x, none_missing, K))
+    return tuples, torch.cat(out)
 
 
 def _slot_blind_joint(tab, ext, ids, lp, K):
