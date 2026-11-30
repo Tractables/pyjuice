@@ -39,6 +39,12 @@ EXTERNAL_PARAMS_ROWS_KWARG = "external_params_rows"
 # its sign (the destinations' `fold`; `SumParameterization.takes_external_rows`)
 EXTERNAL_PARAMS_GRAD_SIGNS_KWARG = "_external_params_grad_signs"
 
+# Query kwarg (private: `juice.queries.conditional`'s and `juice.queries.sample`'s) -- a dict an inner layer's pass
+# records into what an input layer's read-out or draw needs of it, keyed as the two agree (`LowRank(top_k)`: a reading
+# sum's posterior counts of its leaf's slots, `SumParameterization.input_conditional`; the slot its draw took,
+# `SumParameterization.input_sample`); the sampler's also holds `"conditional"`
+QUERY_RECORDS_KWARG = "_query_records"
+
 # The flat staging buffer the views point into, supplied by the PC so that kernels spanning several
 # nodes can address it directly instead of taking one pointer per node
 EXTERNAL_PARAMS_BUFFER_KWARG = "sum_external_params_buffer"
@@ -106,6 +112,20 @@ class ExternalNodeInfo():
                f"buffers={self.buffer_names})"
 
 
+class GroupSlice:
+    """A node's tensors staged in place as slices of its external-parameter group's concatenated tensors -- made into
+    views where first read (`StagedExternalParams`): the group's `key`, the node's place among the group's members
+    (`index`), and along each of its tensors' group axis (dim 1) where its slice `starts` and how far it extends
+    (`sizes`); every member's extents (`all_sizes`, a tensor's list each). Static: kept per group and batch size."""
+    __slots__ = ("key", "index", "starts", "sizes", "all_sizes")
+
+    def __init__(self, key, index, starts, sizes, all_sizes):
+        self.key, self.index, self.starts, self.sizes, self.all_sizes = key, index, tuple(starts), tuple(sizes), all_sizes
+
+
+_ABSENT = object()
+
+
 class StagedExternalParams(dict):
     """
     An `{ns: tensors}` mapping whose tensors are views into the PC's external-parameter staging
@@ -127,6 +147,83 @@ class StagedExternalParams(dict):
     """
     fresh = False
     fold = None
+    #: The nodes whose tensors no launch a CUDA graph captures reads where they lie, this call: their
+    #: parameterization's captured launches read the tensors' addresses from device arguments it rewrote eagerly
+    #: before the pass, or read them not at all -- keyed in a graph by their layout, not their address
+    #: (`TensorCircuit._graph_key_options`). Marked a call by the parameterization (`LowRank(top_k)`'s leaf pass:
+    #: `lowrank/top_k_stack.repoint`); none by default.
+    rebound = frozenset()
+    #: With :attr:`rebound`, what a graph's key holds of those nodes instead of their tensors, set with them: what
+    #: makes the captured launches' arguments this call's (`LowRank(top_k)`: the persistent stacks that took this call's
+    #: tensors -- kept while a graph that baked them lives, their identities its own --, the nodes marked).
+    rebound_key = None
+    #: The groups staged in place whole, by key: their tensors this call. Their nodes' entries are `GroupSlice`s until
+    #: read -- a node's views made then (`__getitem__`, `get`, `items`, `values`): its own for a group's first few
+    #: reads, after them every member's at once, by one split a tensor (one view a call is ~1 us, a split's ~0.4 us a
+    #: view) --, so a call makes the views it reads (MEASURED, the Codpula head at 2 samples: 157 views a forward, 66
+    #: us of its host time, read by no kernel's launch); :func:`group_slice` reads an entry without making any (a
+    #: parameterization whose launches read the groups).
+    group_cats = None
+    #: A group's reads one by one before the rest of it is made at once
+    GROUP_READS_ALONE = 3
+
+    def _made(self, ns, value):
+        if type(value) is not GroupSlice:
+            return value
+        key, cats = value.key, self.group_cats[value.key]
+        reads = self.__dict__.setdefault("_group_reads", {})
+        reads[key] = reads.get(key, 0) + 1
+        if reads[key] <= self.GROUP_READS_ALONE:
+            made = tuple(t.narrow(1, s, n) for t, s, n in zip(cats, value.starts, value.sizes))
+            dict.__setitem__(self, ns, made)
+            return made
+        splits = [torch.split(t, sizes, dim = 1) for t, sizes in zip(cats, value.all_sizes)]
+        for other, entry in list(dict.items(self)):
+            if type(entry) is GroupSlice and entry.key == key:
+                dict.__setitem__(self, other, tuple(sp[entry.index] for sp in splits))
+        return dict.__getitem__(self, ns)
+
+    def __getitem__(self, ns):
+        return self._made(ns, dict.__getitem__(self, ns))
+
+    def get(self, ns, default = None):
+        value = dict.get(self, ns, _ABSENT)
+        return default if value is _ABSENT else self._made(ns, value)
+
+    def items(self):
+        return [(ns, self._made(ns, value)) for ns, value in list(dict.items(self))]
+
+    def values(self):
+        return [self._made(ns, value) for ns, value in list(dict.items(self))]
+
+    def pop(self, ns, *default):
+        if dict.__contains__(self, ns):
+            value = self[ns]
+            dict.__delitem__(self, ns)
+            return value
+        if default:
+            return default[0]
+        raise KeyError(ns)
+
+    def popitem(self):
+        ns = next(reversed(dict.keys(self)))
+        return ns, self.pop(ns)
+
+    def setdefault(self, ns, default = None):
+        if dict.__contains__(self, ns):
+            return self[ns]
+        dict.__setitem__(self, ns, default)
+        return default
+
+    def copy(self):
+        """A plain dict of the entries, every one made (`dict.copy`'s type)."""
+        return {ns: value for ns, value in self.items()}
+
+    def group_slice(self, ns):
+        """`(the group's tensors, its GroupSlice)` of a node staged in place with its group and not read yet, else
+        None -- nothing made."""
+        value = dict.get(self, ns)
+        return (self.group_cats[value.key], value) if type(value) is GroupSlice else None
 
     def claim(self, tensors) -> bool:
         """Whether the caller is the first writer, in this backward, of the destination `tensors` (a node's
@@ -259,6 +356,10 @@ class ParameterizedSumLayer(SumLayer):
     def cuda_graph_safe(self) -> bool:
         """Delegated to the descriptor: only a parameterization that declares it is captured."""
         return self.parameterization.cuda_graph_safe
+
+    def cuda_graph_safe_call(self, kind: str, batch_size: int, options: dict) -> bool:
+        """Delegated to the descriptor (:func:`SumParameterization.cuda_graph_safe_call`)."""
+        return self.parameterization.cuda_graph_safe_call(self, kind, batch_size, options)
 
     def cuda_graph_state(self):
         """Delegated to the descriptor, which owns what its forward hands to its backward."""
@@ -699,6 +800,13 @@ class ParameterizedSumLayer(SumLayer):
 
         return None
 
+    def stream_fusion_accepts(self, extra: frozenset, gated: bool) -> bool:
+        """`SumLayer.stream_fusion_accepts`: for a gated call its parameterization's answer
+        (`SumParameterization.stream_fusion_accepts`), else the plain layer's."""
+        if not gated:
+            return super().stream_fusion_accepts(extra, gated)
+        return self.parameterization.stream_fusion_accepts(self, extra)
+
     def _stream_fusion(self, fast_key: tuple, children: Tuple[torch.Tensor, int]) -> Optional[tuple]:
         """The fused stream forward a call of ``fast_key``'s shape can take over the product group below (``children``):
         the parameterization's, where it forms the node values with the product fused (`stream_fusion_plan`, a gated
@@ -926,9 +1034,11 @@ class ParameterizedSumLayer(SumLayer):
                kwargs.get("precision", "auto"), tuple(kwargs))
         return key, own[1]
 
-    def _check_staged_batch(self, ns_tensors, num_samples: int) -> None:
+    def _check_staged_batch(self, ns_tensors, num_samples: int, rows = None) -> None:
         """
-        The staged tensors must describe THIS many samples.
+        The staged tensors must describe THIS many samples -- or, read through a map of rows (`rows`, the forward's
+        `external_params_rows`: one entry a sample, `SumParameterization.takes_external_rows`), the rows' batch, the
+        map the draw's.
 
         The compiled tables express offsets in per-batch units and the kernels multiply by the sample
         count, so tensors staged for another batch would be read at addresses scaled by the wrong
@@ -936,12 +1046,21 @@ class ParameterizedSumLayer(SumLayer):
         validation for already-staged views, which is exactly the case this can arise in.
         """
         for ns_info, tensors in ns_tensors:
-            shapes = self.parameterization.storage_shapes(ns_info.ns, num_samples)
-            for tensor, shape in zip(tensors, shapes):
+            # (the storage's batch axis: where the shapes of one and of two samples differ)
+            one = self.parameterization.storage_shapes(ns_info.ns, 1)
+            two = self.parameterization.storage_shapes(ns_info.ns, 2)
+            axes = [next((d for d, (a, b) in enumerate(zip(s1, s2)) if a != b), None) for s1, s2 in zip(one, two)]
+            mapped = rows is not None and self.parameterization.takes_external_rows(ns_info.ns)
+            if mapped:
+                assert rows.numel() == num_samples, \
+                    f"Sampling {num_samples} sample(s) through a map of {rows.numel()} rows of external parameters."
+            for tensor, axis, k in zip(tensors, axes, range(len(axes))):
+                batch = tensor.size(axis) if mapped and axis is not None else num_samples
+                shape = self.parameterization.storage_shapes(ns_info.ns, batch)[k]
                 if tuple(tensor.size()) == tuple(shape):
                     continue
 
-                staged_batch = tensor.size(-1)
+                staged_batch = tensor.size(axis) if axis is not None else "?"
                 raise AssertionError(
                     f"Sampling {num_samples} sample(s) from this circuit, but the external sum "
                     f"parameters staged on it are for a batch of {staged_batch}.\n\n"
@@ -972,7 +1091,7 @@ class ParameterizedSumLayer(SumLayer):
         if len(ns_tensors) == 0:
             return False
 
-        self._check_staged_batch(ns_tensors, node_samples.size(1))
+        self._check_staged_batch(ns_tensors, node_samples.size(1), kwargs.get(EXTERNAL_PARAMS_ROWS_KWARG))
         self.parameterization.sample_layer(
             self, ns_tensors, node_mars, element_mars, params, node_samples, element_samples,
             rows, erows, seed_ptr, conditional = conditional, **kwargs
@@ -1005,7 +1124,7 @@ class ParameterizedSumLayer(SumLayer):
         if len(ns_tensors) == 0:
             return False
 
-        self._check_staged_batch(ns_tensors, num_samples)
+        self._check_staged_batch(ns_tensors, num_samples, kwargs.get(EXTERNAL_PARAMS_ROWS_KWARG))
 
         self.parameterization.sample_layer_pairs(
             self, ns_tensors, node_mars, element_mars, params, node_samples, element_samples,

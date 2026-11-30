@@ -121,6 +121,14 @@ def _hmm_pc(T, N, K, r, re, tab, V = V, tie_leaves = True):
     return pc, trans, leaves
 
 
+def _never_fuses(pc):
+    """`pc` never handing a product layer group to the sums above it (`TensorCircuit._stream_fusion_groups`,
+    `_stream_fusion_bk_groups`): for the tests counting a pass's calls -- the decisions' trials run a layer's passes
+    again (`lowrank_top_k_fusion_test.py`: the fused passes)"""
+    pc._stream_fusion_groups = pc._stream_fusion_bk_groups = lambda *a, **k: frozenset()
+    return pc
+
+
 def _tables(N, seed, V = V):
     g = torch.Generator().manual_seed(seed)
     mk = lambda *s: torch.log_softmax(torch.randn(*s, generator = g, dtype = torch.float64), dim = -1).to(DEV)
@@ -407,12 +415,26 @@ def test_the_fused_forward_is_the_reference():
         pytest.skip("the CUDA module did not build")
     T, N, C, K, r, re, b, V2 = 3, 128, 70, 64, 20, 8, 4, 80
     tab = _tables(N, 11, V2)
-    pc, _, _ = _hmm_pc(T, N, K, r, re, tab, V2)
+    pc = _never_fuses(_hmm_pc(T, N, K, r, re, tab, V2)[0])
     ext, ids, lp, x, miss = _batch(b, T, N, C, K, r, re, 12, V = V2)
     pext, lp = _pc_ext(ext, T, N), lp.float()
+    import pyjuice.parameterizations.lowrank.top_k_stack as tks
     calls = []
-    real = tkf.forward
-    tkf.forward = lambda *a, **k: (calls.append(1), real(*a, **k))[1]
+    real, real_stacked = tkf.sum_forward, tks.SumStack.forward
+
+    def spy(*a, **k):                                                   # (the node vectors the kernels took: by the
+        got = real(*a, **k)                                             #  pass's stack, or unstacked)
+        if got:
+            calls.append(1)
+        return got
+
+    def spy_stacked(self, ns, children = None):
+        got = real_stacked(self, ns, children)
+        if got:
+            calls.append(1)
+        return got
+
+    tkf.sum_forward, tks.SumStack.forward = spy, spy_stacked
     try:
         vals = {}
         for fused in (False, True):
@@ -427,7 +449,7 @@ def test_the_fused_forward_is_the_reference():
             vals[fused] = (full, vis, one)
     finally:
         tkf.TOP_K_FUSED = True
-        tkf.forward = real
+        tkf.sum_forward, tks.SumStack.forward = real, real_stacked
     assert len(calls) == 3 * (T - 1), len(calls)                                  # (every transition, every call, fused)
     for a, ref in zip(vals[True][:2], vals[False][:2]):
         assert float((a - ref).abs().max()) < 2e-2, float((a - ref).abs().max())
@@ -455,8 +477,10 @@ def test_the_fused_leaf_is_the_torch_passes(C):
     pext, lp = _pc_ext(ext, T, N), lp.float()
     rows = torch.arange(b, device = DEV).repeat(2)
     ran = []
+    import pyjuice.parameterizations.lowrank.top_k_stack as tks
     real_sum, real_leaf, real_bw = tkf.sum_forward, tlf.leaf_forward, tkb.serves
     tkf.sum_forward, tkb.serves = (lambda *a, **k: False), (lambda *a, **k: False)
+    tks.STACKED = False                                                 # (the sums by torch: no stack either)
     tlf.leaf_forward = lambda *a, **k: (lambda got: (ran.append(got), got)[1])(real_leaf(*a, **k))
 
     def passes():
@@ -485,12 +509,52 @@ def test_the_fused_leaf_is_the_torch_passes(C):
     finally:
         tkf.TOP_K_FUSED = True
         tkf.sum_forward, tlf.leaf_forward, tkb.serves = real_sum, real_leaf, real_bw
+        tks.STACKED = True
     assert ran == [False] * 3 + [True] * 3, ran                                     # (the torch passes, then the kernels)
     assert torch.allclose(got[0], ref[0], atol = 1e-4), float((got[0] - ref[0]).abs().max())
     names = ("A", "B", "G", "U", "D", "lp", "leaf F (all observed)", "sums' F (all observed)", "leaf F (visible)",
              "sums' F (visible)")
     for name, a, r_ in zip(names, got[1:], ref[1:]):
         assert _rel(a, r_) < 1e-4, (name, _rel(a, r_))
+
+
+@pytest.mark.parametrize("N, C", [(128, 40), (1024, 72)])
+@pytest.mark.parametrize("by_row", [False, True])
+def test_the_leaf_forward_is_the_same_at_any_share_of_the_nodes(N, C, by_row):
+    """The leaves' forward with the tilts made in it (`tk_leaf_forward_kernel`, INL) at each share of a tile's nodes a
+    warp takes -- KC chunks of 16 (`top_k_leaf_fw_kc`: 8, 4, 2, 1; 0 the batch's) -- the same bits: the log-likelihoods,
+    every node value, the leaf's normalizers, bulk sums, rest-slot tilts and slots' log-weights; a sample a CTA, and
+    (`by_row`) the samples of a row of evidence one CTA (its evidence the rows' batch, read through the map)."""
+    import pyjuice.parameterizations.lowrank.top_k_leaf_fused as tlf
+    mod = tlf.module()
+    if mod is None or not hasattr(mod, "top_k_leaf_fw_kc"):
+        pytest.skip("the CUDA module did not build")
+    T, K, r, re, b, V2 = 4, 64, 20, 8, 3, 300
+    tab = _tables(N, 31, V2)
+    pc, _, leaves = _hmm_pc(T, N, K, r, re, tab, V2)
+    ext, ids, lp, x, miss = _batch(b, T, N, C, K, r, re, 32, V = V2)
+    kw = dict(external_params = _pc_ext(ext, T, N), categorical_evidence_logp = lp.float(), soft_evidence_cat_ids = ids)
+    if by_row:
+        rows = torch.arange(b, device = DEV).repeat(2)
+        kw["external_params_rows"] = rows
+        x, miss = x[rows], miss[rows]
+    layer = pc.input_layer_group[0]
+    got = {}
+    try:
+        for kc in (8, 4, 2, 1, 0):
+            mod.top_k_leaf_fw_kc(kc)
+            with torch.no_grad():
+                ll = pc(x, missing_mask = miss, **kw).view(-1)
+            st = layer.__dict__[tlf._STATE]
+            assert st["tau"] is None                                     # (the tilts made in the forward)
+            assert (st["ord"].numel() > 0) == by_row, st["ord"]          # (by_row: a row's samples a CTA)
+            got[kc] = [ll.clone(), pc.node_mars.clone()] + [st[k].clone() for k in ("lz", "lb", "tauK", "logw")]
+    finally:
+        mod.top_k_leaf_fw_kc(0)
+    names = ("ll", "node values", "lz", "lb", "tauK", "logw")
+    for kc in (4, 2, 1, 0):
+        for name, a, w_ in zip(names, got[kc], got[8]):
+            assert torch.equal(a, w_), (kc, name, float((a - w_).abs().nan_to_num().max()))
 
 
 @pytest.mark.parametrize("re, S, layout, T", [(64, 65, "groups", 4), (20, 9, "groups", 4), (6, 65, "ranks strided", 4),
@@ -595,8 +659,10 @@ def test_the_fused_leaf_em_statistics_are_the_torch_passes(N, V2, tied):
     pext, lp = _pc_ext(ext, T, N), lp.float()
     rows = torch.arange(b, device = DEV).repeat(2)
     ran = []
+    import pyjuice.parameterizations.lowrank.top_k_stack as tks
     real_sum, real_leaf, real_bw = tkf.sum_forward, tlf.leaf_forward, tkb.serves
     tkf.sum_forward, tkb.serves = (lambda *a, **k: False), (lambda *a, **k: False)
+    tks.STACKED = False                                                 # (the sums by torch: no stack either)
     tlf.leaf_forward = lambda *a, **k: (lambda got: (ran.append(got), got)[1])(real_leaf(*a, **k))
 
     def passes():
@@ -625,6 +691,7 @@ def test_the_fused_leaf_em_statistics_are_the_torch_passes(N, V2, tied):
     finally:
         tkf.TOP_K_FUSED = True
         tkf.sum_forward, tlf.leaf_forward, tkb.serves = real_sum, real_leaf, real_bw
+        tks.STACKED = True
     assert ran == [False] * 3 + [True] * 3, ran                                     # (the torch passes, then the kernels)
     for name, a, r_ in zip(("all observed", "visible", "the conditional's (mask)"), got, ref):
         assert _rel(a, r_) < 1e-4, (name, _rel(a, r_))
@@ -644,7 +711,7 @@ def test_the_backward_kernels_are_the_reference():
         pytest.skip("the CUDA module did not build, or no Triton")
     T, N, C, K, r, re, b, V2 = 3, 128, 70, 64, 20, 8, 4, 80
     tab = _tables(N, 31, V2)
-    pc, _, _ = _hmm_pc(T, N, K, r, re, tab, V2)
+    pc = _never_fuses(_hmm_pc(T, N, K, r, re, tab, V2)[0])
     ext, ids, lp, x, miss = _batch(b, T, N, C, K, r, re, 32, V = V2)
     pext, lp = _pc_ext(ext, T, N), lp.float()
     rows = torch.arange(b, device = DEV).repeat(2)
@@ -707,7 +774,7 @@ def test_the_backward_kernels_give_a_sample_its_own_gradients_through_the_map(ke
     if tkf.top_k_module() is None or tkb.triton is None:
         pytest.skip("the CUDA module did not build, or no Triton")
     T, N, C, K, r, re, V2 = 3, 128, 70, 64, 20, 8, 80
-    pc, _, _ = _hmm_pc(T, N, K, r, re, _tables(N, 33, V2), V2)
+    pc = _never_fuses(_hmm_pc(T, N, K, r, re, _tables(N, 33, V2), V2)[0])
     ext = _batch(4, T, N, C, K, r, re, 34, V = V2)[0]
     rows = torch.tensor([3, 0, 0, 2, 1, 3, 0], device = DEV)                  # (rows read by one, two and three samples)
     _, ids, lp, x, miss = _batch(rows.numel(), T, N, C, K, r, re, 35, V = V2)
@@ -982,7 +1049,7 @@ def test_zero_weights_give_zero_gradients_and_no_em_statistics(kernels, impossib
 def test_tied_sums_make_their_parameters_tables_once_a_pass(monkeypatch):
     """Tied `LowRank(top_k)` sums make their parameters' tables (theta's grid, the forward's and the backward's l2t)
     once a pass and share them (`top_k_fused.theta_tables`), and the sums reading the leaf layer their work items in
-    one launch (`top_k_fused.work_items`): the values bit for bit those of tables and items made at every sum, the
+    one launch (`top_k_leaf_fused.sum_parts`): the values bit for bit those of tables and items made at every sum, the
     gradients and the EM statistics up to the order of the kernels' adds; the next forward makes them again -- an
     update of the parameters in place, through `.data` (no version bump), is seen."""
     import pyjuice.parameterizations.lowrank.top_k_fused as tkf
@@ -1072,6 +1139,32 @@ def test_the_kernels_together_are_the_torch_passes():
     names = ("A", "B", "G", "U", "D", "lp", "sums' F+", "sums' F- / theta", "leaves' F")
     for name, a, r_ in zip(names, got[1:], ref[1:]):
         assert _rel(a, r_) < 5e-3, (name, _rel(a, r_))
+
+
+def test_the_tilts_made_again_have_the_rows_of_tensors(monkeypatch):
+    """Each sample its own evidence, reading its row of tensors through the map (8 samples, 4 rows): the tilts the
+    backward makes again (`top_k_leaf_fused._tilts`: tau [T, Bx, S, M], its kernel reading Bx rows of each position's A
+    and Bt) a row of TENSORS each -- with the evidence's rows (the samples'), the kernel read past the tensors' ends
+    (MEASURED with compute-sanitizer: out-of-bounds reads of `tk_tau_kernel`, an illegal access in a suite where an
+    allocation ended a mapping)."""
+    import pyjuice.parameterizations.lowrank.top_k_leaf_fused as tlf
+    if tlf.module() is None or tlf.tilt_module() is None:
+        pytest.skip("the CUDA modules did not build")
+    pc, (ext, ids, lp, x, miss), (T, N, b) = _mask_case(True)
+    pext, lp = _pc_ext(ext, T, N), lp.float()
+    real, seen = tlf._tilts, []
+
+    def tilts(ops, tau):
+        seen.append((tau.size(1), {int(t.size(0)) for tl in ops for t in tl[:2]}))
+        return real(ops, tau)
+    monkeypatch.setattr(tlf, "_tilts", tilts)
+    ts = {g_: tuple(t.clone().requires_grad_(True) for t in v) for g_, v in pext.items()}
+    ll = pc(x.repeat(2, 1), missing_mask = torch.cat([torch.zeros_like(miss), miss]), external_params = ts,
+            external_params_rows = torch.arange(b, device = DEV).repeat(2), soft_evidence_cat_ids = ids.repeat(2, 1, 1),
+            categorical_evidence_logp = lp.repeat(2, 1, 1), differentiable = True).view(-1)
+    ll.sum().backward()
+    assert seen and all(rows == {bx} for bx, rows in seen), seen                # (the backward's: made again, b rows)
+    assert all(bx == b for bx, _ in seen), seen
 
 
 @pytest.mark.parametrize("by_row", [False, True])

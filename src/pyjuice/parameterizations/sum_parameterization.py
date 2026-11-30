@@ -91,6 +91,14 @@ class SumParameterization():
     #: layer group takes the least of its layers'. None -- the default -- the circuit's.
     param_operands_min_work: Optional[int] = None
 
+    def stream_fusion_accepts(self, layer, extra: frozenset) -> bool:
+        """Whether this parameterization's passes of `layer`, handed the product layer group below (`stream_children`,
+        where it sets `fuses_stream_children`: that group's own passes then not run), honor a call's options beyond the
+        plain regime's -- `extra` their names (`TensorCircuit._stream_fusion_groups`, `_stream_fusion_bk_groups`;
+        `SumLayer.stream_fusion_accepts`): typically the options its own passes read, which it takes alike with or
+        without the product layer. The default honors none: a call with any keeps the product layer's passes."""
+        return not extra
+
     def param_operand_columns(self, batch_size: int) -> int:
         """The columns this parameterization's kernels on that copy run at, for a pass of `batch_size` samples -- what
         the circuit's rule on the copy reckons a layer's work with, and its least columns (16: below them the kernels
@@ -142,6 +150,49 @@ class SumParameterization():
     #: what :func:`cuda_graph_state` returns -- no counters, no caches whose entries a later pass relies on
     #: being refreshed. Host syncs are fine (the capture fails and the pass stays eager).
     cuda_graph_safe: bool = False
+
+    def cuda_graph_safe_call(self, layer, kind: str, batch_size: int, options: dict) -> bool:
+        """
+        Whether a circuit may capture THIS pass of `layer` -- `kind` "forward" or "backward", at `batch_size`
+        samples, its inner layers called with `options` (the pass's keyed options: the buffers aside, the
+        input layers' per-call evidence left out, `Distribution.call_kwargs`) -- in a CUDA graph. Asked on
+        every pass that may record or replay one, a False keeping that pass eager; a parameterization whose
+        passes are graph-safe only in some calls overrides this. The default, :attr:`cuda_graph_safe`.
+
+        A True is the contract of :attr:`cuda_graph_safe` for that pass -- its hooks leave nothing on the
+        host but :func:`cuda_graph_state`, nothing launched once -- and more: every tensor its captured
+        launches read either keyed (the pass's buffers and options, by address) or refreshed IN PLACE each
+        call by what runs eagerly (the input layers; the staging, whose copy this parameterization asks
+        for where it may be captured: :func:`stages_by_copy`), so that a replay reads this call's values.
+        """
+        return self.cuda_graph_safe
+
+    def cuda_graph_safe_layers(self, layers, kind: str, batch_size: int, options: dict) -> bool:
+        """
+        :func:`cuda_graph_safe_call` of every one of `layers` -- the circuit's inner layers of this parameterization
+        that decide call by call --, asked once a pass that may record or replay a graph: True where every one is
+        graph-safe for it. The default asks each; a parameterization whose layers' answers share their work overrides
+        this.
+        """
+        return all(self.cuda_graph_safe_call(layer, kind, batch_size, options) for layer in layers)
+
+    def restore_cuda_graph_states(self, layer_states) -> None:
+        """
+        :func:`restore_cuda_graph_state` of every `(layer, state)` of `layer_states` -- the circuit's stateful inner
+        layers of this parameterization --, after a replay, at once. The default restores each.
+        """
+        for layer, state in layer_states:
+            self.restore_cuda_graph_state(layer, state)
+
+    def stages_by_copy(self, ns, batch_size: int) -> bool:
+        """
+        Whether this call's forward copies `ns`'s external tensors into the staging buffer -- at one
+        address call after call, which a replayed CUDA graph reads -- where they could be handed to the
+        layers in place (:func:`reads_in_place`): True wherever a pass of `ns`'s layer may be captured at
+        this batch size (:func:`cuda_graph_safe_call`; a False there costs only the copy). The default,
+        :attr:`cuda_graph_safe`.
+        """
+        return self.cuda_graph_safe
 
     def cuda_graph_state(self, layer):
         """
@@ -286,6 +337,28 @@ class SumParameterization():
         the tensors' gradients --: True, done (the distribution's own backward does not run); False, none were given.
         """
         raise NotImplementedError(f"{self.get_signature()} does not parameterize input nodes.")
+
+    def input_conditional(self, layer, node_flows, kwargs, rows: dict, num_rows: int, over_candidates: bool = False):
+        """
+        `juice.queries.conditional` of an input layer whose node vectors were given tensors (:func:`input_forward_replaces`):
+        `[B, num_rows, num_cats]`, the posterior of each target variable `v` in row `rows[v]`, from the backward's
+        log-space `node_flows` -- with `over_candidates`, `[B, num_rows, C]` over each target's candidates (the
+        evidence's `soft_evidence_cat_ids`, in their order) --; the rows of the variables the layer has none of, zero.
+        `kwargs` holds what the inner layers' backward recorded for it (`QUERY_RECORDS_KWARG`).
+        """
+        raise NotImplementedError(f"{self.get_signature()} does not answer conditional queries of input nodes.")
+
+    def input_sample(self, layer, samples, node_flows, kwargs, seed = None) -> bool:
+        """
+        `juice.queries.sample`'s draw of an input layer: a value for each sample's selected node of the layer (`node_flows`
+        1 there) into `samples [num_vars, B]`; True, done. False (the default): the distribution's own draw -- refused
+        where the layer's node vectors were given tensors (:func:`input_forward_replaces`), which it would ignore.
+        `kwargs` holds what the inner layers' draws recorded for it (`QUERY_RECORDS_KWARG`).
+        """
+        if self.input_forward_replaces(layer, kwargs):
+            raise NotImplementedError(f"{self.get_signature()} does not draw samples of input nodes it was given "
+                                      f"tensors for.")
+        return False
 
     def tensor_shapes(self, ns, batch_size: int) -> Tuple[Tuple[int,...],...]:
         """
@@ -1090,6 +1163,28 @@ class SumParameterization():
             f"per-sample parameters and quietly return samples from a different distribution than "
             f"the forward pass scores, so it is refused instead."
         )
+
+    def sample_levels(self, pc, plan, layer_id: int, node_samples, seed_ptr, conditional: bool, kwargs: dict) -> int:
+        """
+        Take over the structural top-down pass (`juice.queries.sample`) from inner layer group `layer_id` -- a sum group
+        whose layer has this parameterization -- down: a run of levels drawn by the parameterization itself (one
+        launch for many levels, where per-level launches would be the pass's cost), the frontier `node_samples` left as
+        the scoped pass would leave it. Returns the number of layer groups taken; 0 (the default): none, the scoped
+        pass draws the group itself.
+        """
+        return 0
+
+    def prepare_sample_levels(self, pc, plan, layer_id: int, num_samples: int, conditional: bool, kwargs: dict):
+        """
+        Before a draw's top-down pass that a CUDA graph may capture, eagerly (`juice.queries.sample` inside a
+        `fast_inference` scope that records graphs): what :func:`sample_levels` at group `layer_id` will read made
+        ready at addresses a replay reads, re-pointed at this call's tensors. Returns `(groups, token, nodes)`: the
+        groups that walk takes (0: none -- the default, nothing prepared), what a draw's graph is keyed on for what it
+        re-pointed, and the external nodes whose tensors its captured launches read through that (their addresses
+        out of the key). A draw of the walk's layers is graph-safe only where prepared (:func:`cuda_graph_safe_call`
+        with kind "sample").
+        """
+        return 0, None, ()
 
     def sample_layer_pairs(self, layer, ns_tensors, node_mars, element_mars, params, node_samples,
                            element_samples, ind_target, ind_n, ind_b, conditional: bool = False,

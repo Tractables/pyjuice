@@ -6,7 +6,7 @@ import random
 from collections import OrderedDict
 from typing import Optional
 
-from pyjuice.layer.parameterized_sum_layer import ParameterizedSumLayer
+from pyjuice.layer.parameterized_sum_layer import ParameterizedSumLayer, QUERY_RECORDS_KWARG
 from pyjuice.model import TensorCircuit
 from pyjuice.model.tensorcircuit import device_grad_controller
 
@@ -49,7 +49,7 @@ class _PlanTape():
         self.steps = []
         self.cursor = 0
         self.replaying = replaying
-        # Set only on the opt-in CUDA-graph path; see `sample(use_cudagraph = True)`
+        # Set only where the draw records CUDA graphs (a `fast_inference` scope's: `_draw_graphs`)
         self.graph = None
         # The device pointers `graph` was captured with; see `_graph_bindings`
         self.bindings = None
@@ -134,24 +134,87 @@ def _plan_tape(pc: TensorCircuit, num_samples: int, conditional: bool) -> _PlanT
     return tape
 
 
-def _assert_graphable(pc, do_calibration, requires_sd: bool) -> None:
+def _draw_graphs(pc, plan, num_samples: int, conditional: bool, use_scope_plan: bool, do_calibration: bool,
+                 kwargs: dict):
     """
-    Refuse a CUDA-graph capture that would be wrong, rather than capturing it.
+    `(use, prepared)`: whether this draw's top-down pass records and replays a CUDA graph, and what the
+    parameterizations that walk runs of levels prepared for it eagerly (`_prepare_draw`).
 
-    :param requires_sd: whether the pass being captured replays a recorded index plan. The pair-list
-                        pass does, so capturing it is only correct where that plan repeats -- i.e. on
-                        a structured-decomposable circuit. The scoped pass derives its layout from the
-                        circuit instead, so its shapes are static for ANY circuit and the requirement
-                        does not apply.
+    Only inside a `pyjuice.fast_inference` scope that allows graphs (`cudagraphs_allowed`) -- whose contract keeps the
+    buffers a capture bakes in where they are, and whose exit frees what it captured --, never elsewhere. Then where
+    the draw is graph-safe: on the GPU, not inside a caller's own capture, never under `_do_calibration`; the scoped
+    pass on any circuit (its layout derives from the circuit), the pair-list pass on a structured-decomposable one
+    only (it replays a recorded index plan, which repeats only there); every inner layer's draw graph-safe for this
+    call -- its parameterization's static `cuda_graph_safe`, or `cuda_graph_safe_call` with kind "sample" for one that
+    decides call by call, after its preparation (`SumParameterization.prepare_sample_levels`).
     """
-    assert torch.cuda.is_available(), "`use_cudagraph` needs a CUDA device."
-    assert not do_calibration, "`use_cudagraph` is not supported together with `_do_calibration`."
-    if requires_sd:
-        assert getattr(pc, "is_structured_decomposable", False), (
-            "`use_cudagraph = True` with `_use_scope_plan = False` needs a structured-decomposable "
-            "circuit: that pass replays a recorded index plan, and without one vtree the plan changes "
-            "from call to call. The default (scoped) pass has no such restriction."
-        )
+    from pyjuice.utils.fast_inference import cudagraphs_allowed
+    if not cudagraphs_allowed() or do_calibration or pc.device.type != "cuda" or \
+            torch.cuda.is_current_stream_capturing():
+        return False, ()
+    if not use_scope_plan and not getattr(pc, "is_structured_decomposable", False):
+        return False, ()
+    if not pc._cuda_graphs_statically_usable():
+        return False, ()
+    prepared = _prepare_draw(pc, plan, num_samples, conditional, kwargs) if use_scope_plan else ()
+    return pc._cuda_graphs_usable(False, "sample", num_samples, kwargs), prepared
+
+
+def _prepare_draw(pc, plan, num_samples: int, conditional: bool, kwargs: dict) -> tuple:
+    """The eager preparations of the sum groups whose parameterization walks a run of levels itself, in the scoped
+    pass's order (`_scoped_top_down`'s `sample_levels`; `SumParameterization.prepare_sample_levels`): `(token, nodes)`
+    each -- what a draw's graph is keyed on instead of those nodes' tensors."""
+    out = []
+    layer_id = len(pc.inner_layer_groups) - 1
+    while layer_id >= 0:
+        layer_group = pc.inner_layer_groups[layer_id]
+        taken = 0
+        if layer_group.is_sum():
+            layers = list(layer_group)
+            if len(layers) == 1 and isinstance(layers[0], ParameterizedSumLayer) and \
+                    layers[0].parameterization is not None:
+                taken, token, nodes = layers[0].parameterization.prepare_sample_levels(
+                    pc, plan, layer_id, num_samples, conditional, kwargs)
+                if taken > 0:
+                    out.append((token, frozenset(nodes)))
+        layer_id -= max(taken, 1)
+    return tuple(out)
+
+
+def _capture_draw(pc, state: dict, run, bindings) -> None:
+    """
+    The draw's pass run for real -- the call's own draw -- then captured into `state`'s graph under `bindings`, on a
+    side stream: the bare `capture_begin` / `capture_end` (`torch.cuda.graph` synchronizes the device and empties the
+    allocator's cache on every capture), "thread_local" (another thread's CUDA calls do not break it). A pass that
+    cannot be captured (a host sync; a parameterization's veto) stays eager for these bindings, not retried, with a
+    warning once.
+    """
+    side = torch.cuda.Stream()
+    side.wait_stream(torch.cuda.current_stream())
+    failure = None
+    with torch.cuda.stream(side):
+        run()
+        graph = torch.cuda.CUDAGraph()
+        graph.capture_begin(capture_error_mode = "thread_local")
+        try:
+            run()
+            graph.capture_end()
+        except BaseException as e:
+            try:
+                graph.capture_end()
+            except Exception:
+                pass
+            if not isinstance(e, Exception):
+                raise
+            failure = e
+    torch.cuda.current_stream().wait_stream(side)
+    if failure is not None:
+        state["graph"], state["bindings"], state["failed"] = None, None, bindings
+        pc._warn_cuda_graph_once(("draw failed",),
+            f"could not capture a draw's top-down pass into a CUDA graph ({type(failure).__name__}: "
+            f"{str(failure).splitlines()[0][:200]}); it runs eagerly.")
+        return
+    state["graph"], state["bindings"] = graph, bindings
 
 
 def _drop_caches_if_moved(pc: TensorCircuit) -> None:
@@ -176,6 +239,14 @@ def _drop_caches_if_moved(pc: TensorCircuit) -> None:
         pc.__dict__.pop(name, None)
 
 
+def drop_draw_graphs(pc: TensorCircuit) -> None:
+    """Forget the draws' CUDA graphs and the buffers they baked in (`TensorCircuit._release_scope_graphs`: a
+    `fast_inference` scope's exit): the scoped pass's persistent states, the pair-list pass's graphs."""
+    pc.__dict__.pop("_sample_scoped_states", None)
+    for tape in pc.__dict__.get("_sample_plans", {}).values():
+        tape.graph, tape.bindings, tape.uniforms, tape._frontier = None, None, None, None
+
+
 def _scope_plan(pc: TensorCircuit):
     """The circuit's frontier layout, derived once and cached on it."""
     plan = pc.__dict__.get("_sample_scope_plan")
@@ -198,7 +269,7 @@ def _fused_plan(pc: TensorCircuit, plan):
     return fp or None
 
 
-def _graph_bindings(pc, conditional: bool, staged = None, fused: bool = False):
+def _graph_bindings(pc, conditional: bool, staged = None, fused: bool = False, prepared = ()):
     """
     Everything about the circuit that a captured pass BAKES IN, as a comparable signature.
 
@@ -217,6 +288,10 @@ def _graph_bindings(pc, conditional: bool, staged = None, fused: bool = False):
     captured with no gates has no gate kernels in it at all, so replaying it for a gated draw would
     drop the gate entirely rather than read it from the wrong place.
 
+    The nodes a parameterization's eager preparation covers (`prepared`: `(token, nodes)` each,
+    `SumParameterization.prepare_sample_levels`) -- whose tensors its captured launches read through what it re-pointed
+    at them this call -- are in it by that token instead of their addresses.
+
     :returns: a hashable signature; when it changes, the graph has to be recaptured.
     """
     # An unconditional draw stages into its OWN buffer and deliberately does not touch
@@ -226,9 +301,12 @@ def _graph_bindings(pc, conditional: bool, staged = None, fused: bool = False):
     if staged is None:
         staged = getattr(pc, "_staged_external_params", None)
     staged = staged or {}
+    covered = frozenset().union(*(nodes for _, nodes in prepared)) if prepared else frozenset()
+    # (the covered nodes' entries not read: a staged mapping makes a group's views where read --
+    # `StagedExternalParams.group_cats`)
     external = tuple(sorted(
-        (id(ns), tuple(t.data_ptr() for t in tensors))
-        for ns, tensors in staged.items()
+        (id(ns), tuple(t.data_ptr() for t in staged[ns]))
+        for ns in staged.keys() if ns not in covered
     ))
 
     # `fused` is in the signature because the two passes are DIFFERENT kernel sequences captured into
@@ -238,13 +316,14 @@ def _graph_bindings(pc, conditional: bool, staged = None, fused: bool = False):
     # circuit where only one of the two is correct, would be silently wrong rather than merely slow.
     return (pc.node_mars.data_ptr() if pc.node_mars is not None else 0,
             pc.element_mars.data_ptr() if pc.element_mars is not None else 0,
-            pc.params.data_ptr(), pc.params.dtype, bool(conditional), bool(fused), external)
+            pc.params.data_ptr(), pc.params.dtype, bool(conditional), bool(fused), external,
+            tuple(token for token, _ in prepared))
 
 
 def _scoped_state(pc, plan, num_samples: int, conditional: bool, persistent: bool,
                   gated: bool = False):
     """
-    The scoped pass's buffers, and its CUDA graph when one was asked for.
+    The scoped pass's buffers, and its CUDA graph where the draw records one (`_draw_graphs`).
 
     Held across calls only when capturing: a captured launch keeps the pointers it was recorded with,
     so those buffers must not move. An ordinary draw allocates and lets go, which keeps `sample()`
@@ -254,7 +333,7 @@ def _scoped_state(pc, plan, num_samples: int, conditional: bool, persistent: boo
     always computes `W` lanes, so a request for fewer can replay it and read the first `num_samples`
     columns; only a request for MORE has to reallocate and recapture. A decode loop whose batch
     shrinks as sequences finish would otherwise capture a graph per size -- each capture costing
-    three live passes -- and then evict them through an 8-entry cache, which is slower than not using
+    a live pass and the capture -- and then evict them through an 8-entry cache, which is slower than not using
     a graph at all.
 
     **A conditional draw cannot share.** Its kernels address `pc.node_mars` as
@@ -302,8 +381,21 @@ def _scoped_top_down(pc, plan, node_samples, element_samples, seed_ptr, conditio
     node_samples.fill_(-1)
     node_samples[plan.root_row, :] = pc.root_ns._output_ind_range[0]
 
-    for layer_id in range(len(pc.inner_layer_groups) - 1, -1, -1):
+    layer_id = len(pc.inner_layer_groups) - 1
+    while layer_id >= 0:
         layer_group = pc.inner_layer_groups[layer_id]
+
+        # A sum group whose layer's parameterization walks a run of levels itself (`sample_levels`): those groups taken
+        taken = 0
+        if layer_group.is_sum() and not do_calibration:
+            layers = list(layer_group)
+            if len(layers) == 1 and isinstance(layers[0], ParameterizedSumLayer) and \
+                    layers[0].parameterization is not None:
+                taken = layers[0].parameterization.sample_levels(pc, plan, layer_id, node_samples, seed_ptr,
+                                                                 conditional, kwargs)
+        if taken > 0:
+            layer_id -= taken
+            continue
 
         if layer_group.is_sum():
             element_samples.fill_(-1)
@@ -350,9 +442,11 @@ def _scoped_top_down(pc, plan, node_samples, element_samples, seed_ptr, conditio
                         node_samples, element_samples, rows
                     )
 
+        layer_id -= 1
+
 
 def sample(pc: TensorCircuit, num_samples: Optional[int] = None, conditional: bool = False,
-           use_cudagraph: bool = False, fuse_top_down: bool = False, _use_scope_plan: bool = True,
+           fuse_top_down: bool = False, _use_scope_plan: bool = True,
            _sample_input_ns: bool = True, _do_calibration: bool = False, **kwargs):
     """
     Draw samples from a PC by performing a top-down ancestral sampling pass.
@@ -383,14 +477,6 @@ def sample(pc: TensorCircuit, num_samples: Optional[int] = None, conditional: bo
     it too. Under `conditional = True` they are instead taken from the forward pass that produced
     `pc.node_mars` -- `element_mars` was built under those gates, so the draw has to use them -- and
     passing them here only has to name the same nodes.
-
-    :param use_cudagraph: capture the top-down pass into a CUDA graph and replay it. OPT-IN, because
-                          a graph owns a private memory pool and the frontier buffers it was captured
-                          with, held for the circuit's lifetime -- worth it for a sampling loop, not
-                          for a one-off draw. Needs `pc.is_structured_decomposable` (the index plan
-                          must repeat, or a replay is simply wrong) and is refused otherwise. One
-                          graph is kept per `(num_samples, conditional)`, bounded with the plans.
-    :type use_cudagraph: bool
 
     :param fuse_top_down: run the whole CONDITIONAL top-down as one kernel instead of the ~5 launches
                           per level the ordinary walk needs. OPT-IN and SHAPE-GATED: it declines --
@@ -425,6 +511,13 @@ def sample(pc: TensorCircuit, num_samples: Optional[int] = None, conditional: bo
               them -- one per variable, never two.
     :rtype: torch.Tensor
 
+    :note: **CUDA graphs.** Inside a :func:`pyjuice.fast_inference` scope that allows them (its
+           `allow_cudagraph`, on by default), the top-down pass is captured into a CUDA graph at its first
+           draw of a shape and replayed by the later ones -- where it is graph-safe (every inner layer's draw;
+           the default scoped pass on any circuit, `_use_scope_plan = False` on a structured-decomposable one;
+           never with `_do_calibration`); the scope's exit frees what it captured. Elsewhere the pass runs
+           eagerly. A replayed draw is fresh: its seed is refilled outside the graph on every call.
+
     :note: **the frontier's ids are GLOBAL node ids**, and a circuit may have more than one input
            layer -- it has one per distribution TYPE, so a model mixing, say, `Categorical` and
            `Bernoulli` variables has two. Decoding therefore has to attribute each id to its owning
@@ -446,6 +539,11 @@ def sample(pc: TensorCircuit, num_samples: Optional[int] = None, conditional: bo
            the first layer's `vids`, which is a device-side assert that poisons the CUDA context.
     """
 
+    if "use_cudagraph" in kwargs:
+        raise TypeError("`sample(use_cudagraph = ...)` was removed: a draw records and replays CUDA graphs inside a "
+                        "`pyjuice.fast_inference` scope that allows them (`allow_cudagraph`, on by default), and "
+                        "runs eagerly elsewhere.")
+
     # PIN THE CURRENT DEVICE to the circuit's own, the way `forward` / `backward` / `mini_batch_em`
     # do (`device_grad_controller`, model/common.py). `pc.to("cuda:1")` does NOT move the current
     # device -- it stays wherever it was -- and this pass launches its own kernels rather than going
@@ -458,11 +556,11 @@ def sample(pc: TensorCircuit, num_samples: Optional[int] = None, conditional: bo
     #
     # `no_grad = False`: sampling never ran under `no_grad` and this is only about the device.
     with device_grad_controller(device = pc.device, no_grad = False):
-        return _sample(pc, num_samples, conditional, use_cudagraph, fuse_top_down,
+        return _sample(pc, num_samples, conditional, fuse_top_down,
                        _use_scope_plan, _sample_input_ns, _do_calibration, kwargs)
 
 
-def _sample(pc, num_samples, conditional, use_cudagraph, fuse_top_down, _use_scope_plan,
+def _sample(pc, num_samples, conditional, fuse_top_down, _use_scope_plan,
             _sample_input_ns, _do_calibration, kwargs):
     """
     The body of :func:`sample`, which is only the device guard around this. `kwargs` arrives as a
@@ -491,6 +589,8 @@ def _sample(pc, num_samples, conditional, use_cudagraph, fuse_top_down, _use_sco
     _drop_caches_if_moved(pc)
 
     pc._check_external_params_kwargs(kwargs)
+    # (what a sum layer's draw hands the input layers' draws: `SumParameterization.input_sample`)
+    kwargs[QUERY_RECORDS_KWARG] = {"conditional": bool(conditional)}
     if conditional:
         pc._resolve_backward_external_params(kwargs)
     else:
@@ -534,8 +634,13 @@ def _sample(pc, num_samples, conditional, use_cudagraph, fuse_top_down, _use_sco
         tape.scratch["compact"] = torch.empty([num_nscopes + 1, num_samples], dtype = torch.long,
                                               device = pc.device)
 
+    # CUDA graphs: a `fast_inference` scope's decision, the draw's parameterizations' eager preparations made first
+    # (`_draw_graphs`)
+    use_cudagraph, prepared = _draw_graphs(pc, _scope_plan(pc) if _use_scope_plan else None, num_samples,
+                                           conditional, _use_scope_plan, _do_calibration, kwargs)
     if use_cudagraph:
-        _assert_graphable(pc, _do_calibration, requires_sd = not _use_scope_plan)
+        from pyjuice.utils.fast_inference import register_cudagraph_owner
+        register_cudagraph_owner(pc)
 
     # Under CUDA-graph capture the frontier buffers have to live at fixed addresses across calls,
     # since a captured launch holds the pointers it was recorded with. Elsewhere they are per-call,
@@ -722,27 +827,16 @@ def _sample(pc, num_samples, conditional, use_cudagraph, fuse_top_down, _use_sco
             # did with the circuit in between (a forward at another batch size), which is not
             # something they should have to track to keep a draw correct.
             bindings = _graph_bindings(pc, conditional, kwargs.get("sum_external_params"),
-                                       fused = fused is not None)
-            if state["graph"] is None or state["bindings"] != bindings:
+                                       fused = fused is not None, prepared = prepared)
+            if state["graph"] is not None and state["bindings"] == bindings:
+                state["graph"].replay()
+            elif state.get("failed") == bindings:
+                _pass()                                     # (could not be captured: eager, not retried)
+            else:
                 state["graph"] = None                       # release the old pool before capturing
-
-                # One live pass so every buffer exists and every kernel is compiled -- capture
-                # tolerates neither an allocation nor a JIT compile -- then capture on a side stream.
-                _pass()
-                stream = torch.cuda.Stream()
-                stream.wait_stream(torch.cuda.current_stream())
-                with torch.cuda.stream(stream):
-                    _pass()
-                torch.cuda.current_stream().wait_stream(stream)
-
-                graph = torch.cuda.CUDAGraph()
-                with torch.cuda.graph(graph):
-                    _pass()
-
-                # Recorded only after a capture that completed: a half-captured graph must not be
-                # taken for a valid one on the next call.
-                state["graph"], state["bindings"] = graph, bindings
-            state["graph"].replay()
+                # (the call's draw run for real, then captured: `_capture_draw` -- a graph recorded only after a
+                # capture that completed)
+                _capture_draw(pc, state, _pass, bindings)
     elif not use_cudagraph:
         _top_down_pass()
     else:
@@ -831,8 +925,8 @@ def _sample(pc, num_samples, conditional, use_cudagraph, fuse_top_down, _use_sco
         # when the buffer is shared, since a view of it would alias the next draw's workspace.
         push_non_neg_ones_to_front(node_samples)
 
-        # A COPY whenever the buffer outlives the call. `use_cudagraph` pins the frontier for the
-        # circuit's lifetime, so returning a view of it hands the caller a tensor the next draw
+        # A COPY whenever the buffer outlives the call. A draw that records graphs pins the frontier for
+        # the scope's lifetime, so returning a view of it hands the caller a tensor the next draw
         # overwrites in place -- two "different" frontiers that share storage. `.contiguous()` does
         # NOT do this: on an already-contiguous slice it returns the same object, which is why the
         # first attempt at this fix changed nothing. An ordinary draw allocates fresh each call and

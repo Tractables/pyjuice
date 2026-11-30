@@ -1,18 +1,20 @@
 """
-`sample(use_cudagraph = True)`.
+A draw's top-down pass replayed from a CUDA graph -- inside a `pyjuice.fast_inference` scope that allows
+graphs (`allow_cudagraph`, on by default), never elsewhere.
 
 Replaying the top-down pass from a CUDA graph removes the per-launch host cost, which is what the
-pass is bound by. It is OPT-IN because a graph owns a private memory pool and pins the frontier
-buffers it was captured with for the circuit's lifetime -- worth it inside a sampling loop, not for a
-one-off draw.
+pass is bound by. It is the SCOPE'S decision because a graph owns a private memory pool and pins the
+frontier buffers it was captured with -- for the scope's lifetime, whose exit frees them; worth it
+inside a sampling loop, not for a one-off draw.
 
 Two things make it delicate, and both are pinned here:
 
   * **a graph freezes scalar kernel arguments.** The sum kernels used to take a seed and call
     `tl.rand(seed, ...)`, so a captured pass would have redrawn the identical sample on every replay.
     Uniforms now come from a buffer refilled outside the graph;
-  * **it is only correct where the index plan repeats**, i.e. on a structured-decomposable circuit,
-    exactly as for the plan cache -- a captured pass replays one specific plan.
+  * **the pair-list pass is only correct where its index plan repeats**, i.e. on a
+    structured-decomposable circuit, exactly as for the plan cache -- a captured pass replays one
+    specific plan; elsewhere it stays eager.
 """
 
 import pytest
@@ -50,17 +52,36 @@ def _non_sd_circuit():
 
 
 @cuda_only
-def test_no_graph_is_captured_by_default():
-    """Opt-in: an ordinary draw must not leave a graph or a pinned frontier behind."""
+def test_no_graph_is_captured_outside_a_scope():
+    """Outside a `fast_inference` scope that allows graphs, an ordinary draw must not leave a graph or a
+    pinned frontier behind -- nor inside one that does not allow them."""
     torch.manual_seed(0)
     pc = _sd_circuit()
 
     for _ in range(3):
         juice.queries.sample(pc, num_samples = 64)
+    with juice.fast_inference(allow_cudagraph = False):
+        for _ in range(3):
+            juice.queries.sample(pc, num_samples = 64)
 
     assert not pc.__dict__.get("_sample_plans", {}), "an ordinary draw recorded a pair-list plan"
     assert not pc.__dict__.get("_sample_scoped_states", {}), \
         "an ordinary draw pinned buffers or captured a graph"
+
+
+@cuda_only
+def test_the_scope_captures_and_its_exit_frees():
+    """Inside the scope the first draw of a shape captures its pass; the scope's exit frees the graph and
+    the buffers it pinned. `use_cudagraph` is no option of `sample` (the scope decides)."""
+    torch.manual_seed(0)
+    pc = _sd_circuit()
+
+    with juice.fast_inference():
+        juice.queries.sample(pc, num_samples = 64)
+        assert pc.__dict__["_sample_scoped_states"][(None, False)]["graph"] is not None
+    assert not pc.__dict__.get("_sample_scoped_states"), "the draw's graph outlived its scope"
+    with pytest.raises(TypeError, match = "fast_inference"):
+        juice.queries.sample(pc, num_samples = 64, use_cudagraph = True)
 
 
 @cuda_only
@@ -72,8 +93,8 @@ def test_replays_draw_fresh_samples():
     torch.manual_seed(0)
     pc = _sd_circuit()
 
-    draws = [juice.queries.sample(pc, num_samples = 256, use_cudagraph = True).clone()
-             for _ in range(4)]
+    with juice.fast_inference():
+        draws = [juice.queries.sample(pc, num_samples = 256).clone() for _ in range(4)]
 
     for i in range(1, len(draws)):
         assert not torch.equal(draws[0], draws[i]), \
@@ -87,20 +108,21 @@ def test_graphed_draws_match_ungraphed_ones(conditional):
     pc = _sd_circuit()
     N = 40_000
 
-    def draw(use_graph):
+    def draw():
         if conditional:
             x = torch.randint(0, 5, [N, pc.num_vars], device = pc.device)
             missing = torch.zeros([pc.num_vars], dtype = torch.bool, device = pc.device)
             missing[::2] = True
             pc(x, missing_mask = missing)
-            return juice.queries.sample(pc, conditional = True, use_cudagraph = use_graph).float()
-        return juice.queries.sample(pc, num_samples = N, use_cudagraph = use_graph).float()
+            return juice.queries.sample(pc, conditional = True).float()
+        return juice.queries.sample(pc, num_samples = N).float()
 
     torch.manual_seed(1)
-    draw(True)                                          # capture
-    graphed = draw(True)                                # replay
+    with juice.fast_inference():
+        draw()                                          # capture
+        graphed = draw()                                # replay
     torch.manual_seed(1)
-    plain = draw(False)
+    plain = draw()
 
     se = ((graphed.var(dim = 0) + plain.var(dim = 0)) / N).sqrt().clamp(min = 1e-9)
     z = float(((graphed.mean(dim = 0) - plain.mean(dim = 0)) / se).abs().max())
@@ -123,8 +145,10 @@ def test_a_non_structured_decomposable_circuit_can_be_captured_too():
     assert not pc.is_structured_decomposable
 
     N = 40_000
-    juice.queries.sample(pc, num_samples = N, use_cudagraph = True)         # capture
-    graphed = juice.queries.sample(pc, num_samples = N, use_cudagraph = True).float()
+    with juice.fast_inference():
+        juice.queries.sample(pc, num_samples = N)                           # capture
+        graphed = juice.queries.sample(pc, num_samples = N).float()
+        assert pc.__dict__["_sample_scoped_states"][(None, False)]["graph"] is not None
     plain = juice.queries.sample(pc, num_samples = N).float()
 
     se = ((graphed.var(dim = 0) + plain.var(dim = 0)) / N).sqrt().clamp(min = 1e-9)
@@ -134,12 +158,16 @@ def test_a_non_structured_decomposable_circuit_can_be_captured_too():
 
 @cuda_only
 def test_the_pair_list_pass_still_requires_it():
-    """The legacy pass replays one specific plan, so capturing it where the plan varies is wrong."""
+    """The legacy pass replays one specific plan, so capturing it where the plan varies would be wrong:
+    inside the scope it stays eager there (no plan, no graph), its draws still every variable's."""
     torch.manual_seed(0)
     pc = _non_sd_circuit()
 
-    with pytest.raises(AssertionError, match = "structured-decomposable"):
-        juice.queries.sample(pc, num_samples = 64, use_cudagraph = True, _use_scope_plan = False)
+    with juice.fast_inference():
+        for _ in range(2):
+            samples = juice.queries.sample(pc, num_samples = 64, _use_scope_plan = False)
+            assert samples.shape == (64, pc.num_vars)
+        assert not any(t.graph is not None for t in pc.__dict__.get("_sample_plans", {}).values())
 
 
 @cuda_only
@@ -147,12 +175,13 @@ def test_a_graph_is_reused_rather_than_recaptured():
     torch.manual_seed(0)
     pc = _sd_circuit()
 
-    juice.queries.sample(pc, num_samples = 64, use_cudagraph = True)
-    graph = pc.__dict__["_sample_scoped_states"][(None, False)]["graph"]
-    assert graph is not None
+    with juice.fast_inference():
+        juice.queries.sample(pc, num_samples = 64)
+        graph = pc.__dict__["_sample_scoped_states"][(None, False)]["graph"]
+        assert graph is not None
 
-    juice.queries.sample(pc, num_samples = 64, use_cudagraph = True)
-    assert pc.__dict__["_sample_scoped_states"][(None, False)]["graph"] is graph
+        juice.queries.sample(pc, num_samples = 64)
+        assert pc.__dict__["_sample_scoped_states"][(None, False)]["graph"] is graph
 
 
 @cuda_only
@@ -160,9 +189,9 @@ def test_a_replayed_pass_still_reaches_every_variable():
     torch.manual_seed(0)
     pc = _sd_circuit()
 
-    juice.queries.sample(pc, num_samples = 32, use_cudagraph = True, _sample_input_ns = False)
-    frontier = juice.queries.sample(pc, num_samples = 32, use_cudagraph = True,
-                                    _sample_input_ns = False)
+    with juice.fast_inference():
+        juice.queries.sample(pc, num_samples = 32, _sample_input_ns = False)
+        frontier = juice.queries.sample(pc, num_samples = 32, _sample_input_ns = False)
 
     selected = (frontier != -1).sum(dim = 0)
     assert bool((selected == pc.num_vars).all())
@@ -214,27 +243,28 @@ def test_a_graph_is_recaptured_when_the_circuits_buffers_move():
         missing[0] = False
         pc(x, missing_mask = missing)
 
-    condition(0)
-    torch.manual_seed(1)
-    juice.queries.sample(pc, conditional = True, use_cudagraph = True)          # capture
+    with juice.fast_inference():
+        condition(0)
+        torch.manual_seed(1)
+        juice.queries.sample(pc, conditional = True)                                # capture
 
-    # HOLD the captured buffer alive. Without this the caching allocator is free to hand the same
-    # block back when `node_mars` is reallocated below, and then the stale pointer still happens to
-    # be valid and the test silently proves nothing -- which is exactly how it failed under `-n 8`,
-    # where memory pressure changed which block came back.
-    keepalive = pc.node_mars
-    before = keepalive.data_ptr()
+        # HOLD the captured buffer alive. Without this the caching allocator is free to hand the same
+        # block back when `node_mars` is reallocated below, and then the stale pointer still happens to
+        # be valid and the test silently proves nothing -- which is exactly how it failed under `-n 8`,
+        # where memory pressure changed which block came back.
+        keepalive = pc.node_mars
+        before = keepalive.data_ptr()
 
-    # a forward at a larger batch size, then back -- what a decode loop does between draws
-    pc(torch.zeros([2 * N, pc.num_vars], dtype = torch.long, device = pc.device),
-       missing_mask = torch.ones([pc.num_vars], dtype = torch.bool, device = pc.device))
-    condition(3)
-    assert pc.node_mars.data_ptr() != before, \
-        "the allocator reused the same address despite the keepalive -- this test cannot see the " \
-        "defect it exists for"
+        # a forward at a larger batch size, then back -- what a decode loop does between draws
+        pc(torch.zeros([2 * N, pc.num_vars], dtype = torch.long, device = pc.device),
+           missing_mask = torch.ones([pc.num_vars], dtype = torch.bool, device = pc.device))
+        condition(3)
+        assert pc.node_mars.data_ptr() != before, \
+            "the allocator reused the same address despite the keepalive -- this test cannot see the " \
+            "defect it exists for"
 
-    torch.manual_seed(2)
-    graphed = juice.queries.sample(pc, conditional = True, use_cudagraph = True)
+        torch.manual_seed(2)
+        graphed = juice.queries.sample(pc, conditional = True)
     condition(3)
     torch.manual_seed(2)
     live = juice.queries.sample(pc, conditional = True)
@@ -259,12 +289,12 @@ def test_a_graph_captured_without_gates_is_not_replayed_for_a_gated_draw():
     gate = (torch.randn([1, num_node_gates, num_ch_gates], device = pc.device) * 3.0)
     gate = gate.expand(N, -1, -1).contiguous()
 
-    torch.manual_seed(1)
-    juice.queries.sample(pc, num_samples = N, use_cudagraph = True)             # capture UNGATED
+    with juice.fast_inference():
+        torch.manual_seed(1)
+        juice.queries.sample(pc, num_samples = N)                               # capture UNGATED
 
-    torch.manual_seed(2)
-    replayed = juice.queries.sample(pc, num_samples = N, use_cudagraph = True,
-                                    sum_external_params = {gated_ns: gate})
+        torch.manual_seed(2)
+        replayed = juice.queries.sample(pc, num_samples = N, sum_external_params = {gated_ns: gate})
     torch.manual_seed(2)
     live = juice.queries.sample(pc, num_samples = N, sum_external_params = {gated_ns: gate})
     torch.manual_seed(2)
@@ -283,12 +313,13 @@ def test_a_graph_survives_repeated_draws_at_one_batch_size():
     torch.manual_seed(0)
     pc = _sd_circuit()
 
-    juice.queries.sample(pc, num_samples = 64, use_cudagraph = True)
-    graph = pc.__dict__["_sample_scoped_states"][(None, False)]["graph"]
+    with juice.fast_inference():
+        juice.queries.sample(pc, num_samples = 64)
+        graph = pc.__dict__["_sample_scoped_states"][(None, False)]["graph"]
 
-    for _ in range(4):
-        juice.queries.sample(pc, num_samples = 64, use_cudagraph = True)
-        assert pc.__dict__["_sample_scoped_states"][(None, False)]["graph"] is graph
+        for _ in range(4):
+            juice.queries.sample(pc, num_samples = 64)
+            assert pc.__dict__["_sample_scoped_states"][(None, False)]["graph"] is graph
 
 
 # ------------------------------------------------------ one graph across a shrinking batch size
@@ -300,24 +331,25 @@ def _unconditional_state(pc):
 @cuda_only
 def test_a_shrinking_batch_reuses_one_graph():
     """
-    A decode loop's batch falls as sequences finish. Capturing a graph per size costs three live
-    passes each and then thrashes an 8-entry cache, which is slower than not using a graph at all --
+    A decode loop's batch falls as sequences finish. Capturing a graph per size costs a live pass
+    and a capture each and then thrashes an 8-entry cache, which is slower than not using a graph at all --
     so a smaller request replays the wider graph and reads the first `num_samples` columns.
     """
     torch.manual_seed(0)
     pc = _sd_circuit()
 
-    juice.queries.sample(pc, num_samples = 4096, use_cudagraph = True)
-    graph = _unconditional_state(pc)["graph"]
-    assert graph is not None
+    with juice.fast_inference():
+        juice.queries.sample(pc, num_samples = 4096)
+        graph = _unconditional_state(pc)["graph"]
+        assert graph is not None
 
-    for n in (2048, 1024, 512, 64, 3):
-        samples = juice.queries.sample(pc, num_samples = n, use_cudagraph = True)
-        assert samples.size(0) == n, f"asked for {n} samples, got {samples.size(0)}"
-        assert _unconditional_state(pc)["graph"] is graph, f"recaptured for batch {n}"
+        for n in (2048, 1024, 512, 64, 3):
+            samples = juice.queries.sample(pc, num_samples = n)
+            assert samples.size(0) == n, f"asked for {n} samples, got {samples.size(0)}"
+            assert _unconditional_state(pc)["graph"] is graph, f"recaptured for batch {n}"
 
-    assert len(pc.__dict__["_sample_scoped_states"]) == 1, \
-        "a shrinking batch should not accumulate one state per size"
+        assert len(pc.__dict__["_sample_scoped_states"]) == 1, \
+            "a shrinking batch should not accumulate one state per size"
 
 
 @cuda_only
@@ -327,12 +359,13 @@ def test_a_growing_batch_recaptures():
     torch.manual_seed(0)
     pc = _sd_circuit()
 
-    juice.queries.sample(pc, num_samples = 256, use_cudagraph = True)
-    graph = _unconditional_state(pc)["graph"]
+    with juice.fast_inference():
+        juice.queries.sample(pc, num_samples = 256)
+        graph = _unconditional_state(pc)["graph"]
 
-    samples = juice.queries.sample(pc, num_samples = 1024, use_cudagraph = True)
-    assert samples.size(0) == 1024
-    assert _unconditional_state(pc)["graph"] is not graph, "a wider draw must not replay the old graph"
+        samples = juice.queries.sample(pc, num_samples = 1024)
+        assert samples.size(0) == 1024
+        assert _unconditional_state(pc)["graph"] is not graph, "a wider draw must not replay the old graph"
 
 
 @cuda_only
@@ -345,10 +378,11 @@ def test_a_reused_graph_still_draws_the_right_distribution():
     pc = _sd_circuit()
     N = 40_000
 
-    juice.queries.sample(pc, num_samples = 200_000, use_cudagraph = True)    # capture wide
+    with juice.fast_inference():
+        juice.queries.sample(pc, num_samples = 200_000)                      # capture wide
 
-    torch.manual_seed(1)
-    narrow = juice.queries.sample(pc, num_samples = N, use_cudagraph = True).float()
+        torch.manual_seed(1)
+        narrow = juice.queries.sample(pc, num_samples = N).float()
     torch.manual_seed(1)
     plain = juice.queries.sample(pc, num_samples = N).float()
 
@@ -364,9 +398,9 @@ def test_a_reused_graph_still_reaches_every_variable():
     torch.manual_seed(0)
     pc = _sd_circuit()
 
-    juice.queries.sample(pc, num_samples = 2048, use_cudagraph = True, _sample_input_ns = False)
-    frontier = juice.queries.sample(pc, num_samples = 512, use_cudagraph = True,
-                                    _sample_input_ns = False)
+    with juice.fast_inference():
+        juice.queries.sample(pc, num_samples = 2048, _sample_input_ns = False)
+        frontier = juice.queries.sample(pc, num_samples = 512, _sample_input_ns = False)
 
     assert frontier.size(1) == 512
     assert bool(((frontier != -1).sum(dim = 0) == pc.num_vars).all())
@@ -388,10 +422,12 @@ def test_conditional_graphs_stay_keyed_by_batch_size():
         missing[::2] = True
         pc(x, missing_mask = missing)
 
-    condition(4096)
-    juice.queries.sample(pc, conditional = True, use_cudagraph = True)
-    condition(1024)
-    graphed = juice.queries.sample(pc, conditional = True, use_cudagraph = True).float()
+    with juice.fast_inference():
+        condition(4096)
+        juice.queries.sample(pc, conditional = True)
+        condition(1024)
+        graphed = juice.queries.sample(pc, conditional = True).float()
+        keys = set(pc.__dict__["_sample_scoped_states"])
     condition(1024)
     plain = juice.queries.sample(pc, conditional = True).float()
 
@@ -400,7 +436,6 @@ def test_conditional_graphs_stay_keyed_by_batch_size():
     z = float(((graphed.mean(dim = 0) - plain.mean(dim = 0)) / se).abs().max())
     assert z < 5.0, f"a conditional replay at another batch size is wrong: max |z| = {z:.2f}"
 
-    keys = set(pc.__dict__["_sample_scoped_states"])
     assert (4096, True) in keys and (1024, True) in keys
 
 
@@ -425,17 +460,17 @@ def test_a_gated_draw_survives_a_shrinking_batch_under_a_graph():
         return (torch.randn([1, num_node_gates, num_ch_gates], device = pc.device) * 2.0
                 ).expand(n, -1, -1).contiguous()
 
-    for n in (4096, 512, 8, 4096, 16384):
-        samples = juice.queries.sample(pc, num_samples = n, use_cudagraph = True,
-                                       sum_external_params = {gated_ns: gate(n)})
-        assert samples.size(0) == n, f"asked for {n} samples, got {samples.size(0)}"
+    with juice.fast_inference():
+        for n in (4096, 512, 8, 4096, 16384):
+            samples = juice.queries.sample(pc, num_samples = n, sum_external_params = {gated_ns: gate(n)})
+            assert samples.size(0) == n, f"asked for {n} samples, got {samples.size(0)}"
 
 
 @cuda_only
 def test_a_returned_frontier_is_not_the_live_workspace():
     """
-    REGRESSION. `_sample_input_ns = False` returns the frontier itself, and under `use_cudagraph`
-    that buffer is pinned for the circuit's lifetime -- so the caller's result was being overwritten
+    REGRESSION. `_sample_input_ns = False` returns the frontier itself, and where the draw records
+    graphs that buffer is pinned for the scope's lifetime -- so the caller's result was being overwritten
     by their next draw. Two frontiers held at once must not share storage.
 
     :note: the first attempt at this fix used `.contiguous()`, which on an already-contiguous slice
@@ -444,9 +479,10 @@ def test_a_returned_frontier_is_not_the_live_workspace():
     torch.manual_seed(0)
     pc = _sd_circuit()
 
-    first = juice.queries.sample(pc, num_samples = 256, use_cudagraph = True, _sample_input_ns = False)
-    snapshot = first.clone()
-    second = juice.queries.sample(pc, num_samples = 256, use_cudagraph = True, _sample_input_ns = False)
+    with juice.fast_inference():
+        first = juice.queries.sample(pc, num_samples = 256, _sample_input_ns = False)
+        snapshot = first.clone()
+        second = juice.queries.sample(pc, num_samples = 256, _sample_input_ns = False)
 
     assert first.data_ptr() != second.data_ptr(), "two frontiers share one buffer"
     assert torch.equal(first, snapshot), "the first frontier was overwritten by the second draw"

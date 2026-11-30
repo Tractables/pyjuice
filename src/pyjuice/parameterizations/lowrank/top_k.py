@@ -35,20 +35,35 @@ from typing import Optional
 #: the torch passes' dtype: float32 (fast: the default where no kernel serves) or float64 (the reference: tests, checks)
 PASSES_DTYPE = torch.float32
 
+#: A leaf layer's record of the torch forward's tokens: `dict(B, place = {id(node vector): [B] long})`, each sample's
+#: token's place among its candidates, -1 none of them, -2 missing
+TOKENS = "_lr_top_k_tokens"
+
 
 def _d(t: torch.Tensor) -> torch.Tensor:
     return t.to(PASSES_DTYPE)
 
 
+_KW = {}
+
+
+def _kw(name: str) -> str:
+    """The circuit's option `parameterized_sum_layer.<name>` (imported when first asked for: an import a call costs ~1 us
+    of a position's host time)"""
+    got = _KW.get(name)
+    if got is None:
+        import pyjuice.layer.parameterized_sum_layer as psl
+        got = _KW[name] = getattr(psl, name)
+    return got
+
+
 def _staged(kwargs):
-    from pyjuice.layer.parameterized_sum_layer import EXTERNAL_PARAMS_KWARG
-    return kwargs.get(EXTERNAL_PARAMS_KWARG)
+    return kwargs.get(_kw("EXTERNAL_PARAMS_KWARG"))
 
 
 def external_rows(kwargs):
     """`[B]` long: the row of the external tensors each sample reads (`external_params_rows`), or None (its own)."""
-    from pyjuice.layer.parameterized_sum_layer import EXTERNAL_PARAMS_ROWS_KWARG
-    return kwargs.get(EXTERNAL_PARAMS_ROWS_KWARG)
+    return kwargs.get(_kw("EXTERNAL_PARAMS_ROWS_KWARG"))
 
 
 def per_sample(tensors, rows):
@@ -137,12 +152,14 @@ def leaf_forward(desc, layer, data: torch.Tensor, node_mars: torch.Tensor, kwarg
     """The values of the input layer's node vectors that were given tensors, written over the shared forward's (the
     layer's missing mask applies after). `data` `[num_vars, B]`, `kwargs` the evidence as the caller gave it."""
     from . import top_k_leaf_fused
+    layer.__dict__.pop(TOKENS, None)
     if top_k_leaf_fused.leaf_forward(desc, layer, data, node_mars, kwargs):
         return None
     staged = _staged(kwargs)
     if not staged:
         return None
     lp, ids = per_sample_evidence(kwargs)
+    places = {}
     for ns in layer.nodes:
         tilt = staged.get(ns)
         if tilt is None:
@@ -156,6 +173,11 @@ def leaf_forward(desc, layer, data: torch.Tensor, node_mars: torch.Tensor, kwarg
         val = logp.gather(2, place[:, None, None].expand(-1, logp.size(1), 1))[:, :, 0]         # [B, M]
         val = torch.where(found[:, None], val, torch.full_like(val, -float("inf")))
         node_mars[s:e, :] = val.t().to(node_mars.dtype)
+        miss = _missing(kwargs.get("missing_mask"), v, val.size(0), val.device, kwargs.get("_batch_first", True))
+        places[id(ns)] = torch.where(miss, -2, torch.where(found, place, -1))
+    # (the tokens' places, for a conditional draw on this forward: `top_k_queries.forward_places`; the kernels' forward
+    # keeps them in its state)
+    layer.__dict__[TOKENS] = dict(B = node_mars.size(1), place = places)
     return None
 
 
@@ -280,32 +302,51 @@ def _sum_backward_terms(A, Bm, G, ltheta, lc, logw, f, pm = None):
     return Q.sum(dim = 1), (Q * keep).sum(dim = 0), (Tm * keep).sum(dim = 0), Q - Tm, dG, a
 
 
-def sum_forward(desc, layer, ns_tensors, node_mars, element_mars, params, kwargs) -> None:
-    """The node values of a `LowRank(top_k)` sum layer, written over its rows of `node_mars`: by the fused kernel
-    where it serves (`top_k_fused.py`), else here."""
-    from . import top_k_fused
+def sum_forward(desc, layer, ns_tensors, node_mars, element_mars, params, kwargs, children = None) -> None:
+    """The node values of a `LowRank(top_k)` sum layer, written over its rows of `node_mars`: by the pass's stack of the
+    sums reading the leaf beside it where it takes the node vector (`top_k_stack.py`), else by the fused kernels where
+    they serve (`top_k_fused.py`), else here. A layer whose every node vector a stack took is settled
+    (`top_k_stack.settle`: its next calls straight to the stack). `children`: the product layer group below handed over
+    (its `(table, first_row)`, the circuit's `stream_children`: its forward not run) -- the kernels read each child's
+    value as its product's, the passes here have the element values formed first."""
+    top_k_fused, top_k_stack = _kernel_modules()[2], _stack_module()
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("`LowRank(top_k)`: a sum's pass captured into a CUDA graph is a persistent latency stack's "
+                           "alone (`top_k_stack.graph_safe_call`): the pass stays eager")
     sibs = layer.__dict__.get("_sibling_leaves")
     assert sibs is not None, "A `LowRank(top_k)` sum layer compiled without its leaves (`_resolve_top_k_siblings`)."
     assert "_inputs" in kwargs, "A `LowRank(top_k)` sum layer reads the tokens; the circuit's forward passes them."
+    B = node_mars.size(1)
     layer.__dict__["_lr_state"] = dict()
-    layer.__dict__["_lr_topk_batch"] = node_mars.size(1)
+    layer.__dict__["_lr_topk_batch"] = B
+    stacked, formed = [], children is None
     for ns_info, tensors in ns_tensors:
-        geo = desc._geometry(layer, ns_info, node_mars.device)
-        if top_k_fused.sum_forward(desc, layer, ns_info, tensors, geo, params, element_mars, node_mars,
-                                   sibs[id(ns_info.ns)], kwargs):
+        sib = sibs[id(ns_info.ns)]
+        pairs = top_k_fused.child_pairs(layer, ns_info.ns, children)    # (the kernels': the children's products' rows)
+        stack = top_k_stack.stack_of(sib, B, kwargs, node_mars, element_mars, params)
+        if stack is not None and stack.forward(ns_info.ns, pairs):
+            stacked.append((ns_info.ns, sib))
             continue
+        geo = desc._geometry(layer, ns_info, node_mars.device)
+        if top_k_fused.sum_forward(desc, layer, ns_info, tensors, geo, params, element_mars, node_mars, sib, kwargs,
+                                   pairs):
+            continue
+        if not formed:                                          # (the element values: formed once for the passes here)
+            _fused_children().form_elements(element_mars, node_mars, children)
+            formed = True
         A, Bm, G = (_d(t) for t in per_sample(tensors, external_rows(kwargs)))
         ltheta = desc._dense_params(geo, params, dtype = PASSES_DTYPE).log()        # [M, N]
         lc = _d(desc._child_values(geo, element_mars))                              # [B, N]
         logw = slot_log_weights(desc, sibs[id(ns_info.ns)], A.size(0), kwargs, node_mars.device)[0]
         ln = _sum_values(A, Bm, G, ltheta, lc, logw)
         node_mars[ns_info.nid_start:ns_info.nid_end, :] = ln.t().to(node_mars.dtype)
+    if stacked and len(stacked) == len(ns_tensors):
+        top_k_stack.settle(layer, stacked)
     return None
 
 
 def _grads_kw(kwargs):
-    from pyjuice.layer.parameterized_sum_layer import EXTERNAL_PARAMS_GRAD_KWARG
-    gviews = kwargs.get(EXTERNAL_PARAMS_GRAD_KWARG)
+    gviews = kwargs.get(_kw("EXTERNAL_PARAMS_GRAD_KWARG"))
     return gviews, getattr(gviews, "fresh", False)
 
 
@@ -329,6 +370,36 @@ def _store(gviews, fresh, grads, values, rows = None) -> None:
             g.index_add_(0, rows, v.to(g.dtype))
 
 
+_MODS = {}
+
+
+def _kernel_modules():
+    """`(top_k_leaf_fused, top_k_backward, top_k_fused)` (imported when first asked for)"""
+    got = _MODS.get("kernels")
+    if got is None:
+        from . import top_k_leaf_fused, top_k_backward, top_k_fused
+        got = _MODS["kernels"] = (top_k_leaf_fused, top_k_backward, top_k_fused)
+    return got
+
+
+def _stack_module():
+    """`top_k_stack` (imported when first asked for)"""
+    got = _MODS.get("stack")
+    if got is None:
+        from . import top_k_stack as got
+        _MODS["stack"] = got
+    return got
+
+
+def _fused_children():
+    """`pyjuice.layer.fused_children` (imported when first asked for: `pyjuice.layer` imports `pyjuice.nodes`)"""
+    got = _MODS.get("fused_children")
+    if got is None:
+        from pyjuice.layer import fused_children as got
+        _MODS["fused_children"] = got
+    return got
+
+
 def sum_backward(desc, layer, ns_tensors, ns_grad_tensors, node_flows, element_flows, node_mars, element_mars, params,
                  param_flows, denom_param_flows, kwargs) -> None:
     """
@@ -339,7 +410,10 @@ def sum_backward(desc, layer, ns_tensors, ns_grad_tensors, node_flows, element_f
     the shared slot's spread over its candidates as P_b(c | i)), d / d logit(c) = rho - f P_b(c | i): the evidence's
     gradient (summed over i), the tilt's, and the leaf's EM statistics there, F+ += rho, F- += f P_b(c | i).
     """
-    from . import top_k_leaf_fused, top_k_backward, top_k_fused
+    top_k_leaf_fused, top_k_backward, top_k_fused = _kernel_modules()
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("`LowRank(top_k)`: a sum's backward captured into a CUDA graph is a persistent latency "
+                           "stack's alone (`top_k_stack.graph_safe_call`): the pass stays eager")
     dev = node_flows.device
     sibs = layer.__dict__["_sibling_leaves"]
     gviews, fresh = _grads_kw(kwargs)
@@ -349,35 +423,76 @@ def sum_backward(desc, layer, ns_tensors, ns_grad_tensors, node_flows, element_f
     glp = kwargs.get("categorical_evidence_logp_grad")
 
     geos = [desc._geometry(layer, ns_info, dev) for ns_info, _ in ns_tensors]
-    for geo in geos:
-        element_flows.index_fill_(0, geo["kids"], -float("inf"))
+    # the children's element flows: where no child is reached by two of the layer's node vectors (`_kids_own`), each
+    # one's rows written by its node vector alone (the kernels' scatter stores them: no -inf fill first, a launch a
+    # position); else filled here and each node vector's added in
+    alone = desc._kids_own(layer, dev)
+    # the product layer group below handed over (`_bk_stream_children`: its forward -- the recompute -- and backward not
+    # run): the kernels read each child's value as its product's and, each child's flow its node vector's alone, store
+    # it as the product's children's node flows; else the element flows made as without it (its values formed first),
+    # then written as the children's
+    sc = layer.__dict__.get("_bk_stream_children")
+    fallback = None
+    if sc is not None and not alone:
+        _fused_children().form_elements(element_mars, node_mars, sc)
+        fallback, sc = sc, None
+    if not alone:
+        for geo in geos:
+            element_flows.index_fill_(0, geo["kids"], -float("inf"))
+    values, flows_out = (element_mars, element_flows) if sc is None else (node_mars, node_flows)
+    ef_kernel = flows_out.dtype == torch.float32 and flows_out.stride(1) == 1
+    # (a backward asking for no gradients nor EM statistics -- a query's -- of a node vector whose forward a stack took:
+    # by the stack, one call; `top_k_stack`)
+    plain = not want_flows and ef_kernel and node_flows.dtype == torch.float32 and node_flows.stride(1) == 1
+    B = node_flows.size(1)
+    formed = sc is None
 
     for (ns_info, tensors), grads, geo in zip(ns_tensors, ns_grad_tensors, geos):
         sib = sibs[id(ns_info.ns)]
+        pairs = top_k_fused.child_pairs(layer, ns_info.ns, sc, geo)    # (the kernels': the children's products' rows)
+        if plain and grads is None:
+            stack = _stack_module().stack_made(sib, B)
+            if stack is not None and stack.backward(ns_info.ns, node_flows, element_flows, alone, pairs):
+                continue
         nf = node_flows[ns_info.nid_start:ns_info.nid_end, :]                        # [M, B] (log-space flows)
-        B = nf.size(1)
         f = None                                                                      # (f [B, M]: where torch needs it)
-        slot, rows, logw_rows, logp, tilt = slot_parts(desc, sib, B, kwargs, dev)
         kernels = top_k_backward.serves(desc, geo["M"], geo["N"], tensors[0].size(2), B, dev, kwargs, want_flows) \
             and element_mars.stride(1) == 1 and nf.dtype == torch.float32 and nf.stride(1) == 1
+        # (the leaf's parts as its forward state holds them, made once a pass -- the forward's --: one look-up)
+        cache = top_k_leaf_fused.pass_cache(sib, B) if kernels else None
+        parts = None if cache is None else \
+            top_k_leaf_fused.sum_parts(sib, desc.top_k, B, external_rows(kwargs), cache)
+        if parts is not None:
+            slot, rows, logw_rows, _, Rm, t = parts
+            logp = tilt = None
+        else:
+            slot, rows, logw_rows, logp, tilt = slot_parts(desc, sib, B, kwargs, dev)
+            Rm, t = rows.numel(), None
         # (the parameters: the kernels' fp32 grid and its tables, once a pass -- the forward's --; torch's in PASSES_DTYPE)
-        tab = top_k_fused.theta_tables(desc, sib, ns_info.ns, geo, params, B) if kernels else None
+        tab = top_k_fused.theta_tables(desc, sib, ns_info.ns, geo, params, B, cache) if kernels else None
         theta = tab["theta"] if kernels else desc._dense_params(geo, params, dtype = PASSES_DTYPE)
         pf0 = ns_info.ns._param_flow_range[0] if want_flows else None
         d0 = desc._denom_offsets(layer)[id(ns_info.ns)][0] if want_denom else None
         em_out = None
         if kernels:
             # (the gradients added into their destinations by the kernels; the counts into the leaf's buffer; the EM
-            # statistics into a pass's accumulator of the flow block, where there is one: scattered at the pass's end)
-            counts = top_k_leaf_fused.counts_buffer(sib, desc.top_k, B) if rows.numel() > 0 else None
+            # statistics into a pass's accumulator of the flow block, where there is one: scattered at the pass's end;
+            # the element flows by the same call where they can)
+            counts = None if Rm == 0 else (top_k_leaf_fused.counts_buffer(sib, desc.top_k, B) if t is None else
+                                           top_k_leaf_fused.counts_rows(sib, desc.top_k, B, t))
             if want_flows:
                 em_out = top_k_backward.em_accumulator(geo, params, param_flows, pf0,
                                                        denom_param_flows if want_denom else None, d0, dev)
-            ef, a_rows, flows = top_k_backward.terms(*tensors, tab, element_mars, geo, slot, rows, logw_rows, nf,
+            ef, a_rows, flows = top_k_backward.terms(*tensors, tab, values, geo, slot, rows, logw_rows, nf,
                                                      external_rows(kwargs), grads, gviews, fresh, want_flows, pm, counts,
-                                                     top_k_fused.kept_of(layer, ns_info.ns, B), em_out = em_out)
+                                                     top_k_fused.kept_of(layer, ns_info.ns, B), em_out = em_out,
+                                                     element_flows = flows_out if ef_kernel else None,
+                                                     store = alone, pairs = pairs)
             Fp, Fm = flows if want_flows else (None, None)
         else:
+            if not formed:                                     # (the element values: formed once for the passes here)
+                _fused_children().form_elements(element_mars, node_mars, sc)
+                formed = True
             f = _d(nf.t()).exp()
             A, Bm, G = (_d(t) for t in per_sample(tensors, external_rows(kwargs)))
             lc = _d(desc._child_values(geo, element_mars))
@@ -388,21 +503,28 @@ def sum_backward(desc, layer, ns_tensors, ns_grad_tensors, node_flows, element_f
             a_rows = a[rows]
 
         kids = geo["kids"]
-        if kernels and element_flows.dtype == torch.float32 and element_flows.stride(1) == 1:
-            top_k_backward.scatter_element_flows(ef, geo["cols"], kids, element_flows)
-        else:
+        if not (kernels and ef_kernel):                                # (else written by `terms`' call)
+            if alone:
+                element_flows.index_fill_(0, kids, -float("inf"))
             element_flows[kids, :] = torch.logaddexp(element_flows[kids, :],
                                                      ef.log().t()[geo["cols"], :].to(element_flows.dtype))
+            if sc is not None:                                         # (the node vector's alone: its rows' now)
+                _fused_children().scatter_flows(node_flows, element_flows, sc, kids)
         if want_flows and em_out is None:
             if not (kernels and top_k_backward.scatter_statistics(geo, Fp, Fm, params, param_flows, pf0,
                                                                     denom_param_flows if want_denom else None, d0)):
                 desc._scatter_add(geo, param_flows, pf0, Fp.float())
                 if want_denom:
                     desc._scatter_add(geo, denom_param_flows, d0, _safe_div(Fm, theta).float())
-        if rows.numel() > 0 and a_rows is not None and not top_k_leaf_fused.add_counts(sib, desc.top_k, B, a_rows):
+        if Rm > 0 and a_rows is not None and not top_k_leaf_fused.add_counts(sib, desc.top_k, B, a_rows):
+            records = kwargs.get(_kw("QUERY_RECORDS_KWARG"))           # (a conditional query's: the leaf's read-out)
+            if records is not None:
+                records[("top_k_slot_counts", id(sib["ns"]))] = (rows, a_rows)
             f = _d(nf.t()).exp() if f is None else f
             _leaf_terms(desc, sib, rows, logp, tilt, logw_rows, a_rows, f[rows], kwargs, glp, gviews, fresh, want_flows,
                         pm)
+    if fallback is not None:                                           # (every node vector's added in: the children's)
+        _fused_children().scatter_flows(node_flows, element_flows, fallback, layer._element_rows())
     return None
 
 

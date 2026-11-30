@@ -83,11 +83,15 @@ def _operand_columns(readers, batch_size: int) -> int:
 
 # The forward options a fused product forward serves (`_stream_fusion_groups`): the plain regime's, and the external
 # parameters' (a gated layer whose parameterization takes the fused forward, `fuses_stream_children`); and the call's
-# grad mode, a hint of what a layer may keep for a backward (`_grad_enabled`), which changes no value
+# hints of what a layer may keep for a backward or make for this forward alone (`_grad_enabled`, `_no_backward`,
+# `_flows_only_backward`), which the passes with or without the product layer honor alike. Any other option of a call:
+# a pair fuses where every layer of its sum group honors it (`SumLayer.stream_fusion_accepts`)
 _STREAM_FUSION_FW_OPTS = frozenset(("precision", "pflow_temperature", "sum_external_params",
-                                    "sum_external_params_buffer", "_grad_enabled"))
+                                    "sum_external_params_buffer", "_grad_enabled", "_no_backward",
+                                    "_flows_only_backward"))
 
-# The backward options of the plain regime a fused product backward serves (`_stream_fusion_bk_groups`)
+# The backward options of the plain regime a fused product backward serves (`_stream_fusion_bk_groups`); others as the
+# forward's
 _STREAM_FUSION_BK_OPTS = frozenset(("param_flows", "denom_param_flows", "allow_modify_flows", "logspace_flows",
                                     "negate_pflows", "precision", "pflow_temperature", "temper_eflow",
                                     "defer_param_flows", "pf_store_first", "sum_external_params",
@@ -563,16 +567,18 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
         launched then: where every layer of that sum group is a plain `SumLayer` whose settled forward runs the stream
         kernel and takes the fused copy (`SumLayer._stream_fusion`), and that copy MEASURES the faster -- against the
         product group's forward and the sum group's (`autotune.pick`, keyed by the pair's shape; no margin: the same
-        bits either way, so the faster is taken). One more option of the tuners: decided once per batch size, at its
-        second plain forward (the first settles the layers' launches), and kept; none before, nor for a pass of another
-        regime (not LL, tempered, keyword arguments). Asked outside the pass: the trials run on the live buffers, whose
-        rows the pass then computes again."""
+        bits either way, so the faster is taken). One more option of the tuners: decided once per batch size and set of
+        the call's options beyond the plain regime's (`_STREAM_FUSION_FW_OPTS`), at its second forward (the first
+        settles the layers' launches), and kept; none before, nor for a pass of another regime (not LL, tempered), nor
+        for a pair one of whose sum layers does not honor those options (`SumLayer.stream_fusion_accepts`: a plain
+        layer none, a parameterized one what its parameterization says). Asked outside the pass: the trials run on the
+        live buffers, whose rows the pass then computes again."""
         pt = sum_opts.get("pflow_temperature", 1.0)
-        if (propagation_alg != "LL" or pt != 1.0 or sum_opts.keys() - _STREAM_FUSION_FW_OPTS
-                or not self.node_mars.is_cuda):
+        if propagation_alg != "LL" or pt != 1.0 or not self.node_mars.is_cuda:
             return frozenset()
+        extra, gated = frozenset(sum_opts.keys() - _STREAM_FUSION_FW_OPTS), "sum_external_params" in sum_opts
         state = self.__dict__.setdefault("_stream_fusion_", {})
-        key = (batch_size, self.precision, self.params.dtype, op_groups, "sum_external_params" in sum_opts)
+        key = (batch_size, self.precision, self.params.dtype, op_groups, extra, gated)
         seen = state.get(key)
         if isinstance(seen, frozenset):
             return seen
@@ -590,8 +596,9 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
         for k in range(len(groups) - 1):
             prod, sumg = groups[k], groups[k + 1]
             if not (prod.is_prod() and sumg.is_sum() and all(
-                    type(layer) is SumLayer or getattr(getattr(layer, "parameterization", None), "fuses_stream_children",
-                                                       False) for layer in sumg)):
+                    (type(layer) is SumLayer or getattr(getattr(layer, "parameterization", None),
+                                                        "fuses_stream_children", False))
+                    and layer.stream_fusion_accepts(extra, gated) for layer in sumg)):
                 continue
             opts = dict(sum_opts, op_params = op) if (op is not None and id(sumg) in op_groups) else sum_opts
             plans = [layer._stream_fusion((batch_size, self.params.dtype, self.precision,
@@ -627,17 +634,21 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
         writes); and where that MEASURES the faster -- the product layer's forward, the sum group's backward and the
         product layer's backward against the sum group's fused backward, element flows only, into scratch flow buffers
         (`autotune.pick`, keyed by the pair's shape; margin 1.0: the same bits). One more option of the tuners: decided
-        once per batch size at its second plain backward (the first settles the layers' kernels), and kept; none
-        before, nor for a backward of another regime (not LL in log space, tempered, negated or modified flows, keyword
-        arguments, layer callbacks)."""
+        once per batch size and set of the call's options beyond the plain regime's (`_STREAM_FUSION_BK_OPTS`), at its
+        second backward (the first settles the layers' kernels), and kept; none before, nor for a backward of another
+        regime (not LL in log space, tempered, negated or modified flows, layer callbacks), nor for a pair one of whose
+        sum layers does not honor those options (`SumLayer.stream_fusion_accepts`, as the forward's)."""
         if not (propagation_alg == "LL" and sum_opts.get("logspace_flows", False)
                 and not sum_opts.get("allow_modify_flows", False) and not sum_opts.get("negate_pflows", False)
                 and sum_opts.get("pflow_temperature", 1.0) == 1.0 and not sum_opts.get("temper_eflow", False)
-                and not (sum_opts.keys() - _STREAM_FUSION_BK_OPTS) and self.node_mars.is_cuda):
+                and self.node_mars.is_cuda):
             return frozenset()
         pf = sum_opts.get("param_flows") is not None
+        extra = frozenset(sum_opts.keys() - _STREAM_FUSION_BK_OPTS)
+        gated = "sum_external_params" in sum_opts or "sum_external_params_buffer" in sum_opts
         state = self.__dict__.setdefault("_stream_fusion_bk_", {})
-        key = (batch_size, self.precision, self.params.dtype, op_groups, pf, "sum_external_params_buffer" in sum_opts)
+        key = (batch_size, self.precision, self.params.dtype, op_groups, pf, extra,
+               "sum_external_params_buffer" in sum_opts)
         seen = state.get(key)
         if isinstance(seen, frozenset):
             return seen
@@ -663,8 +674,9 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
         for k in range(len(groups) - 1):
             prod, sumg = groups[k], groups[k + 1]
             if not (prod.is_prod() and sumg.is_sum() and all(
-                    type(layer) is SumLayer or getattr(getattr(layer, "parameterization", None), "fuses_stream_children",
-                                                       False) for layer in sumg)):
+                    (type(layer) is SumLayer or getattr(getattr(layer, "parameterization", None),
+                                                        "fuses_stream_children", False))
+                    and layer.stream_fusion_accepts(extra, gated) for layer in sumg)):
                 continue
             table = tables[k]
             given = op is not None and id(sumg) in op_groups
@@ -751,6 +763,14 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
         differentiable = bool(kwargs.pop("differentiable", False))
         param_flows_mask = kwargs.pop("param_flows_mask", None)               # (the backward's: below)
         grad_enabled = torch.is_grad_enabled()                                 # (the call's, before the layers' no_grad)
+        # (private, a query's -- `queries.base.query` --: whether a backward of this forward follows whatever the grad
+        # mode, True or False; not given, a backward may follow: `backward` is called after a forward without grad)
+        stated = kwargs.pop("_backward_follows", None)
+        backward_follows = grad_enabled or bool(stated)
+        # (private, a query's too: the backward that follows asks for the node flows alone, in log space -- no parameter
+        # flows, no gradients, flows not modified --; honored where it says a backward follows, the forward not
+        # differentiable)
+        flows_only = bool(kwargs.pop("_flows_only_backward", False)) and bool(stated) and not differentiable
         self._num_runs = getattr(self, "_num_runs", 0) + 1
 
         with device_grad_controller(device = self.device, no_grad = True):
@@ -824,9 +844,21 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
             if self.__dict__.get("_sums_read_inputs", False):
                 # (a sum whose parameters read the leaf beside it reads the inputs: `SumParameterization.reads_sibling_leaf`)
                 sum_opts["_inputs"] = origin_inputs
-            if grad_enabled:
-                # (the call made with grad on: a backward of it may follow -- what a layer may keep for one)
+            if backward_follows:
+                # (the call made with grad on, or a query's that runs its backward: a backward of it may follow -- what a
+                # layer may keep for one)
                 sum_opts["_grad_enabled"] = True
+                if flows_only:
+                    # (the caller's word that the backward that follows -- a query's -- asks for the node flows alone,
+                    # in log space: what a layer may make for it instead of what it keeps for any backward -- the
+                    # `LowRank(top_k)` sums' latency mode both ways)
+                    sum_opts["_flows_only_backward"] = True
+            elif stated is not None:
+                # (the caller's word that no backward of this forward follows -- a query's that runs none, grad off --:
+                # what a layer may make for this forward alone, its values to no backward's recompute -- the
+                # `LowRank(top_k)` sums' latency mode; a call without it might be followed by `backward`, which
+                # recomputes)
+                sum_opts["_no_backward"] = True
 
             def _run_inner_layers():
                 # The buffers and parameters looked up once, and a group without hooks called at its `forward` -- what
@@ -870,6 +902,10 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
             # (the copy's buffer made outside a capture; whether this pass makes the copy -- eagerly or replayed from a
             # graph, which runs none of `_run_inner_layers` -- kept for the backward that follows)
             made = bool(op_groups) and self._param_operands(B, refresh = False) is not None
+            # (the tokens and the map of rows the inner layers read, at fixed addresses where a graph may serve the
+            # pass: `_fix_graph_inputs` -- before the decisions below, whose trials run the layers on the pass's own
+            # tensors: what a layer keeps from a trial for the pass, the pass finds)
+            self._fix_graph_inputs(sum_opts, record, apply_cudagraph)
             # (the product layer groups this pass leaves to the stream kernels of the sum group above: decided before
             # the pass, outside a capture)
             fused = self._stream_fusion_groups(B, sum_opts, propagation_alg, op_groups)
@@ -1208,7 +1244,15 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
             # mask of the parameter flows (the layers' masking is host work around their kernels)
             use_graphs = sum_layer_pre_backward_callback is None and sum_layer_post_backward_callback is None and \
                 pmask is None
-            record, on_repeat = (self.cuda_graphs, True) if record_cudagraph is None else (record_cudagraph, False)
+            # (as the forward: a `fast_inference` scope that allows graphs records them for the whole block -- the
+            # backward of its forward too)
+            from pyjuice.utils.fast_inference import cudagraphs_allowed, register_cudagraph_owner
+            if record_cudagraph or cudagraphs_allowed():
+                record, on_repeat = True, False
+            elif record_cudagraph is None:
+                record, on_repeat = self.cuda_graphs, True          # the circuit's default: OFF unless compiled with it
+            else:
+                record, on_repeat = False, False
             # The copy the forward made -- the parameters it computed the node values with -- else made here, before the
             # pass (outside a capture, so a replayed pass is preceded by it as an eager one is); for the groups that take
             # it at this batch size (`_param_operand_groups`), as its forward's did
@@ -1217,6 +1261,9 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
                 self._param_operands(B, refresh = None)
             # (the product layer groups whose forward and backward the sum group above takes over: decided before the
             # pass, outside a capture; not where the flows did not start at -inf -- buffers kept or loaded from a cache)
+            if use_graphs:
+                # (before the decisions, as the forward's: their trials run the layers on the pass's own tensors)
+                self._fix_graph_inputs(sum_opts, record, apply_cudagraph)
             fused_bk = (self._stream_fusion_bk_groups(B, sum_opts, propagation_alg, op_groups)
                         if use_graphs and not _disable_buffer_init and cache is None else frozenset())
             self._run_inner_pass(_run_inner_layers, 1,
@@ -1225,6 +1272,8 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
                                                          param_operands = op_groups, stream_fusion_bk = fused_bk),
                                  record = use_graphs and record, apply = use_graphs and apply_cudagraph,
                                  record_on_repeat = on_repeat, reads_layer_states = True)
+            if use_graphs and record:
+                register_cudagraph_owner(self)
 
             # Compute backward pass for all input layers
             if not _inner_layers_only:

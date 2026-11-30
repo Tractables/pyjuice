@@ -44,15 +44,15 @@ def _hmm(num_vars = 6, states = 32):
     return juice.compile(root, verbose = False).to(torch.device("cuda:0"))
 
 
-def _draw(pc, data, fuse, seed, graph = False, **kw):
+def _draw(pc, data, fuse, seed, **kw):
     random.seed(seed)
     torch.manual_seed(seed)
     pc(data, **kw)
     return juice.queries.sample(pc, conditional = True, _sample_input_ns = False,
-                                use_cudagraph = graph, fuse_top_down = fuse, **kw).clone()
+                                fuse_top_down = fuse, **kw).clone()
 
 
-def _ready(batch, num_vars = 6, graph = False):
+def _ready(batch, num_vars = 6):
     """
     A circuit, its data, and BOTH passes already warmed.
 
@@ -64,7 +64,7 @@ def _ready(batch, num_vars = 6, graph = False):
     pc = _hmm(num_vars)
     data = torch.randint(0, NUM_CATS, [batch, pc.num_vars], device = torch.device("cuda:0"))
     for fuse in (False, True):
-        _draw(pc, data, fuse, 0, graph = graph)
+        _draw(pc, data, fuse, 0)
     return pc, data
 
 
@@ -132,11 +132,13 @@ def test_the_fused_pass_is_deterministic():
 @cuda_only
 def test_fused_and_unfused_agree_under_a_cuda_graph():
     """The two passes are different kernel sequences captured into the same state slot, so the
-    capture signature has to tell them apart -- otherwise flipping the flag replays the other one."""
-    pc, data = _ready(4, graph = True)
-    for seed in range(4):
-        assert torch.equal(_draw(pc, data, True, seed, graph = True),
-                           _draw(pc, data, False, seed, graph = True))
+    capture signature has to tell them apart -- otherwise flipping the flag replays the other one.
+    (Inside a `fast_inference` scope, whose draws record and replay CUDA graphs.)"""
+    with juice.fast_inference():
+        pc, data = _ready(4)
+        for seed in range(4):
+            assert torch.equal(_draw(pc, data, True, seed), _draw(pc, data, False, seed))
+        assert pc.__dict__["_sample_scoped_states"][(4, True)]["graph"] is not None
 
 
 @cuda_only

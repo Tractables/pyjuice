@@ -211,18 +211,18 @@ def test_the_frontier_spans_every_input_layer():
 # ------------------------------------------------------------------------ ownership and sequencing
 
 @cuda_only
-@pytest.mark.parametrize("use_cudagraph", [False, True])
-def test_two_frontiers_held_at_once_do_not_share_storage(use_cudagraph):
-    """A caller that keeps one draw while making another must not see the first change. Under
-    `use_cudagraph` the workspace is persistent, so only an explicit copy prevents this."""
+@pytest.mark.parametrize("graphs", [False, True])
+def test_two_frontiers_held_at_once_do_not_share_storage(graphs):
+    """A caller that keeps one draw while making another must not see the first change. Where the
+    draws record CUDA graphs (a `fast_inference` scope) the workspace is persistent, so only an
+    explicit copy prevents this."""
     torch.manual_seed(0)
     pc = _hmm()
 
-    first = juice.queries.sample(pc, num_samples = 256, use_cudagraph = use_cudagraph,
-                                 _sample_input_ns = False)
-    snapshot = first.clone()
-    second = juice.queries.sample(pc, num_samples = 256, use_cudagraph = use_cudagraph,
-                                  _sample_input_ns = False)
+    with juice.fast_inference(allow_cudagraph = graphs):
+        first = juice.queries.sample(pc, num_samples = 256, _sample_input_ns = False)
+        snapshot = first.clone()
+        second = juice.queries.sample(pc, num_samples = 256, _sample_input_ns = False)
 
     assert first.data_ptr() != second.data_ptr()
     assert torch.equal(first, snapshot), "the first frontier was overwritten by the second draw"

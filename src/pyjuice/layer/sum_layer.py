@@ -602,9 +602,12 @@ class SumLayer(Layer, nn.Module):
                           circuit's passes: `TensorCircuit._stream_fusion_groups`.)
         """
         op = op_params if op_params is not None and self.__dict__.get("_reads_param_operands", False) else None
-        # (the call's grad mode: a hint of what a parameterized layer may keep for a backward -- a plain sum keeps nothing,
-        # and the hint is no option of its call)
+        # (the call's hints -- its grad mode, the caller's word that no backward follows: what a parameterized layer may
+        # keep for a backward or make for this forward alone; a plain sum keeps and makes nothing, and they are no
+        # option of its call)
         kwargs.pop("_grad_enabled", None)
+        kwargs.pop("_no_backward", None)
+        kwargs.pop("_flows_only_backward", None)
 
         # A plain call -- LL, no tempering, whole partitions, nothing else passed -- whose every partition the full
         # dispatch below sent to a tuned CUDA tlmm kernel launches those kernels straight away (`_fw_fast_launch`, which
@@ -722,6 +725,13 @@ class SumLayer(Layer, nn.Module):
             out.append((cbase, record))
         plans[fast_key] = (table, tuple(out))
         return plans[fast_key][1]
+
+    def stream_fusion_accepts(self, extra: frozenset, gated: bool) -> bool:
+        """Whether this layer's passes handed the product layer group below (`stream_children`: that group's own passes
+        not run; `TensorCircuit._stream_fusion_groups`, `_stream_fusion_bk_groups`) honor a call's options beyond the
+        plain regime's -- `extra` their names, `gated` whether the call gives external tensors. The plain layer's stream
+        kernels honor none: for any such option the circuit keeps the product layer's passes."""
+        return not extra
 
     def _stream_fusion_bk(self, batch_size: int, dtype: torch.dtype, op: bool, param_flows: bool) -> bool:
         """Whether a backward of this layer at ``batch_size`` (its parameters' ``dtype``, given the bf16 copy or not:

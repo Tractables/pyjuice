@@ -638,7 +638,7 @@ class Decoder:
         when it has them -- one gate per drawn sample, as :func:`pyjuice.queries.sample` takes them. No forward: the
         draw reads the parameters, and the session's state is untouched.
 
-        ``options``: the sampler's own (``use_cudagraph``, ``fuse_top_down``)."""
+        ``options``: the sampler's own (``fuse_top_down``; its CUDA graphs the session's scope's)."""
         self._check_open()
         from ..sample import sample as sample_query          # (the package imports this module)
         pc = self.pc

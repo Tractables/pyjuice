@@ -349,6 +349,49 @@ void top_k_leaf_tau(torch::Tensor tau, std::vector<int64_t> ptrs, std::vector<in
     }
 }
 
+// The tilts of every position's tensors at once (`top_k_leaf_fused._tilts`): tau [T, Bx, S, M] = log2 e (A_t B_t)^T of
+// A_t [Bx, M, re], B_t [Bx, re, S] fp32 on tau's device, one launch a run of positions whose tensors share their strides
+// (`top_k_leaf_tau`) -- the checks and the runs here, not a position at a time from Python (MEASURED, the Codpula
+// head's 23 tilts at 2 samples: ~50 us of host time from Python, ~5 from here). False, nothing launched, where the
+// kernel cannot take them (another dtype or shape: the caller's products then)
+bool top_k_leaf_tau_tensors(torch::Tensor tau, std::vector<torch::Tensor> A, std::vector<torch::Tensor> Bt) {
+    check(tau, at::kFloat, "tau");
+    TORCH_CHECK(tau.dim() == 4 && (int64_t)A.size() == tau.size(0) && (int64_t)Bt.size() == tau.size(0),
+                "top_k tilt: a position's tensors, tau [T, Bx, S, M]");
+    const int T = tau.size(0);
+    const int64_t Bx = tau.size(1), S = tau.size(2), M = tau.size(3);
+    if (T == 0) return true;
+    const int64_t re = A[0].dim() == 3 ? A[0].size(2) : -1;
+    if (!(re >= 0 && re <= TR && S <= TS && M % TAU_NB == 0)) return false;
+    for (int t = 0; t < T; ++t) {
+        const auto& a = A[t]; const auto& b = Bt[t];
+        if (!(a.is_cuda() && b.is_cuda() && a.get_device() == tau.get_device() && b.get_device() == tau.get_device() &&
+              a.scalar_type() == at::kFloat && b.scalar_type() == at::kFloat && a.dim() == 3 && b.dim() == 3 &&
+              a.size(0) == Bx && a.size(1) == M && a.size(2) == re && b.size(0) == Bx && b.size(1) == re &&
+              b.size(2) == S))
+            return false;
+    }
+    // (A's rows 16 B at a time: its ranks contiguous, a multiple of 4, every row 16-B aligned -- `_vec`)
+    auto vec = [&](const torch::Tensor& a) {
+        return a.stride(2) == 1 && a.size(2) % 4 == 0 && a.stride(0) % 4 == 0 && a.stride(1) % 4 == 0 &&
+               reinterpret_cast<uintptr_t>(a.data_ptr()) % 16 == 0;
+    };
+    int k = 0;
+    while (k < T) {
+        int j = k + 1;
+        while (j < T && A[j].strides() == A[k].strides() && Bt[j].strides() == Bt[k].strides()) ++j;
+        std::vector<int64_t> ptrs, strides;
+        bool v = true;
+        for (int u = k; u < j; ++u) { ptrs.push_back(reinterpret_cast<int64_t>(A[u].data_ptr())); v = v && vec(A[u]); }
+        for (int u = k; u < j; ++u) ptrs.push_back(reinterpret_cast<int64_t>(Bt[u].data_ptr()));
+        for (int d = 0; d < 3; ++d) strides.push_back(A[k].stride(d));
+        for (int d = 0; d < 3; ++d) strides.push_back(Bt[k].stride(d));
+        top_k_leaf_tau(tau.narrow(0, k, j - k), ptrs, strides, re, v);
+        k = j;
+    }
+    return true;
+}
+
 // The tilt's gradients of a run of positions (`D` [T, Bd, S, M] contiguous; their factors' and destinations' addresses
 // `ptrs` [4 T]: A_t, Bt_t, dA_t, dBt_t; every position's strides `strides` [12]: A's, Bt's, dA's, dBt's), STORED into
 // the destinations where `store` (their every element), else added; `emap` [Bd] int32 the row of tensors a destination
@@ -399,5 +442,7 @@ void top_k_leaf_tilt_grads(torch::Tensor D, std::vector<int64_t> ptrs, std::vect
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("top_k_leaf_tau", &top_k_leaf_tau, "the leaves' tilts log2 e (A B)^T, a run of positions");
+    m.def("top_k_leaf_tau_tensors", &top_k_leaf_tau_tensors,
+          "the leaves' tilts of every position's tensors (False: the kernel cannot take them)");
     m.def("top_k_leaf_tilt_grads", &top_k_leaf_tilt_grads, "the leaves' tilt gradients from dtau, a run of positions");
 }

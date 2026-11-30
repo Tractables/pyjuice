@@ -260,13 +260,15 @@ def test_inner_layers_never_read_an_input_only_kwarg():
             elif isinstance(node, ast.arg) and node.arg in names:
                 found.append((f.name, node.lineno, node.arg))
     # Two readers by design, neither inside a recorded pass: `LowRank(top_k)` reads the evidence of the leaf beside its
-    # sum (and its own leaves' -- the leaves' passes by its kernels too, `top_k_leaf_fused.py`), and `LowRank` is not
-    # `cuda_graph_safe` -- its layers always run eagerly; and the descriptor's INPUT-layer hooks (`input_forward` /
-    # `input_backward`) take the input layer's own keywords.
+    # sum (and its own leaves' -- the leaves' passes by its kernels too, `top_k_leaf_fused.py`; the queries' draws and
+    # read-out, `top_k_queries.py`), and `LowRank` is not `cuda_graph_safe` -- its sums' passes are captured only as a
+    # graph scope's persistent latency stacks (`LowRank.cuda_graph_safe_call`), which read the leaf's buffers its eager
+    # pass wrote, every other path refusing a capture (`top_k_stack.settled_forward`, `top_k.sum_forward`); and the
+    # descriptor's INPUT-layer hooks (`input_forward` / `input_backward`) take the input layer's own keywords.
     from pyjuice.parameterizations import LowRank
     assert LowRank.cuda_graph_safe is False
     found = [(f, line, name) for f, line, name in found
-             if f not in ("low_rank.py", "top_k.py", "top_k_leaf_fused.py") and
+             if f not in ("low_rank.py", "top_k.py", "top_k_leaf_fused.py", "top_k_queries.py") and
              not (f == "sum_parameterization.py" and name == "missing_mask")]
     assert not found, f"inner-layer code reads input-only call kwargs: {found}"
 
@@ -426,6 +428,128 @@ def test_a_parameterization_must_declare_itself_graph_safe():
             lls = pc(data, sum_external_params = ext, record_cudagraph = True)
             assert torch.allclose(lls, expected, atol = 1e-5)
     assert len(pc._recorded_cuda_graphs) == 0
+
+
+def test_a_parameterization_may_decline_a_pass_call_by_call():
+    """`SumParameterization.cuda_graph_safe_call`: a parameterization graph-safe in some calls only -- here a forward at
+    batch 16 alone -- is asked on every pass that may record or replay a graph, with the pass's kind, batch size and
+    keyed options; the passes it declines run eagerly, without the warning of an undeclared parameterization (declining
+    is its business), the others are captured, and every call answers as eager does. Never asked where no graph may
+    serve the pass."""
+    import warnings
+    from pyjuice.parameterizations import BlockScale
+    asked = []
+
+    class Sometimes(BlockScale):
+        def cuda_graph_safe_call(self, layer, kind, batch_size, options):
+            asked.append((kind, batch_size, options.get("precision")))
+            return kind == "forward" and batch_size == 16
+
+    device = torch.device("cuda:0")
+    torch.manual_seed(0)
+    with juice.set_block_size(32):
+        ni = [inputs(v, num_node_blocks = 2, dist = dists.Categorical(num_cats = 6)) for v in range(2)]
+        ns = summate(multiply(*ni), num_node_blocks = 2, parameterization = Sometimes(ch_block_size = 16))
+        root = summate(multiply(ns), num_node_blocks = 1, block_size = 1)
+    root.init_parameters(perturbation = 2.0)
+    pc = juice.compile(root, verbose = False).to(device)
+
+    def step(batch, graphs):
+        data, ext = _gated_inputs(ns, batch, device, batch)
+        pc.init_param_flows(flows_memory = 0.0)
+        lls = pc(data, sum_external_params = ext, record_cudagraph = graphs, apply_cudagraph = graphs).clone()
+        pc.backward(data, allow_modify_flows = False, compute_external_grads = False,
+                    record_cudagraph = graphs, apply_cudagraph = graphs)
+        return lls, pc.param_flows.clone()
+
+    want = {b: step(b, False) for b in (16, 32)}
+    assert not asked, "asked where no graph may serve the pass"
+    with warnings.catch_warnings(record = True) as caught:
+        warnings.simplefilter("always")
+        for _ in range(3):
+            for b in (16, 32):
+                lls, pflows = step(b, True)
+                assert torch.allclose(lls, want[b][0], atol = 1e-5)
+                assert torch.allclose(pflows, want[b][1], rtol = 1e-4, atol = 1e-6)
+    assert not [w for w in caught if "cuda_graph_safe" in str(w.message)], "the undeclared parameterization's warning"
+    kinds = [key[0] for key in pc._recorded_cuda_graphs]
+    assert kinds == [0], f"recorded {kinds}, not the batch-16 forward alone"
+    assert {(k, b) for k, b, _ in asked} == {("forward", 16), ("backward", 16), ("forward", 32), ("backward", 32)}
+    assert {p for _, _, p in asked} == {pc.precision}, "the pass's options not handed over"
+
+
+def test_a_graph_scope_records_the_backward_of_its_forward(replays):
+    """In a `fast_inference` scope that allows graphs the backward records and replays as the forward does (outside
+    one, as before: only where asked); every call answers as eager does, and the scope's exit frees both graphs."""
+    device = torch.device("cuda:0")
+    pc = _hmm(device)
+
+    def step(seed):
+        g = torch.Generator(device = device).manual_seed(seed)
+        data = torch.randint(0, 10, [6, 8], device = device, generator = g)
+        lls = pc(data).clone()
+        pc.init_param_flows(flows_memory = 0.0)
+        pc.backward(data, allow_modify_flows = False, logspace_flows = True)
+        return lls, pc.node_flows.clone(), pc.param_flows.clone()
+
+    want = [step(s) for s in range(4)]
+    assert len(pc._recorded_cuda_graphs) == 0 and replays[0] == 0
+    with juice.fast_inference():
+        got = [step(s) for s in range(4)]
+        assert sorted(key[0] for key in pc._recorded_cuda_graphs) == [0, 1], "the backward was not recorded"
+    assert replays[0] == 6, f"{replays[0]} replays: the calls after the recording one, forward and backward each"
+    assert len(pc._recorded_cuda_graphs) == 0, "graphs outlived the scope"
+    for w, g in zip(want, got):
+        for a, b in zip(w, g):
+            assert torch.allclose(a, b, rtol = 1e-5, atol = 1e-6)
+
+
+def test_target_vars_stay_out_of_the_key(replays):
+    """`queries.conditional`'s `target_vars` is the input layers' read-out's (`InputLayer.call_kwargs`), no inner layer
+    reads it (`test_inner_layers_never_read_an_input_only_kwarg`): conditionals of other targets replay the passes
+    recorded for the first, each answering as eager does."""
+    device = torch.device("cuda:0")
+    pc = _hmm(device)
+    g = torch.Generator(device = device).manual_seed(0)
+    data = torch.randint(0, 10, [6, 8], device = device, generator = g)
+    miss = torch.rand(6, 8, device = device, generator = g) < 0.5
+    targets = [[0], [3, 5], [7, 1, 2], None]
+    want = [juice.queries.conditional(pc, data, missing_mask = miss, target_vars = t).clone() for t in targets]
+    with juice.fast_inference():
+        got = [juice.queries.conditional(pc, data, missing_mask = miss, target_vars = t).clone() for t in targets]
+        assert sorted(key[0] for key in pc._recorded_cuda_graphs) == [0, 1]
+    assert replays[0] == 2 * (len(targets) - 1), replays[0]
+    for w, g in zip(want, got):
+        assert w.shape == g.shape and torch.allclose(w, g, atol = 1e-6)
+
+
+def test_the_tokens_and_the_rows_map_are_handed_over_at_one_address():
+    """Where a pass may record or replay a graph, the tokens a sum reads (`_inputs`) and the map of rows -- fresh tensors
+    a call, keyed by their address -- are copied into buffers the circuit keeps and handed over instead: the same
+    buffers call after call, this call's values. Where no graph may serve the pass, as given."""
+    device = torch.device("cuda:0")
+    pc = _hmm(device)
+
+    def options(seed):
+        g = torch.Generator(device = device).manual_seed(seed)
+        return {"_inputs": torch.randint(0, 10, [6, 8], device = device, generator = g),
+                "external_params_rows": torch.randint(0, 3, [6], device = device, generator = g), "precision": "auto"}
+
+    given = options(0)
+    opts = dict(given)
+    pc._fix_graph_inputs(opts, record = False, apply = True)                 # (no graph kept)
+    assert all(opts[k] is given[k] for k in given)
+    held = None
+    for seed in range(3):
+        given = options(seed)
+        opts = dict(given)
+        pc._fix_graph_inputs(opts, record = True, apply = True)
+        for name in ("_inputs", "external_params_rows"):
+            assert opts[name] is not given[name] and torch.equal(opts[name], given[name])
+        assert opts["precision"] == "auto"
+        assert held is None or (opts["_inputs"] is held[0] and opts["external_params_rows"] is held[1]), \
+            "a new buffer a call"
+        held = (opts["_inputs"], opts["external_params_rows"])
 
 
 def test_a_node_axis_gate_is_captured():

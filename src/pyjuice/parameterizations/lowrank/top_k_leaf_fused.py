@@ -30,6 +30,7 @@ from . import top_k_fused
 
 _L2E = 1.0 / math.log(2.0)
 _STATE = "_lr_top_k_leaf"           # the forward's state on the input layer
+_GRAPH = "_lr_top_k_graph"          # a CUDA-graph scope's buffers on the input layer (`graph_buffers`), by batch size
 _ONCE = {}
 
 
@@ -82,6 +83,36 @@ def _plan(layer) -> dict:
     return plan
 
 
+def _leaf_group(staged, plan):
+    """`(U, D, starts)` where every node vector's tilts are slices of one external-parameter group not read yet
+    (`StagedExternalParams.group_slice`: the group's two concatenations, M and re rows a vector) -- each vector's rows
+    of U, then of D --, else None. The starts kept with the plan (a group's slices are static: the same objects call
+    after call)."""
+    gs = getattr(staged, "group_slice", None)
+    if gs is None:
+        return None
+    nodes = plan["nodes"]
+    first = gs(nodes[0]["ns"])
+    if first is None or len(first[0]) != 2:
+        return None
+    cats, sl0 = first
+    hit = plan.get("_group_tilts")
+    if hit is not None and hit[0] is sl0:
+        return cats[0], cats[1], hit[1]
+    re = cats[0].size(2) if cats[0].dim() == 3 else -1
+    if sl0.sizes != (plan["M"][0], re):
+        return None
+    su, sd = [], []
+    for n in nodes:
+        g = gs(n["ns"])
+        if g is None or g[0] is not cats or g[1].sizes != sl0.sizes:
+            return None
+        su.append(g[1].starts[0])
+        sd.append(g[1].starts[1])
+    plan["_group_tilts"] = (sl0, su + sd)
+    return cats[0], cats[1], su + sd
+
+
 def serves(desc, layer, node_mars: torch.Tensor, kwargs: dict, staged) -> bool:
     """Whether the kernels take the layer's forward (and so its other passes): every node vector given a tilt, the
     same number of nodes (a multiple of 128) and one top_k for the sums that read them."""
@@ -97,6 +128,9 @@ def serves(desc, layer, node_mars: torch.Tensor, kwargs: dict, staged) -> bool:
     plan = _plan(layer)
     if len(plan["M"]) != 1 or plan["M"][0] % 128 != 0 or len(plan["Ks"]) > 1:
         return False
+    grp = _leaf_group(staged, plan)                     # (a group's slices: checked on the group, none read)
+    if grp is not None:
+        return grp[1].dim() == 3 and grp[1].size(2) == desc.top_k + 1
     for n in plan["nodes"]:
         t = staged.get(n["ns"])
         if t is None or len(t) != 2 or t[1].size(2) != desc.top_k + 1:
@@ -104,14 +138,55 @@ def serves(desc, layer, node_mars: torch.Tensor, kwargs: dict, staged) -> bool:
     return True
 
 
-def _missing_all(missing_mask, vars_: torch.Tensor, B: int, dev, batch_first: bool) -> torch.Tensor:
-    """`[T, B]` bool: each node vector's variable missing in each sample."""
-    if missing_mask is None:
-        return torch.zeros(vars_.numel(), B, dtype = torch.bool, device = dev)
-    m = missing_mask.to(device = dev, dtype = torch.bool)
-    if m.dim() == 1:
-        return m[vars_][:, None].expand(-1, B)
-    return (m[:, vars_].t() if batch_first else m[vars_, :])
+class GraphBuffers:
+    """A leaf layer's buffers at one batch size for a `pyjuice.fast_inference` scope that records CUDA graphs: what a
+    recorded pass of its reading sums reads of the leaf's forward, each call's leaf pass writing it IN PLACE -- every
+    call's at one address, which a replayed launch reads. The masked rows' map `wrow` [T, B] (int32), the observed
+    tokens' slots `slot32` [T, B] (int32: `top_k_items`'), the rows each sample reads `emap` [B] (int32), the slots'
+    log-weights `logw` and their posterior counts `counts` [T B, M, 72] (a call's R masked rows the first R of them:
+    the layout the passes take, `offs`); the leaf pass's own buffers (`ws`: `top_k_leaf_pass`'s workspace, made by it
+    where the call's shapes change); and the reading sums' plans kept across calls (`stacks`, `top_k_stack`) with
+    their parameters' tables (`theta`: the scope's parameters do not change). Dropped at the scope's exit
+    (`register_layer`)."""
+
+    def __init__(self, layer, B: int, T: int, M: int, dev):
+        i32, f32 = dict(dtype = torch.int32, device = dev), dict(dtype = torch.float32, device = dev)
+        self.layer, self.B = layer, B
+        self.wrow = torch.empty(T, B, **i32)
+        self.slot32 = torch.empty(T, B, **i32)
+        self.emap = torch.empty(B, **i32)
+        self.logw = torch.empty(T * B, M, COUNTS_STRIDE, **f32)
+        self.counts = torch.empty(T * B, M, COUNTS_STRIDE, **f32)
+        self.ws = []
+        self.stacks, self.theta = {}, {}
+
+    def _release_fast_inference_params(self, poison: bool = False):
+        kept = self.layer.__dict__.get(_GRAPH)
+        if kept is not None and kept.get(self.B) is self:
+            del kept[self.B]
+        if poison:
+            for t in (self.logw, self.counts):
+                t.fill_(float("nan"))
+            for t in (self.wrow, self.slot32, self.emap):
+                t.fill_(-(1 << 30))
+        self.ws = []
+        self.stacks, self.theta = {}, {}
+
+
+def graph_buffers(layer, B: int, T: int, M: int, dev):
+    """The layer's `GraphBuffers` at batch `B` -- made at the first forward of a `fast_inference` scope that records
+    CUDA graphs (`cudagraphs_allowed`) at a batch the sums' latency mode takes (`top_k_stack.LATENCY_MAX_B`), kept for
+    the scope --, or None elsewhere."""
+    from pyjuice.utils.fast_inference import cudagraphs_allowed, register_layer
+    from .top_k_stack import LATENCY_MAX_B
+    if not cudagraphs_allowed() or B > LATENCY_MAX_B:
+        return None
+    kept = layer.__dict__.setdefault(_GRAPH, {})
+    got = kept.get(B)
+    if got is None or got.wrow.device != dev or got.wrow.shape != (T, B) or got.logw.size(1) != M:
+        got = kept[B] = GraphBuffers(layer, B, T, M, dev)
+        register_layer(got)
+    return got
 
 
 def leaf_forward(desc, layer, data: torch.Tensor, node_mars: torch.Tensor, kwargs: dict) -> bool:
@@ -127,98 +202,59 @@ def leaf_forward(desc, layer, data: torch.Tensor, node_mars: torch.Tensor, kwarg
     T, B, dev = len(nodes), node_mars.size(1), node_mars.device
     M, K = plan["M"][0], (plan["Ks"][0] if plan["Ks"] else desc.top_k)
 
-    # the categories some tile takes among its candidates: their rows of the tables (the others none -- never read:
-    # the tables hold the pass's categories alone, MEASURED 48 blocks: 494 -> 193 MiB on the dump's rows, -> 383 with
-    # DISTINCT=1 rows)
+    # one call into the module (`top_k_leaf_pass`): the categories some tile takes among its candidates and their rows
+    # of the tables (the others none -- never read: the tables hold the pass's categories alone, MEASURED 48 blocks:
+    # 494 -> 193 MiB on the dump's rows, -> 383 with DISTINCT=1 rows); the missing tokens a sum reads, their rows of the
+    # slot weights -- two launches, then the pass's one synchronization, waited on after the work that needs none of
+    # it --; the tables; the kernel. (MEASURED, the Codpula head at 2 samples: ~40 operations one by one from Python
+    # ~450 us of host time a pass, from C++ ~350; two launches ~100.) The tilts made in the forward's kernel where it
+    # can (no tau [T, Bx, S, M] made, read, nor kept for the backward: its rest slot alone, tauK), else by their own
+    # kernel first. The mask as the caller gave it (the prep reads it: [B, nvars] batch first, [nvars, B], [nvars])
     V = nodes[0]["ns"].dist.num_cats
-    ids = kwargs["soft_evidence_cat_ids"].to(torch.int32).contiguous()
-    used = torch.zeros(V, dtype = torch.bool, device = dev)
-    used[ids.reshape(-1).long()] = True
-    crow = torch.cumsum(used, 0, dtype = torch.int32) - 1
-    nrows_d = crow[-1:] + 1
-    crow = torch.where(used, crow, torch.full_like(crow, -1))
-    # the missing tokens a sum reads: their rows of the slot weights -- the pass's one synchronization (with the
-    # tables' rows), its copy started here and waited on after the launches that need none of it (the tilts), so the
-    # host plans while the device works
-    miss = _missing_all(kwargs.get("missing_mask"), plan["vars"], B, dev, kwargs.get("_batch_first", True))
-    rmask_d = miss & plan["read"][:, None]
-    rmask = torch.empty(rmask_d.shape, dtype = rmask_d.dtype, pin_memory = rmask_d.is_cuda)
-    rmask.copy_(rmask_d, non_blocking = True)
-    nrows = torch.empty(1, dtype = torch.int32, pin_memory = rmask_d.is_cuda)
-    nrows.copy_(nrows_d, non_blocking = True)
-    copied = torch.cuda.Event() if rmask_d.is_cuda else None
-    if copied is not None:
-        copied.record(torch.cuda.current_stream(dev))
-
-    emap = external_rows(kwargs)
-    tilts = [staged[n["ns"]] for n in nodes]
-    Bx, S = tilts[0][0].size(0), tilts[0][1].size(2)
-    # the tilts made in the forward's kernel where it can (no tau [T, Bx, S, M] made, read, nor kept for the backward:
-    # its rest slot alone, tauK), else by their own kernel
-    fw = _fw_tilt_args(tilts, K, S, T)
-    if fw is None:
-        tau, tauK, fw = torch.empty(T, Bx, S, M, dtype = torch.float32, device = dev), None, ([], [], 0)
-        _tilts(tilts, tau)
+    # (the tilts: their group's two tensors and each vector's rows of them where they are one group's slices -- none
+    # of its views made, `StagedExternalParams.group_slice` --, else each vector's)
+    grp = _leaf_group(staged, plan)
+    if grp is not None:
+        tilts, tA, tB, tstarts = None, [grp[0]], [grp[1]], grp[2]
     else:
-        tau, tauK = None, torch.empty(T, Bx, M, dtype = torch.float32, device = dev)
-    lp = kwargs["categorical_evidence_logp"].float().contiguous()
-    emap32 = torch.empty(0, dtype = torch.int32, device = dev) if emap is None else emap.to(torch.int32).contiguous()
-    tok = data.index_select(0, plan["vars"]).to(torch.int32).contiguous()
-    ord_, rank, rowstart = _by_row(emap32, B, Bx) if ids.size(0) != B else (_none_i32(dev),) * 3   # (evidence by row)
-
-    if copied is not None:
-        copied.synchronize()
-    tables = [mod.top_k_leaf_table(layer.params, spids, V, crow, int(nrows[0])) for spids in plan["tables"]]
-    tab = tables[0][None] if len(tables) == 1 else torch.stack(tables)
-    counts = rmask.sum(dim = 1).tolist()
-    offs = [0]
-    for c in counts:
-        offs.append(offs[-1] + c)
-    R = offs[-1]
-    nz = rmask.nonzero()
-    wrow = torch.full((T, B), -1, dtype = torch.int32)
-    wrow[nz[:, 0], nz[:, 1]] = torch.arange(R, dtype = torch.int32)
-    wrow, rows = _to_device(wrow, dev), _to_device(nz[:, 1], dev)
-    sids, slp = _bulk_by_id(ids, lp, min(ids.size(2), max(K, S - 1)))
-    none = torch.empty(0, device = dev)
-    lz, lb, place, logw = mod.top_k_leaf_forward(tab, plan["nv_tab"], none if tau is None else tau, emap32, ids, lp,
-                                                 plan["nv_lvid"], plan["nv_row0"], tok, miss.to(torch.uint8).contiguous(),
-                                                 wrow, R, S, K, node_mars, ord_, rank, crow[sids.long()], slp, crow,
-                                                 *fw, none if tauK is None else tauK)
-    layer.__dict__[_STATE] = dict(B = B, K = K, S = S, tab = tab, tau = tau, tauK = tauK, emap = emap32, ids = ids,
-                                  lp = lp, lz = lz, lb = lb, place = place, miss = miss, wrow = wrow, logw = logw,
-                                  offs = offs, rows = rows, counts = None, ord = ord_, rank = rank, rowstart = rowstart,
-                                  crow = crow)
+        tilts = [staged[n["ns"]] for n in nodes]
+        tA, tB, tstarts = [t[0] for t in tilts], [t[1] for t in tilts], []
+    args = (layer.params, plan["tables"], plan["nv_tab"], plan["nv_lvid"], plan["nv_row0"], plan["vars"], plan["read"],
+            kwargs.get("missing_mask"), kwargs.get("_batch_first", True), kwargs["soft_evidence_cat_ids"],
+            kwargs["categorical_evidence_logp"], data, external_rows(kwargs))
+    tau = None
+    kept = _kept_tables(layer, plan, V, M, dev)
+    # (a CUDA-graph scope's: the buffers a recorded pass of the sums reads, written in place -- the masked rows' map,
+    # the slots' log-weights, the observed tokens' slots, the rows map --, and the pass's own workspace: `GraphBuffers`)
+    gb = graph_buffers(layer, B, T, M, dev)
+    outs = (None, None, None, None, None) if gb is None else (gb.wrow, gb.logw, gb.slot32, gb.emap, gb.ws)
+    got = mod.top_k_leaf_pass(*args, None, tA, tB, tstarts, node_mars, V, K, tB[0].size(2), M, *kept, *outs)
+    if not got:
+        if tilts is None:
+            tilts = [staged[n["ns"]] for n in nodes]
+        tau = torch.empty(T, tA[0].size(0), tB[0].size(2), M, dtype = torch.float32, device = dev)
+        _tilts(tilts, tau)
+        got = mod.top_k_leaf_pass(*args, tau, [], [], [], node_mars, V, K, tau.size(2), M, *kept, *outs)
+    if len(got) > 16:                                   # (the workspace made anew for these shapes: kept)
+        gb.ws = list(got[16:])
+    tab, tauK, emap32, ids, lp, lz, lb, place, wrow, logw, rows, ord_, rank, rowstart, crow, offs = got[:16]
+    offs = offs.tolist()
+    counts = written = None
+    if gb is not None:
+        R = offs[-1]
+        logw = logw.narrow(0, 0, R)                     # (the call's masked rows: the passes' layout)
+        counts, written = gb.counts.narrow(0, 0, R), set()
+    layer.__dict__[_STATE] = dict(B = B, K = K, S = tB[0].size(2), tab = tab, tau = tau, tauK = None if tau is not None
+                                  else tauK, emap = emap32, ids = ids, lp = lp, lz = lz, lb = lb, place = place,
+                                  wrow = wrow, logw = logw, offs = offs, rows = rows,
+                                  counts = counts, ord = ord_, rank = rank, rowstart = rowstart, crow = crow,
+                                  graph = gb, **({} if written is None else dict(written = written)))
+    if gb is not None and gb.stacks:
+        # (the scope's persistent stacks re-pointed at this call's tensors, eagerly: what a replayed pass of the sums
+        # reads -- `top_k_stack.repoint`)
+        from . import top_k_stack
+        top_k_stack.repoint(gb, staged, kwargs, [n["ns"] for n in nodes])
     return True
-
-
-def _fw_tilt_args(tilts, K: int, S: int, T: int):
-    """`(ptrs, strides, re)` of the tilts' tensors for the forward's kernel to make them in (`tk_leaf_forward_kernel`'s
-    INL): each position's `(A [Bx, M, re], B [Bx, re, S])` fp32, A's rows 16-B aligned with their ranks contiguous,
-    every position's strides alike, re <= 64 a multiple of 4, K = Kl <= 64 (S = K + 1), at most 64 positions; else
-    None (tau then, by `_tilts`)."""
-    A0, B0 = tilts[0]
-    re = A0.size(2)
-    if T > 64 or S != K + 1 or K > 64 or re > 64 or re % 4 != 0:
-        return None
-    for A, Bt in tilts:
-        if A.dtype != torch.float32 or Bt.dtype != torch.float32 or not _vec(A) or A.stride() != A0.stride() or \
-                Bt.stride() != B0.stride() or Bt.size(1) != re or Bt.size(2) != S:
-            return None
-    return ([A.data_ptr() for A, _ in tilts] + [Bt.data_ptr() for _, Bt in tilts], list(A0.stride()) + list(B0.stride()),
-            re)
-
-
-def _none_i32(dev):
-    return torch.empty(0, dtype = torch.int32, device = dev)
-
-
-def _bulk_by_id(ids: torch.Tensor, lp: torch.Tensor, H: int):
-    """`(ids, lp)` of each tile's candidates past the head `H` (no slot of their own: their order is free) sorted by
-    token id -- the forward walks them so: the CTAs running side by side then read the table rows they share at about
-    the same time (MEASURED, 48 blocks, the rows' evidence distinct: 1.79 -> 1.56 ms)."""
-    sids, perm = torch.sort(ids[:, :, H:], dim = 2)
-    return sids.contiguous(), torch.gather(lp[:, :, H:], 2, perm).contiguous()
 
 
 def _to_device(t: torch.Tensor, dev) -> torch.Tensor:
@@ -229,16 +265,6 @@ def _to_device(t: torch.Tensor, dev) -> torch.Tensor:
     h = torch.empty(t.shape, dtype = t.dtype, pin_memory = True)
     h.copy_(t)
     return h.to(dev, non_blocking = True)
-
-
-def _by_row(emap32: torch.Tensor, B: int, rows: int):
-    """`(ord, rank, rowstart)` int32: the samples [B] by the row of evidence they read (stable) -- the forward's CTAs in
-    that order --, each place's rank among its row's (the backward's CTA a row's samples: no host synchronization), and
-    where each of the `rows` rows' samples start among the places [rows + 1]."""
-    srt, ord_ = torch.sort(emap32.long(), stable = True)
-    rank = torch.arange(B, device = srt.device) - torch.searchsorted(srt, srt)
-    rowstart = torch.searchsorted(srt, torch.arange(rows + 1, device = srt.device))
-    return ord_.to(torch.int32).contiguous(), rank.to(torch.int32).contiguous(), rowstart.to(torch.int32).contiguous()
 
 
 def _state(layer, B: int):
@@ -260,11 +286,89 @@ def slot_rows(sib: dict, K: int, batch_size: int):
     st = _state(sib["layer"], batch_size)
     if st is None or st["K"] != K:
         return None
-    t = _plan(sib["layer"])["index"][id(sib["ns"])]
-    o0, o1 = st["offs"][t], st["offs"][t + 1]
-    if st.get("slot") is None:                                     # (every position's, once a forward)
-        st["slot"] = st["place"].long().clamp_(0, K)
-    return st["slot"][t], st["rows"][o0:o1], st["logw"][o0:o1, :, :K + 1]       # (its rows 72 wide: slots 0 .. K)
+    return _slot_views(st, _plan(sib["layer"])["index"][id(sib["ns"])], K)
+
+
+def _slot_views(st: dict, t: int, K: int):
+    # (every position's, made once a forward -- its sums' forward and backward both read them --, a call a kind of view:
+    # ~2 us a view made one by one in Python)
+    views = st.get("slot_views")
+    if views is None:
+        if st.get("slot") is None:
+            st["slot"] = st["place"].long().clamp_(0, K)
+        offs = st["offs"]
+        sizes = [offs[u + 1] - offs[u] for u in range(len(offs) - 1)]
+        views = st["slot_views"] = list(zip(st["slot"].unbind(0), st["rows"].split(sizes),
+                                            st["logw"][:, :, :K + 1].split(sizes)))       # (rows 72 wide: 0 .. K)
+    return views[t]
+
+
+def sum_parts(sib: dict, K: int, batch_size: int, emap, cache: dict):
+    """`(slot [B], rows, logw_rows, items, Rm, t)`: what a reading sum's kernels take of its leaf `sib` from its layer's
+    forward state, in one look-up -- `slot_rows`' three, its paired work items (`top_k_items`' for every sum reading the
+    layer: one launch a pass, kept in `cache`, the pass's shared dict, `pass_cache`), its masked samples' count, its
+    place among the layer's leaves (`counts_rows`) --, made once a pass for its forward and its backward: a position's
+    host time is what the small batches' passes take (MEASURED, the Codpula head's circuit at 2 samples: these
+    look-ups one by one ~14 us a position, ~0.5 ms a forward). None where the layer has no forward state for this
+    batch, or for another K. `emap` [B] long the row each sample reads (None: its own)."""
+    st = _state(sib["layer"], batch_size)
+    if st is None or st["K"] != K:
+        return None
+    parts = st.setdefault("parts", {})
+    got = parts.get(id(sib["ns"]))
+    if got is None:
+        t = _plan(sib["layer"])["index"][id(sib["ns"])]
+        items = leaf_work_items(st, emap, cache)
+        got = parts[id(sib["ns"])] = (*_slot_views(st, t, K), items[t], st["offs"][t + 1] - st["offs"][t], t)
+    return got
+
+
+def _kept_tables(layer, plan: dict, V: int, M: int, dev):
+    """`(tables, rows)`: the leaf layer's log2 theta^T of EVERY category, `[ntab, V, M]` (`top_k_leaf_table` of all V,
+    the values the pass's own tables take), and their rows (the identity) -- made at the first forward of a
+    `pyjuice.fast_inference` scope that allows parameter copies (its contract: the parameters do not change in it) and
+    kept for the scope (`InputLayer._fast_inference_extras`: freed at its exit and at any write of the parameters), so
+    that no pass makes its own; `(None, None)` outside one. The size of the parameters' table itself (V M floats a
+    source)."""
+    from pyjuice.utils.fast_inference import param_copies_allowed, register_layer
+    extras = layer.__dict__.get("_fast_inference_extras")
+    if extras is None or not param_copies_allowed():
+        return None, None
+    tab = extras.get("lr_top_k_tables")
+    if tab is None or tab.device != dev or tab.size(1) != V or tab.size(2) != M:
+        rows = torch.arange(V, dtype = torch.int32, device = dev)
+        tabs = [module().top_k_leaf_table(layer.params, spids, V, rows, V) for spids in plan["tables"]]
+        extras["lr_top_k_tables"] = tab = tabs[0].unsqueeze(0) if len(tabs) == 1 else torch.stack(tabs)
+        extras["lr_top_k_rows"] = rows
+        register_layer(layer)
+    return tab, extras["lr_top_k_rows"]
+
+
+def work_items(st: dict, emap, cache: dict):
+    """The paired work items of every sum reading the leaf layer, from its forward state (its slots, its masked rows):
+    `top_k_items`' four buffers `[mitems, oitems, noitems, slot32]`, a leaf's after the earlier leaves' -- one launch a
+    pass, kept in the pass's `cache` (`pass_cache`). `emap` [B] long the row each sample reads (None: its own)."""
+    got = cache.get("items_flat")
+    if got is None:
+        offs, dev = st["offs"], st["rows"].device
+        if st.get("slot") is None:
+            st["slot"] = st["place"].long().clamp_(0, st["K"])
+        roff = _to_device(torch.tensor(offs, dtype = torch.int32), dev)
+        got = cache["items_flat"] = top_k_fused.top_k_module().top_k_items(
+            torch.empty(0, dtype = torch.long, device = dev) if emap is None else emap.long().contiguous(),
+            st["rows"].long().contiguous(), roff, offs, st["slot"].contiguous())
+    return got
+
+
+def leaf_work_items(st: dict, emap, cache: dict):
+    """`work_items` a leaf: each leaf's four slices of the buffers (`top_k_items_slices`), for the passes that take a
+    node vector at a time -- made where one asks for them (a stack takes the buffers whole), kept in the pass's
+    `cache`."""
+    got = cache.get("items")
+    if got is None:
+        made = top_k_fused.top_k_module().top_k_items_slices(*work_items(st, emap, cache), st["offs"])
+        got = cache["items"] = [made[4 * t:4 * t + 4] for t in range(len(st["offs"]) - 1)]
+    return got
 
 
 #: The counts' rows as the sums' kernels write them (`SA` of `kernels/c/lowrank_top_k.cu`: K + 2 padded)
@@ -278,7 +382,16 @@ def counts_buffer(sib: dict, K: int, batch_size: int):
     st = _state(sib["layer"], batch_size)
     if st is None or st["K"] != K or K + 2 > COUNTS_STRIDE:
         return None
-    t = _plan(sib["layer"])["index"][id(sib["ns"])]
+    return _counts_rows(st, _plan(sib["layer"])["index"][id(sib["ns"])])
+
+
+def counts_rows(sib: dict, K: int, batch_size: int, t: int):
+    """`counts_buffer`'s, of the leaf `t` of its layer (`sum_parts`' place: no look-up)."""
+    st = _state(sib["layer"], batch_size)
+    return None if st is None or st["K"] != K or K + 2 > COUNTS_STRIDE else _counts_rows(st, t)
+
+
+def _counts_rows(st: dict, t: int) -> torch.Tensor:
     buf = _counts(st)
     st["written"].add(t)                                           # (its rows the sum's kernels' to write)
     return buf[st["offs"][t]:st["offs"][t + 1]]
@@ -323,9 +436,15 @@ def _vec(*ts) -> bool:
 
 def _tilts(tilts, tau: torch.Tensor) -> None:
     """tau [T, Bx, S, M] = log2 e (A B)^T of each position's tensors `(A [Bx, M, re], B [Bx, re, S])`: one launch a run
-    of positions whose tensors share their strides (`top_k_leaf_tau`), else cuBLAS's product (the scale on B)."""
+    of positions whose tensors share their strides (`top_k_leaf_tau`; the fp32 tensors' checks and runs in one call,
+    `top_k_leaf_tau_tensors`), else cuBLAS's product (the scale on B)."""
     tm = tilt_module()
+    if tm is not None and tm.top_k_leaf_tau_tensors(tau, [tl[0] for tl in tilts], [tl[1] for tl in tilts]):
+        return
     ops = [tuple(x.float() for x in tl) for tl in tilts]
+    # (tau's rows the tensors': the kernel reads that many rows of each -- more would read past their ends)
+    assert all(A.size(0) == tau.size(1) and Bt.size(0) == tau.size(1) for A, Bt in ops), \
+        "top_k leaf: the tilts' rows are the tensors' (tau [T, Bx, S, M])"
     fits = tm is not None and ops[0][0].size(2) <= 64 and tau.size(2) <= 65 and tau.size(3) % 128 == 0
     k = 0
     while k < len(ops):

@@ -52,6 +52,16 @@ class Layer():
     #: hands over (a host sync is fine: the capture fails and the pass stays eager).
     cuda_graph_safe: bool = True
 
+    def cuda_graph_safe_call(self, kind: str, batch_size: int, options: dict) -> bool:
+        """
+        Whether the circuit may capture THIS pass of the layer -- `kind` "forward" or "backward", at
+        `batch_size` samples, the inner layers called with `options` (the pass's keyed options, the
+        buffers aside) -- in a CUDA graph: :attr:`cuda_graph_safe` unless a layer decides call by call
+        (:func:`pyjuice.parameterizations.SumParameterization.cuda_graph_safe_call`). Asked on every
+        pass that may record or replay; a False keeps that pass eager.
+        """
+        return self.cuda_graph_safe
+
     def cuda_graph_state(self):
         """
         Host-side state a pass of this layer leaves for a LATER pass to read -- a forward's leftovers

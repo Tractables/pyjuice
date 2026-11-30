@@ -39,7 +39,17 @@ def query(pc: TensorCircuit, inputs: torch.Tensor,
     """
 
     # Run forward pass
-    lls = pc.forward(inputs, input_layer_fn = fw_input_fn, **kwargs)
+    # (a backward follows: the layers may keep for it what it would make again -- MEASURED, the Codpula head's circuit, a
+    # conditional at 96 samples 27.9 -> 21.2 ms: the `LowRank(top_k)` sums' forward stash, made again under `no_grad` --;
+    # and where that backward asks for the node flows alone, in log space -- no parameter flows (a query's never), no
+    # external gradients, flows not modified: a conditional's --, the caller's word for it, what a layer may make for
+    # such a backward instead of a stash: `_flows_only_backward`)
+    backward = run_backward and fw_output_fn is None
+    hints = dict(_backward_follows = backward)
+    if backward and kwargs.get("logspace_flows", False) and not kwargs.get("allow_modify_flows", True) and \
+            not kwargs.get("compute_external_grads", False):
+        hints["_flows_only_backward"] = True
+    lls = pc.forward(inputs, input_layer_fn = fw_input_fn, **hints, **kwargs)
 
     if fw_output_fn is not None:
         return fw_output_fn(pc)
@@ -53,6 +63,9 @@ def query(pc: TensorCircuit, inputs: torch.Tensor,
     assert bk_input_fn is not None
     kwargs.setdefault("logspace_flows", False)
     kwargs.setdefault("allow_modify_flows", True)
+    # (a query reads the flows alone: no gradients of external parameters -- the backward's default makes them, MEASURED
+    # on the Codpula head's circuit, 96 samples: its dA kernels and a buffer the size of the staged tensors)
+    kwargs.setdefault("compute_external_grads", False)
     pc.backward(inputs, input_layer_fn = bk_input_fn, compute_param_flows = False, **kwargs)
 
     return None

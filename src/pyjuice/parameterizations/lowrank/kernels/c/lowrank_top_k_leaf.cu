@@ -49,6 +49,18 @@ __device__ __forceinline__ float ex2(float x) {
 
 __device__ __forceinline__ float4 ld4(const float* p) { return __ldg(reinterpret_cast<const float4*>(p)); }
 
+// v[0 .. n) = p[0 .. n): one load (n = 1, 2, 4; p n floats aligned)
+template <int n>
+__device__ __forceinline__ void ldn(float (&v)[n], const float* p) {
+    if constexpr (n == 4) {
+        const float4 x = ld4(p); v[0] = x.x; v[1] = x.y; v[2] = x.z; v[3] = x.w;
+    } else if constexpr (n == 2) {
+        const float2 x = __ldg(reinterpret_cast<const float2*>(p)); v[0] = x.x; v[1] = x.y;
+    } else {
+        v[0] = __ldg(p);
+    }
+}
+
 __device__ __forceinline__ void st4(float* p, float a, float b, float c, float d) {
     *reinterpret_cast<float4*>(p) = make_float4(a, b, c, d);
 }
@@ -113,6 +125,24 @@ __global__ void tk_leaf_table_kernel(const float* __restrict__ params, const lon
         const int v = v0 + k, i = i0 + tx;
         const int r = v < V ? crow[v] : -1;
         if (r >= 0 && i < M) tab[(long)r * M + i] = __log2f(tile[tx][k]);
+    }
+}
+
+// the same rows from the categories' list `uids` [rows] (their rows' order): a block 32 of them x 32 nodes, only theirs
+// read -- where few categories are taken (`top_k_leaf_fused`), the scan above reads every 32-block holding one of them
+__global__ void tk_leaf_table_rows_kernel(const float* __restrict__ params, const long* __restrict__ spids,
+                                          const int* __restrict__ uids, float* __restrict__ tab, int M, int rows) {
+    __shared__ float tile[32][33];
+    const int r0 = blockIdx.x * 32, i0 = blockIdx.y * 32, tx = threadIdx.x, ty = threadIdx.y;
+    const int v = r0 + tx < rows ? uids[r0 + tx] : 0;
+    for (int k = ty; k < 32; k += 8) {
+        const int i = i0 + k;
+        tile[k][tx] = (i < M && r0 + tx < rows) ? params[spids[i] + v] : 1.f;
+    }
+    __syncthreads();
+    for (int k = ty; k < 32; k += 8) {
+        const int r = r0 + k, i = i0 + tx;
+        if (r < rows && i < M) tab[(long)r * M + i] = __log2f(tile[tx][k]);
     }
 }
 
@@ -190,8 +220,15 @@ __device__ __forceinline__ void mma_tf32(float (&c)[4], const unsigned (&a)[4], 
 // FMAs (a node's two lanes against Bt in shared memory, as `tk_tau_kernel`) 1.80 -- their Bt reads from shared memory
 // 0.67 ms, more than the reads they replace. The pass's peak (the sums' backward, tau no longer held there) 385 MiB
 // lower.
-template <int NS, bool INL>
+//
+// KC (INL): a warp's nodes 16 KC -- their chunks walked in turn; the bulk NPL = max(1, KC / 2) nodes a lane. A small
+// batch's (T B node vectors' tiles) CTAs take fewer nodes, so that they fill the SMs: KC 8 is a CTA a tile (1024
+// nodes), 64 CTAs at 2 samples, each warp 8 chunks in turn. Every node's sums the same, in the same order, at any KC.
+template <int NS, bool INL, int KC = 8>
 __global__ void __launch_bounds__(NW * 32, INL ? 2 : 1) tk_leaf_forward_kernel(const FwArgs a) {
+    static_assert(INL || KC == 8, "the tilts read: a warp's 128 nodes");
+    static_assert(KC == 1 || KC == 2 || KC == 4 || KC == 8, "a warp's chunks: 1, 2, 4 or 8");
+    constexpr int WN = 16 * KC, NPL = KC >= 2 ? KC / 2 : 1;          // (a warp's nodes; the bulk's a lane)
     __shared__ int s_ids[CH];
     __shared__ float s_lp[CH];
     __shared__ int s_place[NS];
@@ -212,9 +249,10 @@ __global__ void __launch_bounds__(NW * 32, INL ? 2 : 1) tk_leaf_forward_kernel(c
             ns += in ? 1 : 0;
         }
     }
-    const int blk = blockIdx.z * NW + (threadIdx.x >> 5);             // this warp's 128 nodes
-    const bool act = blk * 128 < g.M;
-    const int i0 = act ? blk * 128 + 4 * lane : 0;
+    const int blk = blockIdx.z * NW + (threadIdx.x >> 5);             // this warp's WN nodes
+    const bool act = blk * WN < g.M;
+    const bool lact = act && NPL * lane < WN;                         // (the bulk: a lane's NPL of them)
+    const int i0 = act ? blk * WN + NPL * lane : 0;
     int tok[NS];
     bool miss[NS];
 #pragma unroll
@@ -230,7 +268,8 @@ __global__ void __launch_bounds__(NW * 32, INL ? 2 : 1) tk_leaf_forward_kernel(c
     const float* tau = g.tau == nullptr ? nullptr
                      : g.tau + ((long)t * g.Bx + (g.emap != nullptr ? g.emap[b0] : b0)) * g.S * g.M + i0;
     float4 tK = make_float4(0.f, 0.f, 0.f, 0.f);
-    if (tau != nullptr && act) tK = ld4(tau + (long)Kl * g.M);
+    if constexpr (!INL)
+        if (tau != nullptr && act) tK = ld4(tau + (long)Kl * g.M);
     Lse own[4], mid[4], bulk[4];                                       // c < K; K <= c < H; c >= H
 #pragma unroll
     for (int j = 0; j < 4; ++j) { own[j] = {FLOOR, 0.f}; mid[j] = {FLOOR, 0.f}; bulk[j] = {FLOOR, 0.f}; }
@@ -253,23 +292,25 @@ __global__ void __launch_bounds__(NW * 32, INL ? 2 : 1) tk_leaf_forward_kernel(c
             s_lp[k] = a.slp[eb + c0 + k] * LOG2E;
         }
         __syncthreads();
-        if (!act) continue;
+        if (!lact) continue;
         int k = 0;
         for (; k + FB <= n; k += FB) {
-            float4 th[FB];
+            float th[FB][NPL];
 #pragma unroll
-            for (int u = 0; u < FB; ++u) th[u] = ld4(tab + (long)s_ids[k + u] * g.M);
+            for (int u = 0; u < FB; ++u) ldn<NPL>(th[u], tab + (long)s_ids[k + u] * g.M);
 #pragma unroll
             for (int u = 0; u < FB; ++u) {
                 const float l = s_lp[k + u];
-                lse_add(bulk[0], th[u].x + l); lse_add(bulk[1], th[u].y + l);
-                lse_add(bulk[2], th[u].z + l); lse_add(bulk[3], th[u].w + l);
+#pragma unroll
+                for (int j = 0; j < NPL; ++j) lse_add(bulk[j], th[u][j] + l);
             }
         }
         for (; k < n; ++k) {
-            const float4 th = ld4(tab + (long)s_ids[k] * g.M);
+            float th[NPL];
+            ldn<NPL>(th, tab + (long)s_ids[k] * g.M);
             const float l = s_lp[k];
-            lse_add(bulk[0], th.x + l); lse_add(bulk[1], th.y + l); lse_add(bulk[2], th.z + l); lse_add(bulk[3], th.w + l);
+#pragma unroll
+            for (int j = 0; j < NPL; ++j) lse_add(bulk[j], th[j] + l);
         }
     }
     if constexpr (INL) {
@@ -281,12 +322,22 @@ __global__ void __launch_bounds__(NW * 32, INL ? 2 : 1) tk_leaf_forward_kernel(c
         const int row = g.emap != nullptr ? g.emap[b0] : b0;           // (the tilt's row of tensors)
         const float* Bt = a.tB[t] + (long)row * a.sbb;
         __syncthreads();                                               // (the bulk's staging read)
-        for (int k = threadIdx.x; k < 64 * 72; k += NW * 32) {         // (read in the order Bt lies in)
+        constexpr int BU = 64 * 72 / (NW * 32);                         // (a thread's entries: all its loads in
+        static_assert(BU * NW * 32 == 64 * 72, "Bt's entries a thread");  //  flight at once, then their halves)
+        float bv[BU];
+#pragma unroll
+        for (int u = 0; u < BU; ++u) {                                 // (read in the order Bt lies in)
+            const int k = threadIdx.x + u * NW * 32;
             const int r = a.sbs == 1 ? k / 72 : k % 64, sl = a.sbs == 1 ? k % 72 : k / 64;
-            const float b = r < a.re && sl < g.S ? LOG2E * __ldg(Bt + (long)r * a.sbr + (long)sl * a.sbs) : 0.f;
-            const float hi = __uint_as_float(tf32_of(b));
+            bv[u] = r < a.re && sl < g.S ? LOG2E * __ldg(Bt + (long)r * a.sbr + (long)sl * a.sbs) : 0.f;
+        }
+#pragma unroll
+        for (int u = 0; u < BU; ++u) {
+            const int k = threadIdx.x + u * NW * 32;
+            const int r = a.sbs == 1 ? k / 72 : k % 64, sl = a.sbs == 1 ? k % 72 : k / 64;
+            const float hi = __uint_as_float(tf32_of(bv[u]));
             s_bh[r * FW_BS + sl] = hi;
-            s_bl[r * FW_BS + sl] = __uint_as_float(tf32_of(b - hi));
+            s_bl[r * FW_BS + sl] = __uint_as_float(tf32_of(bv[u] - hi));
         }
         for (int k = threadIdx.x; k < g.H; k += NW * 32) {               // the head's candidates: rows, lp (log2)
             s_ids[k] = trow(g, g.ids[e0 + k]);
@@ -317,9 +368,10 @@ __global__ void __launch_bounds__(NW * 32, INL ? 2 : 1) tk_leaf_forward_kernel(c
         const auto bulk_of = [&](int i) -> Lse {
             Lse r = {FLOOR, 0.f};
 #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const float bm = __shfl_sync(0xffffffffu, bulk[j].m, i >> 2), bsum = __shfl_sync(0xffffffffu, bulk[j].s, i >> 2);
-                if (j == (i & 3)) r = {bm, bsum};
+            for (int j = 0; j < NPL; ++j) {
+                const float bm = __shfl_sync(0xffffffffu, bulk[j].m, i / NPL);
+                const float bsum = __shfl_sync(0xffffffffu, bulk[j].s, i / NPL);
+                if (j == i % NPL) r = {bm, bsum};
             }
             return r;
         };
@@ -333,10 +385,10 @@ __global__ void __launch_bounds__(NW * 32, INL ? 2 : 1) tk_leaf_forward_kernel(c
             return o;
         };
 #pragma unroll 1
-        for (int ck = 0; ck < 128; ck += 16) {
+        for (int ck = 0; ck < WN; ck += 16) {
             // the tilts of the chunk's 16 nodes, 72 slots: C = A B (3xTF32), A's rows the nodes -- k-step j's
             // columns q, q + 4 the ranks 16 (j / 2) + 4 q + 2 (j % 2) and + 1 (a lane's A one float4 a node a pair)
-            const int n1 = blk * 128 + ck + gq, n2 = n1 + 8;
+            const int n1 = blk * WN + ck + gq, n2 = n1 + 8;
             float4 av1[4], av2[4];
             const float4* A1 = reinterpret_cast<const float4*>(Ab + (long)n1 * a.sam);
             const float4* A2 = reinterpret_cast<const float4*>(Ab + (long)n2 * a.sam);
@@ -1552,6 +1604,176 @@ Tile make_tile(const torch::Tensor& tab, const torch::Tensor& nv_tab, const torc
     return g;
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// THE LEAF PASS'S PREP (`top_k_leaf_pass`): what the leaf forward's kernel and the reading sums take of the call's
+// evidence and mask, by two launches, and T + 3 integers to the host -- the pass's one synchronization. (MEASURED, the
+// Codpula head at 2 samples: done by ~40 ATen operations, ~250 us of host time a pass.)
+
+// `tk_leaf_prep_kernel`'s operands. Task 0, a candidate each (`nid` of them, [Bx, nvars, C] contiguous): its id as
+// int32 into `ids32` (null: the ids are int32 already), its category marked in `mark` [V] (1), an id outside [0, V)
+// flagging `err`. Task 1, a (position t, sample b) each: whether its variable is missing (`miss`, uint8 [T, B], from the
+// caller's mask: `mm_kind` 0 none, 1 [nvars], 2 [B, nvars], 3 [nvars, B], its strides `ms0`, `ms1`), whether it is a
+// missing token a sum reads (`rmask`: missing and `read[t]`), its token (`tok`, int32 [T, B], from data [nvars, B], its
+// strides `ds0`, `ds1`). Task 2, a row of candidates each (`nrow` = Bx nvars of them): its candidates past the head `H`
+// (nt = C - H of them, at most LP_NT) sorted by id -- stable: tied ids keep their order -- into `sids` [nrow, nt], their
+// evidence beside them into `slp`.
+struct LeafPrep {
+    const void* ids; int ids64; int* ids32; int* mark; int* err; long nid; int V;
+    const bool* mm; int mm_kind; long ms0, ms1; const long* vars; const bool* read;
+    const void* data; int data64; long ds0, ds1; uint8_t* miss; uint8_t* rmask; int* tok; int T, B;
+    const float* lp; int* sids; float* slp; long nrow; int C, H, nt;
+};
+constexpr int LP_NT = 64;            // (the most candidates past the head a row the prep sorts; more: ATen's sort)
+
+__device__ __forceinline__ long lp_id(const LeafPrep& p, long i) {
+    return p.ids64 ? reinterpret_cast<const long*>(p.ids)[i] : (long)reinterpret_cast<const int*>(p.ids)[i];
+}
+
+__global__ void tk_leaf_prep_kernel(const LeafPrep p) {
+    const long tid0 = (long)blockIdx.x * blockDim.x + threadIdx.x, nth = (long)gridDim.x * blockDim.x;
+    if (blockIdx.y == 0) {
+        for (long i = tid0; i < p.nid; i += nth) {
+            const long v = lp_id(p, i);
+            if (p.ids32 != nullptr) p.ids32[i] = (int)v;
+            if (v >= 0 && v < p.V) p.mark[v] = 1;
+            else *p.err = 1;
+        }
+    } else if (blockIdx.y == 1) {
+        const long n = (long)p.T * p.B;
+        for (long i = tid0; i < n; i += nth) {
+            const int t = (int)(i / p.B), b = (int)(i % p.B);
+            const long v = p.vars[t];
+            bool m = false;
+            if (p.mm_kind == 1) m = p.mm[v * p.ms0];
+            else if (p.mm_kind == 2) m = p.mm[(long)b * p.ms0 + v * p.ms1];
+            else if (p.mm_kind == 3) m = p.mm[v * p.ms0 + (long)b * p.ms1];
+            p.miss[i] = m ? 1 : 0;
+            p.rmask[i] = (m && p.read[t]) ? 1 : 0;
+            const long d = v * p.ds0 + (long)b * p.ds1;
+            p.tok[i] = p.data64 ? (int)reinterpret_cast<const long*>(p.data)[d] : reinterpret_cast<const int*>(p.data)[d];
+        }
+    } else {
+        int key[LP_NT];
+        float val[LP_NT];
+        for (long q = tid0; q < p.nrow; q += nth) {
+            const long base = q * p.C + p.H;
+            for (int k = 0; k < p.nt; ++k) {                                 // (insertion: a few candidates a row)
+                const int x = (int)lp_id(p, base + k);
+                const float y = p.lp[base + k];
+                int j = k - 1;
+                while (j >= 0 && key[j] > x) { key[j + 1] = key[j]; val[j + 1] = val[j]; --j; }
+                key[j + 1] = x; val[j + 1] = y;
+            }
+            for (int k = 0; k < p.nt; ++k) { p.sids[q * p.nt + k] = key[k]; p.slp[q * p.nt + k] = val[k]; }
+        }
+    }
+}
+
+// `tk_leaf_rows_kernel`'s operands: the marks `mark` [V] (`tk_leaf_prep_kernel`'s), made into the categories' rows in
+// place (`crow`: a marked category's rank among the marked ones, -1 for the others) with row r's category in `uids`
+// [V] (r < nr); the tiles' counts and flags `part`, `flag` [G] and the finished tiles' count `done` (all zeroed); the
+// candidates past the head `sids` [ntail] and their rows `trow` (null: none made here); the masked tokens a sum reads
+// `rmask` [T, B], their rows `wrow` [T, B] (int32, -1 for the others), their samples `rows` [T B at most] (int64), and
+// `meta` [3 + T] (int32: nr, the prep's error flag, each position's first row and their count R -- the offsets).
+struct LeafRows {
+    int* mark; int* uids; int* part; int* flag; int* done; int V, G;
+    const int* sids; int* trow; long ntail;
+    const uint8_t* rmask; int* wrow; long* rows; int* meta; int T, B;
+};
+constexpr int LR_T = 1024, LR_PT = 4, LR_TILE = LR_T * LR_PT;
+
+// an exclusive scan of a value a thread over LR_T threads, `total` their sum (`sh` 33 ints of shared memory)
+__device__ __forceinline__ int lr_scan(int x, int* sh, int& total) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int inc = x;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) { const int y = __shfl_up_sync(0xffffffffu, inc, o); if (lane >= o) inc += y; }
+    if (lane == 31) sh[warp] = inc;
+    __syncthreads();
+    if (warp == 0) {
+        const int w = sh[lane];
+        int wi = w;
+#pragma unroll
+        for (int o = 1; o < 32; o <<= 1) { const int y = __shfl_up_sync(0xffffffffu, wi, o); if (lane >= o) wi += y; }
+        sh[lane] = wi - w;
+        if (lane == 31) sh[32] = wi;
+    }
+    __syncthreads();
+    total = sh[32];
+    const int r = sh[warp] + inc - x;
+    __syncthreads();                                                         // (sh read by all: free for the next)
+    return r;
+}
+
+// CTAs 0 .. G - 1: a tile of LR_TILE categories each, its marks' prefix past the lower tiles' (a tile publishes its
+// count, then waits on the lower tiles' only -- dispatched first: no deadlock --), the last tile done then the
+// candidates past the head's rows (`trow` = crow[sids]); CTA G: the masked tokens a sum reads, in (position, sample)
+// order -- `rmask.nonzero()`'s.
+__global__ void __launch_bounds__(LR_T) tk_leaf_rows_kernel(const LeafRows p) {
+    __shared__ int sh[33];
+    __shared__ int last;
+    const int g = blockIdx.x;
+    if (g < p.G) {
+        const long v0 = (long)g * LR_TILE + (long)threadIdx.x * LR_PT;
+        int mk[LR_PT], cnt = 0;
+#pragma unroll
+        for (int u = 0; u < LR_PT; ++u) { mk[u] = v0 + u < p.V ? p.mark[v0 + u] : 0; cnt += mk[u]; }
+        int total;
+        const int pre = lr_scan(cnt, sh, total);
+        if (threadIdx.x == 0) {
+            reinterpret_cast<volatile int*>(p.part)[g] = total;
+            __threadfence();
+            atomicExch(p.flag + g, 1);
+        }
+        int lower = 0;
+        for (int k = threadIdx.x; k < g; k += LR_T) {
+            while (atomicAdd(p.flag + k, 0) == 0) {}
+            __threadfence();
+            lower += reinterpret_cast<volatile int*>(p.part)[k];
+        }
+        int base;
+        (void)lr_scan(lower, sh, base);                                     // (the lower tiles' count)
+        int r = base + pre;
+#pragma unroll
+        for (int u = 0; u < LR_PT; ++u) {
+            const long v = v0 + u;
+            if (v >= p.V) break;
+            if (mk[u]) { p.mark[v] = r; p.uids[r] = (int)v; ++r; }
+            else p.mark[v] = -1;
+        }
+        if (g == p.G - 1 && threadIdx.x == 0) p.meta[0] = base + total;
+        if (p.trow == nullptr) return;
+        __threadfence();                                                     // (this thread's rows, before the count)
+        __syncthreads();
+        if (threadIdx.x == 0) last = atomicAdd(p.done, 1) == p.G - 1;
+        __syncthreads();
+        if (!last) return;
+        __threadfence();
+        for (long i = threadIdx.x; i < p.ntail; i += LR_T) p.trow[i] = __ldcg(p.mark + p.sids[i]);
+        return;
+    }
+    const long n = (long)p.T * p.B;
+    int run = 0;
+    for (long b0 = 0; b0 < n; b0 += LR_TILE) {
+        const long i0 = b0 + (long)threadIdx.x * LR_PT;
+        int mk[LR_PT], cnt = 0;
+#pragma unroll
+        for (int u = 0; u < LR_PT; ++u) { mk[u] = i0 + u < n ? p.rmask[i0 + u] : 0; cnt += mk[u]; }
+        int total;
+        int r = run + lr_scan(cnt, sh, total);
+#pragma unroll
+        for (int u = 0; u < LR_PT; ++u) {
+            const long i = i0 + u;
+            if (i >= n) break;
+            if (i % p.B == 0) p.meta[2 + i / p.B] = r;                       // (position i / B's first row)
+            if (mk[u]) { p.wrow[i] = r; p.rows[r] = i % p.B; ++r; }
+            else p.wrow[i] = -1;
+        }
+        run += total;
+    }
+    if (threadIdx.x == 0) p.meta[2 + p.T] = run;
+}
+
 }  // namespace
 
 // log2 theta^T [rows, M] of a node vector's M nodes, node i's V probabilities at params[spids[i]:] -- the categories
@@ -1569,6 +1791,22 @@ torch::Tensor top_k_leaf_table(torch::Tensor params, torch::Tensor spids, int64_
     return tab;
 }
 
+// log2 theta^T [rows, M] of a node vector's M nodes as `top_k_leaf_table` makes it, from the categories' list `uids`
+// [rows] int32 (a category of row r: uids[r]) -- a launch the size of the rows, not of V
+torch::Tensor top_k_leaf_table_rows(torch::Tensor params, torch::Tensor spids, torch::Tensor uids, int64_t rows) {
+    check(params, at::kFloat, "params"); check(spids, at::kLong, "spids"); check(uids, at::kInt, "uids");
+    TORCH_CHECK(uids.numel() >= rows, "top_k leaf: uids [rows]");
+    const at::cuda::CUDAGuard guard(params.device());
+    const int M = (int)spids.size(0);
+    auto tab = torch::empty({rows, M}, params.options());
+    if (rows == 0) return tab;
+    dim3 grid((unsigned)((rows + 31) / 32), (unsigned)((M + 31) / 32)), block(32, 8);
+    tk_leaf_table_rows_kernel<<<grid, block, 0, at::cuda::getCurrentCUDAStream()>>>(
+        params.data_ptr<float>(), spids.data_ptr<long>(), uids.data_ptr<int>(), tab.data_ptr<float>(), M, (int)rows);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return tab;
+}
+
 // the forward of T node vectors over B samples: writes their node values (observed tokens) into node_mars; returns
 // (lz [T, B, M], lb [T, B, M], place [T, B], logw [R, M, max(K + 1, 72)] -- slots 0 .. K, the rows 72 wide as the sums'
 // kernels read them (the rest zeros, or not written past 72) --) -- R the rows wrow names (logw empty where none).
@@ -1577,6 +1815,13 @@ torch::Tensor top_k_leaf_table(torch::Tensor params, torch::Tensor spids, int64_
 // tile's candidates past the head H = min(C, max(K, S - 1)) sorted by token id and their lp (`top_k_leaf_fused`).
 // `fptrs` (2T: each position's A [Bx, M, re], then its Bt [Bx, re, S]), `fstrides` (A's three, Bt's three), `re`: the
 // tilts made in the kernel (tau empty; K = S - 1), their rest slot written into `tauK` [T, Bx, M]; empty: tau's
+// (the forward's KC where set: 1, 2, 4, 8; 0 the batch's choice -- the tests' way to run each)
+static int g_fw_kc = 0;
+void top_k_leaf_fw_kc(int64_t kc) {
+    TORCH_CHECK(kc == 0 || kc == 1 || kc == 2 || kc == 4 || kc == 8, "top_k leaf: KC 0 (the batch's), 1, 2, 4 or 8");
+    g_fw_kc = (int)kc;
+}
+
 std::vector<torch::Tensor> top_k_leaf_forward(torch::Tensor tab, torch::Tensor nv_tab, torch::Tensor tau, torch::Tensor emap,
                                               torch::Tensor ids, torch::Tensor lp, torch::Tensor nv_lvid,
                                               torch::Tensor nv_row0, torch::Tensor tok, torch::Tensor miss,
@@ -1584,7 +1829,8 @@ std::vector<torch::Tensor> top_k_leaf_forward(torch::Tensor tab, torch::Tensor n
                                               torch::Tensor node_mars, torch::Tensor ord, torch::Tensor rank,
                                               torch::Tensor sids, torch::Tensor slp, torch::Tensor crow,
                                               std::vector<int64_t> fptrs, std::vector<int64_t> fstrides, int64_t re,
-                                              torch::Tensor tauK) {
+                                              torch::Tensor tauK, std::optional<torch::Tensor> logw_out = std::nullopt,
+                                              const std::vector<torch::Tensor>* outs = nullptr) {
     const at::cuda::CUDAGuard guard(tab.device());
     const int64_t T = nv_tab.size(0), B = tok.size(1);
     FwArgs a;
@@ -1611,9 +1857,21 @@ std::vector<torch::Tensor> top_k_leaf_forward(torch::Tensor tab, torch::Tensor n
     TORCH_CHECK(node_mars.size(1) == B, "top_k leaf: node_mars [rows, B]");
     const int M = a.g.M;
     auto f32 = tab.options();
-    auto lz = torch::empty({T, B, M}, f32), lb = torch::empty({T, B, M}, f32);
-    auto place = torch::empty({T, B}, tok.options());
-    auto logw = torch::empty({std::max<int64_t>(R, 0), M, std::max<int64_t>(K + 1, LW_STRIDE)}, f32);
+    // (`outs`: lz, lb, place a caller's -- a `fast_inference` scope's workspace, `top_k_leaf_pass`'s -- else made)
+    auto lz = outs != nullptr ? (*outs)[0] : torch::empty({T, B, M}, f32);
+    auto lb = outs != nullptr ? (*outs)[1] : torch::empty({T, B, M}, f32);
+    auto place = outs != nullptr ? (*outs)[2] : torch::empty({T, B}, tok.options());
+    // (the slots' log-weights: a caller's buffer of R rows at least -- a `fast_inference` scope's, kept across calls: the
+    // rows written here, the rest not read -- else made)
+    torch::Tensor logw;
+    if (logw_out.has_value()) {
+        check(*logw_out, at::kFloat, "logw_out");
+        TORCH_CHECK(logw_out->dim() == 3 && logw_out->size(0) >= R && logw_out->size(1) == M &&
+                    logw_out->size(2) == std::max<int64_t>(K + 1, LW_STRIDE), "top_k leaf: logw_out [>= R, M, 72]");
+        logw = *logw_out;
+    } else {
+        logw = torch::empty({std::max<int64_t>(R, 0), M, std::max<int64_t>(K + 1, LW_STRIDE)}, f32);
+    }
     a.tok = tok.data_ptr<int>(); a.miss = miss.data_ptr<uint8_t>(); a.node_mars = node_mars.data_ptr<float>();
     a.lz = lz.data_ptr<float>(); a.lb = lb.data_ptr<float>(); a.place = place.data_ptr<int>();
     a.wrow = nullptr; a.logw = nullptr; a.lws = (int)logw.size(2);
@@ -1633,14 +1891,35 @@ std::vector<torch::Tensor> top_k_leaf_forward(torch::Tensor tab, torch::Tensor n
         a.sids = sids.data_ptr<int>(); a.slp = slp.data_ptr<float>();
     }
     a.pos_y = B > 65535 ? 1 : 0;                            // (a sample's positions side by side, where grid.y holds B)
-    const unsigned gz = (unsigned)((M + NW * 128 - 1) / (NW * 128));
+    // (INL: a warp's chunks KC -- the largest whose CTAs still fill the SMs, `fw_kc` where set)
+    int kc = 8;
+    if (inl) {
+        const long tiles = (long)T * B;
+        const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+        while (kc > 1 && tiles * ((M + NW * 16 * kc - 1) / (NW * 16 * kc)) < sms) kc /= 2;
+        if (g_fw_kc > 0) kc = g_fw_kc;
+    }
+    const unsigned gz = (unsigned)((M + NW * 16 * kc - 1) / (NW * 16 * kc));
     const dim3 grid = a.pos_y ? dim3((unsigned)B, (unsigned)T, gz) : dim3((unsigned)T, (unsigned)B, gz);
     const auto stream = at::cuda::getCurrentCUDAStream();
     TORCH_CHECK(!inl || a.lws == LW_STRIDE, "top_k leaf: the tilts made in the forward: the slots' rows 72 wide");
-    if (inl && a.ord != nullptr) tk_leaf_forward_kernel<2, true><<<grid, NW * 32, FW_SMEM, stream>>>(a);
-    else if (inl) tk_leaf_forward_kernel<1, true><<<grid, NW * 32, FW_SMEM, stream>>>(a);
-    else if (a.ord != nullptr) tk_leaf_forward_kernel<2, false><<<grid, NW * 32, 0, stream>>>(a);
-    else tk_leaf_forward_kernel<1, false><<<grid, NW * 32, 0, stream>>>(a);
+    const bool two = a.ord != nullptr;
+    if (inl) {
+        switch (kc) {
+            case 1: two ? tk_leaf_forward_kernel<2, true, 1><<<grid, NW * 32, FW_SMEM, stream>>>(a)
+                        : tk_leaf_forward_kernel<1, true, 1><<<grid, NW * 32, FW_SMEM, stream>>>(a); break;
+            case 2: two ? tk_leaf_forward_kernel<2, true, 2><<<grid, NW * 32, FW_SMEM, stream>>>(a)
+                        : tk_leaf_forward_kernel<1, true, 2><<<grid, NW * 32, FW_SMEM, stream>>>(a); break;
+            case 4: two ? tk_leaf_forward_kernel<2, true, 4><<<grid, NW * 32, FW_SMEM, stream>>>(a)
+                        : tk_leaf_forward_kernel<1, true, 4><<<grid, NW * 32, FW_SMEM, stream>>>(a); break;
+            default: two ? tk_leaf_forward_kernel<2, true, 8><<<grid, NW * 32, FW_SMEM, stream>>>(a)
+                         : tk_leaf_forward_kernel<1, true, 8><<<grid, NW * 32, FW_SMEM, stream>>>(a);
+        }
+    } else if (two) {
+        tk_leaf_forward_kernel<2, false><<<grid, NW * 32, 0, stream>>>(a);
+    } else {
+        tk_leaf_forward_kernel<1, false><<<grid, NW * 32, 0, stream>>>(a);
+    }
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return {lz, lb, place, logw};
 }
@@ -1839,8 +2118,280 @@ torch::Tensor top_k_leaf_backward(torch::Tensor tab, torch::Tensor nv_tab, torch
     return dtau;
 }
 
+// A leaf layer's whole forward in one call from Python (`top_k_leaf_fused.leaf_forward`'s): the categories some
+// candidate takes and their rows of the tables (`crow`, their count), the missing tokens a sum reads (missing and
+// `read`) and their rows of the slot weights in (position, sample) order, the tokens, the candidates past the head
+// sorted by token id -- two launches (`tk_leaf_prep_kernel`, `tk_leaf_rows_kernel`) -- then the categories' count and
+// each position's masked rows' offsets to the host, waited on after the work that needs none of it (the pass's one
+// synchronization); the tables (from the categories' list where few are taken: `top_k_leaf_table_rows`); the kernel
+// (`top_k_leaf_forward`). `missing` the caller's mask ([B, nvars] where `batch_first`, else [nvars, B]; [nvars]; None:
+// none missing); `tau` [T, Bx, S, M] the tilts made outside (None: made in the kernel from `tiltA`, `tiltB` [Bx, M, re],
+// [Bx, re, S] a position -- or, `tstarts` not empty, `tiltA`, `tiltB` a group's two concatenations and position t's rows
+// of them tstarts[t], tstarts[T + t] (`StagedExternalParams.group_slice`) -- an empty result where it cannot: the
+// caller makes tau then); `kept`, `kept_crow`: every
+// category's tables [ntab, V, M] (`top_k_leaf_table` of all V) and their rows (the identity) a caller keeps -- the
+// pass's tables then not made, the rows the categories themselves. `slot32_out` [T, B] int32: the observed tokens' slots
+// written there too (`top_k_items`' slot32: the place clamped to [0, K]); `emap_out` [B] int32: the rows map converted
+// into it. `ws`: a `fast_inference` scope's workspace (`top_k_leaf_fused.GraphBuffers`) -- the pass's buffers taken from
+// it where their shapes match, made into it where not (a list, empty at first) --, else every buffer made here.
+// Returns (tab, tauK, emap32, ids32, lp32, lz, lb, place, wrow, logw, rows, ord, rank, rowstart, crow, offs [T + 1]
+// int64 on the host), then the workspace where one was given and any of it made anew.
+std::vector<torch::Tensor> top_k_leaf_pass(torch::Tensor params, std::vector<torch::Tensor> tables, torch::Tensor nv_tab,
+                                           torch::Tensor nv_lvid, torch::Tensor nv_row0, torch::Tensor vars,
+                                           torch::Tensor read, std::optional<torch::Tensor> missing, bool batch_first,
+                                           torch::Tensor ids_in, torch::Tensor lp_in, torch::Tensor data,
+                                           std::optional<torch::Tensor> emap, std::optional<torch::Tensor> tau,
+                                           std::vector<torch::Tensor> tiltA, std::vector<torch::Tensor> tiltB,
+                                           std::vector<int64_t> tstarts,
+                                           torch::Tensor node_mars, int64_t V, int64_t K, int64_t S, int64_t M,
+                                           std::optional<torch::Tensor> kept, std::optional<torch::Tensor> kept_crow,
+                                           std::optional<torch::Tensor> wrow_out, std::optional<torch::Tensor> logw_out,
+                                           std::optional<torch::Tensor> slot32_out, std::optional<torch::Tensor> emap_out,
+                                           std::optional<std::vector<torch::Tensor>> ws_in) {
+    const at::cuda::CUDAGuard guard(node_mars.device());
+    const auto dev = node_mars.device();
+    const int64_t T = nv_tab.size(0), B = node_mars.size(1);
+    const auto i32 = torch::dtype(torch::kInt32).device(dev), i64 = torch::dtype(torch::kInt64).device(dev);
+    // (the workspace: slot k's tensor taken where its shape and type match, made in its place where not -- returned then)
+    const bool scoped = ws_in.has_value();
+    std::vector<torch::Tensor> ws = scoped ? *ws_in : std::vector<torch::Tensor>();
+    bool ws_new = false;
+    auto take = [&](size_t k, std::vector<int64_t> shape, const at::TensorOptions& opt) {
+        if (!scoped) return torch::empty(shape, opt);
+        if (ws.size() <= k) ws.resize(k + 1);
+        torch::Tensor& t = ws[k];
+        if (!t.defined() || t.sizes() != at::IntArrayRef(shape) || t.scalar_type() != opt.dtype().toScalarType() ||
+            t.device() != opt.device() || t.is_pinned() != opt.pinned_memory()) {
+            t = torch::empty(shape, opt);
+            ws_new = true;
+        }
+        return t;
+    };
+    // (the tilts made in the kernel where they can be -- `tk_leaf_forward_kernel`'s INL: each position's A [Bx, M, re],
+    // B [Bx, re, S] fp32, A's rows 16-B aligned with their ranks contiguous, every position's strides alike, re <= 64 a
+    // multiple of 4, K = Kl <= 64 (S = K + 1), at most 64 positions -- else none made here)
+    std::vector<int64_t> fptrs, fstrides;
+    int64_t re = 0, tx = 0;                                  // (tx: the tilts' rows -- the tensors', not the evidence's)
+    if (!tau.has_value() && !tstarts.empty()) {
+        // (the tilts a group's: `tiltA`, `tiltB` its two concatenations [Bx, T' M, re], [Bx, T' re, S], position t's at
+        // rows tstarts[t] of the first and tstarts[T + t] of the second -- `StagedExternalParams.group_slice`'s, each
+        // M and re rows: the caller's to check)
+        TORCH_CHECK(tiltA.size() == 1 && tiltB.size() == 1 && (int64_t)tstarts.size() == 2 * T,
+                    "top_k leaf pass: the tilts' groups and a position's starts");
+        const auto& UA = tiltA[0]; const auto& DB = tiltB[0];
+        if (UA.dim() != 3 || DB.dim() != 3) return {};
+        re = UA.size(2); tx = UA.size(0);
+        bool ok = T <= 64 && S == K + 1 && K <= 64 && re <= 64 && re % 4 == 0 && UA.is_cuda() && DB.is_cuda() &&
+                  UA.scalar_type() == at::kFloat && DB.scalar_type() == at::kFloat && UA.stride(2) == 1 &&
+                  UA.stride(0) % 4 == 0 && UA.stride(1) % 4 == 0 && DB.size(0) == tx && DB.size(2) == S;
+        const auto ua = reinterpret_cast<int64_t>(UA.data_ptr()), db = reinterpret_cast<int64_t>(DB.data_ptr());
+        for (int64_t t = 0; ok && t < T; ++t) {
+            const int64_t su = tstarts[t], sd = tstarts[T + t];
+            ok = su >= 0 && su + M <= UA.size(1) && sd >= 0 && sd + re <= DB.size(1) &&
+                 (ua + su * UA.stride(1) * 4) % 16 == 0;
+        }
+        if (!ok) return {};
+        for (int64_t t = 0; t < T; ++t) fptrs.push_back(ua + tstarts[t] * UA.stride(1) * 4);
+        for (int64_t t = 0; t < T; ++t) fptrs.push_back(db + tstarts[T + t] * DB.stride(1) * 4);
+        for (int k = 0; k < 3; ++k) fstrides.push_back(UA.stride(k));
+        for (int k = 0; k < 3; ++k) fstrides.push_back(DB.stride(k));
+    } else if (!tau.has_value()) {
+        TORCH_CHECK((int64_t)tiltA.size() == T && (int64_t)tiltB.size() == T, "top_k leaf pass: a tilt a position");
+        const auto& A0 = tiltA[0]; const auto& B0 = tiltB[0];
+        re = A0.size(2); tx = A0.size(0);
+        bool ok = T <= 64 && S == K + 1 && K <= 64 && re <= 64 && re % 4 == 0 && A0.stride(2) == 1 &&
+                  A0.stride(0) % 4 == 0 && A0.stride(1) % 4 == 0 && B0.size(1) == re && B0.size(2) == S;
+        for (int64_t t = 0; ok && t < T; ++t) {
+            const auto& A = tiltA[t]; const auto& Bt = tiltB[t];
+            ok = A.scalar_type() == at::kFloat && Bt.scalar_type() == at::kFloat &&
+                 reinterpret_cast<uintptr_t>(A.data_ptr()) % 16 == 0 && A.strides() == A0.strides() &&
+                 Bt.strides() == B0.strides() && Bt.size(1) == B0.size(1) && Bt.size(2) == B0.size(2) &&
+                 A.size(1) == A0.size(1) && A.size(2) == A0.size(2) && A.size(0) == tx && Bt.size(0) == tx;
+        }
+        if (!ok) return {};
+        for (const auto& A : tiltA) fptrs.push_back(reinterpret_cast<int64_t>(A.data_ptr()));
+        for (const auto& Bt : tiltB) fptrs.push_back(reinterpret_cast<int64_t>(Bt.data_ptr()));
+        for (int k = 0; k < 3; ++k) fstrides.push_back(A0.stride(k));
+        for (int k = 0; k < 3; ++k) fstrides.push_back(B0.stride(k));
+    }
+    // the operands as the prep reads them: the ids, the tokens int32 or int64, the evidence fp32, contiguous; the mask
+    // bool on the device (where the caller's are not: converted first)
+    if (!((ids_in.scalar_type() == at::kLong || ids_in.scalar_type() == at::kInt) && ids_in.is_contiguous()))
+        ids_in = ids_in.to(torch::kInt64).contiguous();
+    if (!(data.scalar_type() == at::kLong || data.scalar_type() == at::kInt)) data = data.to(torch::kInt64);
+    auto lp = lp_in.to(torch::kFloat32).contiguous();
+    torch::Tensor mm;
+    int mm_kind = 0;
+    if (missing.has_value()) {
+        mm = missing->device() == dev && missing->scalar_type() == at::kBool ? *missing : missing->to(dev, torch::kBool);
+        TORCH_CHECK(mm.dim() == 1 || mm.dim() == 2, "top_k leaf pass: a missing mask [B, nvars], [nvars, B] or [nvars]");
+        mm_kind = mm.dim() == 1 ? 1 : (batch_first ? 2 : 3);
+    }
+    TORCH_CHECK(ids_in.dim() == 3 && lp.sizes() == ids_in.sizes() && data.dim() == 2 && data.size(1) == B &&
+                V < (1L << 31) && T * B < (1L << 31), "top_k leaf pass: ids, lp [Bx, nvars, C], data [nvars, B]");
+    check(vars, at::kLong, "vars"); check(read, at::kBool, "read");
+    const int64_t Bx = ids_in.size(0), nvars = ids_in.size(1), C = ids_in.size(2);
+    const bool ids32_given = ids_in.scalar_type() == at::kInt;
+    auto ids = ids32_given ? ids_in : take(9, ids_in.sizes().vec(), i32);
+    // the candidates past the head H (no slot of their own: their order is free) by token id: the kernel walks them so,
+    // the CTAs side by side reading the table rows they share at about the same time (MEASURED, 48 blocks, the rows'
+    // evidence distinct: 1.79 -> 1.56 ms)
+    const int64_t H = std::min(C, std::max(K, S - 1)), nt = C - H;
+    const bool sort_here = nt <= LP_NT;
+    // one zeroed buffer: the categories' marks (then rows) [V], the rows kernel's tiles' counts, flags [G] and finished
+    // count, the host's integers [3 + T]
+    const int G = (int)((V + LR_TILE - 1) / LR_TILE);
+    const auto stream0 = at::cuda::getCurrentCUDAStream();
+    torch::Tensor buf;
+    if (scoped) {
+        buf = take(0, {V + 2 * G + 1 + 3 + T}, i32);
+        C10_CUDA_CHECK(cudaMemsetAsync(buf.data_ptr(), 0, buf.numel() * sizeof(int), stream0));
+    } else {
+        buf = torch::zeros({V + 2 * G + 1 + 3 + T}, i32);
+    }
+    int* const bp = buf.data_ptr<int>();
+    int* const meta = bp + V + 2 * G + 1;
+    auto crow = buf.narrow(0, 0, V);
+    auto uids = take(1, {V}, i32);
+    auto masks = take(2, {2, T, B}, torch::dtype(torch::kUInt8).device(dev));          // (missing; a sum reads it)
+    // (`wrow_out`, `logw_out`: a `fast_inference` scope's buffers, kept across calls -- written in place; logw's R rows
+    // of its T B, the slots' log-weights' as `top_k_leaf_forward` takes them)
+    auto tok = take(3, {T, B}, i32);
+    torch::Tensor wrow;
+    if (wrow_out.has_value()) {
+        check(*wrow_out, at::kInt, "wrow_out");
+        TORCH_CHECK(wrow_out->dim() == 2 && wrow_out->size(0) == T && wrow_out->size(1) == B, "top_k leaf: wrow_out [T, B]");
+        wrow = *wrow_out;
+    } else {
+        wrow = torch::empty({T, B}, i32);
+    }
+    auto rows_all = take(4, {T * B}, i64);
+    auto tails = take(5, {2, Bx, nvars, nt}, i32);                                         // (sids; their rows)
+    auto slp = take(6, {Bx, nvars, nt}, torch::dtype(torch::kFloat32).device(dev));
+    uint8_t* const mp = masks.data_ptr<uint8_t>();
+    const auto stream = at::cuda::getCurrentCUDAStream();
+    LeafPrep pa;
+    pa.ids = ids_in.data_ptr(); pa.ids64 = ids32_given ? 0 : 1; pa.ids32 = ids32_given ? nullptr : ids.data_ptr<int>();
+    pa.mark = bp; pa.err = meta + 1; pa.nid = Bx * nvars * C; pa.V = (int)V;
+    pa.mm = mm_kind > 0 ? mm.data_ptr<bool>() : nullptr; pa.mm_kind = mm_kind;
+    pa.ms0 = mm_kind > 0 ? mm.stride(0) : 0; pa.ms1 = mm_kind > 1 ? mm.stride(1) : 0;
+    pa.vars = vars.data_ptr<long>(); pa.read = read.data_ptr<bool>();
+    pa.data = data.data_ptr(); pa.data64 = data.scalar_type() == at::kLong ? 1 : 0;
+    pa.ds0 = data.stride(0); pa.ds1 = data.stride(1);
+    pa.miss = mp; pa.rmask = mp + T * B; pa.tok = tok.data_ptr<int>(); pa.T = (int)T; pa.B = (int)B;
+    pa.lp = lp.data_ptr<float>(); pa.sids = tails.data_ptr<int>(); pa.slp = slp.data_ptr<float>();
+    pa.nrow = sort_here ? Bx * nvars : 0; pa.C = (int)C; pa.H = (int)H; pa.nt = (int)nt;
+    const long most = std::max({pa.nid, T * B, pa.nrow});
+    tk_leaf_prep_kernel<<<dim3((unsigned)std::max(1L, std::min(296L, (most + 255) / 256)), 3), 256, 0, stream>>>(pa);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    LeafRows ra;
+    ra.mark = bp; ra.uids = uids.data_ptr<int>(); ra.part = bp + V; ra.flag = bp + V + G; ra.done = bp + V + 2 * G;
+    ra.V = (int)V; ra.G = G;
+    ra.sids = tails.data_ptr<int>(); ra.trow = sort_here && nt > 0 ? tails.data_ptr<int>() + Bx * nvars * nt : nullptr;
+    ra.ntail = Bx * nvars * nt;
+    ra.rmask = mp + T * B; ra.wrow = wrow.data_ptr<int>(); ra.rows = rows_all.data_ptr<long>(); ra.meta = meta;
+    ra.T = (int)T; ra.B = (int)B;
+    tk_leaf_rows_kernel<<<G + 1, LR_T, 0, stream>>>(ra);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    auto sids = tails.select(0, 0), trow = tails.select(0, 1);
+    if (!sort_here) {                                        // (many candidates past the head: ATen's sort)
+        auto sorted = torch::sort(ids.narrow(2, H, nt), 2);
+        sids = std::get<0>(sorted).contiguous();
+        slp = torch::gather(lp.narrow(2, H, nt), 2, std::get<1>(sorted)).contiguous();
+        trow = crow.index({sids.to(torch::kInt64)}).contiguous();
+    }
+    // (the tables kept: a category's row the category itself -- the scan's rows the compact table's, unread)
+    const bool keep = kept.has_value();
+    if (keep) {
+        check(*kept, at::kFloat, "the kept tables"); check(*kept_crow, at::kInt, "the kept tables' rows");
+        TORCH_CHECK(kept->dim() == 3 && kept->size(0) == (int64_t)tables.size() && kept->size(1) == V &&
+                    kept->size(2) == M && kept_crow->numel() == V, "top_k leaf pass: the kept tables [ntab, V, M]");
+        trow = sids;
+    }
+    // the host's integers: the copy started here, waited on after the work that needs none of it
+    auto meta_h = take(7, {3 + T}, torch::dtype(torch::kInt32).pinned_memory(true));
+    C10_CUDA_CHECK(cudaMemcpyAsync(meta_h.data_ptr<int>(), meta, (3 + T) * sizeof(int), cudaMemcpyDeviceToHost, stream));
+    at::cuda::CUDAEvent copied;
+    copied.record(stream);
+    // (the tilts' rest slot a row of TENSORS: where the samples carry their own evidence and read their rows through the
+    // map, the evidence has more rows than the tensors -- and the backward's tau, made again with tauK's rows, would
+    // read past the tensors' ends)
+    auto tauK = tau.has_value() ? torch::empty({0}, torch::dtype(torch::kFloat32).device(dev))
+                                : take(8, {T, tx, M}, torch::dtype(torch::kFloat32).device(dev));
+    torch::Tensor emap32;
+    if (emap.has_value() && emap_out.has_value()) {
+        check(*emap_out, at::kInt, "emap_out");
+        TORCH_CHECK(emap_out->numel() == emap->numel(), "top_k leaf pass: emap_out [B]");
+        emap32 = emap_out->copy_(*emap);
+    } else {
+        emap32 = emap.has_value() ? emap->to(torch::kInt32).contiguous() : torch::empty({0}, i32);
+    }
+    torch::Tensor ord, rank, rowstart;
+    // (the evidence a row of samples each: the samples by the row they read, stable -- the forward's CTAs in that order
+    // --, each place's rank among its row's -- the backward's CTA a row's samples: no host synchronization --, where each
+    // of the Bx rows' samples start among the places)
+    if (Bx != B) {
+        auto sorted = torch::sort(emap32.to(torch::kInt64), /*stable=*/true, 0, false);
+        auto srt = std::get<0>(sorted);
+        ord = std::get<1>(sorted).to(torch::kInt32).contiguous();
+        rank = (torch::arange(B, i64) - torch::searchsorted(srt, srt)).to(torch::kInt32).contiguous();
+        rowstart = torch::searchsorted(srt, torch::arange(Bx + 1, i64)).to(torch::kInt32).contiguous();
+    } else {
+        ord = rank = rowstart = torch::empty({0}, i32);
+    }
+    copied.synchronize();
+    const int* const hm = meta_h.data_ptr<int>();
+    TORCH_CHECK(hm[1] == 0, "top_k leaf pass: a candidate's category outside [0, ", V, ") (`soft_evidence_cat_ids`)");
+    const int64_t nr = hm[0];
+    auto offs = torch::empty({T + 1}, torch::kInt64);
+    int64_t* const op = offs.data_ptr<int64_t>();
+    for (int64_t t = 0; t <= T; ++t) op[t] = hm[2 + t];
+    const int64_t R = op[T];
+    torch::Tensor tab;
+    if (keep) {
+        tab = *kept;
+        crow = *kept_crow;
+    } else {
+        std::vector<torch::Tensor> tabs;
+        if (4 * nr < V) {
+            for (const auto& spids : tables) tabs.push_back(top_k_leaf_table_rows(params, spids, uids, nr));
+        } else {
+            for (const auto& spids : tables) tabs.push_back(top_k_leaf_table(params, spids, V, crow, nr));
+        }
+        tab = tabs.size() == 1 ? tabs[0].unsqueeze(0) : torch::stack(tabs);
+    }
+    auto rows = rows_all.narrow(0, 0, R);
+    auto none = torch::empty({0}, torch::dtype(torch::kFloat32).device(dev));
+    std::vector<torch::Tensor> fw_outs;
+    if (scoped) {
+        const auto f32 = torch::dtype(torch::kFloat32).device(dev);
+        fw_outs = {take(10, {T, B, M}, f32), take(11, {T, B, M}, f32), take(12, {T, B}, i32)};
+    }
+    auto got = top_k_leaf_forward(tab, nv_tab, tau.has_value() ? *tau : none, emap32, ids, lp, nv_lvid, nv_row0, tok,
+                                  masks.select(0, 0), wrow, R, S, K, node_mars, ord, rank, trow, slp, crow, fptrs,
+                                  fstrides, re, tau.has_value() ? none : tauK, logw_out, scoped ? &fw_outs : nullptr);
+    if (slot32_out.has_value()) {
+        check(*slot32_out, at::kInt, "slot32_out");
+        TORCH_CHECK(slot32_out->sizes() == got[2].sizes(), "top_k leaf pass: slot32_out [T, B]");
+        at::clamp_out(*slot32_out, got[2], 0, K);
+    }
+    std::vector<torch::Tensor> res = {tab, tauK, emap32, ids, lp, got[0], got[1], got[2], wrow, got[3], rows, ord, rank,
+                                      rowstart, crow, offs};
+    if (ws_new) {
+        // (a slot this call took nothing from -- tauK where the tilts came made, `tau`; ids where they came int32 -- an
+        // empty placeholder: the caller's list holds tensors alone, passed back as they are)
+        for (auto& t : ws)
+            if (!t.defined()) t = torch::empty({0}, i32);
+        res.insert(res.end(), ws.begin(), ws.end());
+    }
+    return res;
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("top_k_leaf_table", &top_k_leaf_table, "log2 theta^T of a soft-evidence leaf node vector");
+    m.def("top_k_leaf_table_rows", &top_k_leaf_table_rows, "its rows of a list of categories");
     m.def("top_k_leaf_forward", &top_k_leaf_forward, "LowRank(top_k) leaves' forward");
+    m.def("top_k_leaf_fw_kc", &top_k_leaf_fw_kc, "the leaves' forward's chunks a warp (tilts made in it): 0 the batch's");
+    m.def("top_k_leaf_pass", &top_k_leaf_pass, "a leaf layer's whole forward, one call (`top_k_leaf_fused.leaf_forward`)");
     m.def("top_k_leaf_backward", &top_k_leaf_backward, "LowRank(top_k) leaves' backward and EM statistics");
 }

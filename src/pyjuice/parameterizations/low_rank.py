@@ -226,6 +226,45 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameteriza
         return lowrank_top_k.leaf_backward(self, layer, data, node_flows, kwargs, logspace_flows, missing_mask, batch_first,
                                            compute_param_flows)
 
+    def input_conditional(self, layer, node_flows, kwargs, rows: dict, num_rows: int, over_candidates: bool = False):
+        """The conditional of the leaf's variables over their candidates (`lowrank/top_k_queries.py`)."""
+        from .lowrank import top_k_queries
+        return top_k_queries.conditional(self, layer, node_flows, kwargs, rows, num_rows, over_candidates)
+
+    def input_sample(self, layer, samples, node_flows, kwargs, seed = None) -> bool:
+        """The leaf's draw where its node vectors were given tensors: each selected node's candidate, within the slot the
+        sum beside it drew (`lowrank/top_k_queries.py`); False (none given), the plain leaf's."""
+        if not self.input_forward_replaces(layer, kwargs):
+            return super().input_sample(layer, samples, node_flows, kwargs, seed = seed)
+        from .lowrank import top_k_queries
+        top_k_queries.sample_leaves(self, layer, samples, node_flows, kwargs)
+        return True
+
+    def sample_levels(self, pc, plan, layer_id: int, node_samples, seed_ptr, conditional: bool, kwargs: dict) -> int:
+        """With `top_k`: a run of its sum levels walked by one kernel, a program a sample (`lowrank/top_k_queries.py`)."""
+        if self.top_k is None:
+            return 0
+        from .lowrank import top_k_queries
+        return top_k_queries.walk(pc, plan, layer_id, node_samples, seed_ptr, conditional, kwargs)
+
+    def prepare_sample_levels(self, pc, plan, layer_id: int, num_samples: int, conditional: bool, kwargs: dict):
+        """With `top_k`: that walk's tables written, for a draw's CUDA graph, into device tables a scope keeps, re-pointed
+        at this call's tensors (`lowrank/top_k_queries.prepare_walk`)."""
+        if self.top_k is None:
+            return 0, None, ()
+        from .lowrank import top_k_queries
+        return top_k_queries.prepare_walk(pc, plan, layer_id, num_samples, conditional, kwargs)
+
+    def sample_layer(self, layer, ns_tensors, node_mars, element_mars, params, node_samples, element_samples, rows,
+                     erows, seed_ptr, conditional: bool = False, **kwargs) -> None:
+        """With `top_k`: each selected node's slot and child drawn together (`lowrank/top_k_queries.py`)."""
+        if self.top_k is None:
+            return super().sample_layer(layer, ns_tensors, node_mars, element_mars, params, node_samples,
+                                        element_samples, rows, erows, seed_ptr, conditional = conditional, **kwargs)
+        from .lowrank import top_k_queries
+        top_k_queries.sample_sums(self, layer, ns_tensors, element_mars, params, node_samples, element_samples, rows,
+                                  erows, seed_ptr, conditional, kwargs)
+
     def storage_owner(self, ns):
         """With `tie_external`, every copy of a tied node reads one shared pair of tensors -- the source's."""
         if self.tie_external and ns.is_tied():
@@ -267,6 +306,42 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameteriza
     def takes_external_rows(self, ns) -> bool:
         """With `top_k` (sum nodes and leaves): the passes read each sample's rows through the map (`lowrank/top_k.py`)."""
         return self.top_k is not None
+
+    def cuda_graph_safe_call(self, layer, kind: str, batch_size: int, options: dict) -> bool:
+        """A `LowRank(top_k)` sum layer's passes inside a `fast_inference` scope that records CUDA graphs, at the
+        batches its sums' latency mode takes: captured where the scope's persistent stack serves them, its tensors
+        re-pointed by each call's leaf pass (`lowrank/top_k_stack.graph_safe_call`) -- read in place, no staging copy
+        (the leaf pass's re-pointing is what a replay reads); every other pass of `LowRank` eager."""
+        if self.top_k is None:
+            return False
+        from .lowrank import top_k_stack
+        return top_k_stack.graph_safe_call(self, layer, kind, batch_size, options)
+
+    def cuda_graph_state(self, layer):
+        """A `LowRank(top_k)` sum layer's: the persistent stack its forward ran (`top_k_stack.graph_state`)."""
+        if self.top_k is None:
+            return None
+        from .lowrank import top_k_stack
+        return top_k_stack.graph_state(layer)
+
+    def restore_cuda_graph_state(self, layer, state) -> None:
+        """What a replayed pass's Python would have left on the layer and its leaf (`top_k_stack.graph_restore`)."""
+        if self.top_k is not None and state is not None:
+            from .lowrank import top_k_stack
+            top_k_stack.graph_restore(layer, state)
+
+    def cuda_graph_safe_layers(self, layers, kind: str, batch_size: int, options: dict) -> bool:
+        """`cuda_graph_safe_call` of the layers at once (`top_k_stack.graph_safe_layers`: what they share, once)."""
+        if self.top_k is None:
+            return False
+        from .lowrank import top_k_stack
+        return top_k_stack.graph_safe_layers(layers, kind, batch_size, options)
+
+    def restore_cuda_graph_states(self, layer_states) -> None:
+        """`restore_cuda_graph_state` of the layers at once (`top_k_stack.graph_restore_layers`)."""
+        if self.top_k is not None:
+            from .lowrank import top_k_stack
+            top_k_stack.graph_restore_layers(layer_states)
 
     def reads_in_place(self, ns) -> bool:
         """The forward's staging hands the layers the caller's tensors themselves (no copy): `"sum_exp"` where the
@@ -460,5 +535,6 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameteriza
         super().drop_device_caches(layer)
         for name in ("_lr_geometry", "_lr_state", "_lr_denom_offsets", "_lr_kids_own", "_lr_succ", "_lrv_state",
                      "_lrv_disjoint", "_lrv_link", "_lrv_want", "_lrv_wasted", "_lrv_twin", "_lrv_stream",
-                     "_lrv_stream_bk", "_lrv_kd", "_lrv_fw_fast", "_lrv_serves", "_lrv_bw_fast"):
+                     "_lrv_stream_bk", "_lrv_kd", "_lrv_fw_fast", "_lrv_serves", "_lrv_bw_fast", "_lr_top_k_infos",
+                     "_lr_top_k_settled", "_lr_top_k_pairs"):
             layer.__dict__.pop(name, None)
