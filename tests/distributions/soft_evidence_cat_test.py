@@ -325,6 +325,147 @@ def test_soft_evidence_categorical_dist_dual_flow():
     assert torch.all(torch.abs(pflows_denom - my_pflows_denom) < 1e-5)
 
 
+def test_soft_evidence_categorical_dist_dual_flow_multi_nodes():
+    # The dual-flow parameter flows with SEVERAL nodes a variable and dense evidence (no candidate ids).
+    # The test above has one node a variable, so the layer's node block is 1 and the backward kernel never
+    # takes its tensor-core branch (it needs >= 16 nodes a block, >= 16 samples and >= 16 categories a
+    # tile). 16 and 32 nodes do, and there the expected-category flows (F-) were once exp() of their value:
+    # the reduction over the batch is a `tl.dot` whose result was added to log terms without its own log.
+    device = torch.device("cuda:0")
+
+    batch_size = 64
+    num_vars = 6
+    num_cats = 300
+
+    for num_nodes in [1, 4, 16, 32]:
+
+        torch.manual_seed(7 + num_nodes)
+
+        nis = [
+            juice.inputs(v, num_nodes = num_nodes, dist = dists.SoftEvidenceCategorical(num_cats = num_cats, _dual_flow_backward = True)) for v in range(num_vars)
+        ]
+
+        np = juice.multiply(*nis)
+        ns = juice.summate(np, num_nodes = 1)
+
+        ns.init_parameters(perturbation = 2.0)
+
+        pc = juice.compile(ns)
+        pc.to(device)
+
+        data = torch.randint(0, num_cats, [batch_size, num_vars], device = device)
+        logits = torch.rand([batch_size, num_vars, num_cats], device = device) * 2 - 1
+
+        pc(data, categorical_evidence_logp = logits)
+
+        logits_grad = torch.zeros_like(logits)
+        pc.backward(
+            data, allow_modify_flows = False, logspace_flows = True,
+            categorical_evidence_logp = logits,
+            categorical_evidence_logp_grad = logits_grad
+        )
+
+        input_layer = pc.input_layer_group[0]
+        sid, eid = input_layer._output_ind_range
+        num_inodes = eid - sid
+        assert num_inodes == num_vars * num_nodes
+
+        flows = pc.node_flows[sid:eid,:].double().exp() # [num_inodes, B]
+        vids = input_layer.vids[:,0].long() # the variable of every input node
+        params = input_layer.params.reshape(num_inodes, num_cats).double()
+
+        pflows = input_layer.param_flows.reshape(num_inodes, num_cats * 2).double()
+        pflows_num = pflows[:,:num_cats]
+        pflows_denom = pflows[:,num_cats:]
+
+        # F+: a node's flow, at the observed category
+        ref_num = torch.zeros_like(pflows_num)
+        ref_num.scatter_add_(1, data[:,vids].permute(1, 0), flows)
+
+        # F-: a node's flow, times its own posterior over the categories under the evidence
+        logps = logits.double()[:,vids,:].permute(1, 0, 2) + params.log()[:,None,:] # [num_inodes, B, num_cats]
+        ref_denom = (flows[:,:,None] * torch.softmax(logps, dim = 2)).sum(dim = 1)
+
+        # (relative: the tensor-core branch reduces with TF32 products)
+        assert torch.all(torch.abs(pflows_num - ref_num) < 1e-5 + 2e-3 * ref_num), f"F+ with {num_nodes} nodes a variable"
+        assert torch.all(torch.abs(pflows_denom - ref_denom) < 1e-6 + 4e-3 * ref_denom), f"F- with {num_nodes} nodes a variable"
+        # a node's two totals are the same flow
+        assert torch.all(torch.abs(pflows_denom.sum(dim = 1) - pflows_num.sum(dim = 1)) < 1e-6 + 4e-3 * pflows_num.sum(dim = 1))
+
+
+@pytest.mark.parametrize("with_ids", [False, True])
+@pytest.mark.parametrize("num_nodes", [16, 32])
+def test_soft_evidence_categorical_batch_tiling_invariance(with_ids, num_nodes):
+    # The kernels pick their tile sizes, and with them their code path, from the batch: with dense evidence,
+    # >= 16 samples, >= 16 nodes a block and >= 16 categories a tile they reduce through `tl.dot` (the
+    # tensor-core branch), otherwise through a broadcast sum. The same 64 samples given in ONE batch take the
+    # first path and given 8 at a time the second, so every output must agree between the two: the
+    # log-likelihoods, the evidence's gradient and both halves of the parameter flows (accumulated over the
+    # chunks). This pits the two branches against each other directly, whatever each of them computes --
+    # it fails on the missing log of the tensor-core F- reduction, and on any later divergence of a branch.
+    device = torch.device("cuda:0")
+
+    batch_size, chunk = 64, 8
+    num_vars = 6
+    num_cats = 300
+    k = 48
+
+    torch.manual_seed(31 + num_nodes)
+
+    nis = [
+        juice.inputs(v, num_nodes = num_nodes, dist = dists.SoftEvidenceCategorical(num_cats = num_cats, _dual_flow_backward = True)) for v in range(num_vars)
+    ]
+
+    np = juice.multiply(*nis)
+    ns = juice.summate(np, num_nodes = 1)
+
+    ns.init_parameters(perturbation = 2.0)
+
+    pc = juice.compile(ns)
+    pc.to(device)
+
+    data = torch.randint(0, num_cats, [batch_size, num_vars], device = device)
+    if with_ids:
+        # candidate id sets that contain the observed token and are distinct a (sample, variable)
+        rnd = torch.rand([batch_size, num_vars, num_cats], device = device)
+        rnd.scatter_(2, data.unsqueeze(2), 2.0)
+        ids = rnd.topk(k, dim = 2).indices.contiguous()
+        logits = torch.rand([batch_size, num_vars, k], device = device) * 2 - 1
+    else:
+        ids = None
+        logits = torch.rand([batch_size, num_vars, num_cats], device = device) * 2 - 1
+
+    def run(slices):
+        pc.zero_param_flows()
+        lls, grads = [], []
+        for sl in slices:
+            kwargs = dict(categorical_evidence_logp = logits[sl].contiguous())
+            if with_ids:
+                kwargs["soft_evidence_cat_ids"] = ids[sl].contiguous()
+            lls.append(pc(data[sl], **kwargs).view(-1).clone())
+            grad = torch.zeros_like(kwargs["categorical_evidence_logp"])
+            pc.backward(
+                data[sl], allow_modify_flows = False, logspace_flows = True,
+                categorical_evidence_logp_grad = grad, **kwargs
+            )
+            grads.append(grad)
+        return torch.cat(lls), torch.cat(grads), pc.input_layer_group[0].param_flows.clone(), pc.param_flows.clone()
+
+    lls_w, grad_w, pflows_w, sflows_w = run([slice(0, batch_size)])
+    lls_t, grad_t, pflows_t, sflows_t = run([slice(i, i + chunk) for i in range(0, batch_size, chunk)])
+
+    # (relative: the tensor-core branch reduces with TF32 products)
+    close = lambda a, b, atol: torch.all(torch.abs(a - b) < atol + 4e-3 * torch.abs(b))
+
+    assert pflows_w.abs().sum() > 0 and grad_w.abs().sum() > 0
+    # (a variable, as the multi-node test above: the TF32 reduction of the tensor-core forward is ~7e-4 nats a
+    # variable under the plain one, the same for every sample)
+    assert torch.all(torch.abs(lls_w - lls_t) / num_vars < 1e-3)
+    assert close(grad_w, grad_t, 1e-6), "the evidence's gradient depends on how the batch is tiled"
+    assert close(pflows_w, pflows_t, 1e-6), "the input layer's parameter flows depend on how the batch is tiled"
+    assert close(sflows_w, sflows_t, 1e-5), "the sum layers' parameter flows depend on how the batch is tiled"
+
+
 def test_soft_evidence_categorical_dist_dual_flow_filtered():
 
     device = torch.device("cuda:0")

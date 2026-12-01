@@ -697,7 +697,7 @@ class _KernelsMixin:
                     if use_tensor_core:
                         expars_max = tl.max(expars, axis = 0)[None,:]
                         expars_sub = tl.exp(expars - expars_max)
-                        pars_grad = tl.dot(nflow_sub_logz_p_sub, expars_sub) + inpars.log() + nflow_sub_logz_p_max + expars_max
+                        pars_grad = tl.dot(nflow_sub_logz_p_sub, expars_sub).log() + inpars.log() + nflow_sub_logz_p_max + expars_max
                     else:
                         expars_max = tl.max(expars, axis = 0)
                         expars_sub = tl.exp(tl.trans(expars) - expars_max[:,None]) # [TILE_SIZE_K, BLOCK_SIZE_B]
