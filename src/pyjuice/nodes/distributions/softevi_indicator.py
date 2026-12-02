@@ -154,6 +154,15 @@ class SoftEvidenceIndicator(Distribution):
 
         return params
 
+    def _get_constructor(self):
+        return SoftEvidenceIndicator, {"num_states": self.num_states}
+
+    def __reduce__(self):
+        # (the instance holds its jitted kernels -- `post_fw_fns`, `post_bp_fns` --, which neither copy nor pickle:
+        # rebuilt by the constructor, as the other soft-evidence distributions are. Without this, `InputNodes.duplicate`
+        # -- a deepcopy of the distribution -- and saving a circuit with these leaves raised)
+        return (self.__class__, (self.num_states,))
+
     @staticmethod
     @triton_jit
     def fw_kernel(params_ptr, node_mars_ptr, data_ptr, vids_ptr, s_pids_ptr, metadata_ptr, s_mids_ptr, nids_ptr, layer_num_nodes,
