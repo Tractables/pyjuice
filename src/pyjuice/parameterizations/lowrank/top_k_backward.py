@@ -101,9 +101,9 @@ def serves_call(B: int, device, kwargs: dict, want_flows: bool) -> bool:
 
 
 def serves_shape(desc, M: int, N: int, r: int) -> bool:
-    """`serves`' part of the node vector alone: the kernels' shapes (top_k 64, nodes and children multiples of 128, rank
+    """`serves`' part of the node vector alone: the kernels' shapes (top_k 64, nodes and children multiples of 64, rank
     at most 128)."""
-    return desc.top_k == 64 and M % 128 == 0 and N % 128 == 0 and r <= 128
+    return desc.top_k == 64 and M % 64 == 0 and N % 64 == 0 and r <= 128
 
 
 def scatter_statistics(geo, Fp, Fm, params, param_flows, pf0: int, denom, d0) -> bool:
@@ -224,7 +224,8 @@ def terms(A, Bm, G, tab, element_mars, geo, slot, rows, logw_rows, nf, emap, gra
             torch._foreach_zero_(list(grads))
         if stores:
             Bd, M_, N_ = grads[0].size(0), grads[0].size(1), grads[1].size(2)
-            dflag = torch.empty(Bd * (M_ // 128 + N_ // 128), dtype = torch.int32, device = dev)
+            # (a destination row's tiles: 128 nodes, 128 children each, the last of either maybe half)
+            dflag = torch.empty(Bd * ((M_ + 127) // 128 + (N_ + 127) // 128), dtype = torch.int32, device = dev)
     # (the backward's prep, the node flows into the stash -- EF zeroed by the same launch, the destinations' init too
     # where the kernels store --, the cols passes, the element flows' scatter: one call)
     EF, fl, fmx, AH, L2T, LTc = mod.top_k_sum_backward(A, tab["theta"], tab.get("L2T"), tab.get("LTc"), ops, stash, nf,

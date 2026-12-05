@@ -47,9 +47,9 @@ def serves_call(node_mars: torch.Tensor, kwargs: dict) -> bool:
 
 
 def serves_shape(desc, M: int, N: int, rank: int) -> bool:
-    """`serves`' part of the node vector alone: the kernels' shapes (top_k 64, nodes a multiple of 128, children of 64,
+    """`serves`' part of the node vector alone: the kernels' shapes (top_k 64, nodes and children multiples of 64,
     rank at most 128)."""
-    return desc.top_k == 64 and M % 128 == 0 and N % 64 == 0 and rank <= 128
+    return desc.top_k == 64 and M % 64 == 0 and N % 64 == 0 and rank <= 128
 
 
 def tf32_round(x: torch.Tensor) -> torch.Tensor:

@@ -370,7 +370,8 @@ def _make(leaf_layer, B: int, kwargs: dict, node_mars, element_mars, params, cac
         _written(st, picked)
     # (the latency mode: where no backward follows, or a query's that asks for the node flows alone -- every reader of
     # one padded rank, the mode's one kernel)
-    small = LATENCY and B <= LATENCY_MAX_B and len({_padded_rank(t[0].size(2)) for _, t in picked}) == 1
+    small = LATENCY and B <= LATENCY_MAX_B and len({_padded_rank(t[0].size(2)) for _, t in picked}) == 1 and \
+        all(latency_shape(r.geo["M"]) for r, _ in picked)
     lat_bw = small and LATENCY_BACKWARD and keep and bool(kwargs.get("_flows_only_backward", False))
     latency = small and ((not keep and bool(kwargs.get("_no_backward", False))) or lat_bw)
     stash = keep and not lat_bw
@@ -439,6 +440,12 @@ def _persistent_key(kwargs: dict, emap, readers) -> tuple:
             bool(kwargs.get("_grad_enabled", False)), bool(kwargs.get("_no_backward", False)),
             bool(kwargs.get("_flows_only_backward", False)), LATENCY, LATENCY_BACKWARD, LATENCY_MAX_B,
             tuple(id(r.ns) for r, _ in readers))
+
+
+def latency_shape(M: int) -> bool:
+    """Whether the latency mode's kernels take a node vector of `M` nodes: whole tiles of 128 (the throughput mode's
+    take any multiple of 64)."""
+    return M % 128 == 0
 
 
 def _padded_rank(r: int) -> int:
@@ -607,7 +614,7 @@ def graph_safe_layers(layers, kind: str, B: int, options: dict) -> bool:
     leaves = {}
     for layer in layers:
         nodes = layer.__dict__.get(_SETTLED_NODES)
-        if nodes is None or not nodes <= rebound:
+        if nodes is None or not nodes <= rebound or not all(latency_shape(ns.num_nodes) for ns in nodes):
             return False
         if kind == "backward":
             for _, sib in layer.__dict__[_SETTLED]:

@@ -409,14 +409,15 @@ def test_rows_map_needs_a_parameterization_that_reads_through_it():
         pc(x, external_params_rows = torch.tensor([0, 1, 1], device = DEV))
 
 
-def test_the_fused_forward_is_the_reference():
-    """The fused forward (`lowrank/top_k_fused.py`: the kernels' shapes, 128 nodes, top_k 64) against the float64
+@pytest.mark.parametrize("N", [128, 64, 192])                    # (whole tiles of 128 nodes / children; half; one and a half)
+def test_the_fused_forward_is_the_reference(N):
+    """The fused forward (`lowrank/top_k_fused.py`: the kernels' shapes, a multiple of 64 nodes, top_k 64) against the float64
     reference -- the circuit's values (fp16 logits, TF32 slots: ~1e-2 nats) -- and, both passes of the conditional one
     batch through the map, the two calls' values (up to the kernels' rounding)."""
     import pyjuice.parameterizations.lowrank.top_k_fused as tkf
     if tkf.top_k_module() is None:
         pytest.skip("the CUDA module did not build")
-    T, N, C, K, r, re, b, V2 = 3, 128, 70, 64, 20, 8, 4, 80
+    T, C, K, r, re, b, V2 = 3, 70, 64, 20, 8, 4, 80
     tab = _tables(N, 11, V2)
     pc = _never_fuses(_hmm_pc(T, N, K, r, re, tab, V2)[0])
     ext, ids, lp, x, miss = _batch(b, T, N, C, K, r, re, 12, V = V2)
@@ -715,9 +716,10 @@ def test_the_fused_leaf_em_statistics_are_the_torch_passes(N, V2, tied):
         assert _rel(a, r_) < 1e-4, (name, _rel(a, r_))
 
 
-def test_the_backward_kernels_are_the_reference():
-    """The sums' backward by the kernels (`lowrank/top_k_backward.py`, `kernels/c/lowrank_top_k.cu`: 128 nodes, 128
-    children) against the reference
+@pytest.mark.parametrize("N", [128, 64, 192])
+def test_the_backward_kernels_are_the_reference(N):
+    """The sums' backward by the kernels (`lowrank/top_k_backward.py`, `kernels/c/lowrank_top_k.cu`: multiples of 64
+    nodes and children) against the reference
     (`_sum_backward_terms`) -- the forward passes the torch references in both, the leaves too --: the differentiable
     conditional's gradients (one call, the map; the kernels' W from the forward's fp16 logits: ~1e-3), a backward's
     node flows without gradients or EM statistics (the element flows alone), and the EM statistics of a backward on
@@ -727,7 +729,7 @@ def test_the_backward_kernels_are_the_reference():
     import pyjuice.parameterizations.lowrank.top_k_backward as tkb
     if tkf.top_k_module() is None or tkb.triton is None:
         pytest.skip("the CUDA module did not build, or no Triton")
-    T, N, C, K, r, re, b, V2 = 3, 128, 70, 64, 20, 8, 4, 80
+    T, C, K, r, re, b, V2 = 3, 70, 64, 20, 8, 4, 80
     tab = _tables(N, 31, V2)
     pc = _never_fuses(_hmm_pc(T, N, K, r, re, tab, V2)[0])
     ext, ids, lp, x, miss = _batch(b, T, N, C, K, r, re, 32, V = V2)
@@ -783,7 +785,8 @@ def test_the_backward_kernels_are_the_reference():
 
 
 @pytest.mark.parametrize("keep", [False, True])
-def test_the_backward_kernels_give_a_sample_its_own_gradients_through_the_map(keep):
+@pytest.mark.parametrize("N", [128, 64, 192])
+def test_the_backward_kernels_give_a_sample_its_own_gradients_through_the_map(keep, N):
     """The kernels' backward with a map of rows and a gradient a SAMPLE (no fold: a sample a work item, whatever the
     items of the forward whose sums' stash it takes -- `keep`: the forward ran with grad on and kept it, else the
     backward makes its own) against the torch passes: every gradient and the EM statistics."""
@@ -791,7 +794,7 @@ def test_the_backward_kernels_give_a_sample_its_own_gradients_through_the_map(ke
     import pyjuice.parameterizations.lowrank.top_k_backward as tkb
     if tkf.top_k_module() is None or tkb.triton is None:
         pytest.skip("the CUDA module did not build, or no Triton")
-    T, N, C, K, r, re, V2 = 3, 128, 70, 64, 20, 8, 80
+    T, C, K, r, re, V2 = 3, 70, 64, 20, 8, 80
     pc = _never_fuses(_hmm_pc(T, N, K, r, re, _tables(N, 33, V2), V2)[0])
     ext = _batch(4, T, N, C, K, r, re, 34, V = V2)[0]
     rows = torch.tensor([3, 0, 0, 2, 1, 3, 0], device = DEV)                  # (rows read by one, two and three samples)
@@ -827,9 +830,10 @@ def test_the_backward_kernels_give_a_sample_its_own_gradients_through_the_map(ke
 # ---------------------------------------------------------------------------------------------- param_flows_mask
 
 def _mask_case(kernels):
-    """A circuit and a batch for the masked backward: the kernels' shapes (128 nodes, top_k 64), else small ones."""
+    """A circuit and a batch for the masked backward: the kernels' shapes (top_k 64; `kernels` True: 128 nodes, a
+    number: that many -- a multiple of 64), else small ones."""
     if kernels:
-        T, N, C, K, r, re, b, V2 = 3, 128, 70, 64, 20, 8, 4, 80
+        T, N, C, K, r, re, b, V2 = 3, (128 if kernels is True else kernels), 70, 64, 20, 8, 4, 80
     else:
         T, N, C, K, r, re, b, V2 = 4, 4, 5, 2, 3, 2, 6, V
     pc, _, _ = _hmm_pc(T, N, K, r, re, _tables(N, 41, V2), V2)
@@ -848,7 +852,7 @@ def _paths(kernels):
     real_terms, real_leaf = tkb.terms, tlf.leaf_backward
     tkb.terms = lambda *a, **k: (ran.add("sums"), real_terms(*a, **k))[1]
     tlf.leaf_backward = lambda *a, **k: (lambda got: (ran.add("leaves") if got else None, got)[1])(real_leaf(*a, **k))
-    tkf.TOP_K_FUSED = kernels
+    tkf.TOP_K_FUSED = bool(kernels)
     try:
         yield
     finally:
@@ -895,7 +899,7 @@ def test_a_rescaled_em_step_after_the_kernels_is_the_one_after_the_torch_passes(
         assert _rel(a, r_) < 1e-3, (name, _rel(a, r_))
 
 
-@pytest.mark.parametrize("kernels", [False, True])
+@pytest.mark.parametrize("kernels", [False, True, 64, 192])
 def test_masked_em_statistics_are_the_sub_batch(kernels):
     """`param_flows_mask` on a batch of both kinds of sample (every token observed, some missing): the EM statistics --
     the sums' F+ and F- / theta, the leaves' at observed and at missing tokens -- and `_cum_flow` are those of a backward
@@ -935,7 +939,7 @@ def test_masked_em_statistics_are_the_sub_batch(kernels):
     assert abs(cum - cum_want) < 1e-5 * cum_want, (cum, cum_want)
 
 
-@pytest.mark.parametrize("kernels", [False, True])
+@pytest.mark.parametrize("kernels", [False, True, 64, 192])
 def test_one_backward_for_the_gradients_and_the_em_statistics(kernels):
     """The differentiable conditional in one call (the map) with `param_flows_mask` on its all-observed pass: the
     gradients are those without the mask, and the EM statistics (the sums', their denominators, the leaves') and
@@ -975,7 +979,7 @@ def test_one_backward_for_the_gradients_and_the_em_statistics(kernels):
     assert abs(cum - cum_want) < 1e-5 * cum_want, (cum, cum_want)
 
 
-@pytest.mark.parametrize("kernels", [False, True])
+@pytest.mark.parametrize("kernels", [False, True, 64, 192])
 def test_a_second_backward_of_one_forward_is_the_first(kernels):
     """The leaves' kernels release their forward's state once their backward has used it (nothing of a pass held after
     it): a second backward of the same forward -- the leaves by the torch passes then, the sums' kernels making their
@@ -1003,7 +1007,7 @@ def test_a_second_backward_of_one_forward_is_the_first(kernels):
         assert torch.isfinite(a).all() and _rel(a, b_) < 5e-3, (k, _rel(a, b_))
 
 
-@pytest.mark.parametrize("kernels", [False, True])
+@pytest.mark.parametrize("kernels", [False, True, 64, 192])
 def test_impossible_evidence_has_no_mass(kernels):
     """A sample whose soft evidence is impossible (every candidate's -inf): its leaves' log-probabilities -inf, not
     the NaN of a normalizer -inf - -inf -- its log-likelihood -inf in both passes of the conditional --, every other
@@ -1034,7 +1038,7 @@ def test_impossible_evidence_has_no_mass(kernels):
     assert torch.equal(got[others], good[others])
 
 
-@pytest.mark.parametrize("kernels", [False, True])
+@pytest.mark.parametrize("kernels", [False, True, 64, 192])
 @pytest.mark.parametrize("impossible", [False, True])
 def test_zero_weights_give_zero_gradients_and_no_em_statistics(kernels, impossible):
     """The differentiable conditional at zero upstream weights (its backward runs -- no early exit, whose test would
@@ -1216,7 +1220,7 @@ def test_gradients_fold_into_rows_read_by_any_number_of_samples(by_row):
         assert float(a[1].abs().max()) == 0.0 if name != "lp" else True, name      # (row 1: read by none)
 
 
-@pytest.mark.parametrize("kernels", [False, True])
+@pytest.mark.parametrize("kernels", [False, True, 64, 192])
 def test_evidence_of_the_rows_batch_is_read_through_the_map(kernels):
     """The conditional in one call with its evidence given a row each -- the rows' batch, read through
     `external_params_rows` -- is the call with it repeated a sample each: the values, every gradient (the evidence's
@@ -1570,3 +1574,54 @@ def test_anemone_tiny_step_moves_nothing():
     opt.step()
     for a, b in zip(_tables_of(pc, trans), before):
         assert float(((a - b).abs() / b).max()) < 1e-4, float(((a - b).abs() / b).max())
+
+
+@pytest.mark.parametrize("N", [64, 192])
+def test_small_batch_queries_at_half_tiles_take_the_throughput_kernels(N):
+    """The sums' latency mode (`top_k_stack`: a small batch's query) takes whole tiles of 128 nodes. A node vector of
+    64 or 192 nodes keeps the throughput mode's kernels there -- in a scope that records CUDA graphs too, where those
+    passes stay eager --: a marginal's and a conditional's answers at 2 samples are the torch passes', every sum by
+    the kernels."""
+    import pyjuice.parameterizations.lowrank.top_k_fused as tkf
+    import pyjuice.parameterizations.lowrank.top_k_leaf_fused as tlf
+    import pyjuice.parameterizations.lowrank.top_k_stack as tks
+    from pyjuice.queries import conditional, marginal
+    if tkf.top_k_module() is None or tlf.module() is None:
+        pytest.skip("the CUDA modules did not build")
+    T, C, K, r, re, b, V2 = 3, 70, 64, 20, 8, 2, 80
+    pc, _, _ = _hmm_pc(T, N, K, r, re, _tables(N, 51, V2), V2)
+    ext, ids, lp, x, miss = _batch(b, T, N, C, K, r, re, 52, V = V2)
+    kw = dict(external_params = _pc_ext(ext, T, N), categorical_evidence_logp = lp.float(), soft_evidence_cat_ids = ids)
+    modes, real = [], tks.SumStack.forward
+
+    def forward(self, ns, pairs = None):
+        lat = self.plan is not None and self.plan.latency()             # (a stack gives its plan back at its last reader)
+        taken = real(self, ns, pairs)
+        if taken:
+            modes.append(lat)
+        return taken
+
+    def answers(scope):
+        with torch.no_grad(), (juice.fast_inference() if scope else contextlib.nullcontext()):
+            out = []
+            for _ in range(2):                                          # (a scope's second call: what it kept)
+                out.append(marginal(pc, x, missing_mask = miss, **kw).view(-1).clone())
+                out.append(conditional(pc, x, missing_mask = miss, target_vars = list(range(T)), **kw).clone())
+        return out
+
+    tks.SumStack.forward = forward
+    try:
+        tkf.TOP_K_FUSED = False
+        ref = answers(False)
+        assert modes == []
+        tkf.TOP_K_FUSED = True
+        got = answers(False) + answers(True)
+    finally:
+        tkf.TOP_K_FUSED = True
+        tks.SumStack.forward = real
+    assert len(modes) >= 8 * (T - 1) and not any(modes), modes          # (every forward's sums: the kernels', none latency)
+    for k, a in enumerate(got):
+        w = ref[k % len(ref)]
+        fin = torch.isfinite(w)
+        assert torch.equal(torch.isfinite(a), fin), k
+        assert float((a - w)[fin].abs().max()) < 2e-2, (k, float((a - w)[fin].abs().max()))

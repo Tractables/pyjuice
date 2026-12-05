@@ -153,6 +153,13 @@ constexpr float W_LAZY = (float)W_LAZY_I, W_OFF = (float)W_OFF_I;
 constexpr float EU = 1.f / (float)(1 << E_OFF_I);
 #define NEG (-CUDART_INF_F)
 
+// A node vector's nodes and children are multiples of 64, not of the tiles' 128: the last tile of nodes (TM, GMN) or of
+// children (CN, two chunks of TN) may hold half of them. A warp of 16 nodes (children) past them is a GUEST: it runs the
+// tile's loop with the others -- the stages' copies and barriers are every thread's -- on the operands of the vector's
+// last warp of nodes (children), and stores nothing. `cdiv` the tiles; `warp_at` the warp of operands a thread reads.
+__host__ __device__ constexpr long cdiv(long n, long per) { return (n + per - 1) / per; }
+__device__ __forceinline__ int warp_at(int w, int n) { return min(w, n / 16 - 1); }
+
 __device__ __forceinline__ unsigned smem_u32(const void* p) { return (unsigned)__cvta_generic_to_shared(p); }
 
 // A launch of the chain of programmatic dependents (`launch_pdl`): the launch after it may be scheduled from here on (it
@@ -450,7 +457,7 @@ __device__ __forceinline__ void masked_run(MState& St, const TkArgs& a, int y, i
     const int s1 = o1 >= 0 ? a.slot32[o1] : 0, s2 = o2 >= 0 ? a.slot32[o2] : 0;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
     const int N = a.N, S = a.S, nchunks = N / TN;
-    const int node0 = x * TM + warp * 16 + g;
+    const int wn = warp_at(x * NW + warp, a.M), node0 = wn * 16 + g;         // (a guest warp: the last one's operands)
 
     constexpr int NB = KP * (TN / 8), NH = (8 * NS8 + 1) * (TN / 8), NSEG = NB + NH + 3 * (TN / 4);
     auto load_seg = [&](int q, int st, int j0) {
@@ -473,7 +480,7 @@ __device__ __forceinline__ void masked_run(MState& St, const TkArgs& a, int y, i
 
     unsigned af[NK][4];
     a_frags<NK>(af, a.A + (long)e * a.sA + (long)node0 * a.r, a.r, t);
-    const uint2* ltp = a.LTh + ((long)(x * NW + warp) * nchunks * 8) * 32 + lane;
+    const uint2* ltp = a.LTh + ((long)wn * nchunks * 8) * 32 + lane;
     uint2 lt[8];
     #pragma unroll
     for (int nt = 0; nt < 8; ++nt) lt[nt] = __ldg(ltp + (c0 * 8 + nt) * 32);
@@ -586,6 +593,7 @@ __device__ __forceinline__ void masked_values(const MState& St, const TkArgs& a,
     const int b = item.x, o1 = item.z, o2 = item.w;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
     const int M = a.M, node0 = x * TM + warp * 16 + g, node1 = node0 + 8;
+    if (x * TM + warp * 16 >= M) return;                                     // (a guest warp: no node of its own)
     const float* lw0 = a.logw + ((long)y * M + node0) * SP + 2 * t;
     const float* lw1 = lw0 + 8L * SP;
     float2 w0[NS8], w1[NS8];
@@ -649,7 +657,7 @@ __device__ __forceinline__ void observed_run(OState& St, const TkArgs& a, int y,
     const bool same[2] = {rk[0][1] >= 0 && sk[0][0] == sk[0][1], rk[1][1] >= 0 && sk[1][0] == sk[1][1]};
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, t = lane & 3, g = lane >> 2;
     const int N = a.N, S = a.S, nchunks = N / TN;
-    const int node0 = x * TM + warp * 16 + g;
+    const int wn = warp_at(x * NW + warp, a.M), node0 = wn * 16 + g;         // (a guest warp: the last one's operands)
 
     constexpr int NB = KP * (TN / 8), NE = 2 * (TN / 8), NSR = NB + NE + 2 * (TN / 4), NSEG = 2 * NSR;
     auto load_seg = [&](int q, int st, int j0) {
@@ -679,7 +687,7 @@ __device__ __forceinline__ void observed_run(OState& St, const TkArgs& a, int y,
     #pragma unroll
     for (int k = 0; k < 2; ++k)
         if (k == 0 || two) a_frags<NK>(af[k], a.A + (long)ek[k] * a.sA + (long)node0 * a.r, a.r, t);
-    const uint2* ltp = a.LTh + ((long)(x * NW + warp) * nchunks * 8) * 32 + lane;
+    const uint2* ltp = a.LTh + ((long)wn * nchunks * 8) * 32 + lane;
     uint2 lt[8];
     #pragma unroll
     for (int nt = 0; nt < 8; ++nt) lt[nt] = __ldg(ltp + (c0 * 8 + nt) * 32);
@@ -758,6 +766,7 @@ __device__ __forceinline__ void observed_values(const OState& St, const TkArgs& 
     const bool same[2] = {rk[0][1] >= 0 && sk[0][0] == sk[0][1], rk[1][1] >= 0 && sk[1][0] == sk[1][1]};
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
     const int node0 = x * TM + warp * 16 + g, node1 = node0 + 8;
+    if (x * TM + warp * 16 >= a.M) return;                                   // (a guest warp: no node of its own)
     float* out = a.out + a.nid0 * a.ostride;
     #pragma unroll
     for (int k = 0; k < 2; ++k) {
@@ -788,6 +797,7 @@ __device__ __forceinline__ void masked_stash(const MState& St, const TkArgs& a, 
     const int b = item.x, o1 = item.z, o2 = item.w;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
     const int M = a.M, node0 = x * TM + warp * 16 + g, node1 = node0 + 8;
+    if (x * TM + warp * 16 >= M) return;                                     // (a guest warp: no node of its own)
     const float* lw0 = a.logw + ((long)y * M + node0) * SP + 2 * t;
     const float* lw1 = lw0 + 8L * SP;
     auto ratio = [](float u, float z) { return z > 0.f ? u / z : 0.f; };
@@ -887,6 +897,7 @@ __device__ __forceinline__ void observed_stash(const OState& St, const TkArgs& a
     const bool same[2] = {rk[0][1] >= 0 && sk[0][0] == sk[0][1], rk[1][1] >= 0 && sk[1][0] == sk[1][1]};
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
     const int M = a.M, node0 = x * TM + warp * 16 + g, node1 = node0 + 8;
+    if (x * TM + warp * 16 >= M) return;                                     // (a guest warp: no node of its own)
     auto sdiv = [](float x_, float y_) { return y_ > 0.f ? x_ / y_ : 0.f; };
     #pragma unroll
     for (int k = 0; k < 2; ++k) {
@@ -1016,7 +1027,7 @@ template <int NK, bool MASKED, bool STASH>
 __global__ void __launch_bounds__(NW * 32, 1) tk_sk_kernel(const TkArgs a) {
     extern __shared__ __align__(128) unsigned char smem[];
     using St = typename std::conditional<MASKED, MState, OState>::type;
-    const int nx = a.M / TM, nch = a.N / TN;
+    const int nx = (int)cdiv(a.M, TM), nch = a.N / TN;
     const long Tm = (long)nx * a.Rm, To = (long)nx * (*a.noitems);
     // the SMs each kind takes: its share of both kinds' cost (all where the other has none), at most `split` CTAs a
     // tile -- a kind's tiles split only where its share is short of them (a split's prologue and partial cost ~4 us a
@@ -1465,7 +1476,8 @@ __device__ __forceinline__ void da_segment(const BwArgs& a, int y, int x, int c0
     int so[2]; float sg[2];
     #pragma unroll
     for (int p = 0; p < 2; ++p) { so[p] = o[p] >= 0 ? a.slot32[o[p]] : 0; sg[p] = o[p] >= 0 ? a.sgn[o[p]] : 0.f; }
-    const int node0 = x * TM + warp * 16 + g, node1 = node0 + 8;
+    const bool guest = x * TM + warp * 16 >= M;                              // (the last one's operands, no store)
+    const int wn = warp_at(x * NW + warp, M), node0 = wn * 16 + g, node1 = node0 + 8;
     // the samples' slots' E16 rows (0, 1), their ev chunks (0, 1)
     constexpr int NB = KP * (TN / 8), NE = 2 * (TN / 8), NSEG = NB + NE + 2 * (TN / 4);
     auto load_seg = [&](int q, int st, int j0) {
@@ -1511,7 +1523,7 @@ __device__ __forceinline__ void da_segment(const BwArgs& a, int y, int x, int c0
     #pragma unroll
     for (int q = 0; q < 2 * NK; ++q) dA[q][0] = dA[q][1] = dA[q][2] = dA[q][3] = 0.f;
 
-    const uint2* ltp = a.LTh + ((long)(x * NW + warp) * nchunks * 8) * 32 + lane;
+    const uint2* ltp = a.LTh + ((long)wn * nchunks * 8) * 32 + lane;
     uint2 lt[8];
     #pragma unroll
     for (int nt = 0; nt < 8; ++nt) lt[nt] = *(ltp + (c0 * 8 + nt) * 32);
@@ -1576,6 +1588,7 @@ __device__ __forceinline__ void da_segment(const BwArgs& a, int y, int x, int c0
         }
     }
     // into the destination row, the rows' scales taken out: ranks 2t, 2t + 1 of each 8 (pairs where r is even)
+    if (guest) return;
     float* D0 = a.DA + (long)a.drow[hb] * a.sDA + (long)node0 * r;
     float* D1 = D0 + 8L * r;
     const bool pair = (r & 1) == 0;
@@ -1593,7 +1606,7 @@ template <int NK>
 __global__ void __launch_bounds__(NW * 32, 1) tk_bw_da_kernel(const BwArgs a) {
     extern __shared__ __align__(128) unsigned char smem[];
     pdl_entry();
-    const int ntile = a.M / TM, nch = a.N / TN;
+    const int ntile = (int)cdiv(a.M, TM), nch = a.N / TN;
     const long U = 2L * (*a.noitems) * ntile * nch;
     const long P = gridDim.x, k = blockIdx.x;
     const long u0 = U * k / P, u1 = U * (k + 1) / P;
@@ -1648,7 +1661,8 @@ __device__ __forceinline__ void cols_segment(const BwArgs& a, int y, int x, int 
     const float sci = GRADS ? fp16_scale(bd) : 1.f;
     const float sm = MASKED ? a.sgn[bm] : 0.f, sms = sm * sci * EU;          // (sms: the masked terms', E16's 2^-15)
     const float sgs[2] = {sg[0] * sci, sg[1] * sci};
-    const int jw = x * CN + warp * 16;                                       // the warp's first child
+    const bool guest = x * CN + warp * 16 >= N;                              // (the last warp's children, no store)
+    const int wc = warp_at(x * NW + warp, N), jw = wc * 16;                  // the warp's first child
     // (a masked item's dB operand, Gl^T, stored -- dA's GEMM's, a group's items' --, and its scale's inverse, by the
     // segment that starts the item)
     __half* glt0 = MASKED && GRADS ? a.GLT + ((long)(y - a.m0) * N + jw + g) * M : nullptr;
@@ -1752,7 +1766,7 @@ __device__ __forceinline__ void cols_segment(const BwArgs& a, int y, int x, int 
     float po[2][2] = {{0.f, 0.f}, {0.f, 0.f}}, ro[2][2] = {{0.f, 0.f}, {0.f, 0.f}};
 
     const int nchunks = M / CM;
-    const uint2* ltp = a.LTc + ((long)(x * NW + warp) * (M / 8)) * 32 + lane;   // the warp's child tile, node tiles in order
+    const uint2* ltp = a.LTc + ((long)wc * (M / 8)) * 32 + lane;             // the warp's child tile, node tiles in order
     uint2 lt[4];
     #pragma unroll
     for (int nt = 0; nt < 4; ++nt) lt[nt] = *(ltp + (c0 * 4 + nt) * 32);
@@ -1875,8 +1889,10 @@ __device__ __forceinline__ void cols_segment(const BwArgs& a, int y, int x, int 
                 ga[2 * (nt & 1)] = sat_h2(gs[0], gs[1]);
                 ga[2 * (nt & 1) + 1] = sat_h2(gs[2], gs[3]);
                 if constexpr (MASKED) {                                      // (rows j0, j1: nodes i0, i0 + 1)
-                    *reinterpret_cast<unsigned*>(glt0 + (long)ic * CM + i0) = ga[2 * (nt & 1)];
-                    *reinterpret_cast<unsigned*>(glt0 + 8L * M + (long)ic * CM + i0) = ga[2 * (nt & 1) + 1];
+                    if (!guest) {
+                        *reinterpret_cast<unsigned*>(glt0 + (long)ic * CM + i0) = ga[2 * (nt & 1)];
+                        *reinterpret_cast<unsigned*>(glt0 + 8L * M + (long)ic * CM + i0) = ga[2 * (nt & 1) + 1];
+                    }
                 }
                 if (nt & 1) {
                     #pragma unroll
@@ -1925,7 +1941,7 @@ __device__ __forceinline__ void cols_segment(const BwArgs& a, int y, int x, int 
         if constexpr (GRADS) { ro[pp][0] = quad_sum(ro[pp][0]); ro[pp][1] = quad_sum(ro[pp][1]); }
     }
     if constexpr (GRADS && MASKED) { dgr0 = quad_sum(dgr0); dgr1 = quad_sum(dgr1); }
-    if (t == 0) {
+    if (t == 0 && !guest) {
         if constexpr (MASKED) { red1(a.EF + (long)bm * N + j0, ef0); red1(a.EF + (long)bm * N + j1, ef1); }
         #pragma unroll
         for (int pp = 0; pp < 2; ++pp) {
@@ -1944,7 +1960,7 @@ __device__ __forceinline__ void cols_segment(const BwArgs& a, int y, int x, int 
         const bool add = !(MASKED && tile_claim(flag));                      // (its barrier: every warp past the stages)
         if constexpr (!MASKED) __syncthreads();                              // (every warp past the stages)
         if constexpr (MASKED) {
-            if (t == 0) {
+            if (t == 0 && !guest) {
                 put1(DGr + (long)(8 * NS8) * N + j0, sm * EU * er0 * dgr0, add);
                 put1(DGr + (long)(8 * NS8) * N + j1, sm * EU * er1 * dgr1, add);
             }
@@ -1960,7 +1976,7 @@ __device__ __forceinline__ void cols_segment(const BwArgs& a, int y, int x, int 
         }
         __syncwarp();
         float* DBr = a.DB + (long)drw * a.sDB + jw;
-        for (int qq = lane; qq < a.r * 4; qq += 32) {
+        for (int qq = lane; qq < a.r * 4 && !guest; qq += 32) {
             const int k = qq >> 2, cc = qq & 3;
             put4(DBr + (long)k * N + 4 * cc, *reinterpret_cast<const float4*>(buf + k * TBUF + 4 * cc), add);
         }
@@ -1976,7 +1992,7 @@ __device__ __forceinline__ void cols_segment(const BwArgs& a, int y, int x, int 
             // dG = E (.) [(W ev)^T alpha - W^T beta]^T, times the masked sample's sign (and 1 / cs: its operands'
             // scale; E16's 2^-15)
             const float smc = sm / cs * EU;
-            for (int qq = lane; qq < 8 * NS8 * 4; qq += 32) {
+            for (int qq = lane; qq < 8 * NS8 * 4 && !guest; qq += 32) {
                 const int s = qq >> 2, cc = qq & 3;
                 const float4 v = *reinterpret_cast<const float4*>(buf + s * TBUF + 4 * cc);
                 const uint2 eh = *reinterpret_cast<const uint2*>(E0 + (long)s * N + jw + 4 * cc);
@@ -1987,7 +2003,7 @@ __device__ __forceinline__ void cols_segment(const BwArgs& a, int y, int x, int 
             }
             __syncwarp();                                                    // (the warp's rows before its slots' adds)
         }
-        if (t == 0) {
+        if (t == 0 && !guest) {
             #pragma unroll
             for (int pp = 0; pp < 2; ++pp) {
                 if (o[pp] < 0) continue;
@@ -2003,7 +2019,7 @@ template <int NK, bool MASKED, bool GRADS>
 __global__ void __launch_bounds__(NW * 32, 1) tk_bw_cols_kernel(const BwArgs a) {
     extern __shared__ __align__(128) unsigned char smem[];
     pdl_entry();
-    const int ntile = a.N / CN, nch = a.M / CM;
+    const int ntile = (int)cdiv(a.N, CN), nch = a.M / CM;
     const long items = MASKED ? a.m1 - a.m0 : 2L * (*a.noitems);
     const long U = items * ntile * nch;
     const long P = gridDim.x, k = blockIdx.x;
@@ -2048,7 +2064,7 @@ __device__ __forceinline__ void da_gemm_segment(const BwArgs& a, int yi, int x, 
         const unsigned s = smem_u32(smem + st * G::STAGE);
         for (int q = tid; q < GKC * (GMN / 8); q += GWN * 32) {
             const int row = q / (GMN / 8), c = q % (GMN / 8);
-            cp16(s + (row * GTS + c * 8) * 2, G0 + (long)(j0 + row) * M + c * 8);
+            if (x * GMN + c * 8 < M) cp16(s + (row * GTS + c * 8) * 2, G0 + (long)(j0 + row) * M + c * 8);   // (the tile's nodes)
         }
         for (int q = tid; q < KP * (GKC / 8); q += GWN * 32) {
             const int row = q / (GKC / 8), c = q % (GKC / 8);
@@ -2101,6 +2117,7 @@ __device__ __forceinline__ void da_gemm_segment(const BwArgs& a, int yi, int x, 
     #pragma unroll
     for (int mt = 0; mt < 2; ++mt) {
         const int node0 = x * GMN + warp * 32 + mt * 16 + g;
+        if (x * GMN + warp * 32 + mt * 16 >= M) continue;                    // (16 nodes past M: sums of no operand)
         float* D0 = DA + (long)node0 * r;
         float* D1 = D0 + 8L * r;
         #pragma unroll
@@ -2121,7 +2138,7 @@ template <int NK>
 __global__ void __launch_bounds__(GWN * 32) tk_bw_da_gemm_kernel(const BwArgs a) {
     extern __shared__ __align__(128) unsigned char smem[];
     pdl_entry();
-    const int ntile = a.M / GMN, nch = a.N / GKC;
+    const int ntile = (int)cdiv(a.M, GMN), nch = a.N / GKC;
     const long items = a.m1 - a.m0;
     const long U = items * ntile * nch;
     const long P = gridDim.x, k = blockIdx.x;
@@ -2200,9 +2217,12 @@ __device__ __forceinline__ void em_segment(const EmArgs& a, int tile, int l0, in
     using G = EmGeo<NK>;
     constexpr int KP = G::KP, NST = G::NST;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3;
-    const int N = a.N, M = a.M, S = a.S, nchunks = N / TN, ntc = nchunks / ECH;
+    const int N = a.N, M = a.M, S = a.S, nchunks = N / TN, ntc = (int)cdiv(nchunks, ECH);
     const int x = tile / ntc, c = (tile % ntc) * ECH, j0 = c * TN;           // (c: the tile's first chunk)
-    const int node0 = x * TM + warp * 16 + g;
+    const int wn = warp_at(x * NW + warp, M), node0 = wn * 16 + g;           // (a guest warp: the last one's operands)
+    // (the tile's second chunk where the children end with its first: the first's operands again, its sums not added)
+    static_assert(ECH == 2, "the EM tile: a chunk and one more");
+    const int ch1 = c + 1 < nchunks ? 1 : 0;
     int4* const wl = reinterpret_cast<int4*>(smem + G::WL);
     int* const wcnt = reinterpret_cast<int*>(smem + G::CNT);
     const unsigned full0 = smem_u32(smem + G::BAR), empty0 = full0 + 3 * 8;
@@ -2235,7 +2255,8 @@ __device__ __forceinline__ void em_segment(const EmArgs& a, int tile, int l0, in
     const int ech = tid / 24, eq = tid % 24;
     const bool ees = eq < 8;
     const unsigned eds = ech * G::CHUNK + G::B_BYTES + eq * 16;
-    const int esrc = ees ? (ech * TN + eq * 8) * 2 : (ech * TN + (eq - 8) * 4) * 4;
+    const int ecs = ech * ch1 * TN;                                          // (its chunk's first child, of the tile's)
+    const int esrc = ees ? (ecs + eq * 8) * 2 : (ecs + (eq - 8) * 4) * 4;
     auto load_stage = [&](int st, const int4 w) {
         const __half* bsrc = a.BP + (long)w.y * KP * N + j0 + go;
         const unsigned bs = smem_u32(smem + st * G::STAGE) + so;
@@ -2243,7 +2264,7 @@ __device__ __forceinline__ void em_segment(const EmArgs& a, int tile, int l0, in
         for (int ch = 0; ch < ECH; ++ch)
             #pragma unroll
             for (int i = 0; i < KP / 32; ++i)
-                cp16(bs + ch * G::CHUNK + i * 32 * BROW * 2, bsrc + ch * TN + (long)i * 32 * N);
+                cp16(bs + ch * G::CHUNK + i * 32 * BROW * 2, bsrc + ch * ch1 * TN + (long)i * 32 * N);
         if (tid < ECH * 24) {
             const char* src = ees ? reinterpret_cast<const char*>(a.E16 + ((long)w.y * S + w.z) * N + j0)
                                   : reinterpret_cast<const char*>(a.ev + (long)w.x * N + j0);
@@ -2255,11 +2276,11 @@ __device__ __forceinline__ void em_segment(const EmArgs& a, int tile, int l0, in
     for (int m = 0; m < NST - 1; ++m)
         if (m < nobs) load_stage(m, wl[m]);
     uint2 lt[ECH][8];
-    const uint2* ltp = a.LTh + ((long)(x * NW + warp) * nchunks * 8) * 32 + lane;
+    const uint2* ltp = a.LTh + ((long)wn * nchunks * 8) * 32 + lane;
     #pragma unroll
     for (int ch = 0; ch < ECH; ++ch)
         #pragma unroll
-        for (int nt = 0; nt < 8; ++nt) lt[ch][nt] = *(ltp + ((c + ch) * 8 + nt) * 32);
+        for (int nt = 0; nt < 8; ++nt) lt[ch][nt] = *(ltp + ((c + ch * ch1) * 8 + nt) * 32);
     float Fp[ECH][8][4], Fm[ECH][8][4];
     #pragma unroll
     for (int ch = 0; ch < ECH; ++ch)
@@ -2336,10 +2357,10 @@ __device__ __forceinline__ void em_segment(const EmArgs& a, int tile, int l0, in
             }
         asm volatile("fence.proxy.async.shared::cta;" ::: "memory");     // (the rows, seen by the bulk reductions)
         __syncthreads();
-        if (tid < TM) {
+        if (tid < TM && x * TM + tid < M) {                                  // (the tile's nodes; its children's chunks)
             float* dst = (pass == 0 ? a.FP : a.FM) + (long)(x * TM + tid) * N + j0;
             asm volatile("cp.reduce.async.bulk.global.shared::cta.bulk_group.add.f32 [%0], [%1], %2;"
-                         :: "l"(dst), "r"(smem_u32(ts + tid * ETR)), "r"(ECH * TN * 4) : "memory");
+                         :: "l"(dst), "r"(smem_u32(ts + tid * ETR)), "r"((1 + ch1) * TN * 4) : "memory");
             asm volatile("cp.async.bulk.commit_group;" ::: "memory");
             asm volatile("cp.async.bulk.wait_group.read 0;" ::: "memory");   // (the rows read: free again)
         }
@@ -2350,7 +2371,7 @@ template <int NK>
 __global__ void __launch_bounds__(NW * 32, 1) tk_bw_em_obs_kernel(const EmArgs a) {
     extern __shared__ __align__(128) unsigned char smem[];
     pdl_entry();
-    const int ntile = (a.M / TM) * (a.N / (TN * ECH));
+    const int ntile = (int)(cdiv(a.M, TM) * cdiv(a.N, TN * ECH));
     const long U = (long)ntile * a.nl, P = gridDim.x, k = blockIdx.x;
     const long u0 = U * k / P, u1 = U * (k + 1) / P;
     for (long u = u0; u < u1;) {
@@ -2567,7 +2588,7 @@ void gemm_launch(const BwArgs& args, long items, int sms, int dev, cudaStream_t 
     if (fit[dev] == 0)
         C10_CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&fit[dev], tk_bw_da_gemm_kernel<NK>, GWN * 32,
                                                                      GemmGeo<NK>::BYTES));
-    const long units = items * (args.M / GMN) * (args.N / GKC);
+    const long units = items * cdiv(args.M, GMN) * (args.N / GKC);
     const int grid = (int)std::max(1L, std::min((long)sms * std::max(fit[dev], 1), units));
     launch_pdl(tk_bw_da_gemm_kernel<NK>, dim3(grid), dim3(GWN * 32), GemmGeo<NK>::BYTES, stream, args);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -2589,7 +2610,7 @@ template <int NK>
 void bw_launches(BwArgs args, bool grads, int B, long gsz, int sms, int dev, cudaStream_t stream) {
     const long Rm = args.Rm, nob = B - Rm;
     auto grid = [&](long items, long units) { return (int)std::max(1L, std::min((long)sms, items * units)); };
-    const long uda = (long)(args.M / TM) * (args.N / TN), ucols = (long)(args.N / CN) * (args.M / CM);
+    const long uda = cdiv(args.M, TM) * (args.N / TN), ucols = cdiv(args.N, CN) * (args.M / CM);
     if (grads) {
         for (long m0 = 0; m0 < Rm; m0 += gsz) {
             args.m0 = (int)m0; args.m1 = (int)std::min(Rm, m0 + gsz);
@@ -2614,7 +2635,7 @@ void bw_launches(BwArgs args, bool grads, int B, long gsz, int sms, int dev, cud
 // on 188 SMs --, the sums' forward 1.87 -> 0.96 ms at 4 a tile, 1.09 at 8; at 16 samples -- 96 tiles -- 3.22 -> 2.45
 // ms at 2; from ~48 samples none, every SM already a tile). `ocap` the observed items' upper bound.
 static int fw_split(int M, long Rm, long ocap, int sms) {
-    const long tiles = std::max((long)(M / TM) * (Rm + ocap), 1L);
+    const long tiles = std::max(cdiv(M, TM) * (Rm + ocap), 1L);
     return (int)std::max(1L, std::min(4L, ((long)sms + tiles - 1) / tiles));     // (rounded up: the SMs all taken)
 }
 
@@ -2665,8 +2686,8 @@ std::vector<torch::Tensor> top_k_prep(torch::Tensor Bm, torch::Tensor G, torch::
     TORCH_CHECK(G.size(0) == Bx && G.size(2) == N && theta.size(1) == N && eid.size(0) == N && (mapped || Bx == B),
                 "top_k: shapes");
     if (mapped) { check(emap, at::kLong, "emap"); TORCH_CHECK(emap.size(0) == B, "top_k: emap [B]"); }
-    TORCH_CHECK(M % TM == 0 && N % TN == 0 && r <= 128 && S == 8 * NS8 + 1,
-                "top_k: nodes a multiple of 128, children of 64, rank <= 128, top_k = 64");
+    TORCH_CHECK(M % 64 == 0 && N % TN == 0 && r <= 128 && S == 8 * NS8 + 1,
+                "top_k: nodes and children multiples of 64, rank <= 128, top_k = 64");
     TORCH_CHECK(B <= 4096, "top_k: at most 4096 samples (the work items' scans)");
     const bool full = has.numel() == 0;
     if (!full) TORCH_CHECK(has.is_cuda() && has.scalar_type() == at::kBool && has.numel() == N, "top_k: has [N] bool");
@@ -2700,8 +2721,8 @@ std::vector<torch::Tensor> top_k_prep(torch::Tensor Bm, torch::Tensor G, torch::
     // the forward's grid (each kind's launch): a CTA an SM, at least ~4 chunks a CTA (the observed items' count an
     // upper bound here); its flags, the masked launch's and the observed one's
     const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
-    const long chunks = (long)(M / TM) * (N / TN) * std::max((long)Rm, ocap);
-    const long split_ctas = (long)(M / TM) * (Rm + ocap) * fw_split(M, Rm, ocap, sms);  // (few tiles: their parts)
+    const long chunks = cdiv(M, TM) * (N / TN) * std::max((long)Rm, ocap);
+    const long split_ctas = cdiv(M, TM) * (Rm + ocap) * fw_split(M, Rm, ocap, sms);     // (few tiles: their parts)
     const int P = (int)std::max(2L, std::min((long)sms, std::max(chunks / 4, split_ctas)));   // (two at least: a kind each)
     auto flags = torch::empty({2 * P}, i32);
     auto stream = at::cuda::getCurrentCUDAStream();
@@ -3127,7 +3148,7 @@ class TopKStackPlan {
             q.Bx = (int)A[i].size(0); q.M = (int)A[i].size(1); q.r = (int)A[i].size(2); q.N = (int)Bm[i].size(2);
             q.S = (int)G[i].size(1); q.KP = padded_rank(q.r); q.t = (int)leaf[i]; q.src = (int)src[i];
             TORCH_CHECK(Bm[i].size(0) == q.Bx && Bm[i].size(1) == q.r && G[i].size(0) == q.Bx && G[i].size(2) == q.N &&
-                        eid[i].numel() == q.N && q.M % TM == 0 && q.N % TN == 0 && q.r <= 128 && q.S == 8 * NS8 + 1 &&
+                        eid[i].numel() == q.N && q.M % 64 == 0 && q.N % TN == 0 && q.r <= 128 && q.S == 8 * NS8 + 1 &&
                         q.t >= 0 && q.t < T && q.src >= 0 && q.src < (int)theta.size() && logw.size(1) == q.M,
                         "top_k stack: a reader's shapes (nodes a multiple of 128, children of 64, rank <= 128, top_k "
                         "= 64)");
@@ -3135,8 +3156,8 @@ class TopKStackPlan {
                                                 has[i].numel() == q.N, "top_k stack: has [N] bool");
             q.Rm = (int)(offs[q.t + 1] - offs[q.t]);
             const long ocap = std::max((B_ - q.Rm + 1) / 2, 1);
-            const long chunks = (long)(q.M / TM) * (q.N / TN) * std::max((long)q.Rm, ocap);
-            const long split_ctas = (long)(q.M / TM) * (q.Rm + ocap) * fw_split(q.M, q.Rm, ocap, sms);
+            const long chunks = cdiv(q.M, TM) * (q.N / TN) * std::max((long)q.Rm, ocap);
+            const long split_ctas = cdiv(q.M, TM) * (q.Rm + ocap) * fw_split(q.M, q.Rm, ocap, sms);
             q.P = (int)std::max(2L, std::min((long)sms, std::max(chunks / 4, split_ctas)));
             q.split = fw_split(q.M, q.Rm, ocap, sms);
             q.bp = nbp; nbp += (long)q.Bx * q.KP * q.N;
@@ -3239,6 +3260,7 @@ class TopKStackPlan {
         else launch_prep(at::cuda::getCurrentCUDAStream());
         // the latency mode: every reader's slot sums made here (one launch, after the prep), each reader's chain step
         // one launch (`forward`) -- every reader of one padded rank (one launch's kernel)
+        TORCH_CHECK(!(latency || lat_bw) || M % TM == 0, "top_k stack: the latency mode takes whole tiles of 128 nodes");
         lat_ = latency && !stash;
         for (int i = 1; lat_ && i < P; ++i) lat_ = pos_[i].KP == pos_[0].KP;
         if (lat_) {
@@ -3774,12 +3796,12 @@ std::vector<torch::Tensor> top_k_flows(torch::Tensor nf, torch::Tensor ao, torch
         check(dflag, at::kInt, "dflag"); check(drow, at::kInt, "drow");
         check_rows(DA, at::kFloat, "dA"); check_rows(DB, at::kFloat, "dB"); check_rows(DG, at::kFloat, "dG");
         const long Bd = DA.size(0), Mg = DA.size(1), r = DA.size(2), Ng = DB.size(2), S = DG.size(1);
-        TORCH_CHECK(DB.size(0) == Bd && DG.size(0) == Bd && Mg % GMN == 0 && Ng % CN == 0 &&
-                    dflag.numel() == Bd * (Mg / GMN + Ng / CN) && drow.size(0) == B && mitems.dim() == 2 &&
+        TORCH_CHECK(DB.size(0) == Bd && DG.size(0) == Bd && Mg % 64 == 0 && Ng % 64 == 0 &&
+                    dflag.numel() == Bd * (cdiv(Mg, GMN) + cdiv(Ng, CN)) && drow.size(0) == B && mitems.dim() == 2 &&
                     mitems.size(1) == 4 && Mg * r % 4 == 0 && r * Ng % 4 == 0 && S * Ng % 4 == 0,
                     "top_k: the destinations' init: dflag [Bd, M / 128 + N / 128] int32, drow [B], the masked items");
         gi.mitems = reinterpret_cast<const int4*>(mitems.data_ptr<int>()); gi.nm = (int)mitems.size(0);
-        gi.drow = drow.data_ptr<int>(); gi.dflag = dflag.data_ptr<int>(); gi.ntiles = (int)(Mg / GMN + Ng / CN);
+        gi.drow = drow.data_ptr<int>(); gi.dflag = dflag.data_ptr<int>(); gi.ntiles = (int)(cdiv(Mg, GMN) + cdiv(Ng, CN));
         gi.Bd = (int)Bd;
         gi.DA = DA.data_ptr<float>(); gi.sDA = DA.stride(0); gi.nA4 = Mg * r / 4;
         gi.DB = DB.data_ptr<float>(); gi.sDB = DB.stride(0); gi.nB4 = r * Ng / 4;
@@ -3802,7 +3824,7 @@ std::vector<torch::Tensor> top_k_bw_prep(torch::Tensor A, torch::Tensor theta, i
     const c10::cuda::CUDAGuard guard(A.device());
     check_rows(A, at::kFloat, "A"); check(theta, at::kFloat, "theta");
     const int Bx = A.size(0), M = A.size(1), r = A.size(2), N = theta.size(1);
-    TORCH_CHECK(theta.size(0) == M && KP == padded_rank(r) && M % CN == 0 && N % CN == 0, "top_k: shapes");
+    TORCH_CHECK(theta.size(0) == M && KP == padded_rank(r) && M % 64 == 0 && N % 64 == 0, "top_k: shapes");
     // (theta's tables as an earlier call made them -- L2T, LTc --: not made again)
     const bool reuse = l2t.numel() > 0 && ltc.numel() > 0;
     if (reuse) {
@@ -3845,7 +3867,7 @@ void top_k_bw_grads(torch::Tensor A, torch::Tensor AH, torch::Tensor BP, torch::
     const int M = A.size(1), r = A.size(2), KP = BP.size(1), N = BP.size(2), S = E16.size(1), Rm = mitems.size(0);
     const int B = ev.size(0);
     const bool grads = DA.numel() > 0;
-    TORCH_CHECK(AH.size(1) == M && AH.size(2) == KP && KP == padded_rank(r) && M % CN == 0 && N % CN == 0 &&
+    TORCH_CHECK(AH.size(1) == M && AH.size(2) == KP && KP == padded_rank(r) && M % 64 == 0 && N % 64 == 0 &&
                 EF.size(0) == B && EF.size(1) == N && S == 8 * NS8 + 1 && E16.size(0) == BP.size(0) &&
                 E16.size(2) == N, "top_k: the backward's shapes");
     BwArgs args{};
@@ -3895,7 +3917,7 @@ void top_k_bw_grads(torch::Tensor A, torch::Tensor AH, torch::Tensor BP, torch::
     // zeroed first)
     if (grads && dflag.numel() > 0) {
         const long Bd = DA.size(0);
-        args.dfa = M / GMN; args.dft = M / GMN + N / CN;
+        args.dfa = (int)cdiv(M, GMN); args.dft = (int)(cdiv(M, GMN) + cdiv(N, CN));
         check(dflag, at::kInt, "dflag");
         TORCH_CHECK(dflag.numel() == Bd * args.dft && DB.size(0) == Bd && DG.size(0) == Bd &&
                     (long)M * r % 4 == 0 && (long)r * N % 4 == 0 && (long)S * N % 4 == 0,
@@ -3925,7 +3947,7 @@ void top_k_bw_em_observed(torch::Tensor AH, torch::Tensor BP, torch::Tensor E16,
     check(slot, at::kInt, "slot"); check(FP, at::kFloat, "FP"); check(FM, at::kFloat, "FM");
     check(E16, at::kHalf, "E16");
     const int M = AH.size(1), KP = AH.size(2), N = BP.size(2), S = E16.size(1), B = ev.size(0);
-    TORCH_CHECK(M % TM == 0 && N % (TN * ECH) == 0 && FP.size(0) == M && FP.size(1) == N && FM.sizes() == FP.sizes() &&
+    TORCH_CHECK(M % 64 == 0 && N % TN == 0 && FP.size(0) == M && FP.size(1) == N && FM.sizes() == FP.sizes() &&
                 slot.size(0) == B && E16.size(0) == BP.size(0) && E16.size(2) == N, "top_k: the EM statistics' shapes");
     EmArgs args{};
     args.AH = reinterpret_cast<const __half*>(AH.data_ptr<at::Half>());
@@ -3943,7 +3965,7 @@ void top_k_bw_em_observed(torch::Tensor AH, torch::Tensor BP, torch::Tensor E16,
         args.olist = olist.data_ptr<int>(); args.nl = (int)olist.numel();
     }
     const int sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount, dev = AH.get_device();
-    const long units = (long)(M / TM) * (N / (TN * ECH)) * args.nl;
+    const long units = cdiv(M, TM) * cdiv(N, TN * ECH) * args.nl;
     const int grid = (int)std::max(1L, std::min((long)sms, units));
     auto stream = at::cuda::getCurrentCUDAStream();
 #define EM_CASE(NKV)                                                                                               \
