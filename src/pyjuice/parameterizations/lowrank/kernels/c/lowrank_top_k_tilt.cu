@@ -45,7 +45,8 @@ __device__ __forceinline__ float4 lds4(const float* p) { return *reinterpret_cas
 // A CTA a (position, row, 128 nodes), two lanes a node: its row of A in their registers (lane h of a pair the rank
 // quads 2j + h: the pair's loads one 32-B sector), log2 e Bt's slots in shared memory (a slot's ranks one row: two
 // addresses a warp), a slot's dot at a time -- the lanes' halves joined by a shuffle -- stored as made. A lane's ranks'
-// FMAs in four chains (r mod 4), joined (r0 + r1) + (r2 + r3), then the two halves.
+// FMAs in four chains (r mod 4), joined (r0 + r1) + (r2 + r3), then the two halves. The last CTA's warps past M (a
+// multiple of 16) stage Bt with the others and make no tilt.
 constexpr int TAU_T = 256;                 // threads a CTA
 constexpr int TAU_NB = TAU_T / 2;          // nodes a CTA
 constexpr int BTS = TR + 4;                // Bt's staged rows (16-B aligned)
@@ -60,9 +61,10 @@ struct TauArgs {
 template <bool VEC>                                          // VEC: A's rows 16-B aligned, ranks contiguous, re % 4 = 0
 __global__ void __launch_bounds__(TAU_T, 3) tk_tau_kernel(const TauArgs a) {
     __shared__ __align__(16) float Bs[TS][BTS];
-    const int nbk = a.M / TAU_NB, q = blockIdx.x, h = threadIdx.x & 1;
+    const int nbk = (a.M + TAU_NB - 1) / TAU_NB, q = blockIdx.x, h = threadIdx.x & 1;
     const int t = q / (a.Bx * nbk), b = q / nbk % a.Bx, i = q % nbk * TAU_NB + (threadIdx.x >> 1);
-    const float* A = a.A[t] + (long)b * a.sab + (long)i * a.sam;
+    const bool in = i < a.M;                                 // (the warp's nodes below M)
+    const float* A = a.A[t] + (long)b * a.sab + (long)(in ? i : 0) * a.sam;
     const float* Bt = a.Bt[t] + (long)b * a.sbb;
     const int re = a.re, S = a.S;
     float4 av[TR / 8];
@@ -70,11 +72,11 @@ __global__ void __launch_bounds__(TAU_T, 3) tk_tau_kernel(const TauArgs a) {
     for (int j = 0; j < TR / 8; ++j) {
         const int c = 2 * j + h;
         if constexpr (VEC) {
-            av[j] = 4 * c < re ? __ldg(reinterpret_cast<const float4*>(A) + c) : make_float4(0.f, 0.f, 0.f, 0.f);
+            av[j] = in && 4 * c < re ? __ldg(reinterpret_cast<const float4*>(A) + c) : make_float4(0.f, 0.f, 0.f, 0.f);
         } else {
             float x[4];
 #pragma unroll
-            for (int u = 0; u < 4; ++u) x[u] = 4 * c + u < re ? __ldg(A + (long)(4 * c + u) * a.sar) : 0.f;
+            for (int u = 0; u < 4; ++u) x[u] = in && 4 * c + u < re ? __ldg(A + (long)(4 * c + u) * a.sar) : 0.f;
             av[j] = make_float4(x[0], x[1], x[2], x[3]);
         }
     }
@@ -91,6 +93,7 @@ __global__ void __launch_bounds__(TAU_T, 3) tk_tau_kernel(const TauArgs a) {
     }
     for (int k = threadIdx.x; k < S * (TR - re); k += TAU_T) Bs[k / (TR - re)][re + k % (TR - re)] = 0.f;
     __syncthreads();
+    if (!in) return;                                         // (a whole warp: no shuffle left without its pair)
     float* out = a.tau + ((long)t * a.Bx + b) * S * a.M + i;
     for (int s = 0; s < S; ++s) {
         float x0 = 0.f, x1 = 0.f, x2 = 0.f, x3 = 0.f;
@@ -328,7 +331,7 @@ void top_k_leaf_tau(torch::Tensor tau, std::vector<int64_t> ptrs, std::vector<in
     TORCH_CHECK(tau.dim() == 4 && (int64_t)ptrs.size() == 2 * tau.size(0) && strides.size() == 6,
                 "top_k tilt: the tilts' operands");
     const int T = tau.size(0), Bx = tau.size(1), S = tau.size(2), M = tau.size(3);
-    TORCH_CHECK(re <= TR && S <= TS && M % TAU_NB == 0, "top_k tilt: ranks <= 64, slots <= 65, nodes % 128");
+    TORCH_CHECK(re <= TR && S <= TS && M % 16 == 0, "top_k tilt: ranks <= 64, slots <= 65, nodes % 16");
     TauArgs a;
     a.sab = strides[0]; a.sam = strides[1]; a.sar = strides[2];
     a.sbb = strides[3]; a.sbr = strides[4]; a.sbs = strides[5];
@@ -341,7 +344,7 @@ void top_k_leaf_tau(torch::Tensor tau, std::vector<int64_t> ptrs, std::vector<in
             a.Bt[k] = reinterpret_cast<const float*>(ptrs[T + t0 + k]);
         }
         a.tau = tau.data_ptr<float>() + (long)t0 * Bx * S * M;
-        const unsigned grid = (unsigned)((long)n * Bx * (M / TAU_NB));
+        const unsigned grid = (unsigned)((long)n * Bx * ((M + TAU_NB - 1) / TAU_NB));
         if (grid == 0) continue;
         if (vec) tk_tau_kernel<true><<<grid, TAU_T, 0, stream>>>(a);
         else tk_tau_kernel<false><<<grid, TAU_T, 0, stream>>>(a);
@@ -362,7 +365,7 @@ bool top_k_leaf_tau_tensors(torch::Tensor tau, std::vector<torch::Tensor> A, std
     const int64_t Bx = tau.size(1), S = tau.size(2), M = tau.size(3);
     if (T == 0) return true;
     const int64_t re = A[0].dim() == 3 ? A[0].size(2) : -1;
-    if (!(re >= 0 && re <= TR && S <= TS && M % TAU_NB == 0)) return false;
+    if (!(re >= 0 && re <= TR && S <= TS && M % 16 == 0)) return false;
     for (int t = 0; t < T; ++t) {
         const auto& a = A[t]; const auto& b = Bt[t];
         if (!(a.is_cuda() && b.is_cuda() && a.get_device() == tau.get_device() && b.get_device() == tau.get_device() &&

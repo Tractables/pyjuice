@@ -115,7 +115,7 @@ def _leaf_group(staged, plan):
 
 def serves(desc, layer, node_mars: torch.Tensor, kwargs: dict, staged) -> bool:
     """Whether the kernels take the layer's forward (and so its other passes): every node vector given a tilt, the
-    same number of nodes (a multiple of 128) and one top_k for the sums that read them."""
+    same number of nodes (a multiple of 64) and one top_k for the sums that read them."""
     pf = layer.param_flows
     if not (top_k_fused.TOP_K_FUSED and node_mars.is_cuda and node_mars.dtype == torch.float32 and
             node_mars.is_contiguous() and kwargs.get("precision", "auto") != "fp32" and
@@ -126,7 +126,7 @@ def serves(desc, layer, node_mars: torch.Tensor, kwargs: dict, staged) -> bool:
     if ids is None or lp is None or ids.dim() != 3 or lp.shape != ids.shape or not staged:
         return False
     plan = _plan(layer)
-    if len(plan["M"]) != 1 or plan["M"][0] % 128 != 0 or len(plan["Ks"]) > 1:
+    if len(plan["M"]) != 1 or plan["M"][0] % 64 != 0 or len(plan["Ks"]) > 1:
         return False
     grp = _leaf_group(staged, plan)                     # (a group's slices: checked on the group, none read)
     if grp is not None:
@@ -445,7 +445,7 @@ def _tilts(tilts, tau: torch.Tensor) -> None:
     # (tau's rows the tensors': the kernel reads that many rows of each -- more would read past their ends)
     assert all(A.size(0) == tau.size(1) and Bt.size(0) == tau.size(1) for A, Bt in ops), \
         "top_k leaf: the tilts' rows are the tensors' (tau [T, Bx, S, M])"
-    fits = tm is not None and ops[0][0].size(2) <= 64 and tau.size(2) <= 65 and tau.size(3) % 128 == 0
+    fits = tm is not None and ops[0][0].size(2) <= 64 and tau.size(2) <= 65 and tau.size(3) % 16 == 0
     k = 0
     while k < len(ops):
         if not fits:

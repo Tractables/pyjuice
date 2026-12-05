@@ -97,15 +97,18 @@ def _definition_stats(tab, ext, ids, lp, x, miss, K):
 # ---------------------------------------------------------------------------------------------- the circuits
 
 def _hmm_pc(T, N, K, r, re, tab, V = V, tie_leaves = True):
-    with juice.set_block_size(N):
-        leaf = inputs(T - 1, num_node_blocks = 1, dist = dists.SoftEvidenceCategorical(num_cats = V),
+    # (a node vector of N nodes: one block where N is a power of 2, else blocks of its largest power-of-2 divisor)
+    bs = N & -N
+    nb = N // bs
+    with juice.set_block_size(bs):
+        leaf = inputs(T - 1, num_node_blocks = nb, dist = dists.SoftEvidenceCategorical(num_cats = V),
                       parameterization = LowRank(rank = re, top_k = K))
         leaves, trans = {T - 1: leaf}, {}
         zs, first = leaf, None
         for var in range(T - 2, -1, -1):
             xs = leaf.duplicate(var, tie_params = tie_leaves)          # (untied: the others' parameters drawn)
             leaves[var] = xs
-            ns = summate(zs, num_node_blocks = 1, parameterization = LowRank(rank = r, top_k = K)) if first is None \
+            ns = summate(zs, num_node_blocks = nb, parameterization = LowRank(rank = r, top_k = K)) if first is None \
                 else first.duplicate(zs, tie_params = True)
             first = first or ns
             trans[var] = ns
@@ -460,17 +463,20 @@ def test_the_fused_forward_is_the_reference():
 
 
 @pytest.mark.parametrize("C", [40, 200])                         # (fewer candidates than slots; a shared slot)
-def test_the_fused_leaf_is_the_torch_passes(C):
-    """The leaves by the kernels (`lowrank/top_k_leaf_fused.py`: 128 nodes) against their torch passes -- the sums'
-    passes the torch reference in both, to see the leaves alone --: the differentiable conditional (one call, the map)
-    and its gradients, and an EM backward's statistics on the all-observed pass and on the visible-only one (the
-    missing tokens' posterior counts)."""
+# (whole warps; a warp's half; a warp and a half -- and with a tilt's rank no multiple of 4: the tilts made before the
+# forward, which reads them)
+@pytest.mark.parametrize("N, re", [(128, 8), (64, 8), (192, 8), (128, 6), (64, 6), (192, 6)])
+def test_the_fused_leaf_is_the_torch_passes(C, N, re):
+    """The leaves by the kernels (`lowrank/top_k_leaf_fused.py`: a multiple of 64 nodes) against their torch passes --
+    the sums' passes the torch reference in both, to see the leaves alone --: the differentiable conditional (one call,
+    the map) and its gradients, and an EM backward's statistics on the all-observed pass and on the visible-only one
+    (the missing tokens' posterior counts)."""
     import pyjuice.parameterizations.lowrank.top_k_fused as tkf
     import pyjuice.parameterizations.lowrank.top_k_leaf_fused as tlf
     import pyjuice.parameterizations.lowrank.top_k_backward as tkb
     if tlf.module() is None:
         pytest.skip("the CUDA module did not build")
-    T, N, K, r, re, b, V2 = 3, 128, 64, 20, 8, 4, 300
+    T, K, r, b, V2 = 3, 64, 20, 4, 300
     tab = _tables(N, 21, V2)
     pc, _, _ = _hmm_pc(T, N, K, r, re, tab, V2)
     ext, ids, lp, x, miss = _batch(b, T, N, C, K, r, re, 22, V = V2)
@@ -481,7 +487,16 @@ def test_the_fused_leaf_is_the_torch_passes(C):
     real_sum, real_leaf, real_bw = tkf.sum_forward, tlf.leaf_forward, tkb.serves
     tkf.sum_forward, tkb.serves = (lambda *a, **k: False), (lambda *a, **k: False)
     tks.STACKED = False                                                 # (the sums by torch: no stack either)
-    tlf.leaf_forward = lambda *a, **k: (lambda got: (ran.append(got), got)[1])(real_leaf(*a, **k))
+    tau_made = []
+
+    def leaf(*a, **k):
+        got = real_leaf(*a, **k)
+        ran.append(got)
+        if got:
+            tau_made.append(a[1].__dict__[tlf._STATE]["tau"] is not None)
+        return got
+
+    tlf.leaf_forward = leaf
 
     def passes():
         ts = {g_: tuple(t.clone().requires_grad_(True) for t in v) for g_, v in pext.items()}
@@ -511,6 +526,7 @@ def test_the_fused_leaf_is_the_torch_passes(C):
         tkf.sum_forward, tlf.leaf_forward, tkb.serves = real_sum, real_leaf, real_bw
         tks.STACKED = True
     assert ran == [False] * 3 + [True] * 3, ran                                     # (the torch passes, then the kernels)
+    assert tau_made == [re % 4 != 0] * 3, tau_made                                  # (the tilts read, or made in the forward)
     assert torch.allclose(got[0], ref[0], atol = 1e-4), float((got[0] - ref[0]).abs().max())
     names = ("A", "B", "G", "U", "D", "lp", "leaf F (all observed)", "sums' F (all observed)", "leaf F (visible)",
              "sums' F (visible)")
@@ -518,7 +534,7 @@ def test_the_fused_leaf_is_the_torch_passes(C):
         assert _rel(a, r_) < 1e-4, (name, _rel(a, r_))
 
 
-@pytest.mark.parametrize("N, C", [(128, 40), (1024, 72)])
+@pytest.mark.parametrize("N, C", [(128, 40), (1024, 72), (64, 40), (192, 72), (1088, 72)])
 @pytest.mark.parametrize("by_row", [False, True])
 def test_the_leaf_forward_is_the_same_at_any_share_of_the_nodes(N, C, by_row):
     """The leaves' forward with the tilts made in it (`tk_leaf_forward_kernel`, INL) at each share of a tile's nodes a
@@ -559,7 +575,8 @@ def test_the_leaf_forward_is_the_same_at_any_share_of_the_nodes(N, C, by_row):
 
 @pytest.mark.parametrize("re, S, layout, T", [(64, 65, "groups", 4), (20, 9, "groups", 4), (6, 65, "ranks strided", 4),
                                               (8, 33, "slots strided", 70)])
-def test_the_tilt_kernels_are_the_products(re, S, layout, T):
+@pytest.mark.parametrize("M", [256, 64, 192])                    # (whole CTAs of 128 nodes; half of one; one and a half)
+def test_the_tilt_kernels_are_the_products(re, S, layout, T, M):
     """The leaves' tilt products by their kernels (`kernels/c/lowrank_top_k_tilt.cu`) against float64: the forward's
     log2 e (A B)^T, and the gradients of destination rows reading the tensors' rows through a map -- into destinations
     of NaN handed over unzeroed (each one's first writer stores it whole), and added into others; two positions sharing
@@ -571,7 +588,7 @@ def test_the_tilt_kernels_are_the_products(re, S, layout, T):
     from pyjuice.layer.parameterized_sum_layer import StagedExternalParams
     if tlf.tilt_module() is None:
         pytest.skip("the CUDA module did not build")
-    Bx, M = 3, 256
+    Bx = 3
     g = torch.Generator(device = DEV).manual_seed(100 * re + S)
     rn = lambda *s: torch.randn(*s, device = DEV, generator = g)
     U = rn(Bx, re, T * M).transpose(1, 2) if layout == "ranks strided" else rn(Bx, T * M, re)
@@ -641,7 +658,8 @@ def test_the_kernels_initialize_the_gradient_destinations():
         assert _rel(a, z) < 1e-5 and _rel(o, z) < 1e-5, (name, _rel(a, z), _rel(o, z))
 
 
-@pytest.mark.parametrize("N, V2, tied", [(128, 301, True), (256, 300, False), (2048, 300, True), (128, 3001, False)])
+@pytest.mark.parametrize("N, V2, tied", [(128, 301, True), (256, 300, False), (2048, 300, True), (128, 3001, False),
+                                         (64, 301, True), (192, 300, False), (64, 3001, False), (1088, 300, True)])
 def test_the_fused_leaf_em_statistics_are_the_torch_passes(N, V2, tied):
     """The leaves' EM statistics by the kernels (the candidates sorted by category, a category's sums added into the
     layer's flows) against their torch passes where the flows' units are not 16 B aligned (V % 4 != 0), where each

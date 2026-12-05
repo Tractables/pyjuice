@@ -24,6 +24,8 @@
 //
 // A warp takes 128 nodes (4 a lane: a candidate's row one float4 a lane) and walks the candidates. Every sum in fp32,
 // log2 units, each node's exponentials against a lazily raised running max (raised only past 8).
+// M a multiple of 64: where it is not one of 128 the last warp's lanes past M hold no node -- they read and write
+// nothing, and add zeros to the warp's sums --; a node's sums are the same terms in the same order at any M.
 
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -249,10 +251,11 @@ __global__ void __launch_bounds__(NW * 32, INL ? 2 : 1) tk_leaf_forward_kernel(c
             ns += in ? 1 : 0;
         }
     }
-    const int blk = blockIdx.z * NW + (threadIdx.x >> 5);             // this warp's WN nodes
+    const int blk = blockIdx.z * NW + (threadIdx.x >> 5);             // this warp's WN nodes (those below M)
     const bool act = blk * WN < g.M;
-    const bool lact = act && NPL * lane < WN;                         // (the bulk: a lane's NPL of them)
-    const int i0 = act ? blk * WN + NPL * lane : 0;
+    // (a lane's nodes -- the bulk's NPL of them; the tilts read: its 4 of every walk --, where below M)
+    const bool lact = act && NPL * lane < WN && blk * WN + NPL * lane < g.M;
+    const int i0 = lact ? blk * WN + NPL * lane : 0;
     int tok[NS];
     bool miss[NS];
 #pragma unroll
@@ -269,7 +272,7 @@ __global__ void __launch_bounds__(NW * 32, INL ? 2 : 1) tk_leaf_forward_kernel(c
                      : g.tau + ((long)t * g.Bx + (g.emap != nullptr ? g.emap[b0] : b0)) * g.S * g.M + i0;
     float4 tK = make_float4(0.f, 0.f, 0.f, 0.f);
     if constexpr (!INL)
-        if (tau != nullptr && act) tK = ld4(tau + (long)Kl * g.M);
+        if (tau != nullptr && lact) tK = ld4(tau + (long)Kl * g.M);
     Lse own[4], mid[4], bulk[4];                                       // c < K; K <= c < H; c >= H
 #pragma unroll
     for (int j = 0; j < 4; ++j) { own[j] = {FLOOR, 0.f}; mid[j] = {FLOOR, 0.f}; bulk[j] = {FLOOR, 0.f}; }
@@ -386,6 +389,7 @@ __global__ void __launch_bounds__(NW * 32, INL ? 2 : 1) tk_leaf_forward_kernel(c
         };
 #pragma unroll 1
         for (int ck = 0; ck < WN; ck += 16) {
+            if (blk * WN + ck >= g.M) break;                           // (the warp's chunks below M)
             // the tilts of the chunk's 16 nodes, 72 slots: C = A B (3xTF32), A's rows the nodes -- k-step j's
             // columns q, q + 4 the ranks 16 (j / 2) + 4 q + 2 (j % 2) and + 1 (a lane's A one float4 a node a pair)
             const int n1 = blk * WN + ck + gq, n2 = n1 + 8;
@@ -523,7 +527,7 @@ __global__ void __launch_bounds__(NW * 32, INL ? 2 : 1) tk_leaf_forward_kernel(c
             s_lp[k] = g.lp[e0 + c0 + k] * LOG2E;
         }
         __syncthreads();
-        if (!act) continue;
+        if (!lact) continue;
         for (int k = 0; k < kh; k += HB) {
             float4 th[HB], tc[HB];
 #pragma unroll
@@ -547,9 +551,9 @@ __global__ void __launch_bounds__(NW * 32, INL ? 2 : 1) tk_leaf_forward_kernel(c
     }
     __syncthreads();                                                   // (the places found)
     const int hs = min(g.H, CH);                                       // (s_ids: the head's first hs candidates)
-    // (from here the warps without nodes take part in the barriers only)
+    // (from here the lanes without nodes take part in the barriers and the slots' rows only)
     float lzs[4], xr[4];
-    if (act) {
+    if (lact) {
         float lbs[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
@@ -600,7 +604,7 @@ __global__ void __launch_bounds__(NW * 32, INL ? 2 : 1) tk_leaf_forward_kernel(c
     __shared__ float s_lz[NW * 128], s_xr[NW * 128];
     __shared__ __align__(16) float s_buf[32][LW_STRIDE];
     const int n0 = blockIdx.z * NW * 128, nloc = min(NW * 128, g.M - n0);
-    if (act) {
+    if (lact) {
         const int q = (threadIdx.x >> 5) * 128 + 4 * lane;
 #pragma unroll
         for (int j = 0; j < 4; ++j) { s_lz[q + j] = lzs[j]; s_xr[q + j] = xr[j]; }
@@ -748,7 +752,9 @@ __global__ void __launch_bounds__(NW * 32) tk_leaf_backward_kernel(const BwArgs 
         }
     }
     const int blk = blockIdx.z * NW + (threadIdx.x >> 5);
-    const bool act = blk * 128 < g.M;
+    // (the warp's nodes, and the lane's 4 of them: a lane past M -- the last warp's, M a multiple of 64 -- reads and
+    // writes nothing and takes part in the warp's sums with zeros)
+    const bool wact = blk * 128 < g.M, act = wact && blk * 128 + 4 * lane < g.M;
     const int i0 = act ? blk * 128 + 4 * lane : 0;
     const int Kl = g.S - 1;
     const bool fold = a.drow != nullptr;
@@ -768,7 +774,7 @@ __global__ void __launch_bounds__(NW * 32) tk_leaf_backward_kernel(const BwArgs 
         p[m] = a.place[tb];                                            // >= 0 found, -1 none of the candidates, -2 missing
         miss[m] = p[m] == -2;
         r[m] = miss[m] && a.wrow != nullptr ? a.wrow[tb] : -1;
-        dt[m] = DtauOut{a.dtau == nullptr ? nullptr
+        dt[m] = DtauOut{a.dtau == nullptr || !act ? nullptr
                         : a.dtau + ((long)t * (fold ? a.Bd : g.B) + (fold ? a.drow[b] : b)) * g.S * g.M + i0,
                         fold ? a.dsgn[b] : 1.f, merge ? DT_MERGED : owns(b) ? DT_OWN : DT_ADD};
         em[m] = m < ns && a.ekey != nullptr && p[m] != -1             // EM statistics: every token among the candidates
@@ -819,6 +825,12 @@ __global__ void __launch_bounds__(NW * 32) tk_leaf_backward_kernel(const BwArgs 
     float lzs[4], qB[4], gH[NS][4], gB[NS][4], fo[NS][4], dR[NS][4], fm[NS][4], cp[NS][4];
     float gBs[4], fmE[4], cpE[4];                                      // (summed over the samples: the bulk, the EM)
     const float* ac[NS];
+#pragma unroll
+    for (int m = 0; m < NS; ++m) {                                     // (a lane without nodes: no term)
+        ac[m] = nullptr;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) fo[m][j] = fm[m][j] = cp[m][j] = gH[m][j] = gB[m][j] = dR[m][j] = 0.f;
+    }
     if (act) {
         const long tb0 = (long)t * g.B + b0;
         const float4 tK = a.tauK != nullptr
@@ -829,9 +841,6 @@ __global__ void __launch_bounds__(NW * 32) tk_leaf_backward_kernel(const BwArgs 
         for (int j = 0; j < 4; ++j) { lzs[j] = at(z, j); qB[j] = at(tK, j) - lzs[j]; gBs[j] = fmE[j] = cpE[j] = 0.f; }
 #pragma unroll
         for (int m = 0; m < NS; ++m) {
-            ac[m] = nullptr;
-#pragma unroll
-            for (int j = 0; j < 4; ++j) fo[m][j] = fm[m][j] = cp[m][j] = gH[m][j] = gB[m][j] = dR[m][j] = 0.f;
             if (!live[m]) continue;
             const int b = bs[m];
             if (!miss[m] || alone[m]) {
@@ -899,11 +908,14 @@ __global__ void __launch_bounds__(NW * 32) tk_leaf_backward_kernel(const BwArgs 
             if (ekey != nullptr) ekey[c0 + k] = kbase + id;
         }
         __syncthreads();
-        if (!act) continue;
+        if (!wact) continue;
         for (int k0 = 0; k0 < n; k0 += 32) {
             float pt[32];
             const int cg = c0 + k0;
-            if (cg < g.H) {                                            // a group with head candidates
+            if (!act) {                                                // a lane without nodes: zeros into the sums
+#pragma unroll
+                for (int u = 0; u < 32; ++u) pt[u] = 0.f;
+            } else if (cg < g.H) {                                     // a group with head candidates
 #pragma unroll
                 for (int u = 0; u < 32; ++u) {
                     const int k = k0 + u, c = cg + u;
@@ -967,12 +979,12 @@ __global__ void __launch_bounds__(NW * 32) tk_leaf_backward_kernel(const BwArgs 
             if (a.glp != nullptr && gradAny && k0 + lane < n) atomicAdd(a.glp + e0 + cg + lane, tot);
         }
     }
-    if (!act) return;
+    if (!wact) return;
     float dRS[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
     for (int m = 0; m < NS; ++m) {
         if (!live[m]) continue;
-        if (em[m] && !miss[m]) {                                       // F+ at its token: the observed token's flow
+        if (act && em[m] && !miss[m]) {                                // F+ at its token: the observed token's flow
             const long v = g.ids[e0 + p[m]];
             const long* sp = a.spf + (long)g.nv_tab[t] * g.M + i0;
 #pragma unroll
@@ -990,7 +1002,7 @@ __global__ void __launch_bounds__(NW * 32) tk_leaf_backward_kernel(const BwArgs 
 #pragma unroll
             for (int j = 0; j < 4; ++j) dR[m][j] += fo[m][j];
         }
-        if (a.nterm != nullptr) {                                      // (headless: the head's walk reads them)
+        if (a.nterm != nullptr && act) {                               // (headless: the head's walk reads them)
             float* q = a.nterm + (((long)t * g.B + bs[m]) * 5) * g.M + i0;
             st4(q, gH[m][0], gH[m][1], gH[m][2], gH[m][3]);
             st4(q + g.M, gB[m][0], gB[m][1], gB[m][2], gB[m][3]);
@@ -1451,6 +1463,7 @@ __global__ void __launch_bounds__(NW * 32) tk_leaf_em_kernel(const EmArgs a, con
     if (PLUS && s_plus == 0) return;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int n0 = blockIdx.y * EN, i0 = n0 + 4 * lane;               // the CTA's nodes; a lane's 4
+    const bool lact = i0 < a.M;                                        // (below M, a multiple of 64: else no term)
     // a block's rows: 2 float4 a thread (EB x EN / 4 = 512 of them), loaded a block ahead into registers
     static_assert(EB * EN / 4 == 2 * NW * 32, "a block's rows two float4 a thread");
     float4 nxt[2];
@@ -1460,7 +1473,7 @@ __global__ void __launch_bounds__(NW * 32) tk_leaf_em_kernel(const EmArgs a, con
 #pragma unroll
         for (int u = 0; u < 2; ++u) {
             const int q = threadIdx.x + u * NW * 32, r = q / (EN / 4), c4 = 4 * (q % (EN / 4));
-            const int row = v0 + r < a.V ? (a.crow != nullptr ? __ldg(a.crow + v0 + r) : v0 + r) : -1;
+            const int row = v0 + r < a.V && n0 + c4 < a.M ? (a.crow != nullptr ? __ldg(a.crow + v0 + r) : v0 + r) : -1;
             nxt[u] = row >= 0 ? ld4(tb + (long)row * a.M + c4) : make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
         }
     };
@@ -1477,7 +1490,7 @@ __global__ void __launch_bounds__(NW * 32) tk_leaf_em_kernel(const EmArgs a, con
         __syncthreads();
         if (xe < ne) load_rows(s_k[xe] / EB * EB);                     // (the next block's, in flight meanwhile)
         // a warp's share of the block's entries, 8 rows in flight: a category's terms summed until it changes
-        const int per = (xe - x + NW - 1) / NW, ya = x + warp * per, yb = min(ya + per, xe);
+        const int per = (xe - x + NW - 1) / NW, ya = x + warp * per, yb = lact ? min(ya + per, xe) : ya;
         if (!PLUS)                                                     // (the share's head's tilt rows into L2 first: 8
             for (int y = ya + (lane >> 2); y < yb; y += 8) {           // entries a pass, a lane each of their 4 lines)
                 const long to = s_t[y];
@@ -1543,7 +1556,8 @@ __global__ void __launch_bounds__(NW * 32) tk_leaf_em_kernel(const EmArgs a, con
         }
         __syncthreads();
         for (int q = threadIdx.x; q < EN * EB / 4; q += NW * 32) {     // the block's sums into the flows: a node's EB
-            const int i = q / (EB / 4), c4 = 4 * (q % (EB / 4));       // categories, 4 a thread (none: no add)
+            const int i = q / (EB / 4), c4 = 4 * (q % (EB / 4));       // categories, 4 a thread (none: no add -- a node
+                                                                       // past M has none: no lane walks for it)
             const float s[4] = {s_sum[c4][i], s_sum[c4 + 1][i], s_sum[c4 + 2][i], s_sum[c4 + 3][i]};
             if (s[0] == 0.f && s[1] == 0.f && s[2] == 0.f && s[3] == 0.f) continue;
             float* o = a.pf + a.spf[(long)k * a.M + n0 + i] + (PLUS ? 0 : a.V) + v0 + c4;
@@ -1576,7 +1590,7 @@ Tile make_tile(const torch::Tensor& tab, const torch::Tensor& nv_tab, const torc
     TORCH_CHECK(tab.dim() == 3 && ids.dim() == 3 && lp.sizes() == ids.sizes(), "top_k leaf: shapes");
     Tile g;
     const int M = (int)tab.size(2), C = (int)ids.size(2);
-    TORCH_CHECK(M % 128 == 0, "top_k leaf: M % 128");
+    TORCH_CHECK(M % 64 == 0, "top_k leaf: M % 64");
     g.tab = tab.data_ptr<float>(); g.tab_stride = tab.size(1) * tab.size(2); g.nv_tab = nv_tab.data_ptr<int>();
     g.tau = nullptr; g.Bx = (int)B;
     if (tau.numel() > 0) {
@@ -2110,7 +2124,7 @@ torch::Tensor top_k_leaf_backward(torch::Tensor tab, torch::Tensor nv_tab, torch
     auto rec = torch::empty({T * B * C, 4}, ids.options());
     int4* recp = reinterpret_cast<int4*>(rec.data_ptr<int>());
     tk_leaf_em_rec_kernel<<<(unsigned)((T * B * C + 255) / 256), 256, 0, stream>>>(e, recp);
-    dim3 egrid((unsigned)((T * B * C + EC - 1) / EC), (unsigned)(M / EN));
+    dim3 egrid((unsigned)((T * B * C + EC - 1) / EC), (unsigned)((M + EN - 1) / EN));
     tk_leaf_em_kernel<false><<<egrid, NW * 32, 0, stream>>>(e, recp);
     tk_leaf_em_kernel<true><<<egrid, NW * 32, 0, stream>>>(e, recp);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
