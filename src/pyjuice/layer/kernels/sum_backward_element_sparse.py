@@ -157,7 +157,7 @@ def _bk_triton_large_sparse_ele_kernel(node_flows, element_flows, node_mars, ele
     offs_edge_gid = offs_edge // BLOCK_SIZE_K
     offs_edge_nid = (offs_edge % BLOCK_SIZE_K)
     par_start = tl.load(parpids + eleblock_ids[:,None] * n_edge_blocks + offs_edge_gid[None,:])
-    epars = tl.load(mparams + par_start + offs_edge_nid[None,:], mask = mask_m[:,None]).to(tl.float32) # [TILE_SIZE_M, num_edges]
+    epars = tl.load(mparams + par_start + offs_edge_nid[None,:] + tile_ids[:,None] * BLOCK_SIZE_K, mask = mask_m[:,None]).to(tl.float32) # [TILE_SIZE_M, num_edges]
 
     # Batch offsets and mask
     offs_batch = tl.arange(0, BLOCK_B) + pid_b * BLOCK_B
@@ -178,7 +178,7 @@ def _bk_triton_large_sparse_ele_kernel(node_flows, element_flows, node_mars, ele
         nflows = tl.load(nflows_ptr, mask = (mask_m[:,None,None] & mask_batch[None,None,:])) # [TILE_SIZE_M, num_edges, BLOCK_B]
 
     # Initialize pointers to `element_flows` and values `emars`
-    off_eleids = tl.load(chids + eleblock_ids) # TILE_SIZE_M
+    off_eleids = tl.load(chids + eleblock_ids) + tile_ids # TILE_SIZE_M
     eflows_ptr = element_flows + off_eleids[:,None] * batch_size + offs_batch[None,:] # [TILE_SIZE_M, BLOCK_B]
     emars = tl.load(element_mars + off_eleids[:,None] * batch_size + offs_batch[None,:], 
                     mask = (mask_m[:,None] & mask_batch[None,:])) # [TILE_SIZE_M, BLOCK_B]
@@ -324,7 +324,7 @@ def _bk_triton_large_sparse_tempered_ele_kernel(node_flows, element_flows, node_
     offs_edge_gid = offs_edge // BLOCK_SIZE_K
     offs_edge_nid = (offs_edge % BLOCK_SIZE_K)
     par_start = tl.load(parpids + eleblock_ids[:,None] * n_edge_blocks + offs_edge_gid[None,:])
-    epars = tl.load(mparams + par_start + offs_edge_nid[None,:], mask = mask_m[:,None]).to(tl.float32) # [TILE_SIZE_M, num_edges]
+    epars = tl.load(mparams + par_start + offs_edge_nid[None,:] + tile_ids[:,None] * BLOCK_SIZE_K, mask = mask_m[:,None]).to(tl.float32) # [TILE_SIZE_M, num_edges]
 
     # Batch offsets and mask
     offs_batch = tl.arange(0, BLOCK_B) + pid_b * BLOCK_B
@@ -342,7 +342,7 @@ def _bk_triton_large_sparse_tempered_ele_kernel(node_flows, element_flows, node_
     nflows = tl.load(nflows_ptr, mask = (mask_m[:,None,None] & mask_batch[None,None,:])) # [TILE_SIZE_M, num_edges, BLOCK_B]
 
     # Initialize pointers to `element_flows` and values `emars`
-    off_eleids = tl.load(chids + eleblock_ids) # TILE_SIZE_M
+    off_eleids = tl.load(chids + eleblock_ids) + tile_ids # TILE_SIZE_M
     eflows_ptr = element_flows + off_eleids[:,None] * batch_size + offs_batch[None,:] # [TILE_SIZE_M, BLOCK_B]
     emars = tl.load(element_mars + off_eleids[:,None] * batch_size + offs_batch[None,:], 
                     mask = (mask_m[:,None] & mask_batch[None,:])) # [TILE_SIZE_M, BLOCK_B]
