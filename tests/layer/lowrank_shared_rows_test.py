@@ -1,0 +1,193 @@
+"""
+LowRank's shared rows: samples reading their factors through `external_params_rows` (several samples a row, one row
+without any, one with more than a kernel item holds), `child_bias` (a term on the children by sample), a group entry of
+several nodes reading one slice (a position's hard and soft copy), and one differentiable call with signed weights and a
+statistics mask (a negative sample's statistics phase-exchanged).
+
+* the torch passes against a per-sample reference: `LowRank(rank + 1)` with `A' = [A, 1]`, `B' = [B; C]` materialized a
+  sample, the copies their own slices, the positive and negative samples' statistics from separate backwards exchanged
+  by hand;
+* the CUDA kernels (`kernels/c/lowrank_shared_rows.cu`) against the torch passes on the same circuit and inputs, at the
+  default precision (fp16-rounded factors: the inputs pre-rounded so both evaluate one model) and at "fp32".
+"""
+
+import pytest
+import torch
+
+import pyjuice as juice
+from pyjuice.nodes import inputs, multiply, summate, set_block_size
+from pyjuice.nodes.distributions import LatentSoftEvidence
+from pyjuice.parameterizations import LowRank
+from pyjuice.parameterizations.lowrank import shared_rows
+
+LOG2E = 1.4426950408889634
+N, K, S, RE, RT, BS = 32, 64, 3, 8, 4, 16
+COUNTS = [2, 0, 10, 4]                                  # samples a block row (row 1 none; row 2 more than an item)
+
+
+def _chain(cb, alias, precision):
+    """A chain of S positions, each emitting a hard and a soft copy of its slot; tied emissions and transitions."""
+    rk_e, rk_t = (RE, RT) if cb else (RE + 1, RT + 1)
+    with set_block_size(block_size = BS):
+        first = {}
+
+        def emission(var):
+            leaf = multiply(inputs(var, num_node_blocks = K // BS, dist = LatentSoftEvidence()))
+            if "em" not in first:
+                first["em"] = summate(leaf, num_node_blocks = N // BS,
+                                      parameterization = LowRank(rank = rk_e, child_bias = cb))
+                return first["em"]
+            return first["em"].duplicate(leaf, tie_params = True)
+        hard, soft, tr = {}, {}, {}
+        hard[S - 1], soft[S - 1] = emission(S - 1), emission(2 * S - 1)
+        zs = multiply(hard[S - 1], soft[S - 1])
+        for p in range(S - 2, -1, -1):
+            if "tr" not in first:
+                ns = first["tr"] = summate(zs, num_node_blocks = N // BS,
+                                           parameterization = LowRank(rank = rk_t, child_bias = cb))
+            else:
+                ns = first["tr"].duplicate(zs, tie_params = True)
+            tr[p] = ns
+            hard[p], soft[p] = emission(p), emission(S + p)
+            zs = multiply(hard[p], soft[p], ns)
+        root = summate(zs, num_node_blocks = 1, block_size = 1)
+    g = torch.Generator().manual_seed(1)
+    first["em"].set_params(torch.rand(N, K, generator = g) + 0.05)
+    first["tr"].set_params(torch.rand(N, N, generator = g) + 0.05)
+    root.set_params(torch.rand(1, N, generator = g) + 0.05)
+    pc = juice.compile(root, precision = precision)
+    pc.to(torch.device("cuda:0"))
+    if alias:
+        pc.register_external_params_group("em", [(hard[p], soft[p]) for p in range(S)])
+    else:
+        pc.register_external_params_group("em", [hard[p] for p in range(S)] + [soft[p] for p in range(S)])
+    pc.register_external_params_group("tr", [tr[p] for p in range(S - 1)])
+    for layer in pc.input_layer_group:
+        layer.add_missing_flows = lambda *a, **k: None
+    return pc, first
+
+
+def _inputs(rounded):
+    """The blocks' factors (fp16-rounded as the default precision's kernels round them where `rounded`), the samples'
+    terms, the map of rows, the evidence (hard copies one slot, soft copies any), signed weights and the flow mask."""
+    dev = torch.device("cuda:0")
+    g = torch.Generator(device = dev).manual_seed(0)
+    nblk, B = len(COUNTS), sum(COUNTS)
+    rA = (lambda t: (t * LOG2E).half().float() / LOG2E) if rounded else (lambda t: t)
+    rB = (lambda t: t.half().float()) if rounded else (lambda t: t)
+    randn = lambda *shape: torch.randn(*shape, device = dev, generator = g)
+    ts = (rA(randn(nblk, S * N, RE) * 0.5), rB(randn(nblk, S * RE, K) * 0.5), randn(B, S * K) - 1.0,
+          rA(randn(nblk, (S - 1) * N, RT) * 0.5), rB(randn(nblk, (S - 1) * RT, N) * 0.5), randn(B, (S - 1) * N) * 0.5)
+    rows = torch.repeat_interleave(torch.arange(nblk, device = dev), torch.tensor(COUNTS, device = dev))
+    rows = rows[torch.randperm(B, device = dev, generator = g)]        # (the samples of a row not contiguous)
+    ev = torch.full((B, 2 * S, K), -1.0e4, device = dev)
+    ev[torch.arange(B, device = dev)[:, None], torch.arange(S, device = dev)[None, :],
+       torch.randint(0, K, (B, S), device = dev, generator = g)] = 0.0
+    ev[:, S:, :] = randn(B, S, K) * 2.0
+    w = torch.rand(B, device = dev, generator = g) + 0.5
+    w[1::2] *= -1.0
+    pmask = torch.ones(B, dtype = torch.bool, device = dev)
+    pmask[::5] = False
+    return ts, rows, ev, w, pmask
+
+
+def _call(pc, ts, rows, ev, w, pmask):
+    """One differentiable call: the log-likelihoods, the gradients, the statistics, the circuit's flows."""
+    ts = [t.clone().requires_grad_(True) for t in ts]
+    x = torch.zeros(ev.size(0), 2 * S, dtype = torch.long, device = ev.device)
+    pc.init_param_flows(flows_memory = 0.0)
+    ll = pc(x, external_params = {"em": tuple(ts[:3]), "tr": tuple(ts[3:])}, external_params_rows = rows,
+            latent_evidence_logp = ev, differentiable = True, param_flows_mask = pmask)
+    (ll.view(-1) * w).sum().backward()
+    return dict(ll = ll.detach().clone(), grads = [t.grad.clone() for t in ts], pf = pc.param_flows.clone(),
+                dn = pc.denom_param_flows.clone(), nf = pc.node_flows.clone(), ef = pc.element_flows.clone())
+
+
+def _rel(a, b):
+    a, b = a.double(), b.double()
+    return float((a - b).abs().max() / b.abs().max().clamp_min(1e-30))
+
+
+def _stats(pc, ns, pf, dn):
+    """A tied layer's F+ and F- (= theta W, its copies' W summed) as dense run-ordered vectors."""
+    fs, fe = ns._param_flow_range
+    Fm = ns.parameterization.materialize_denom_flows(ns, pc.params, dn, pc._denom_sources_of_ns[ns])
+    return pf[fs:fe].double(), Fm.double()
+
+
+def test_shared_rows_torch_matches_per_sample():
+    shared_rows_enabled = shared_rows.ENABLED
+    shared_rows.ENABLED = False
+    try:
+        pc, fn = _chain(True, True, "fp32")
+        pr, fr = _chain(False, False, "fp32")
+        ts, rows, ev, w, pmask = _inputs(False)
+        new = _call(pc, ts, rows, ev, w, pmask)
+
+        def ref_inputs(t):
+            """`A' = [A, 1]`, `B' = [B; C]` a sample; the hard and the soft copies the same slices twice."""
+            out = []
+            for A, Bm, C, n_pos, rk in ((t[0], t[1], t[2], S, RE), (t[3], t[4], t[5], S - 1, RT)):
+                B = C.size(0)
+                Ab, Bb = A[rows].view(B, n_pos, -1, rk), Bm[rows].view(B, n_pos, rk, -1)
+                A1 = torch.cat([Ab, torch.ones_like(Ab[..., :1])], -1).reshape(B, -1, rk + 1)
+                B1 = torch.cat([Bb, C.view(B, n_pos, 1, -1)], 2).reshape(B, -1, Bb.size(-1))
+                out.append((A1, B1))
+            (A1, B1), (A2, B2) = out
+            return {"em": (torch.cat([A1, A1], 1), torch.cat([B1, B1], 1)), "tr": (A2, B2)}
+
+        tr_ = [t.clone().requires_grad_(True) for t in ts]
+        x = torch.zeros(ev.size(0), 2 * S, dtype = torch.long, device = ev.device)
+        ll_r = pr(x, external_params = ref_inputs(tr_), latent_evidence_logp = ev, differentiable = True)
+        (ll_r.view(-1) * w).sum().backward()
+        assert _rel(new["ll"].view(-1), ll_r.detach().view(-1)) < 1e-5
+        for a, b in zip(new["grads"], [t.grad for t in tr_]):
+            assert _rel(a, b) < 1e-4
+
+        # the reference's statistics: positive and negative samples apart (plain backwards at |w|), exchanged by hand
+        with torch.no_grad():
+            ext = {k: tuple(t.detach() for t in v) for k, v in ref_inputs([t.detach() for t in tr_]).items()}
+            stats = []
+            for sel in (pmask & (w > 0), pmask & (w < 0)):
+                pr.init_param_flows(flows_memory = 0.0)
+                pr(x, external_params = ext, latent_evidence_logp = ev)
+                pr.backward(x, ll_weights = (w.abs() * sel.float()), compute_param_flows = True, flows_memory = 1.0,
+                            logspace_flows = True, latent_evidence_logp = ev)
+                stats.append((pr.param_flows.clone(), pr.denom_param_flows.clone()))
+        for key in ("em", "tr"):
+            Fpn, Fmn = _stats(pc, fn[key], new["pf"], new["dn"])
+            Fpp, Fmp = _stats(pr, fr[key], *stats[0])
+            Fpq, Fmq = _stats(pr, fr[key], *stats[1])
+            assert _rel(Fpn, Fpp + Fmq) < 1e-4
+            assert _rel(Fmn, Fmp + Fpq) < 1e-4
+    finally:
+        shared_rows.ENABLED = shared_rows_enabled
+
+
+@pytest.mark.parametrize("precision", ["auto", "fp32"])
+def test_shared_rows_kernels_match_torch(precision):
+    if not torch.cuda.is_available() or shared_rows._module() is None:
+        pytest.skip("the shared-rows CUDA kernels are not available here")
+    pc, _ = _chain(True, True, precision)
+    ts, rows, ev, w, pmask = _inputs(precision != "fp32")
+    shared_rows_enabled = shared_rows.ENABLED
+    try:
+        shared_rows.ENABLED = True
+        cu = _call(pc, ts, rows, ev, w, pmask)
+        took = sum(1 for lg in pc.inner_layer_groups for layer in lg if layer.__dict__.get("_lr_shared") is not None)
+        shared_rows.ENABLED = False
+        th = _call(pc, ts, rows, ev, w, pmask)
+    finally:
+        shared_rows.ENABLED = shared_rows_enabled
+    assert took > 0
+    assert _rel(cu["ll"], th["ll"]) < 1e-5
+    for i, (a, b) in enumerate(zip(cu["grads"], th["grads"])):
+        # (dA, dB from the fp16 G of the kernels' products; dC, an fp32 sum over the nodes)
+        assert _rel(a, b) < (3e-3 if i % 3 < 2 else 1e-4)
+    assert _rel(cu["pf"], th["pf"]) < 1e-4
+    assert _rel(cu["dn"], th["dn"]) < 1e-4
+    for a, b in ((cu["nf"], th["nf"]), (cu["ef"], th["ef"])):
+        fa, fb = torch.isfinite(a), torch.isfinite(b)
+        assert bool((fa <= fb).all())                                   # (the kernels' finite flows the torch passes' too)
+        assert float((a[fa] - b[fa]).abs().max()) < 1e-3
+        assert not bool((fb & ~fa).any()) or float(b[fb & ~fa].max()) < -1.0e3     # (e^-1e4 there: 0 in fp32)

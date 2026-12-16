@@ -18,7 +18,9 @@ read (`EXTERNAL_PARAMS_GRAD_SIGNS_KWARG`): no gradient a sample is kept. The cir
 parameters get no gradient here: their EM statistics are a backward of their own, on the pass they train on -- or, with
 the call's `param_flows_mask` (the samples of that pass), this backward's too: the flows of those samples added into
 the parameter flows (`backward(param_flows_mask = ...)`), weighted by |w| as every flow of the pass is, and so is the EM
-step's normalizer (`_cum_flow`).
+step's normalizer (`_cum_flow`). A sample of negative weight adds its statistics with their phases exchanged where the
+parameterization keeps a denominator statistic (`LowRank`'s "exp_sum" form: its F+ into F-, its F- into F+, so that F+ -
+F- is the gradient of the signed sum and both stay counts; `LL_SIGNS_KWARG`).
 
 A conditional in one call -- both of its passes one batch, the samples of a pass reading the same rows of tensors:
 
@@ -35,7 +37,7 @@ from __future__ import annotations
 import torch
 
 from pyjuice.layer.parameterized_sum_layer import EXTERNAL_PARAMS_KWARG, EXTERNAL_PARAMS_GRAD_KWARG, \
-    EXTERNAL_PARAMS_ROWS_KWARG, EXTERNAL_PARAMS_GRAD_SIGNS_KWARG
+    EXTERNAL_PARAMS_ROWS_KWARG, EXTERNAL_PARAMS_GRAD_SIGNS_KWARG, LL_SIGNS_KWARG
 
 
 def _evidence_names(pc) -> set:
@@ -103,6 +105,10 @@ class _DifferentiableLLs(torch.autograd.Function):
         # (with a map of rows the backward folds the samples' gradients into the tensors' rows, each times its sign: the
         # destinations have the tensors' own batch)
         fold = {EXTERNAL_PARAMS_GRAD_SIGNS_KWARG: sign} if rows is not None else {}
+        # (where the backward takes parameter flows, the samples' signs too: a parameterization that keeps a denominator
+        #  statistic adds a negative sample's phases exchanged -- `LL_SIGNS_KWARG`)
+        if ctx.pmask is not None:
+            fold = dict(fold, **{LL_SIGNS_KWARG: sign})
         # (the external gradients' destinations unzeroed: the backward initializes every one it is handed -- zeroed, or
         # stored by its first writer, or copied out of its own buffer; the evidence's are added into, from zero)
         ext_grads = {}

@@ -53,10 +53,16 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameteriza
 
     Which token is implied by the structure (the compiler checks that it is unambiguous); nothing names it.
 
+    **`child_bias`** (the `"exp_sum"` form, sum nodes). The scale also takes a log-weight for every child, a sample's
+    own: `g_b[i, j] = exp(A_b[i] . B_b[:, j] + c_b[j])`, inside the normalization -- a third tensor `C [B, N]`. With
+    `external_params_rows` the factors `A`, `B` are read through the map and `C` by sample, so samples that share their
+    factors (the paths of one block) each keep their own term on the children (their own scores of the candidates).
+
     **Tensor layout.** Two `float32` tensors per node vector, in this order:
 
     * `A`: `[B, ns.num_nodes, k]`
     * `B`: `[B, k, ns.num_ch_nodes]`
+    * with `child_bias`, `C`: `[B, ns.num_ch_nodes]` (the call's batch, also where `A` and `B` are read through a map)
 
     whatever blocks the node vector is stored in. A registered group (`TensorCircuit.register_external_params_group`)
     concatenates both along axis 1: `A` over the members' nodes, `B` over their ranks.
@@ -122,8 +128,10 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameteriza
 
     @property
     def honors_param_flows_mask(self) -> bool:
-        """The `top_k` form's backward takes `param_flows_mask` (`lowrank/top_k.py`)."""
-        return self.top_k is not None
+        """The `top_k` form's backward takes `param_flows_mask` (`lowrank/top_k.py`), and so does the `"exp_sum"` form's
+        (`lowrank/backward.py`: the torch pass and the shared-rows kernels; the other fused kernels are not taken where
+        a mask is given)."""
+        return self.top_k is not None or self.form == "exp_sum"
 
     #: A forward may be handed the product layer below, its own forward not run (`stream_fusion_plan`): the mixture's
     #: virtual batch reads the products' values from their children, every other pass forms them first
@@ -151,7 +159,7 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameteriza
         return 0 if self.form == "sum_exp" else None
 
     def __init__(self, rank: int, form: str = "exp_sum", apply_z_correction: bool = True, tie_external: bool = False,
-                 flow_precision: str = "bf16", top_k: Optional[int] = None):
+                 flow_precision: str = "bf16", top_k: Optional[int] = None, child_bias: bool = False):
         super(LowRank, self).__init__()
 
         assert isinstance(rank, int) and rank >= 1, f"`rank` must be a positive integer, got {rank}."
@@ -162,6 +170,8 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameteriza
             "flows in its fused kernels."
         assert top_k is None or (isinstance(top_k, int) and top_k >= 1), f"`top_k` must be a positive integer or None, got {top_k}."
         assert top_k is None or form == "exp_sum", "`top_k` is a form of the \"exp_sum\" scale."
+        assert not child_bias or (form == "exp_sum" and top_k is None), \
+            "`child_bias` is a form of the \"exp_sum\" scale without `top_k`."
 
         self.rank = rank
         self.form = form
@@ -169,25 +179,29 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameteriza
         self.tie_external = bool(tie_external)
         self.flow_precision = flow_precision
         self.top_k = top_k
+        self.child_bias = bool(child_bias)
 
     # ------------------------------------------------------------------ identity
 
     def get_signature(self) -> str:
         return f"LowRank_{self.form}_r{self.rank}" + ("" if self.apply_z_correction else "_noz") + \
             ("_tied" if self.tie_external else "") + ("_f8" if self.flow_precision == "fp8" else "") + \
-            ("" if self.top_k is None else f"_k{self.top_k}")
+            ("" if self.top_k is None else f"_k{self.top_k}") + ("_cb" if self.child_bias else "")
 
     def _get_constructor(self):
         return LowRank, {"rank": self.rank, "form": self.form, "apply_z_correction": self.apply_z_correction,
-                         "tie_external": self.tie_external, "flow_precision": self.flow_precision, "top_k": self.top_k}
+                         "tie_external": self.tie_external, "flow_precision": self.flow_precision, "top_k": self.top_k,
+                         "child_bias": self.child_bias}
 
     def __reduce__(self):
         return (self.__class__, (self.rank, self.form, self.apply_z_correction, self.tie_external, self.flow_precision,
-                                 self.top_k))
+                                 self.top_k, self.child_bias))
 
     def validate_ns(self, ns) -> None:
-        """On input nodes: a `SoftEvidenceCategorical` leaf (its candidates are what `top_k` counts), with `top_k`."""
+        """On input nodes: a `SoftEvidenceCategorical` leaf (its candidates are what `top_k` counts), with `top_k`; never
+        `child_bias` (a sum node's children)."""
         if ns.is_input():
+            assert not self.child_bias, "`LowRank(child_bias = True)` is a sum node's: its children's log-weights."
             from pyjuice.nodes.distributions import SoftEvidenceCategorical
             assert isinstance(ns.dist, SoftEvidenceCategorical), \
                 f"`LowRank` on input nodes takes `SoftEvidenceCategorical` leaves, got {type(ns.dist).__name__}."
@@ -287,7 +301,14 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameteriza
         shapes = ((batch_size, ns.num_nodes, self.rank), (batch_size, self.rank, ns.num_ch_nodes))
         if self.top_k is not None:
             shapes = shapes + ((batch_size, self.top_k + 1, ns.num_ch_nodes),)
+        if self.child_bias:
+            shapes = shapes + ((batch_size, ns.num_ch_nodes),)
         return shapes
+
+    def per_sample_slots(self, ns) -> tuple:
+        """With `child_bias`: `C` (slot 2) is read by sample also where `external_params_rows` maps the samples onto the
+        factors' rows."""
+        return (2,) if self.child_bias and not ns.is_input() else ()
 
     def storage_shapes(self, ns, batch_size: int):
         """Stored as the caller gives them, `A [B, M, K]`, `B [B, K, N]`, either form, and the gradients in the same
@@ -304,8 +325,10 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameteriza
         return None
 
     def takes_external_rows(self, ns) -> bool:
-        """With `top_k` (sum nodes and leaves): the passes read each sample's rows through the map (`lowrank/top_k.py`)."""
-        return self.top_k is not None
+        """With `top_k` (sum nodes and leaves): the passes read each sample's rows through the map (`lowrank/top_k.py`);
+        the `"exp_sum"` form's sums too (`lowrank/forward.py`, `backward.py`: the torch passes and the shared-rows
+        kernels, `C` of `child_bias` by sample)."""
+        return self.top_k is not None or (self.form == "exp_sum" and not ns.is_input())
 
     def cuda_graph_safe_call(self, layer, kind: str, batch_size: int, options: dict) -> bool:
         """A `LowRank(top_k)` sum layer's passes inside a `fast_inference` scope that records CUDA graphs, at the
@@ -352,9 +375,9 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameteriza
         lie), other ranks copied. With `top_k` (sums and leaves): read where they lie, every pass taking a node
         vector's views as they come (the fused forward's kernels a batch stride: `lowrank/top_k_fused.py`; the
         backward's, the leaves' and the torch passes any strides). Another leaf: copied."""
-        if self.top_k is not None:
-            return True
-        if ns.is_input():
+        if self.top_k is not None or self.child_bias:
+            return True                                         # (`child_bias`: the torch passes and the shared-rows
+        if ns.is_input():                                       #  kernels, any strides)
             return False
         if self.form == "exp_sum":
             if lowrank_forward.EXP_SUM_H and self.rank <= lowrank_forward.EXP_SUM_H_RANK_MOST and \
@@ -391,10 +414,11 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameteriza
 
     def storage_offsets(self, ns):
         """Where an edge block's entries begin in each slot, in per-batch units (the layer's tables; the passes here
-        address the slots by their own geometry): `A` at the node block's first node, `B` at the child block's first
-        child."""
+        address the slots by their own geometry): `A` at the node block's first node, `B` (and `child_bias`'s `C`) at the
+        child block's first child."""
         nb, cb = ns.edge_ids[0].long(), ns.edge_ids[1].long()
-        return (nb * (ns.block_size * self.rank), cb * ns.ch_block_size)
+        offs = (nb * (ns.block_size * self.rank), cb * ns.ch_block_size)
+        return offs + (cb * ns.ch_block_size,) if self.child_bias else offs
 
     def _as_given(self, tensors):
         """The staged factors as the caller's `(A [B, M, K], B [B, K, N])`: themselves (stored so, either form)."""
@@ -536,5 +560,5 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameteriza
         for name in ("_lr_geometry", "_lr_state", "_lr_denom_offsets", "_lr_kids_own", "_lr_succ", "_lrv_state",
                      "_lrv_disjoint", "_lrv_link", "_lrv_want", "_lrv_wasted", "_lrv_twin", "_lrv_stream",
                      "_lrv_stream_bk", "_lrv_kd", "_lrv_fw_fast", "_lrv_serves", "_lrv_bw_fast", "_lr_top_k_infos",
-                     "_lr_top_k_settled", "_lr_top_k_pairs"):
+                     "_lr_top_k_settled", "_lr_top_k_pairs", "_lr_shared", "_sr_crow"):
             layer.__dict__.pop(name, None)

@@ -65,9 +65,11 @@ def test_masked_parameter_flows_are_the_sub_batch(flows, weighted, missing):
 
 
 def test_a_mask_is_refused_where_the_parameterization_does_not_take_it():
+    # (the "sum_exp" form's backward takes every sample's flows: the mask refused; "exp_sum" takes it --
+    #  tests/layer/lowrank_shared_rows_test.py)
     with juice.set_block_size(4):
         leaf = inputs(0, num_node_blocks = 1, dist = dists.Categorical(num_cats = 5))
-        ns = summate(leaf, num_node_blocks = 1, parameterization = LowRank(rank = 2))
+        ns = summate(leaf, num_node_blocks = 1, parameterization = LowRank(rank = 2, form = "sum_exp"))
         root = summate(multiply(ns, inputs(1, num_node_blocks = 1, dist = dists.Categorical(num_cats = 5))),
                        num_node_blocks = 1, block_size = 1)
     pc = juice.compile(root).to(DEV)

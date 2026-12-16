@@ -39,6 +39,12 @@ EXTERNAL_PARAMS_ROWS_KWARG = "external_params_rows"
 # its sign (the destinations' `fold`; `SumParameterization.takes_external_rows`)
 EXTERNAL_PARAMS_GRAD_SIGNS_KWARG = "_external_params_grad_signs"
 
+# Backward kwarg (private: `pc(..., differentiable = True)`'s, where its backward takes parameter flows) -- one sign a
+# sample, its upstream weight's (the backward runs at |w|): a parameterization that keeps a denominator statistic adds a
+# negative sample's statistics with their phases exchanged -- its F+ into F-, its F- into F+ -- so that F+ - F- is the
+# gradient of the signed sum and both stay counts (`LowRank`'s "exp_sum" passes; `SumParameterization.takes_ll_signs`)
+LL_SIGNS_KWARG = "_ll_signs"
+
 # Query kwarg (private: `juice.queries.conditional`'s and `juice.queries.sample`'s) -- a dict an inner layer's pass
 # records into what an input layer's read-out or draw needs of it, keyed as the two agree (`LowRank(top_k)`: a reading
 # sum's posterior counts of its leaf's slots, `SumParameterization.input_conditional`; the slot its draw took,
@@ -243,8 +249,19 @@ class StagedExternalParams(dict):
             torch._foreach_zero_(list(tensors))
 
 
+def slot_shapes(ns, parameterization, batch_size: int, call_batch: Optional[int] = None) -> Tuple:
+    """`parameterization.tensor_shapes(ns, batch_size)`, the slots it reads by sample (`per_sample_slots`) at
+    `call_batch` where that is given: the call's batch, where `external_params_rows` maps the samples onto the others'
+    rows (their batch `batch_size`)."""
+    shapes = parameterization.tensor_shapes(ns, batch_size)
+    if call_batch is None or call_batch == batch_size:
+        return shapes
+    own = parameterization.per_sample_slots(ns)
+    return tuple(((call_batch,) + tuple(sh[1:])) if slot in own else sh for slot, sh in enumerate(shapes))
+
+
 def validate_external_tensors(ns, parameterization, tensors: Any, batch_size: int, device,
-                              require_contiguous: bool = True) -> Tuple:
+                              require_contiguous: bool = True, call_batch: Optional[int] = None) -> Tuple:
     """
     Check externally supplied tensors against the layout the parameterization declares.
 
@@ -255,18 +272,20 @@ def validate_external_tensors(ns, parameterization, tensors: Any, batch_size: in
                                about to be *copied* into the staging buffer, which handles arbitrary
                                strides -- so the caller may hand over slices of whatever their own
                                head produced without paying for a `.contiguous()` per node.
+    :param call_batch: the call's batch where the tensors are read through a map of rows (`batch_size` then the
+                       map's tensors'): the slots read by sample have it (`slot_shapes`)
     """
     # The declared shapes are a function of the node and the batch size: computed once per pair (~1-2 us a call, and
     # every forward and backward validates each node's tensors), cached on the parameterization next to the node.
     shape_cache = parameterization.__dict__.setdefault("_tensor_shapes_cache", {})
-    hit = shape_cache.get((id(ns), batch_size))
+    hit = shape_cache.get((id(ns), batch_size, call_batch))
     if hit is not None and hit[0] is ns:
         shapes = hit[1]
     else:
-        shapes = parameterization.tensor_shapes(ns, batch_size)
+        shapes = slot_shapes(ns, parameterization, batch_size, call_batch)
         if len(shape_cache) >= 256:
             shape_cache.clear()
-        shape_cache[(id(ns), batch_size)] = (ns, shapes)
+        shape_cache[(id(ns), batch_size, call_batch)] = (ns, shapes)
 
     if torch.is_tensor(tensors):
         tensors = (tensors,)
