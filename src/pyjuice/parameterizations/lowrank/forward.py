@@ -269,10 +269,10 @@ class _ForwardMixin:
         rounded = layer.__dict__["_lr_h"] = dict()             # (the node vectors the fp16-rounded kernels took: their
                                                                 #  factors' fp16 copy, or empty -- read in place)
         holder = _staged(kwargs)
-        # (the samples' rows of the factors where a map gives them, `external_params_rows`; `child_bias`'s `C` by sample:
-        #  neither is the other fused kernels', which read a sample's own factors)
+        # (the samples' rows of the factors where a map gives them, `external_params_rows`; `child_log_prior`'s `C` by
+        #  sample; `terms`: none is the other fused kernels', which read a sample's own pair of factors)
         rows = kwargs.get(_rows_kwarg())
-        shared = rows is not None or self.child_bias
+        shared = rows is not None or self.child_log_prior or self.terms is not None
         layer.__dict__["_lr_shared"] = None
         if shared and self.form == "exp_sum":                   # (the shared-rows kernels: a tile a (row, slice))
             from . import shared_rows
@@ -305,7 +305,7 @@ class _ForwardMixin:
             lc = self._child_values(geo, element_mars)
 
             if self.form == "exp_sum":
-                ln, lz = self._forward_exp_sum(A, Bm, theta.log(), lc, self._bias_of(tensors), rows)
+                ln, lz = self._forward_exp_sum(A, Bm, theta.log(), lc, self._log_prior_of(tensors), rows)
             else:
                 ln, lz = self._forward_sum_exp(A, Bm, theta.double(), lc)
 
@@ -319,9 +319,9 @@ class _ForwardMixin:
         step = max(1, LOWRANK_CHUNK_CELLS // max(cells, 1))
         return [(s, min(s + step, batch)) for s in range(0, batch, step)]
 
-    def _bias_of(self, tensors) -> Optional[torch.Tensor]:
-        """`child_bias`'s `C [B, N]` (by sample) as float32, or None."""
-        return tensors[2].float() if self.child_bias else None
+    def _log_prior_of(self, tensors) -> Optional[torch.Tensor]:
+        """`child_log_prior`'s `C [B, N]` (by sample) as float32, or None."""
+        return tensors[self.prior_slot].float() if self.child_log_prior else None
 
     @staticmethod
     def _factors(A, Bm, s: int, e: int, rows):

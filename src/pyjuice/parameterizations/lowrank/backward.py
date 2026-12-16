@@ -112,13 +112,14 @@ class _BackwardMixin:
                                                                 #  synchronized every layer)
 
         want_denom = param_flows is not None and denom_param_flows is not None and self.apply_z_correction
-        # (the samples' rows of the factors, `external_params_rows`; `child_bias`; the samples whose flows the statistics
-        #  take, `param_flows_mask`; their signs, `LL_SIGNS_KWARG`: the shared-rows pass -- the other fused kernels read
-        #  a sample's own factors and take every sample's flows as they come)
+        # (the samples' rows of the factors, `external_params_rows`; `child_log_prior`; `terms`; the samples whose flows
+        #  the statistics take, `param_flows_mask`; their signs, `LL_SIGNS_KWARG`: the shared-rows pass -- the other fused
+        #  kernels read a sample's own pair of factors and take every sample's flows as they come)
         rows = kwargs.get(lowrank_forward._rows_kwarg())
         pmask = kwargs.get("param_flows_mask") if param_flows is not None else None
         signs = kwargs.get(_signs_kwarg()) if param_flows is not None else None
-        shared = rows is not None or self.child_bias or pmask is not None or signs is not None
+        shared = rows is not None or self.child_log_prior or self.terms is not None or pmask is not None or \
+            signs is not None
         fold = getattr(gviews, "fold", None) if gviews is not None else None
         if shared and layer.__dict__.get("_lr_shared") is not None:    # (the forward took the shared-rows kernels)
             from . import shared_rows
@@ -132,7 +133,7 @@ class _BackwardMixin:
             denom = denom_param_flows if want_denom else None
             init = fresh and gviews.claim(grads)                # (the node vector its destination's first writer)
             if shared:
-                assert self.form == "exp_sum", "the map of rows, `child_bias`, `param_flows_mask`: \"exp_sum\"'s"
+                assert self.form == "exp_sum", "the map of rows, `child_log_prior`, `param_flows_mask`: \"exp_sum\"'s"
                 if own:
                     element_flows.index_fill_(0, geo["kids"], -float("inf"))
                 A, Bm = (t.float() for t in self._as_given(tensors))
@@ -140,7 +141,7 @@ class _BackwardMixin:
                 lef, Fp, Fm = self._backward_exp_sum_shared(
                     A, Bm, self._dense_params(geo, params), self._child_values(geo, element_mars),
                     node_flows[rows_, :].t(), node_mars[rows_, :].t(), state[id(ns_info.ns)], param_flows is not None,
-                    want_denom, grads, self._bias_of(tensors), rows, pmask, signs, fold, init)
+                    want_denom, grads, self._log_prior_of(tensors), rows, pmask, signs, fold, init)
                 kids = geo["kids"]
                 element_flows[kids, :] = torch.logaddexp(element_flows[kids, :],
                                                          lef.t()[geo["cols"], :].to(element_flows.dtype))
@@ -178,9 +179,8 @@ class _BackwardMixin:
                 off = self._denom_offsets(layer)[id(ns_info.ns)][0]
                 self._scatter_add(geo, denom_param_flows, off, Fm)
             if grads is not None:                                   # (the buffers in the storage's layout)
-                gA, gB = self._to_stored(dA, dB)
-                (grads[0].copy_ if init else grads[0].add_)(gA)
-                (grads[1].copy_ if init else grads[1].add_)(gB)
+                for g, v in zip(grads, self._to_stored(dA, dB)):
+                    (g.copy_ if init else g.add_)(v)
 
         return None
 
@@ -303,7 +303,7 @@ class _BackwardMixin:
     def _backward_exp_sum_shared(self, A, Bm, theta, lc, lf, ln, lz, want_flows, want_denom, grads = None, C = None,
                                  rows = None, pmask = None, signs = None, fold = None, init = False):
         """
-        `_backward_exp_sum` with the samples' rows of the factors (`rows`), `child_bias`'s `C` (by sample), the samples
+        `_backward_exp_sum` with the samples' rows of the factors (`rows`), `child_log_prior`'s `C` (by sample), the samples
         whose flows the statistics take (`pmask`) and their signs (`signs`) -> `(log element flows [B, N], F+ [M, N], W
         [M, N])`, the gradients written into `grads` as the destinations take them: each sample's at its own place, or
         where they fold (`fold = (rows, signs)`) `A`'s and `B`'s into the row it read times its sign and `C`'s at its own
@@ -344,24 +344,20 @@ class _BackwardMixin:
                     Fm += torch.einsum("b,bij->ij", wp, t) + torch.einsum("b,bij->ij", wn, q)
             if grads is not None:
                 q -= t                                                       # dLL / d log g
-                dA = torch.bmm(q, Bb.transpose(1, 2))
-                dB = torch.bmm(Ab.transpose(1, 2), q)
+                fac = self._to_stored(torch.bmm(q, Bb.transpose(1, 2)), torch.bmm(Ab.transpose(1, 2), q))
                 dC = q.sum(dim = 1) if C is not None else None
-                if into is None:
-                    if init:
-                        grads[0][s:e].copy_(dA)
-                        grads[1][s:e].copy_(dB)
-                    else:
-                        grads[0][s:e].add_(dA)
-                        grads[1][s:e].add_(dB)
+                gC = grads[self.prior_slot] if C is not None else None
+                if into is None:                                             # (the factors' slots first, `C` last)
+                    for g, v in zip(grads, fac):
+                        (g[s:e].copy_ if init else g[s:e].add_)(v)
                     if dC is not None:
-                        (grads[2][s:e].copy_ if init else grads[2][s:e].add_)(dC)
+                        (gC[s:e].copy_ if init else gC[s:e].add_)(dC)
                 else:
                     sg = sgn[s:e].to(q.dtype)
-                    grads[0].index_add_(0, into[s:e], dA * sg[:, None, None])
-                    grads[1].index_add_(0, into[s:e], dB * sg[:, None, None])
+                    for g, v in zip(grads, fac):
+                        g.index_add_(0, into[s:e], v * sg[:, None, None])
                     if dC is not None:
-                        (grads[2][s:e].copy_ if init else grads[2][s:e].add_)(dC * sg[:, None])
+                        (gC[s:e].copy_ if init else gC[s:e].add_)(dC * sg[:, None])
         if want_denom:                                                       # sum_b f theta_b -> W, free of theta
             Fm = torch.where(theta > 0, Fm / theta, torch.zeros_like(Fm))
         return torch.cat(lef, dim = 0), Fp, Fm

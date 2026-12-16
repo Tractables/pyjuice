@@ -1,5 +1,5 @@
 // `LowRank`'s "exp_sum" form over SHARED ROWS (`shared_rows.py`): the samples of a block row read ONE row of the factors
-// (`external_params_rows`), each with its own term on the children (`child_bias`'s C), and the node vectors of a FAMILY
+// (`external_params_rows`), each with its own prior over the children (`child_log_prior`'s C), and the node vectors of a FAMILY
 // (a group entry of several nodes: one slice of the tensors, one run of parameters theta) differ only in their
 // children's values and their own flows. The scale of the fp16-ROUNDED factors, as `lowrank_exp_sum_h.cu` makes it:
 //
@@ -36,8 +36,10 @@
 // and dC (a reduce-scatter over the warp's lanes, stored). Then (one barrier) dA = G B'^T (the chunk's part added:
 // red.v2), dB = ln 2 A'^T G (the chunk's own: stored) from fp16 G (units of 2^-E).
 //
-// Layouts: the circuit's buffers [rows, batch]; theta block-major (`LowRank._geometry`'s grid); A_r [M][K], B_r [K][N],
-// C_s [N] (fp32, inner axes contiguous); the families' table int64 (`shared_rows.py`'s T_* fields).
+// Layouts: the circuit's buffers [rows, batch]; theta block-major (`LowRank._geometry`'s grid); the factors by TERM
+// (`LowRank`'s `terms`; one term: the pair (A, B)), up to NTERM, ranks K_t (the first K_0 ranks term 0's): A_t,r [M][K_t],
+// B_t,r [K_t][W_t], child j's column map_t[j] (or j: W_t = N); C_s [N] (fp32, inner axes contiguous); the families' table
+// int64 (`shared_rows.py`'s T_* fields).
 
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -54,9 +56,12 @@ constexpr float HEAD = 47.f;                   // the forward's headroom bits a 
 constexpr float SKIP2 = 433.f;                 // 300 nats in bits: a member's chunk this far under its largest U carries nothing
 constexpr unsigned FULL = 0xffffffffu;
 
-// the families' table (int64 a field: `shared_rows.py`)
-enum : int { T_A = 0, T_AS, T_B, T_BS, T_C, T_CS, T_P0, T_NV, T_NID0, T_NID1, T_CR0, T_CR1, T_GA, T_GAS, T_GB, T_GBS,
-             T_GC, T_GCS, T_PF, T_DN0, T_DN1, F_STRIDE };
+// the families' table (int64 a field: `shared_rows.py`): each term's fields (TF_N of them: its tensors and their row
+// strides, its rank, its B's columns, its map -- 0: none --, its gradients' destinations), then the family's
+enum : int { TF_A = 0, TF_AS, TF_B, TF_BS, TF_K, TF_W, TF_MAP, TF_GA, TF_GAS, TF_GB, TF_GBS, TF_N };
+constexpr int NTERM = 2;                       // the terms a family may have
+enum : int { T_TERM = 0, T_C = NTERM * TF_N, T_CS, T_P0, T_NV, T_NID0, T_NID1, T_CR0, T_CR1, T_GC, T_GCS, T_PF, T_DN0,
+             T_DN1, F_STRIDE };
 
 constexpr int NW = 16, NT = NW * 32;           // a CTA's warps, threads (both kernels)
 constexpr int FTN = 64, FNST = 3, QF = 4;      // the forward's children a chunk, raw stages, samples an item
@@ -116,12 +121,15 @@ __device__ __forceinline__ void stsm4(uint32_t p, unsigned a, unsigned b, unsign
                  ::"r"(p), "r"(a), "r"(b), "r"(c), "r"(d) : "memory");
 }
 
-// cp.async: 16 (cg) or 8 (ca) bytes, zeros past `bytes` of the source (none read at 0)
+// cp.async: 16 (cg), 8 or 4 (ca) bytes, zeros past `bytes` of the source (none read at 0)
 __device__ __forceinline__ void cp_async16(uint32_t sa, const void* g, int bytes) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::"r"(sa), "l"(g), "r"(bytes) : "memory");
 }
 __device__ __forceinline__ void cp_async8(uint32_t sa, const void* g, int bytes) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;" ::"r"(sa), "l"(g), "r"(bytes) : "memory");
+}
+__device__ __forceinline__ void cp_async4(uint32_t sa, const void* g, int bytes) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" ::"r"(sa), "l"(g), "r"(bytes) : "memory");
 }
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
 template <int N> __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;" ::"n"(N) : "memory"); }
@@ -132,6 +140,21 @@ __device__ __forceinline__ void red_add(float* p, float a) {
 }
 __device__ __forceinline__ void red_add2(float* p, float a, float b) {
     asm volatile("red.global.add.v2.f32 [%0], {%1, %2};" ::"l"(p), "f"(a), "f"(b) : "memory");
+}
+
+// a family's term t: its fields, and row r of its tensors (A_t,r [M][K], B_t,r [K][W]; null where absent)
+__device__ __forceinline__ const long* term_of(const long* fb, int t) { return fb + T_TERM + t * TF_N; }
+__device__ __forceinline__ const float* term_A(const long* tf, int r) {
+    return reinterpret_cast<const float*>(tf[TF_A]) + (long)r * tf[TF_AS];
+}
+__device__ __forceinline__ const float* term_B(const long* tf, int r) {
+    return reinterpret_cast<const float*>(tf[TF_B]) + (long)r * tf[TF_BS];
+}
+__device__ __forceinline__ float* term_gA(const long* tf, int r) {
+    return tf[TF_GA] ? reinterpret_cast<float*>(tf[TF_GA]) + (long)r * tf[TF_GAS] : nullptr;
+}
+__device__ __forceinline__ float* term_gB(const long* tf, int r) {
+    return tf[TF_GB] ? reinterpret_cast<float*>(tf[TF_GB]) + (long)r * tf[TF_GBS] : nullptr;
 }
 
 // ============================================================================================================== prep
@@ -309,19 +332,25 @@ __global__ void __launch_bounds__(1024) sr_items_kernel(const long* __restrict__
 
 // The backward's start: SCE set to -inf; each family's dA rows zeroed where the destinations are fresh (the chunks add
 // their parts)
-__global__ void __launch_bounds__(256) sr_bw_init_kernel(const long* __restrict__ tab, int nf, int R, int M, int K,
-                                                         int* __restrict__ SCE, int zero_dA) {
-    const long x = (long)blockIdx.x * blockDim.x + threadIdx.x;
-    if (x < (long)nf * R) SCE[x] = ENC_NEG_INF;
-    if (!zero_dA) return;
-    const long per = (long)R * M * K;
-    if (x >= nf * per) return;
-    const int f = (int)(x / per);
-    const long y = x - f * per;
-    const int r = (int)(y / ((long)M * K));
-    const long e = y - (long)r * M * K;
-    float* gA = reinterpret_cast<float*>(tab[(long)f * F_STRIDE + T_GA]);
-    if (gA != nullptr) gA[(long)r * tab[(long)f * F_STRIDE + T_GAS] + e] = 0.f;
+// SCE [F][R] = -inf; where `zero`, each term's dA row and the dB row of a term read through a map (both added into
+// atomically) zeroed -- a CTA a (row, family)
+__global__ void __launch_bounds__(256) sr_bw_init_kernel(const long* __restrict__ tab, int R, int M,
+                                                         int* __restrict__ SCE, int zero) {
+    const int r = blockIdx.x, f = blockIdx.y;
+    if (threadIdx.x == 0) SCE[(long)f * R + r] = ENC_NEG_INF;
+    if (!zero) return;
+    const long* fb = tab + (long)f * F_STRIDE;
+    for (int t = 0; t < NTERM; t++) {
+        const long* tf = term_of(fb, t);
+        const int kt = (int)tf[TF_K];
+        if (kt == 0) continue;
+        float* const gA = term_gA(tf, r);
+        if (gA != nullptr)
+            for (int e = threadIdx.x; e < M * kt; e += blockDim.x) gA[e] = 0.f;
+        float* const gB = term_gB(tf, r);
+        if (gB != nullptr && tf[TF_MAP] != 0)
+            for (long e = threadIdx.x; e < (long)kt * tf[TF_W]; e += blockDim.x) gB[e] = 0.f;
+    }
 }
 
 // ============================================================================================================== forward
@@ -358,7 +387,9 @@ __device__ __forceinline__ void split_h2(float x0, float x1, unsigned& hi, unsig
     lo = pack_h2((x0 - hf.x) * LO_UP, (x1 - hf.y) * LO_UP);
 }
 
-template <int KP, int TERMS>
+// TT: the family's factors in two terms or read through a map (`LowRank`'s `terms`); else one pair (A, B) -- the code
+// of the pair alone (no term's registers)
+template <int KP, int TERMS, bool TT>
 __global__ void __launch_bounds__(NT, 1) sr_fw_kernel(
         const long* __restrict__ tab, const int4* __restrict__ items, const long* __restrict__ order,
         const float* __restrict__ LT, const float* __restrict__ U, const int* __restrict__ MXU,
@@ -381,15 +412,22 @@ __global__ void __launch_bounds__(NT, 1) sr_fw_kernel(
               lq = lane >> 3;
     const int ng = w & 3, qq = w >> 2;
     const long* fb = tab + (long)f * F_STRIDE;
-    const float* Ar = reinterpret_cast<const float*>(fb[T_A]) + (long)r * fb[T_AS];
-    const float* Br = reinterpret_cast<const float*>(fb[T_B]) + (long)r * fb[T_BS];
+    const long* const tf0 = term_of(fb, 0);
+    const long* const tf1 = term_of(fb, 1);
+    const int K0 = TT ? (int)tf0[TF_K] : K;                              // (term 0's ranks; past them, term 1's)
+    const float* const Br0 = term_B(tf0, r);
+    const float* const Br1 = TT && K0 < K ? term_B(tf1, r) : Br0;
+    const long W0 = TT ? tf0[TF_W] : N, W1 = TT && K0 < K ? tf1[TF_W] : 0;
+    const int* const map0 = TT ? reinterpret_cast<const int*>(tf0[TF_MAP]) : nullptr;
+    const int* const map1 = TT && K0 < K ? reinterpret_cast<const int*>(tf1[TF_MAP]) : nullptr;
     const int nv = (int)fb[T_NV];
     const long blk = (long)r * nf + f;
     const int nch = NP / FTN;
 
     // chunk c's raw copies into stage c % NS (a commit group, empty past the last chunk): B's KP rank rows of its 64
-    // children (a thread 16-byte pieces pc = tid + NT u: rank pc / 16, children 4 (pc % 16) ..; zeros past K and N),
-    // and warp 3 q + o's sample-q vector o (o = 0: c', U's slot 2; 1, 2: member o - 1's), a lane two children
+    // children (a thread 16-byte pieces pc = tid + NT u: rank pc / 16, children 4 (pc % 16) ..; zeros past K and N) --
+    // a rank's term's B row, its children's columns through the term's map where it has one (4-byte copies) --, and
+    // warp 3 q + o's sample-q vector o (o = 0: c', U's slot 2; 1, 2: member o - 1's), a lane two children
     auto issue = [&](int c) {
         if (c < nch) {
             const int j0 = c * FTN;
@@ -397,8 +435,24 @@ __global__ void __launch_bounds__(NT, 1) sr_fw_kernel(
 #pragma unroll
             for (int u = 0; u < KP * 16 / NT; u++) {
                 const int pc = tid + NT * u, k = pc >> 4, c4 = pc & 15, j = j0 + 4 * c4;
-                const int bytes = k < K ? 4 * max(0, min(4, N - j)) : 0;
-                cp_async16(dst + (k * FTN + 4 * c4) * 4, Br + (long)min(k, K - 1) * N + min(j, N - 4), bytes);
+                const uint32_t d = dst + (k * FTN + 4 * c4) * 4;
+                const int jc = min(j, N - 4), nb = j < N ? 4 : 0;           // (N a multiple of 4)
+                if (k >= K) {
+                    cp_async16(d, Br0 + jc, 0);                             // (zeros past the rank: nothing read)
+                } else {
+                    const bool s = TT && k >= K0;
+                    const float* const b = s ? Br1 + (k - K0) * W1 : Br0 + k * W0;
+                    const int* const mp = s ? map1 : map0;
+                    if (!TT || mp == nullptr) {
+                        cp_async16(d, b + jc, 4 * nb);
+                    } else {
+                        const int4 m = *reinterpret_cast<const int4*>(mp + jc);
+                        cp_async4(d, b + m.x, nb);
+                        cp_async4(d + 4, b + m.y, nb);
+                        cp_async4(d + 8, b + m.z, nb);
+                        cp_async4(d + 12, b + m.w, nb);
+                    }
+                }
             }
             if (w < 3 * QF) {
                 const int q = w / 3, o = w - 3 * q, slot = o == 0 ? 2 : o - 1;
@@ -449,14 +503,16 @@ __global__ void __launch_bounds__(NT, 1) sr_fw_kernel(
 #pragma unroll
     for (int c = 0; c < NS; c++) issue(c);
     // A' = log2 e A_r [64][KP] (zeros past M, K) as fl16 (kept by the row's first item) or hi and lo, a thread pieces of
-    // 4 ranks
+    // 4 ranks (a piece one term's: term 0's ranks a multiple of 4 where there is a term 1)
     for (int pc = tid; pc < 64 * KP / 4; pc += NT) {
         const int i = pc / (KP / 4), k = 4 * (pc - i * (KP / 4));
         float v[4] = {0.f, 0.f, 0.f, 0.f};
-        if (i < M) {
-            const float* a = Ar + (long)i * K + k;
+        if (i < M && k < K) {
+            const bool s = TT && k >= K0;
+            const int kt = s ? K - K0 : K0, kl = s ? k - K0 : k;
+            const float* a = term_A(s ? tf1 : tf0, r) + (long)i * kt + kl;
 #pragma unroll
-            for (int x = 0; x < 4; x++) v[x] = k + x < K ? a[x] * LOG2E : 0.f;
+            for (int x = 0; x < 4; x++) v[x] = kl + x < kt ? a[x] * LOG2E : 0.f;
         }
         if constexpr (TERMS == 3) {
             uint2 h, l;
@@ -717,7 +773,7 @@ struct BwGeo {
     static_assert(WORDS * 4 + 1024 <= 102400 / 2, "two CTAs an SM");
 };
 
-template <int KP, int TERMS, bool GRADS, bool FLOWS, bool DENOM>
+template <int KP, int TERMS, bool GRADS, bool FLOWS, bool DENOM, bool TT>
 __global__ void __launch_bounds__(NTB, 2) sr_bw_kernel(
         const long* __restrict__ tab, const int4* __restrict__ items, int n_items, int run_len,
         const long* __restrict__ order, const float* __restrict__ LT, const float* __restrict__ U,
@@ -748,6 +804,9 @@ __global__ void __launch_bounds__(NTB, 2) sr_bw_kernel(
     if (i_lo >= i_hi) return;
     PROF_DECL
     const long* fb = tab + (long)f * F_STRIDE;
+    const long* const tf0 = term_of(fb, 0);
+    const long* const tf1 = term_of(fb, 1);
+    const int K0 = TT ? (int)tf0[TF_K] : K;                              // (term 0's ranks; past them, term 1's)
     const int nv = (int)fb[T_NV];
     const bool hasC = fb[T_C] != 0;
     float* const gC = GRADS ? reinterpret_cast<float*>(fb[T_GC]) : nullptr;
@@ -755,7 +814,30 @@ __global__ void __launch_bounds__(NTB, 2) sr_bw_kernel(
     const uint32_t uA = smem_u32(sAh), uB = smem_u32(sBh), uG = smem_u32(sG), uAL = smem_u32(sAL),
                    uRH = smem_u32(sRH), uOR = smem_u32(sOR);
     const int jw = j0 + 8 * w + 2 * tq;                                  // the lane's children jw, jw + 1
-    const int jb = j0 + 8 * w + g;                                       // (three terms) its column of B
+    const int jb = j0 + 8 * w + g;                                       // (three terms) its child of B
+    const int* const map0 = TT ? reinterpret_cast<const int*>(tf0[TF_MAP]) : nullptr;
+    const int* const map1 = TT && K0 < K ? reinterpret_cast<const int*>(tf1[TF_MAP]) : nullptr;
+    int cb0 = jb, cb1 = jb;                                              // (three terms) child jb's column of each term's B
+    if (TT && TERMS == 3 && jb < N) {
+        if (map0 != nullptr) cb0 = map0[jb];
+        if (map1 != nullptr) cb1 = map1[jb];
+    }
+    // (the dB epilogue) whether the warp's children all read one column of a term read through a map, and which: their
+    // dB then summed over the warp before one atomic add a rank
+    bool one0 = false, one1 = false;
+    int oc0 = 0, oc1 = 0;
+    if (TT && GRADS) {
+        constexpr int MT = KP / 16;
+        const int jd = j0 + 8 * ((w / MT) * MT), jl = jd + lane % (8 * MT);
+        if (map0 != nullptr) {
+            oc0 = jd < N ? map0[jd] : 0;
+            one0 = __all_sync(FULL, jl >= N || map0[jl] == oc0);
+        }
+        if (map1 != nullptr) {
+            oc1 = jd < N ? map1[jd] : 0;
+            one1 = __all_sync(FULL, jl >= N || map1[jl] == oc1);
+        }
+    }
     for (int x = tid; x < 2 * BTN; x += NTB) {                           // the members' children's rows
         const int v = x / BTN, j = j0 + x - v * BTN;
         sCR[x] = (v < nv && j < N) ? crow[fb[T_CR0 + v] + j] : 0;
@@ -797,12 +879,15 @@ __global__ void __launch_bounds__(NTB, 2) sr_bw_kernel(
         if (it.x < 0) continue;
         const int r = it.x, pa = it.y, pb = it.z;
         const bool first = it.w & 1;
-        if (pa == pb) {                                                  // a row without samples: its dB zero
-            if (GRADS && first && init) {
-                float* const dBr = reinterpret_cast<float*>(fb[T_GB]) + (long)r * fb[T_GBS];
+        if (pa == pb) {                                                  // a row without samples: its dB zero (a term
+            if (GRADS && first && init) {                                //  read through a map: zeroed whole first)
                 for (int x = tid; x < K * (BTN / 4); x += NTB) {
                     const int k = x / (BTN / 4), j = j0 + 4 * (x - k * (BTN / 4));
-                    if (j < N) *reinterpret_cast<float4*>(dBr + (long)k * N + j) = make_float4(0.f, 0.f, 0.f, 0.f);
+                    const bool s = TT && k >= K0;
+                    const long* const tf = s ? tf1 : tf0;
+                    float* const dBr = term_gB(tf, r);
+                    if (j < N && dBr != nullptr && (!TT || tf[TF_MAP] == 0))
+                        *reinterpret_cast<float4*>(dBr + (long)(s ? k - K0 : k) * N + j) = make_float4(0.f, 0.f, 0.f, 0.f);
                 }
             }
             continue;
@@ -812,14 +897,18 @@ __global__ void __launch_bounds__(NTB, 2) sr_bw_kernel(
         // logits' C operand), the first sample's children's values (registers, a sample ahead from here on). (Loaded an
         // item ahead instead, they spill: their spill stores wait for the loads)
         float nb[KS][4];
-        if constexpr (TERMS == 3) {
-            const float* const Br = reinterpret_cast<const float*>(fb[T_B]) + (long)r * fb[T_BS];
+        if constexpr (TERMS == 3) {                                      // (a rank's term's B, at the child's column)
+            const float* const b0 = term_B(tf0, r) + cb0;
+            const float* const b1 = TT && K0 < K ? term_B(tf1, r) + cb1 : b0;
+            const long w0 = TT ? tf0[TF_W] : N, w1 = TT && K0 < K ? tf1[TF_W] : 0;
 #pragma unroll
             for (int ks = 0; ks < KS; ks++)
 #pragma unroll
                 for (int x = 0; x < 4; x++) {
                     const int k = 16 * ks + 2 * tq + (x & 1) + 8 * (x >> 1);
-                    nb[ks][x] = (jb < N && k < K) ? Br[(long)k * N + jb] : 0.f;
+                    // (the address chosen, then one load: a choice of loads compiles to a branch a load, serialized)
+                    const float* const p = (!TT || k < K0) ? b0 + k * w0 : b1 + (k - K0) * w1;
+                    nb[ks][x] = (jb < N && k < K) ? *p : 0.f;
                 }
         }
         float lt[4][4];
@@ -1054,21 +1143,24 @@ __global__ void __launch_bounds__(NTB, 2) sr_bw_kernel(
                     mma_acc(da[2 * pp + 1], ga, bt[2], bt[3]);
                 }
             }
-            float* const dAr = reinterpret_cast<float*>(fb[T_GA]) + (long)r * fb[T_GAS];
+            float* const dAr0 = term_gA(tf0, r);
+            float* const dAr1 = TT && K0 < K ? term_gA(tf1, r) : nullptr;
             const int rA = 16 * ng + g;
 #pragma unroll
             for (int x = 0; x < NTA; x++) {
                 const int k = rb + 8 * x + 2 * tq;
+                const bool s = TT && k >= K0;                            // (a pair k, k + 1 one term's: K0 even where
+                const int kt = s ? K - K0 : K0, kl = s ? k - K0 : k;     //  there is a term 1)
 #pragma unroll
                 for (int h = 0; h < 2; h++) {
                     const int i = rA + 8 * h;
                     if (i < M && k < K) {
-                        float* const d = dAr + (long)i * K + k;
+                        float* const d = (s ? dAr1 : dAr0) + (long)i * kt + kl;
                         const float v0 = da[x][2 * h] * gun, v1 = da[x][2 * h + 1] * gun;
-                        if ((K & 1) == 0) red_add2(d, v0, v1);
+                        if ((kt & 1) == 0) red_add2(d, v0, v1);
                         else {
                             red_add(d, v0);
-                            if (k + 1 < K) red_add(d + 1, v1);
+                            if (kl + 1 < kt) red_add(d + 1, v1);
                         }
                     }
                 }
@@ -1102,24 +1194,55 @@ __global__ void __launch_bounds__(NTB, 2) sr_bw_kernel(
                     for (int y = 0; y < 4; y++) db[x][y] *= LO_DOWN;
             }
             dB_pass(uA);
-            float* const dBr = reinterpret_cast<float*>(fb[T_GB]) + (long)r * fb[T_GBS];
             const float sc = LN2 * gun;
+            float* const gBr0 = term_gB(tf0, r);                          // (each term's row: a rank's chosen, no branch)
+            float* const gBr1 = TT && K0 < K ? term_gB(tf1, r) : gBr0;
+            const long gw0 = TT ? tf0[TF_W] : N, gw1 = TT && K0 < K ? tf1[TF_W] : 0;
 #pragma unroll
-            for (int x = 0; x < MT; x++) {
-                const int j = j0 + 8 * (nt0 + x) + 2 * tq;
+            for (int h = 0; h < 2; h++) {
+                const int k = 16 * mt + g + 8 * h;
+                const bool s = TT && k >= K0;
+                float* const dBr = k < K ? (s ? gBr1 : gBr0) : nullptr;
+                const int* const mp = s ? map1 : map0;
+                const long kl = s ? k - K0 : k;
+                const long wt = s ? gw1 : gw0;
+                if constexpr (TT) {
+                    // a term read through a map: its columns' sums added atomically -- the warp's children summed
+                    // first where they all read one column (one0 / one1); a quad (lanes tq) holds a rank's children
+                    const bool one = mp != nullptr && (s ? one1 : one0);
+                    float acc = 0.f;
+                    if (one) {
 #pragma unroll
-                for (int h = 0; h < 2; h++) {
-                    const int k = 16 * mt + g + 8 * h;
-                    if (k < K && j < N) {
-                        float2* const d = reinterpret_cast<float2*>(dBr + (long)k * N + j);
-                        float2 v = make_float2(db[x][2 * h] * sc, db[x][2 * h + 1] * sc);
-                        if (!(first && init)) {
-                            const float2 o = *d;
-                            v.x += o.x;
-                            v.y += o.y;
-                        }
-                        *d = v;
+                        for (int x = 0; x < MT; x++)
+                            if (j0 + 8 * (nt0 + x) + 2 * tq < N) acc += db[x][2 * h] + db[x][2 * h + 1];
                     }
+                    acc += __shfl_xor_sync(FULL, acc, 1);
+                    acc += __shfl_xor_sync(FULL, acc, 2);
+                    if (one) {
+                        if (tq == 0 && acc != 0.f && dBr != nullptr)
+                            red_add(dBr + kl * wt + (s ? oc1 : oc0), acc * sc);
+                        continue;
+                    }
+                }
+                if (dBr == nullptr) continue;
+#pragma unroll
+                for (int x = 0; x < MT; x++) {
+                    const int j = j0 + 8 * (nt0 + x) + 2 * tq;
+                    if (j >= N) continue;
+                    if (TT && mp != nullptr) {
+                        float* const d = dBr + kl * wt;
+                        red_add(d + mp[j], db[x][2 * h] * sc);
+                        red_add(d + mp[j + 1], db[x][2 * h + 1] * sc);
+                        continue;
+                    }
+                    float2* const d = reinterpret_cast<float2*>(dBr + kl * N + j);
+                    float2 v = make_float2(db[x][2 * h] * sc, db[x][2 * h + 1] * sc);
+                    if (!(first && init)) {
+                        const float2 o = *d;
+                        v.x += o.x;
+                        v.y += o.y;
+                    }
+                    *d = v;
                 }
             }
         }
@@ -1180,7 +1303,7 @@ void sr_forward(torch::Tensor tab, torch::Tensor items, torch::Tensor order, tor
                 torch::Tensor emars, torch::Tensor crow, torch::Tensor nmars, torch::Tensor LZ, torch::Tensor LT,
                 torch::Tensor U, torch::Tensor MX, c10::optional<torch::Tensor> AP, c10::optional<torch::Tensor> BP,
                 int64_t B, int64_t M, int64_t N, int64_t NP, int64_t K, int64_t nf, int64_t Nb, int64_t cbs, int64_t bs,
-                int64_t KP, int64_t TERMS) {
+                int64_t KP, int64_t TERMS, bool TT) {
     TORCH_CHECK(params.scalar_type() == torch::kFloat32 && emars.scalar_type() == torch::kFloat32 &&
                 nmars.scalar_type() == torch::kFloat32, "float32 buffers and parameters");
     TORCH_CHECK(M >= 1 && M <= 64 && K >= 1 && K <= 64 && N % 4 == 0 && NP % BTN == 0, "the shared-rows kernels' shapes");
@@ -1203,22 +1326,24 @@ void sr_forward(torch::Tensor tab, torch::Tensor items, torch::Tensor order, tor
     auto* ap = AP.has_value() ? reinterpret_cast<__half*>(AP->data_ptr<at::Half>()) : nullptr;
     auto* bp = BP.has_value() ? reinterpret_cast<__half*>(BP->data_ptr<at::Half>()) : nullptr;
     TORCH_CHECK(ap != nullptr && (TERMS == 3 || bp != nullptr), "the forward's copies");
-#define SR_FW(KPV, TV)                                                                                                \
+#define SR_FW(KPV, TV, TTV)                                                                                           \
     {                                                                                                                 \
         static bool attr = false;                                                                                     \
         if (!attr) {                                                                                                  \
-            smem_attr(sr_fw_kernel<KPV, TV>, FwGeo<KPV, TV>::WORDS * 4);                                               \
+            smem_attr(sr_fw_kernel<KPV, TV, TTV>, FwGeo<KPV, TV>::WORDS * 4);                                          \
             attr = true;                                                                                              \
         }                                                                                                             \
-        sr_fw_kernel<KPV, TV><<<grid, NT, FwGeo<KPV, TV>::WORDS * 4, stream>>>(                                       \
+        sr_fw_kernel<KPV, TV, TTV><<<grid, NT, FwGeo<KPV, TV>::WORDS * 4, stream>>>(                                  \
             tab_ptr(tab), itp, order.data_ptr<int64_t>(), LT.data_ptr<float>(), U.data_ptr<float>(), MXU,             \
             nmars.data_ptr<float>(), LZ.data_ptr<float>(), ap, bp, (int)B, (int)M, (int)N, (int)NP, (int)K, (int)nf); \
     }
+#define SR_FW_T(KPV, TV) if (TT) SR_FW(KPV, TV, true) else SR_FW(KPV, TV, false)
     if (TERMS == 3) {
-        if (KP == 64) SR_FW(64, 3) else SR_FW(32, 3)
+        if (KP == 64) SR_FW_T(64, 3) else SR_FW_T(32, 3)
     } else {
-        if (KP == 64) SR_FW(64, 1) else SR_FW(32, 1)
+        if (KP == 64) SR_FW_T(64, 1) else SR_FW_T(32, 1)
     }
+#undef SR_FW_T
 #undef SR_FW
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -1233,7 +1358,7 @@ void sr_backward(torch::Tensor tab, torch::Tensor items, int64_t run_len, torch:
                  c10::optional<torch::Tensor> pmask, c10::optional<torch::Tensor> rows, torch::Tensor eflows,
                  c10::optional<torch::Tensor> pflows, c10::optional<torch::Tensor> denom, bool grads, bool init,
                  int64_t B, int64_t M, int64_t N, int64_t NP, int64_t K, int64_t nf, int64_t R, int64_t Nb, int64_t cbs,
-                 int64_t bs, int64_t KP, int64_t TERMS, c10::optional<torch::Tensor> prof) {
+                 int64_t bs, int64_t KP, int64_t TERMS, bool TT, c10::optional<torch::Tensor> prof) {
     const at::cuda::CUDAGuard guard(nflows.device());
     auto stream = at::cuda::getCurrentCUDAStream();
     const int* const MXU = MX.data_ptr<int>();
@@ -1243,12 +1368,9 @@ void sr_backward(torch::Tensor tab, torch::Tensor items, int64_t run_len, torch:
     const long* rw = rows.has_value() ? reinterpret_cast<const long*>(rows->data_ptr<int64_t>()) : nullptr;
     float* pf = pflows.has_value() ? pflows->data_ptr<float>() : nullptr;
     float* dn = denom.has_value() ? denom->data_ptr<float>() : nullptr;
-    {
-        const long n = std::max<long>(nf * R, (grads && init) ? nf * R * M * K : 0);
-        sr_bw_init_kernel<<<(unsigned)((n + 255) / 256), 256, 0, stream>>>(tab_ptr(tab), (int)nf, (int)R, (int)M, (int)K,
+    sr_bw_init_kernel<<<dim3((unsigned)R, (unsigned)nf), 256, 0, stream>>>(tab_ptr(tab), (int)R, (int)M,
                                                                           SCE.data_ptr<int>(), grads && init);
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
-    }
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
     sr_terms_kernel<<<dim3(2, (unsigned)((B + 31) / 32), (unsigned)nf), dim3(32, 8), 0, stream>>>(
         nflows.data_ptr<float>(), nmars.data_ptr<float>(), LZ.data_ptr<float>(), tab_ptr(tab), rw,
         reinterpret_cast<const long*>(pos.data_ptr<int64_t>()), gs, ss, pm, MXU,
@@ -1264,15 +1386,17 @@ void sr_backward(torch::Tensor tab, torch::Tensor items, int64_t run_len, torch:
     const bool flows = pf != nullptr, den = flows && dn != nullptr;
     unsigned long long* pr = prof.has_value() ? reinterpret_cast<unsigned long long*>(prof->data_ptr<int64_t>()) : nullptr;
 #define SR_BW(KPV, TV, GR, FL, DN)                                                                                    \
+    if (TT) SR_BW_TT(KPV, TV, GR, FL, DN, true) else SR_BW_TT(KPV, TV, GR, FL, DN, false)
+#define SR_BW_TT(KPV, TV, GR, FL, DN, TTV)                                                                            \
     {                                                                                                                 \
         static bool attr = false;                                                                                     \
         if (!attr) {                                                                                                  \
-            smem_attr(sr_bw_kernel<KPV, TV, GR, FL, DN>, BwGeo<KPV, TV>::WORDS * 4);                                   \
-            C10_CUDA_CHECK(cudaFuncSetAttribute(sr_bw_kernel<KPV, TV, GR, FL, DN>,                                     \
+            smem_attr(sr_bw_kernel<KPV, TV, GR, FL, DN, TTV>, BwGeo<KPV, TV>::WORDS * 4);                              \
+            C10_CUDA_CHECK(cudaFuncSetAttribute(sr_bw_kernel<KPV, TV, GR, FL, DN, TTV>,                                \
                                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100));                \
             attr = true;                                                                                              \
         }                                                                                                             \
-        sr_bw_kernel<KPV, TV, GR, FL, DN><<<grid, NTB, BwGeo<KPV, TV>::WORDS * 4, stream>>>(                          \
+        sr_bw_kernel<KPV, TV, GR, FL, DN, TTV><<<grid, NTB, BwGeo<KPV, TV>::WORDS * 4, stream>>>(                     \
             tab_ptr(tab), itp, n_items, (int)run_len, reinterpret_cast<const long*>(order.data_ptr<int64_t>()),       \
             LT.data_ptr<float>(), U.data_ptr<float>(), reinterpret_cast<const float4*>(AL.data_ptr<float>()),        \
             RH.data_ptr<float>(), SCE.data_ptr<int>(), ap, bp, params.data_ptr<float>(),                              \
@@ -1291,6 +1415,7 @@ void sr_backward(torch::Tensor tab, torch::Tensor items, int64_t run_len, torch:
     }
 #undef SR_BW_G
 #undef SR_BW_F
+#undef SR_BW_TT
 #undef SR_BW
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -1304,6 +1429,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("AL"), py::arg("RH"), py::arg("SCE"), py::arg("AP"), py::arg("BP"), py::arg("gsign"), py::arg("ssign"),
           py::arg("pmask"), py::arg("rows"), py::arg("eflows"), py::arg("pflows"), py::arg("denom"), py::arg("grads"),
           py::arg("init"), py::arg("B"), py::arg("M"), py::arg("N"), py::arg("NP"), py::arg("K"), py::arg("nf"),
-          py::arg("R"), py::arg("Nb"), py::arg("cbs"), py::arg("bs"), py::arg("KP"), py::arg("TERMS"),
+          py::arg("R"), py::arg("Nb"), py::arg("cbs"), py::arg("bs"), py::arg("KP"), py::arg("TERMS"), py::arg("TT"),
           py::arg("prof") = py::none());
 }

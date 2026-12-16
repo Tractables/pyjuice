@@ -130,7 +130,7 @@ _shared_rows_attempted = False
 
 def get_shared_rows_module():
     """The "exp_sum" form's passes over shared rows (`lowrank_shared_rows.cu`: a row's factors read by several samples,
-    `child_bias`, several node vectors on one slice -- `shared_rows.py`), or None if unavailable (warns once; silently
+    `child_log_prior`, several node vectors on one slice -- `shared_rows.py`), or None if unavailable (warns once; silently
     below compute capability 9.0, whose stmatrix and vector reductions they take): the layer then keeps its torch
     passes. Plain CUDA."""
     global _shared_rows_module, _shared_rows_attempted

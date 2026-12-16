@@ -1276,8 +1276,9 @@ class _ExternalParamsMixin:
         # destinations and the copy-out happens once the backward is done; `get_external_params_grad`
         # keeps working either way.
         dsts = kwargs.pop(EXTERNAL_PARAMS_GRAD_KWARG, None)
-        # (one sign a sample, the private fold of `pc(..., differentiable = True)`: the destinations at the tensors' own
-        # batch, each sample's gradient added into the row it read times its sign -- `StagedExternalParams.fold`; left in
+        # (one multiplier a sample -- its sign, or its upstream gradient over its statistics' weight --, the private fold of
+        # `pc(..., differentiable = True)`: the destinations at the tensors' own batch, each sample's gradient added into
+        # the row it read times its multiplier -- `StagedExternalParams.fold`; left in
         # the call's keywords for the layers whose evidence has the rows' batch, its gradients folded alike)
         signs = kwargs.get(EXTERNAL_PARAMS_GRAD_SIGNS_KWARG)
         fold = None
@@ -1285,7 +1286,7 @@ class _ExternalParamsMixin:
             rows = self.__dict__.get("_staged_external_rows")
             assert rows is not None, \
                 f"`{EXTERNAL_PARAMS_GRAD_SIGNS_KWARG}` folds the gradients into the rows of a map the forward read; it read none."
-            assert signs.numel() == batch_size, f"`{EXTERNAL_PARAMS_GRAD_SIGNS_KWARG}`: one sign a sample ({batch_size})."
+            assert signs.numel() == batch_size, f"`{EXTERNAL_PARAMS_GRAD_SIGNS_KWARG}`: one multiplier a sample ({batch_size})."
             fold = (rows, signs.to(device = rows.device, dtype = torch.float32))
             # (the slots read by sample keep the call's batch: `per_sample_slots`)
             call_batch = batch_size if self._staged_external_batch != batch_size else None

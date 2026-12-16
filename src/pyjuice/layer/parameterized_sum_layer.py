@@ -148,7 +148,8 @@ class StagedExternalParams(dict):
 
     A mapping of gradient destinations with a `fold` -- `(rows [B], signs [B])`, the private fold of
     `EXTERNAL_PARAMS_GRAD_SIGNS_KWARG` -- has the external tensors' own batch: a writer adds each sample's gradient into
-    the row it read (`rows[b]`) times its sign (the parameterizations that read through the map,
+    the row it read (`rows[b]`) times its multiplier -- its sign; with a differentiable call's `param_flows_weights`, its
+    upstream gradient over the weight its flows were taken at -- (the parameterizations that read through the map,
     :func:`SumParameterization.takes_external_rows`, write it so).
     """
     fresh = False

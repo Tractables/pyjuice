@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import hashlib
+
 import torch
-from typing import Optional
+from typing import Optional, Sequence
 
 from .sum_parameterization import SumParameterization
 from .lowrank import forward as lowrank_forward
@@ -13,6 +15,73 @@ from .lowrank.forward import _ForwardMixin
 
 #: The forms of :class:`LowRank`: how the two factors make a parameter's per-sample scale
 LOWRANK_FORMS = ("exp_sum", "sum_exp")
+
+
+class LowRankTerm:
+    """
+    One low-rank term of :class:`LowRank`'s exponent (its `terms`), with its own pair of tensors `A_t [B, M, rank]` and
+    `B_t [B, rank, m]`:
+
+    .. code-block:: text
+
+        term_t,b[i, j] = sum_r A_t,b[i, r] B_t,b[r, child_columns[j]]
+
+    `child_columns[j]` is the column of `B_t` that child `j` reads -- one entry per child of the node vector, in its
+    children's order. Several children may read one column (its gradient is then the sum of theirs), so a column shared
+    by many children is given once: `child_columns = list(range(64)) + [64] * (N - 64)` gives the first 64 children a
+    column each and all the others one, `B_t` of 65 columns (`m`: the list's largest entry + 1). Without it, child `j`
+    reads column `j`: `m = N`, `B_t` as `LowRank`'s own `B`.
+
+    :param rank: the term's rank `r_t`
+    :type rank: int
+
+    :param child_columns: the column each child reads (non-negative integers; a list, a tuple or a 1-D integer tensor),
+                          or None
+    """
+
+    def __init__(self, rank: int, child_columns: Optional[Sequence[int]] = None):
+        assert isinstance(rank, int) and rank >= 1, f"`LowRankTerm`'s `rank` must be a positive integer, got {rank}."
+        cols = None
+        if child_columns is not None:
+            t = torch.as_tensor(child_columns)
+            assert t.dim() == 1 and t.numel() >= 1 and not t.is_floating_point() and not t.is_complex() and \
+                t.dtype != torch.bool, "`child_columns` must be a 1-D sequence of integers, one per child."
+            cols = tuple(int(c) for c in t.cpu().tolist())
+            assert min(cols) >= 0, "`child_columns` must be non-negative (a column of the term's `B`)."
+        self.rank = rank
+        self.child_columns = cols
+        self._on = {}                                           # (`child_columns` on a device, made once a device)
+
+    def width(self, num_children: int) -> int:
+        """`m`: the columns of the term's `B` -- the list's largest entry + 1, or the node vector's children's count."""
+        return num_children if self.child_columns is None else max(self.child_columns) + 1
+
+    def columns_on(self, device, dtype = torch.int64) -> torch.Tensor:
+        """`child_columns` as a `dtype` tensor on `device` (kept: made once a device and type)."""
+        t = self._on.get((device, dtype))
+        if t is None:
+            t = self._on[(device, dtype)] = torch.tensor(self.child_columns, dtype = dtype, device = device)
+        return t
+
+    def signature(self) -> str:
+        if self.child_columns is None:
+            return str(self.rank)
+        h = hashlib.sha1(torch.tensor(self.child_columns, dtype = torch.int64).numpy().tobytes()).hexdigest()[:10]
+        return f"{self.rank}c{len(self.child_columns)}w{self.width(0)}h{h}"
+
+    def __eq__(self, other):
+        return isinstance(other, LowRankTerm) and (self.rank, self.child_columns) == (other.rank, other.child_columns)
+
+    def __hash__(self):
+        return hash((self.rank, self.child_columns))
+
+    def __repr__(self):
+        if self.child_columns is None:
+            return f"LowRankTerm(rank = {self.rank})"
+        return f"LowRankTerm(rank = {self.rank}, child_columns = <{len(self.child_columns)} children, {self.width(0)} columns>)"
+
+    def __reduce__(self):
+        return (LowRankTerm, (self.rank, self.child_columns))
 
 
 class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameterization):
@@ -53,19 +122,35 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameteriza
 
     Which token is implied by the structure (the compiler checks that it is unambiguous); nothing names it.
 
-    **`child_bias`** (the `"exp_sum"` form, sum nodes). The scale also takes a log-weight for every child, a sample's
-    own: `g_b[i, j] = exp(A_b[i] . B_b[:, j] + c_b[j])`, inside the normalization -- a third tensor `C [B, N]`. With
-    `external_params_rows` the factors `A`, `B` are read through the map and `C` by sample, so samples that share their
-    factors (the paths of one block) each keep their own term on the children (their own scores of the candidates).
+    **`child_log_prior`** (the `"exp_sum"` form, sum nodes). A prior over the children, the sample's own, multiplied into
+    every node's distribution before it is normalized: `g_b[i, j] = exp(sum_r A_b[i, r] B_b[r, j] + C_b[j])` -- a tensor
+    `C [B, N]`, the prior's log (a constant a sample cancels). With `external_params_rows` the factors are read through
+    the map and `C` by sample, so samples that share their factors (the paths of one block) each keep their own prior
+    (their own scores of the candidates).
 
-    **Tensor layout.** Two `float32` tensors per node vector, in this order:
+    **`terms`** (the `"exp_sum"` form, sum nodes). The exponent as a sum of low-rank terms (:class:`LowRankTerm`), each
+    with its own pair of tensors:
+
+    .. code-block:: text
+
+        g_b[i, j] = exp( sum_t sum_r A_t,b[i, r] B_t,b[r, child_columns_t[j]]  (+ C_b[j]) )
+
+    A term's `child_columns` lists the column of its `B_t` each child reads, so a column several children share is
+    given once: `LowRankTerm(rank = 32, child_columns = list(range(64)) + [64] * (N - 64))` gives the first 64 children
+    a column each and all the others one. Without `terms`: one term, `(A, B)`. `rank`: the terms' ranks' sum.
+
+    **Tensor layout.** `float32` tensors per node vector, in this order:
 
     * `A`: `[B, ns.num_nodes, k]`
     * `B`: `[B, k, ns.num_ch_nodes]`
-    * with `child_bias`, `C`: `[B, ns.num_ch_nodes]` (the call's batch, also where `A` and `B` are read through a map)
+    * with `terms`, in place of `A`, `B`: each term's `A_t [B, ns.num_nodes, r_t]` and `B_t [B, r_t, m_t]`, term by term
+      (`m_t`: its `child_columns`' largest entry + 1, else `ns.num_ch_nodes`)
+    * with `child_log_prior`, last, `C`: `[B, ns.num_ch_nodes]` (the call's batch, also where the factors are read
+      through a map)
 
     whatever blocks the node vector is stored in. A registered group (`TensorCircuit.register_external_params_group`)
-    concatenates both along axis 1: `A` over the members' nodes, `B` over their ranks.
+    concatenates each along axis 1: `A` (each `A_t`) over the members' nodes, `B` (each `B_t`) over their ranks, `C`
+    over their children.
 
     **Training.** The backward writes the element and parameter flows itself, and `d LL / d A`, `d LL / d B` into
     the gradient buffers. With `apply_z_correction` it also accumulates the denominator flow's statistic, and the
@@ -90,13 +175,23 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameteriza
            lie block-major in one run and the rank is at most 64 (`lowrank.forward.exp_sum_fused`) -- under the default
            precision the factors' products in bf16 (`A B` from bf16 hi + lo, ~2^-16 of each product; the gradients'
            products one bf16 term each), under `precision = "fp32"` in three-term TF32 (~fp32) --, `"sum_exp"` through
-           the plain sum-layer kernels on a virtual batch (`lowrank.virtual`) where it serves; elsewhere plain torch --
-           dense per node vector, `exp_sum` over `[B, M, N]` in chunks of samples, `sum_exp` by float64 matmuls (a
-           sample's child values spread over hundreds of nats, more than float32 holds beside one shift a sample).
-           Correct on every structure.
+           the plain sum-layer kernels on a virtual batch (`lowrank.virtual`) where it serves; a map of rows
+           (`external_params_rows`), `child_log_prior` or `terms` through the shared-rows kernels
+           (`lowrank/kernels/c/lowrank_shared_rows.cu`: a block's logits made once for the samples that read it; `terms`
+           read in place, a term's `B` through its `child_columns`; up to two terms) where they serve; elsewhere plain
+           torch -- dense per node vector (`terms` made into the one pair they stand for), `exp_sum` over `[B, M, N]` in
+           chunks of samples, `sum_exp` by float64 matmuls (a sample's child values spread over hundreds of nats, more
+           than float32 holds beside one shift a sample). Correct on every structure.
 
-    :param rank: the rank `k`
+    :param rank: the rank `k` (with `terms`: their ranks' sum, or None)
     :type rank: int
+
+    :param terms: the exponent as a sum of low-rank terms (:class:`LowRankTerm`), each with its own tensors; None: one
+                  term, `(A, B)`
+    :type terms: Sequence[LowRankTerm]
+
+    :param child_log_prior: a per-sample prior over the children, its log `C [B, N]` given after the factors
+    :type child_log_prior: bool
 
     :param form: `"exp_sum"` or `"sum_exp"` (above)
     :type form: str
@@ -158,10 +253,19 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameteriza
         circuit's bound."""
         return 0 if self.form == "sum_exp" else None
 
-    def __init__(self, rank: int, form: str = "exp_sum", apply_z_correction: bool = True, tie_external: bool = False,
-                 flow_precision: str = "bf16", top_k: Optional[int] = None, child_bias: bool = False):
+    def __init__(self, rank: Optional[int] = None, form: str = "exp_sum", apply_z_correction: bool = True,
+                 tie_external: bool = False, flow_precision: str = "bf16", top_k: Optional[int] = None,
+                 child_log_prior: bool = False, terms: Optional[Sequence[LowRankTerm]] = None):
         super(LowRank, self).__init__()
 
+        if terms is not None:
+            terms = tuple(terms)
+            assert len(terms) >= 1 and all(isinstance(t, LowRankTerm) for t in terms), \
+                "`terms` must be a sequence of `LowRankTerm`s."
+            total = sum(t.rank for t in terms)
+            assert rank is None or rank == total, f"`rank` ({rank}) must be the terms' ranks' sum ({total}), or None."
+            rank = total
+            assert form == "exp_sum" and top_k is None, "`terms` is a form of the \"exp_sum\" scale without `top_k`."
         assert isinstance(rank, int) and rank >= 1, f"`rank` must be a positive integer, got {rank}."
         assert form in LOWRANK_FORMS, f"`form` must be one of {LOWRANK_FORMS}, got {form!r}."
         assert flow_precision in ("bf16", "fp8"), f"`flow_precision` must be \"bf16\" or \"fp8\", got {flow_precision!r}."
@@ -170,8 +274,8 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameteriza
             "flows in its fused kernels."
         assert top_k is None or (isinstance(top_k, int) and top_k >= 1), f"`top_k` must be a positive integer or None, got {top_k}."
         assert top_k is None or form == "exp_sum", "`top_k` is a form of the \"exp_sum\" scale."
-        assert not child_bias or (form == "exp_sum" and top_k is None), \
-            "`child_bias` is a form of the \"exp_sum\" scale without `top_k`."
+        assert not child_log_prior or (form == "exp_sum" and top_k is None), \
+            "`child_log_prior` is a form of the \"exp_sum\" scale without `top_k`."
 
         self.rank = rank
         self.form = form
@@ -179,35 +283,43 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameteriza
         self.tie_external = bool(tie_external)
         self.flow_precision = flow_precision
         self.top_k = top_k
-        self.child_bias = bool(child_bias)
+        self.child_log_prior = bool(child_log_prior)
+        self.terms = terms
 
     # ------------------------------------------------------------------ identity
 
     def get_signature(self) -> str:
         return f"LowRank_{self.form}_r{self.rank}" + ("" if self.apply_z_correction else "_noz") + \
             ("_tied" if self.tie_external else "") + ("_f8" if self.flow_precision == "fp8" else "") + \
-            ("" if self.top_k is None else f"_k{self.top_k}") + ("_cb" if self.child_bias else "")
+            ("" if self.top_k is None else f"_k{self.top_k}") + ("_lp" if self.child_log_prior else "") + \
+            ("" if self.terms is None else "_t" + "+".join(t.signature() for t in self.terms))
 
     def _get_constructor(self):
         return LowRank, {"rank": self.rank, "form": self.form, "apply_z_correction": self.apply_z_correction,
                          "tie_external": self.tie_external, "flow_precision": self.flow_precision, "top_k": self.top_k,
-                         "child_bias": self.child_bias}
+                         "child_log_prior": self.child_log_prior, "terms": self.terms}
 
     def __reduce__(self):
         return (self.__class__, (self.rank, self.form, self.apply_z_correction, self.tie_external, self.flow_precision,
-                                 self.top_k, self.child_bias))
+                                 self.top_k, self.child_log_prior, self.terms))
 
     def validate_ns(self, ns) -> None:
         """On input nodes: a `SoftEvidenceCategorical` leaf (its candidates are what `top_k` counts), with `top_k`; never
-        `child_bias` (a sum node's children)."""
-        if ns.is_input():
-            assert not self.child_bias, "`LowRank(child_bias = True)` is a sum node's: its children's log-weights."
-            from pyjuice.nodes.distributions import SoftEvidenceCategorical
-            assert isinstance(ns.dist, SoftEvidenceCategorical), \
-                f"`LowRank` on input nodes takes `SoftEvidenceCategorical` leaves, got {type(ns.dist).__name__}."
-            assert self.top_k is not None, \
-                "`LowRank` on a soft-evidence leaf needs `top_k`: its scale has a column for each of the first `top_k` " \
-                "candidates and one shared by the others."
+        `child_log_prior` or `terms` (a sum node's children); on sum nodes, each term's `child_columns` one entry a child."""
+        if not ns.is_input():
+            for t in self.terms or ():
+                assert t.child_columns is None or len(t.child_columns) == ns.num_ch_nodes, \
+                    f"`{t!r}` lists {len(t.child_columns)} children's columns; the node vector has {ns.num_ch_nodes} " \
+                    f"children."
+            return
+        assert not self.child_log_prior, "`LowRank(child_log_prior = True)` is a sum node's: a prior over its children."
+        assert self.terms is None, "`LowRank(terms = ...)` is a sum node's: its exponent over its children."
+        from pyjuice.nodes.distributions import SoftEvidenceCategorical
+        assert isinstance(ns.dist, SoftEvidenceCategorical), \
+            f"`LowRank` on input nodes takes `SoftEvidenceCategorical` leaves, got {type(ns.dist).__name__}."
+        assert self.top_k is not None, \
+            "`LowRank` on a soft-evidence leaf needs `top_k`: its scale has a column for each of the first `top_k` " \
+            "candidates and one shared by the others."
 
     @property
     def reads_sibling_leaf(self) -> bool:
@@ -298,17 +410,31 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameteriza
         for the others), and on a soft-evidence leaf `B [B, K, top_k + 1]` (the candidates' columns)."""
         if ns.is_input():
             return ((batch_size, ns.num_nodes, self.rank), (batch_size, self.rank, self.top_k + 1))
-        shapes = ((batch_size, ns.num_nodes, self.rank), (batch_size, self.rank, ns.num_ch_nodes))
+        if self.terms is not None:
+            shapes = tuple(sh for t in self.terms for sh in ((batch_size, ns.num_nodes, t.rank),
+                                                              (batch_size, t.rank, t.width(ns.num_ch_nodes))))
+        else:
+            shapes = ((batch_size, ns.num_nodes, self.rank), (batch_size, self.rank, ns.num_ch_nodes))
         if self.top_k is not None:
             shapes = shapes + ((batch_size, self.top_k + 1, ns.num_ch_nodes),)
-        if self.child_bias:
+        if self.child_log_prior:
             shapes = shapes + ((batch_size, ns.num_ch_nodes),)
         return shapes
 
+    @property
+    def num_factor_slots(self) -> int:
+        """The tensors that make the low-rank terms, first in the order (each term's `A_t`, `B_t`; else `A`, `B`)."""
+        return 2 * len(self.terms) if self.terms is not None else 2
+
+    @property
+    def prior_slot(self) -> int:
+        """Where `child_log_prior`'s `C` lies in the order: after the factors."""
+        return self.num_factor_slots
+
     def per_sample_slots(self, ns) -> tuple:
-        """With `child_bias`: `C` (slot 2) is read by sample also where `external_params_rows` maps the samples onto the
-        factors' rows."""
-        return (2,) if self.child_bias and not ns.is_input() else ()
+        """With `child_log_prior`: `C` (`prior_slot`) is read by sample also where `external_params_rows` maps the samples
+        onto the factors' rows."""
+        return (self.prior_slot,) if self.child_log_prior and not ns.is_input() else ()
 
     def storage_shapes(self, ns, batch_size: int):
         """Stored as the caller gives them, `A [B, M, K]`, `B [B, K, N]`, either form, and the gradients in the same
@@ -327,7 +453,7 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameteriza
     def takes_external_rows(self, ns) -> bool:
         """With `top_k` (sum nodes and leaves): the passes read each sample's rows through the map (`lowrank/top_k.py`);
         the `"exp_sum"` form's sums too (`lowrank/forward.py`, `backward.py`: the torch passes and the shared-rows
-        kernels, `C` of `child_bias` by sample)."""
+        kernels, `C` of `child_log_prior` by sample)."""
         return self.top_k is not None or (self.form == "exp_sum" and not ns.is_input())
 
     def cuda_graph_safe_call(self, layer, kind: str, batch_size: int, options: dict) -> bool:
@@ -375,9 +501,9 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameteriza
         lie), other ranks copied. With `top_k` (sums and leaves): read where they lie, every pass taking a node
         vector's views as they come (the fused forward's kernels a batch stride: `lowrank/top_k_fused.py`; the
         backward's, the leaves' and the torch passes any strides). Another leaf: copied."""
-        if self.top_k is not None or self.child_bias:
-            return True                                         # (`child_bias`: the torch passes and the shared-rows
-        if ns.is_input():                                       #  kernels, any strides)
+        if self.top_k is not None or self.child_log_prior or self.terms is not None:
+            return True                                         # (`child_log_prior`, `terms`: the torch passes and the
+        if ns.is_input():                                       #  shared-rows kernels, any strides)
             return False
         if self.form == "exp_sum":
             if lowrank_forward.EXP_SUM_H and self.rank <= lowrank_forward.EXP_SUM_H_RANK_MOST and \
@@ -414,19 +540,49 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameteriza
 
     def storage_offsets(self, ns):
         """Where an edge block's entries begin in each slot, in per-batch units (the layer's tables; the passes here
-        address the slots by their own geometry): `A` at the node block's first node, `B` (and `child_bias`'s `C`) at the
-        child block's first child."""
+        address the slots by their own geometry): `A` (each `A_t`) at the node block's first node, `B` (and
+        `child_log_prior`'s `C`) at the child block's first child, a term's `B_t` at that child's column."""
         nb, cb = ns.edge_ids[0].long(), ns.edge_ids[1].long()
-        offs = (nb * (ns.block_size * self.rank), cb * ns.ch_block_size)
-        return offs + (cb * ns.ch_block_size,) if self.child_bias else offs
+        first = cb * ns.ch_block_size
+        if self.terms is None:
+            offs = (nb * (ns.block_size * self.rank), first)
+        else:
+            offs = tuple(o for t in self.terms for o in (
+                nb * (ns.block_size * t.rank),
+                first if t.child_columns is None else torch.tensor(t.child_columns, dtype = torch.long)[first.cpu()]))
+        return offs + (first,) if self.child_log_prior else offs
 
     def _as_given(self, tensors):
-        """The staged factors as the caller's `(A [B, M, K], B [B, K, N])`: themselves (stored so, either form)."""
-        return tensors[0], tensors[1]
+        """The staged factors as one pair `(A [B, M, K], B [B, K, N])`: themselves; with `terms`, the terms' made into
+        one -- their `A_t` side by side, their `B_t` stacked, each read through its `child_columns` (one column a child:
+        the dense `B` they stand for)."""
+        if self.terms is None:
+            return tensors[0], tensors[1]
+        As, Bs = [], []
+        for t, term in enumerate(self.terms):
+            A_t, B_t = tensors[2 * t], tensors[2 * t + 1]
+            As.append(A_t)
+            Bs.append(B_t if term.child_columns is None else B_t.index_select(2, term.columns_on(B_t.device)))
+        if len(As) == 1:
+            return As[0], Bs[0]
+        dt = torch.promote_types(As[0].dtype, Bs[0].dtype)
+        return torch.cat([a.to(dt) for a in As], dim = 2), torch.cat([b.to(dt) for b in Bs], dim = 1)
 
-    def _to_stored(self, dA, dB):
-        """The caller-layout gradients `(dA [B, M, K], dB [B, K, N])` in the storage's layout: themselves."""
-        return dA, dB
+    def _to_stored(self, dA, dB) -> tuple:
+        """The gradients of the pair `_as_given` makes, `(dA [B, M, K], dB [B, K, N])`, as the slots take them: themselves;
+        with `terms`, each term's `dA_t`, `dB_t` -- the latter's columns summed over the children that read them."""
+        if self.terms is None:
+            return dA, dB
+        out, r0 = [], 0
+        for term in self.terms:
+            r1 = r0 + term.rank
+            dB_t = dB[:, r0:r1, :]
+            if term.child_columns is not None:
+                cols = term.columns_on(dB.device)
+                dB_t = dB.new_zeros(dB.size(0), term.rank, term.width(0)).index_add_(2, cols, dB_t)
+            out += [dA[:, :, r0:r1], dB_t]
+            r0 = r1
+        return tuple(out)
 
     def _geometry(self, layer, ns_info, device):
         """

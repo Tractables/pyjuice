@@ -748,6 +748,13 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
             sample weighted by |its upstream gradient|, as the gradients' are --, none without it
         :type param_flows_mask: torch.Tensor
 
+        :param param_flows_weights: (keyword, with `differentiable = True`) `[B]`: each sample's weight in those EM
+            statistics instead of its upstream gradient -- the backward runs the circuit at |these weights| (a negative
+            weight: its phases exchanged) and scales each sample's gradients by its upstream gradient over |its weight|,
+            so the statistics do not depend on how the loss is normalized while the gradients follow it. Non-zero
+            wherever the upstream gradient is (a sample of weight 0 gets no gradient)
+        :type param_flows_weights: torch.Tensor
+
         :param external_params_rows: (keyword) `[B]` integers: the row of the external tensors each sample reads --
             the tensors then have a batch of their own, and samples sharing a row share the work their tensors alone
             determine (both passes of a conditional in one batch). Only where every supplied node's parameterization
@@ -762,6 +769,8 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
         _pop_removed_precision_flags(kwargs)
         differentiable = bool(kwargs.pop("differentiable", False))
         param_flows_mask = kwargs.pop("param_flows_mask", None)               # (the backward's: below)
+        param_flows_weights = kwargs.pop("param_flows_weights", None)
+        assert param_flows_weights is None or differentiable, "`param_flows_weights` is a differentiable call's."
         grad_enabled = torch.is_grad_enabled()                                 # (the call's, before the layers' no_grad)
         # (private, a query's -- `queries.base.query` --: whether a backward of this forward follows whatever the grad
         # mode, True or False; not given, a backward may follow: `backward` is called after a forward without grad)
@@ -940,8 +949,11 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
             entries = differentiable_entries(self, given)
             if not entries:
                 return lls.clone()
+            if param_flows_weights is not None:
+                assert param_flows_weights.shape == lls.shape[:1] and param_flows_weights.is_floating_point(), \
+                    "`param_flows_weights`: a [B] float tensor."
             return _DifferentiableLLs.apply(lls.detach(), self, origin_inputs, given, entries, param_flows_mask,
-                                            *[e[3] for e in entries])
+                                            param_flows_weights, *[e[3] for e in entries])
 
         if torch.is_grad_enabled():
             lls.requires_grad = True

@@ -1,6 +1,6 @@
 """
 LowRank's shared rows: samples reading their factors through `external_params_rows` (several samples a row, one row
-without any, one with more than a kernel item holds), `child_bias` (a term on the children by sample), a group entry of
+without any, one with more than a kernel item holds), `child_log_prior` (a prior over the children by sample), a group entry of
 several nodes reading one slice (a position's hard and soft copy), and one differentiable call with signed weights and a
 statistics mask (a negative sample's statistics phase-exchanged).
 
@@ -35,7 +35,7 @@ def _chain(cb, alias, precision):
             leaf = multiply(inputs(var, num_node_blocks = K // BS, dist = LatentSoftEvidence()))
             if "em" not in first:
                 first["em"] = summate(leaf, num_node_blocks = N // BS,
-                                      parameterization = LowRank(rank = rk_e, child_bias = cb))
+                                      parameterization = LowRank(rank = rk_e, child_log_prior = cb))
                 return first["em"]
             return first["em"].duplicate(leaf, tie_params = True)
         hard, soft, tr = {}, {}, {}
@@ -44,7 +44,7 @@ def _chain(cb, alias, precision):
         for p in range(S - 2, -1, -1):
             if "tr" not in first:
                 ns = first["tr"] = summate(zs, num_node_blocks = N // BS,
-                                           parameterization = LowRank(rank = rk_t, child_bias = cb))
+                                           parameterization = LowRank(rank = rk_t, child_log_prior = cb))
             else:
                 ns = first["tr"].duplicate(zs, tie_params = True)
             tr[p] = ns
@@ -191,3 +191,36 @@ def test_shared_rows_kernels_match_torch(precision):
         assert bool((fa <= fb).all())                                   # (the kernels' finite flows the torch passes' too)
         assert float((a[fa] - b[fa]).abs().max()) < 1e-3
         assert not bool((fb & ~fa).any()) or float(b[fb & ~fa].max()) < -1.0e3     # (e^-1e4 there: 0 in fp32)
+
+
+@pytest.mark.parametrize("kernels", [False, True])
+def test_param_flows_weights_scale_free(kernels):
+    """A loss scaled by c (a batch's normalizer) with `param_flows_weights` = the samples' own weights: the EM statistics
+    (F+, F-, `_cum_flow`) those of the unscaled call, the gradients c times its; without them the statistics scale by c."""
+    if kernels and (not torch.cuda.is_available() or shared_rows._module() is None):
+        pytest.skip("the shared-rows CUDA kernels are not available here")
+    pc, _ = _chain(True, True, "fp32")
+    ts, rows, ev, w, pmask = _inputs(False)
+    c = 1.0 / 4096
+    shared_rows_enabled = shared_rows.ENABLED
+    shared_rows.ENABLED = kernels
+    try:
+        def run(scale, weights):
+            tg = [t.clone().requires_grad_(True) for t in ts]
+            x = torch.zeros(ev.size(0), 2 * S, dtype = torch.long, device = ev.device)
+            pc.init_param_flows(flows_memory = 0.0)
+            pc._cum_flow = 0.0
+            ll = pc(x, external_params = {"em": tuple(tg[:3]), "tr": tuple(tg[3:])}, external_params_rows = rows,
+                    latent_evidence_logp = ev, differentiable = True, param_flows_mask = pmask,
+                    **({} if weights is None else {"param_flows_weights": weights}))
+            ((ll.view(-1) * w).sum() * scale).backward()
+            return [t.grad.clone() for t in tg], pc.param_flows.clone(), pc.denom_param_flows.clone(), float(pc._cum_flow)
+        g1, pf1, dn1, cf1 = run(1.0, None)
+        gc, pfc, dnc, cfc = run(c, w)
+        g0, pf0, dn0, cf0 = run(c, None)
+    finally:
+        shared_rows.ENABLED = shared_rows_enabled
+    assert _rel(pfc, pf1) < 1e-5 and _rel(dnc, dn1) < 1e-5 and abs(cfc - cf1) <= 1e-6 * abs(cf1)
+    for a, b in zip(gc, g1):
+        assert _rel(a, b * c) < 1e-5
+    assert _rel(pf0, pf1 * c) < 1e-5 and abs(cf0 - cf1 * c) <= 1e-6 * abs(cf1 * c)     # (the default: scaled with the loss)

@@ -1,7 +1,7 @@
 """
 The shared-rows kernels of :class:`~pyjuice.parameterizations.low_rank.LowRank`'s `"exp_sum"` form
 (`kernels/c/lowrank_shared_rows.cu`): a layer whose samples read their factors through `external_params_rows` -- several
-samples a row of the tensors -- each with its own term on the children (`child_bias`), and whose node vectors may read
+samples a row of the tensors -- each with its own prior over the children (`child_log_prior`), and whose node vectors may read
 one slice of a group together (an entry of several nodes, `TensorCircuit.register_external_params_group`). The work a
 row's factors alone determine -- the `[M, N]` logits `log theta + A B` of a (row, slice) -- is made ONCE and serves every
 sample that reads the row and every node vector that reads the slice.
@@ -33,11 +33,15 @@ QF, QB, BTN = 4, 8, 64
 #: The backward's CTAs: about this many waves of the device's SMs (two CTAs an SM; each a run of rows: F+ and W added
 #: once a run)
 BW_WAVES = 16
-#: The family table (int64, a row a family): where each field lies
-T_A, T_AS, T_B, T_BS, T_C, T_CS, T_P0, T_NV, T_NID0, T_NID1, T_CR0, T_CR1 = range(12)       # the inputs
-T_GA, T_GAS, T_GB, T_GBS, T_GC, T_GCS = range(12, 18)                                      # the gradients' destinations
-T_PF, T_DN0, T_DN1 = range(18, 21)                                                         # the statistics' runs
-F_STRIDE = 21
+#: The family table (int64, a row a family): each low-rank term's fields (`TF_N` of them, term t's from `t * TF_N`: its
+#: tensors and their row strides, its rank, its `B`'s columns, its `child_columns` -- 0: none -- and its gradients'
+#: destinations), up to `NTERM` terms (`LowRank`'s `terms`; without: one, `(A, B)`), then the family's (`T_*`)
+TF_A, TF_AS, TF_B, TF_BS, TF_K, TF_W, TF_MAP, TF_GA, TF_GAS, TF_GB, TF_GBS = range(11)
+TF_N, NTERM = 11, 2
+T_C, T_CS, T_P0, T_NV, T_NID0, T_NID1, T_CR0, T_CR1 = range(NTERM * TF_N, NTERM * TF_N + 8)        # the inputs
+T_GC, T_GCS = range(NTERM * TF_N + 8, NTERM * TF_N + 10)                                       # dC's destination
+T_PF, T_DN0, T_DN1 = range(NTERM * TF_N + 10, NTERM * TF_N + 13)                               # the statistics' runs
+F_STRIDE = NTERM * TF_N + 13
 
 #: The kernels serve where they can (`serves`); off, the torch passes
 ENABLED = True
@@ -53,9 +57,10 @@ def _module():
     return _MOD[0]
 
 
-def _inner_ok(t: torch.Tensor) -> bool:
-    """float32 on a GPU, every axis past the batch contiguous (a slice of a group's concatenation is), 16-byte aligned
-    with a batch stride of whole 16-byte pieces (the kernels' copies)."""
+def _inner_ok(t: torch.Tensor, align: int = 16) -> bool:
+    """float32 on a GPU, every axis past the batch contiguous (a slice of a group's concatenation is), `align`-byte
+    aligned with a batch stride of whole `align`-byte pieces (the kernels' copies: 16 bytes, a term's `B` read through
+    its `child_columns` 4)."""
     if t.dtype != torch.float32 or not t.is_cuda:
         return False
     sz, st = t.shape, t.stride()
@@ -64,22 +69,42 @@ def _inner_ok(t: torch.Tensor) -> bool:
         if sz[d] > 1 and st[d] != exp:
             return False
         exp *= sz[d]
-    return t.data_ptr() % 16 == 0 and (sz[0] <= 1 or st[0] % 4 == 0)
+    return t.data_ptr() % align == 0 and (sz[0] <= 1 or st[0] % (align // 4) == 0)
+
+
+def _factors_ok(desc, tensors) -> bool:
+    """The factors' tensors as the kernels read them (`_inner_ok`; a term's `B` read through its `child_columns`
+    4-byte aligned) -- at most `NTERM` terms, a first term's rank a multiple of 4 where there is a second -- and `C`."""
+    if desc.terms is None:
+        ok = _inner_ok(tensors[0]) and _inner_ok(tensors[1])
+    else:
+        if len(desc.terms) > NTERM or (len(desc.terms) > 1 and desc.terms[0].rank % 4 != 0):
+            return False
+        ok = all(_inner_ok(tensors[2 * t]) and _inner_ok(tensors[2 * t + 1], 16 if term.child_columns is None else 4)
+                 for t, term in enumerate(desc.terms))
+    return ok and (not desc.child_log_prior or _inner_ok(tensors[desc.prior_slot]))
 
 
 def _families(desc, layer, ns_tensors, device) -> list:
-    """The layer's node vectors grouped by what makes a tile: the tensors they read (a slice: `A`, `B`, `C` where they lie)
-    and their parameters' run -> `[[(ns_info, tensors, geo), ...], ...]`, in the layer's order."""
+    """The layer's node vectors grouped by what makes a tile: the tensors they read (a slice: the factors, `C` where they
+    lie) and their parameters' run -> `[[(ns_info, tensors, geo), ...], ...]`, in the layer's order."""
     fams, order = {}, []
+    nfac = desc.num_factor_slots
     for ns_info, tensors in ns_tensors:
         geo = desc._geometry(layer, ns_info, device)
-        key = (tensors[0].data_ptr(), tensors[1].data_ptr(), tensors[2].data_ptr() if desc.child_bias else 0,
-               geo["p0"], tuple(tensors[0].shape), tuple(tensors[1].shape))
+        key = tuple(t.data_ptr() for t in tensors[:nfac]) + tuple(tuple(t.shape) for t in tensors[:nfac]) + \
+            (tensors[desc.prior_slot].data_ptr() if desc.child_log_prior else 0, geo["p0"])
         if key not in fams:
             fams[key] = []
             order.append(key)
         fams[key].append((ns_info, tensors, geo))
     return [fams[k] for k in order]
+
+
+def _general(desc) -> bool:
+    """Whether the kernels take the factors' general form (`TT`): two terms, or a term read through its
+    `child_columns`; else the code of one pair `(A, B)` alone."""
+    return desc.terms is not None and (len(desc.terms) > 1 or any(t.child_columns is not None for t in desc.terms))
 
 
 def _terms(kwargs) -> int:
@@ -109,7 +134,7 @@ def serves(desc, layer, ns_tensors, node_mars, element_mars, params, kwargs, gra
         for ns_info, tensors, geo in fam:
             if geo["grid"] is None or not geo["full"]:
                 return False
-            if not all(_inner_ok(t) for t in tensors[:3 if desc.child_bias else 2]):
+            if not _factors_ok(desc, tensors):
                 return False
             sh = (geo["M"], geo["N"], desc.rank, geo["grid"][2:])
             if shape is None:
@@ -158,14 +183,23 @@ def _table(desc, layer, fams, device, grads = None, param_flows = None, denom = 
     rows_cat, rows_at = [], 0
     offs = desc._denom_offsets(layer) if denom is not None else None
     tab = []
+    terms = desc.terms or (None,)
     for fam in fams:
         ns_info, tensors, geo = fam[0]
-        A, Bm = tensors[0], tensors[1]
         row = [0] * F_STRIDE
-        row[T_A], row[T_AS] = A.data_ptr(), A.stride(0)
-        row[T_B], row[T_BS] = Bm.data_ptr(), Bm.stride(0)
-        if desc.child_bias:
-            row[T_C], row[T_CS] = tensors[2].data_ptr(), tensors[2].stride(0)
+        g = grads[len(tab)] if grads is not None else None
+        for t, term in enumerate(terms):                                # (each term's tensors; without `terms`, (A, B))
+            A, Bm, o = tensors[2 * t], tensors[2 * t + 1], t * TF_N
+            row[o + TF_A], row[o + TF_AS] = A.data_ptr(), A.stride(0)
+            row[o + TF_B], row[o + TF_BS] = Bm.data_ptr(), Bm.stride(0)
+            row[o + TF_K], row[o + TF_W] = A.size(2), Bm.size(2)
+            if term is not None and term.child_columns is not None:
+                row[o + TF_MAP] = term.columns_on(device, torch.int32).data_ptr()
+            if g is not None:
+                row[o + TF_GA], row[o + TF_GAS] = g[2 * t].data_ptr(), g[2 * t].stride(0)
+                row[o + TF_GB], row[o + TF_GBS] = g[2 * t + 1].data_ptr(), g[2 * t + 1].stride(0)
+        if desc.child_log_prior:
+            row[T_C], row[T_CS] = tensors[desc.prior_slot].data_ptr(), tensors[desc.prior_slot].stride(0)
         row[T_P0], row[T_NV] = geo["p0"], len(fam)
         for v, (info_v, _, geo_v) in enumerate(fam):
             row[T_NID0 + v], row[T_CR0 + v] = info_v.nid_start, rows_at
@@ -173,12 +207,8 @@ def _table(desc, layer, fams, device, grads = None, param_flows = None, denom = 
             rows_at += geo_v["N"]
         if len(fam) == 1:
             row[T_NID1], row[T_CR1] = row[T_NID0], row[T_CR0]
-        g = grads[len(tab)] if grads is not None else None
-        if g is not None:
-            row[T_GA], row[T_GAS] = g[0].data_ptr(), g[0].stride(0)
-            row[T_GB], row[T_GBS] = g[1].data_ptr(), g[1].stride(0)
-            if desc.child_bias:
-                row[T_GC], row[T_GCS] = g[2].data_ptr(), g[2].stride(0)
+        if g is not None and desc.child_log_prior:
+            row[T_GC], row[T_GCS] = g[desc.prior_slot].data_ptr(), g[desc.prior_slot].stride(0)
         if param_flows is not None:
             row[T_PF] = ns_info.ns._param_flow_range[0] + geo["grid"][0]
         if offs is not None:
@@ -233,7 +263,7 @@ def forward(desc, layer, ns_tensors, node_mars, element_mars, params, kwargs) ->
     AP = torch.empty(R, F, 2 if terms == 3 else 1, 64, KP, dtype = torch.float16, device = dev)
     BP = torch.empty(R, F, KP, NP, dtype = torch.float16, device = dev) if terms == 1 else None
     mod.sr_forward(tab, itf, order, pos, params, element_mars, crow, node_mars, LZ, LT, U, MX, AP, BP, B, M, N, NP, K, F,
-                   Nb, cbs, bs, KP, terms)
+                   Nb, cbs, bs, KP, terms, _general(desc))
     state = layer.__dict__["_lr_state"] = dict()
     layer.__dict__["_lr_h"] = dict()
     for f, fam in enumerate(fams):
@@ -284,4 +314,4 @@ def backward(desc, layer, ns_tensors, ns_grad_tensors, node_flows, element_flows
         pmask = pmask.bool()
     mod.sr_backward(tab, itb, run_len, order, pos, params, node_flows, node_mars, crow, LZ, LT, U, MX, AL, RH, SCE, AP, BP,
                     gsign, signs, pmask, rows, element_flows, param_flows, denom_param_flows if want_denom else None,
-                    want_grads, init, B, M, N, NP, K, F, R, Nb, cbs, bs, KP, terms)
+                    want_grads, init, B, M, N, NP, K, F, R, Nb, cbs, bs, KP, terms, _general(desc))
