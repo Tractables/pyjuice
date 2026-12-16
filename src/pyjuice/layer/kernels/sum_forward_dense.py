@@ -13,6 +13,8 @@ import torch
 import triton
 import triton.language as tl
 
+from pyjuice.layer.kernels import _scaled_exp, _scaled_log
+
 
 @triton.jit
 def _fw_dense_colmax_kernel(element_mars, colmax, row_start, rows_per_group, batch_size,
@@ -44,7 +46,7 @@ def _fw_dense_exp_kernel(element_mars, colmax, ex, row_start, num_rows, batch_si
     shift = tl.where(m == float("-inf"), 0.0, m)
     x = tl.load(element_mars + (row_start + rows).to(tl.int64)[:, None] * batch_size + cols[None, :], mask = mask,
                 other = float("-inf"))
-    tl.store(ex + rows.to(tl.int64)[:, None] * batch_size + cols[None, :], tl.exp(x - shift), mask = mask)
+    tl.store(ex + rows.to(tl.int64)[:, None] * batch_size + cols[None, :], _scaled_exp(x - shift), mask = mask)
 
 
 @triton.jit
@@ -60,7 +62,7 @@ def _fw_dense_log_kernel(node_mars, colmax, row_start, num_rows, batch_size, row
         m = tl.load(colmax + cols, mask = cols < batch_size, other = 0.0)[None, :]
     shift = tl.where(m == float("-inf"), 0.0, m)
     ptrs = node_mars + (row_start + rows).to(tl.int64)[:, None] * batch_size + cols[None, :]
-    tl.store(ptrs, tl.log(tl.load(ptrs, mask = mask, other = 1.0)) + shift, mask = mask)
+    tl.store(ptrs, _scaled_log(tl.load(ptrs, mask = mask, other = 1.0)) + shift, mask = mask)
 
 
 def dense_colmax(element_mars, row_start: int, num_groups: int, rows_per_group: int, batch_size: int):
@@ -75,7 +77,7 @@ def dense_colmax(element_mars, row_start: int, num_groups: int, rows_per_group: 
 
 def dense_exp(element_mars, colmax, ex, row_start: int, num_rows: int, batch_size: int, rows_per_group: int = None):
     """
-    ``ex = exp(element_mars[row_start:row_start + num_rows] - shift)``, ``shift`` the column max (0 where -inf):
+    ``ex = exp(element_mars[row_start:row_start + num_rows] - shift)``, ``shift`` the column max (0 where -inf), times 2^92 (`_scaled_exp`):
     ``colmax`` is ``[batch_size]``, or with ``rows_per_group`` one row per group of that many consecutive rows.
     """
     TILE_R, TILE_B = 32, 128

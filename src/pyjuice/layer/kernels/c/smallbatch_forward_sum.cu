@@ -54,7 +54,7 @@ __global__ void sb_fwd_kernel(float* __restrict__ node_mars, const float* __rest
         float emar = element_mars[(eb + e) * batch + b];     // broadcast across the warp's lanes
         float p = ParamLoad<TP>::at(&params[pb + (long)e * block_size + m_local]); // coalesced: 32 consecutive params
         float nmx = fmaxf(m, emar);
-        l = l * __expf(m - nmx) + p * __expf(emar - nmx);
+        l = mul_exp(l, m - nmx) + p * scaled_exp(emar - nmx);
         m = nmx;
     }
 
@@ -70,9 +70,9 @@ __global__ void sb_fwd_kernel(float* __restrict__ node_mars, const float* __rest
         for (int k = 0; k < SPLIT; k++) gm = fmaxf(gm, sM[k][lane]);
         float L = 0.f;
         #pragma unroll
-        for (int k = 0; k < SPLIT; k++) L += sL[k][lane] * __expf(sM[k][lane] - gm);
+        for (int k = 0; k < SPLIT; k++) L += mul_exp(sL[k][lane], sM[k][lane] - gm);
         const long node = nids[nb] + m_local;
-        node_mars[node * (long)batch + b] = gm + logf(L);   // every edge -inf: L = 0, so -inf
+        node_mars[node * (long)batch + b] = gm + scaled_log(L);   // every edge -inf: L = 0, so -inf
     }
 }
 

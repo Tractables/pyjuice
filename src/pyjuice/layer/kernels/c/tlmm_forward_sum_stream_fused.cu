@@ -158,7 +158,7 @@ __global__ void __launch_bounds__(NT) stream_fused_prepass_kernel(
         for (int i = 0; i < SC; i++) {
             __nv_bfloat16 h[4];
             CUTE_UNROLL
-            for (int k = 0; k < 4; k++) h[k] = __float2bfloat16_rn(m[k] == -INFINITY ? 0.f : __expf(w[i][k] - m[k]));
+            for (int k = 0; k < 4; k++) h[k] = __float2bfloat16_rn(m[k] == -INFINITY ? 0.f : scaled_exp(w[i][k] - m[k]));
             *reinterpret_cast<uint2*>(o + (long)i * batch) = *reinterpret_cast<const uint2*>(h);
         }
     };
@@ -345,8 +345,8 @@ __global__ void __launch_bounds__((WM * WN + PW) * 32) stream_fused_gemm_kernel(
                 const int bq = bpt > 1 ? m / block_size : 0;
                 const long nid = nids[r + bq] + (bpt > 1 ? m - bq * block_size : tile_id * BM + m);
                 const float2 M = *(const float2*)&mpg[c];
-                const float o0 = M.x == -INFINITY ? -INFINITY : (logf(L(i)) + M.x);
-                const float o1 = M.y == -INFINITY ? -INFINITY : (logf(L(i + 1)) + M.y);
+                const float o0 = M.x == -INFINITY ? -INFINITY : (scaled_log(L(i)) + M.x);
+                const float o1 = M.y == -INFINITY ? -INFINITY : (scaled_log(L(i + 1)) + M.y);
                 *(float2*)&node_mars[nid * batch + pid_b * BN + c] = make_float2(o0, o1);
             }
         }
@@ -384,9 +384,9 @@ __global__ void __launch_bounds__(256) stream_fused_merge_kernel(
         CUTE_UNROLL
         for (int p = 0; p < S; p++) {
             const float x = (&xm[p].x)[c];
-            L = fmaf((&lp[p].x)[c], x == -INFINITY ? 0.f : __expf(x - M), L);
+            if (x != -INFINITY) L += mul_exp((&lp[p].x)[c], x - M);
         }
-        out[c] = (M == -INFINITY) ? -INFINITY : (logf(L) + M);
+        out[c] = (M == -INFINITY) ? -INFINITY : (scaled_log(L) + M);
     }
     *(float4*)&node_mars[nid * batch + b] = make_float4(out[0], out[1], out[2], out[3]);
 }

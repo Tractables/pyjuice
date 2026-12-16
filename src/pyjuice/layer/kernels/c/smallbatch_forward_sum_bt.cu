@@ -133,7 +133,7 @@ sb_fwd_bt_kernel(float* __restrict__ node_mars, const float* __restrict__ elemen
         // Lane j: its column's terms of these edges, staged
         if (owner) {
             #pragma unroll
-            for (int u = 0; u < U; u++) sE[u * BT + lane] = __expf(emv[u] - Mf);
+            for (int u = 0; u < U; u++) sE[u * BT + lane] = scaled_exp(emv[u] - Mf);
         }
         __syncwarp();
         // Every lane: BT multiply-adds per edge from the staged terms (broadcast reads)
@@ -177,11 +177,11 @@ sb_fwd_bt_kernel(float* __restrict__ node_mars, const float* __restrict__ elemen
             #pragma unroll
             for (int k = 0; k < SPLIT; k++) {
                 const float mk = sM[k * BT + j];
-                L = fmaf(sL[(k * BT + j) * 32 + lane], (mk == -INFINITY) ? 0.f : __expf(mk - gm), L);
+                if (mk != -INFINITY) L += mul_exp(sL[(k * BT + j) * 32 + lane], mk - gm);
             }
         }
         const long node = nids[nb] + m_local;
-        node_mars[node * (long)batch + b] = (gm == -INFINITY || L <= 0.f) ? -INFINITY : gm + logf(L);
+        node_mars[node * (long)batch + b] = (gm == -INFINITY || L <= 0.f) ? -INFINITY : gm + scaled_log(L);
     }
 }
 

@@ -12,6 +12,27 @@
 #include <cuda_bf16.h>
 #include <type_traits>
 
+// exp(x) * 2^92 for x <= 0 (-inf: 0), the forward sum kernels' terms: exp(x) times the power of two (no mantissa changes)
+// where exp(x) is a normal float, else exp(x + 92 ln 2) -- rows down to ~151 nats below the maximum keep their mass
+// (`_scaled_exp` in pyjuice/layer/kernels/__init__.py)
+__device__ __forceinline__ float scaled_exp(float x) {
+    const bool lo = !(x > -80.f);
+    return __expf(lo ? x + 63.76954061151497f : x) * (lo ? 1.f : 4.951760157141521e27f);
+}
+// log(s * 2^-92) for a sum of `scaled_exp` terms: the power of two taken out exactly where that leaves a normal float
+__device__ __forceinline__ float scaled_log(float s) {
+    const bool big = s >= 5.820766091346741e-11f;
+    return logf(s * (big ? 2.0194839173657902e-28f : 1.f)) - (big ? 0.f : 63.76954061151497f);
+}
+
+// x * exp(d), d <= 0 the difference of two maxima (a partial sum moved onto a larger maximum), as (x * h) * h with
+// h = exp(d / 2) = exp2(d * log2(e) / 2): exp(d) alone is 0 below d = -87, its half only below -174, so a sum up to
+// 2^92 (`scaled_exp`) keeps its share wherever the product is a normal float. One multiply more than x * __expf(d).
+__device__ __forceinline__ float mul_exp(float x, float d) {
+    const float h = exp2f(d * 0.7213475204444817f);
+    return (x * h) * h;
+}
+
 template <typename TP> struct ParamLoad;
 
 template <> struct ParamLoad<float> {

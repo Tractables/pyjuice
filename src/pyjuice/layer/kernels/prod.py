@@ -17,6 +17,7 @@ else:
     tlmath = tl.math
 
 from pyjuice.utils.kernel_launcher import triton_jit
+from pyjuice.layer.kernels import _logaddexp
 
 
 
@@ -261,10 +262,7 @@ def _forward_backward_kernel_large(node_vals_ptr, element_vals_ptr, nids_ptr, ci
             # Take the logsumexp of the child nodes' values
             evals_max = tl.max(evals, axis = 0)
             nvals_sub = tl.where(evals_max != -float("inf"), tl.sum(tl.exp(evals - evals_max[None,:]), axis = 0), 0.0)
-            nvals = tl.where(evals_max > nvals,
-                tl.log(nvals_sub + tl.exp(nvals - evals_max) + 1e-24) + evals_max,
-                tl.log(tl.exp(evals_max - nvals) * nvals_sub + 1.0) + nvals
-            )
+            nvals = _logaddexp(nvals, tl.log(nvals_sub) + evals_max)
         else:
             # Take the sum of the child nodes' values
             nvals += tl.sum(evals, axis = 0)

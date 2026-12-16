@@ -7,6 +7,7 @@ import triton.language as tl
 
 from pyjuice.layer import SumLayer, ProdLayer, InputLayer
 from pyjuice.utils.kernel_launcher import triton_jit
+from pyjuice.layer.kernels import _logaddexp, _scaled_exp, _scaled_log
 
 
 @triton_jit
@@ -89,14 +90,11 @@ def sum_layer_partition_fn_block_kernel(node_mars, element_mars, mparams, nids, 
         pars = tl.load(mparams + par_ids[None,:] + offs_nnode[:,None], mask = mask_cnode[None,:]).to(tl.float32) # [TILE_SIZE_N, TILE_SIZE_C]
 
         cmars_max = tl.max(cmars)
-        cmars_sub = tl.exp(cmars - cmars_max)
+        cmars_sub = _scaled_exp(cmars - cmars_max)
 
         nmars = tl.sum(pars * cmars_sub[None,:], axis = 1)
 
-        acc = tl.where(cmars_max > acc,
-            tl.log(nmars + tl.exp(acc - cmars_max) + 1e-24) + cmars_max,
-            tl.log(tl.exp(cmars_max - acc) * nmars + 1.0) + acc
-        )
+        acc = _logaddexp(acc, _scaled_log(nmars) + cmars_max)
 
     nid_base = tl.load(nids + ngroup_id)
     nnode_ids = nid_base + offs_nnode # [TILE_SIZE_N]
@@ -126,14 +124,11 @@ def sum_layer_partition_fn_node_kernel(node_mars, element_mars, mparams, nids, c
         pars = tl.load(mparams + par_ids + offs_nnode[:,None], mask = (n_mask[:,None] & mask_cnode[None,:])).to(tl.float32) # [TILE_SIZE_N, TILE_SIZE_C]
 
         cmars_max = tl.max(cmars, axis = 1)
-        cmars_sub = tl.exp(cmars - cmars_max[:,None])
+        cmars_sub = _scaled_exp(cmars - cmars_max[:,None])
 
         nmars = tl.sum(pars * cmars_sub, axis = 1)
 
-        acc = tl.where(cmars_max > acc,
-            tl.log(nmars + tl.exp(acc - cmars_max) + 1e-24) + cmars_max,
-            tl.log(tl.exp(cmars_max - acc) * nmars + 1.0) + acc
-        )
+        acc = _logaddexp(acc, _scaled_log(nmars) + cmars_max)
 
     nid_base = tl.load(nids + ngroup_ids, mask = n_mask) # [TILE_SIZE_N]
     nnode_ids = nid_base + offs_nnode # [TILE_SIZE_N]

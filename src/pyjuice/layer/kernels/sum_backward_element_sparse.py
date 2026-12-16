@@ -102,16 +102,17 @@ def _bk_triton_sparse_ele_kernel(node_flows, element_flows, node_mars, element_m
                     if propagation_alg_id == 2:
                         elflows = nflows + lpars[:,None] + (emars[None,:] - nmars) * alpha
 
+                    elflows = tl.where(nmars == -float("inf"), -float("inf"), elflows) # a parent of probability 0 passes no flow
                     elflows_max = tl.max(elflows, axis = 0)
                     eflows = tl.log(tl.sum(tl.exp(elflows - elflows_max[None,:]), axis = 0)) + elflows_max
                     eflows = tl.where((elflows_max == -float("inf")) | (emars == -float("inf")), -float("inf"), eflows)
 
                 else:
                     if propagation_alg_id == 0:
-                        eflows = tl.sum(nflows * epars[:,None] * tl.exp(emars[None,:] - nmars), axis = 0)
+                        eflows = tl.sum(nflows * epars[:,None] * tl.where(nmars == -float("inf"), 0.0, tl.exp(emars[None,:] - nmars)), axis = 0)
 
                     if propagation_alg_id == 2:
-                        eflows = tl.sum(nflows * epars[:,None] * tl.exp((emars[None,:] - nmars) * alpha), axis = 0)
+                        eflows = tl.sum(nflows * epars[:,None] * tl.where(nmars == -float("inf"), 0.0, tl.exp((emars[None,:] - nmars) * alpha)), axis = 0)
 
         if accumulate_ch_flows:
             ori_eflows = tl.load(eflows_ptr, mask = mask_batch, other = 0.0)
@@ -211,15 +212,16 @@ def _bk_triton_large_sparse_ele_kernel(node_flows, element_flows, node_mars, ele
                 if propagation_alg_id == 2:
                     elflows = nflows + lpars[:,:,None] + (emars[:,None,:] - nmars) * alpha
 
+                elflows = tl.where(nmars == -float("inf"), -float("inf"), elflows) # a parent of probability 0 passes no flow
                 elflows_max = tl.max(elflows, axis = 1)
                 eflows = tl.log(tl.sum(tl.exp(elflows - elflows_max[:,None,:]), axis = 1)) + elflows_max
                 eflows = tl.where((elflows_max == -float("inf")) | (emars == -float("inf")), -float("inf"), eflows)
             else:
                 if propagation_alg_id == 0:
-                    eflows = tl.sum(nflows * epars[:,:,None] * tl.exp(emars[:,None,:] - nmars), axis = 1)
+                    eflows = tl.sum(nflows * epars[:,:,None] * tl.where(nmars == -float("inf"), 0.0, tl.exp(emars[:,None,:] - nmars)), axis = 1)
 
                 if propagation_alg_id == 2:
-                    eflows = tl.sum(nflows * epars[:,:,None] * tl.exp((emars[:,None,:] - nmars) * alpha), axis = 0)
+                    eflows = tl.sum(nflows * epars[:,:,None] * tl.where(nmars == -float("inf"), 0.0, tl.exp((emars[:,None,:] - nmars) * alpha)), axis = 0)
 
     if accumulate_ch_flows:
         ori_eflows = tl.load(eflows_ptr, mask = (mask_m[:,None] & mask_batch[None,:]), other = 0.0)
@@ -281,6 +283,7 @@ def _bk_triton_sparse_tempered_ele_kernel(node_flows, element_flows, node_mars_t
 
         elflows = nflows + (lpars[:,None] + emars[None,:]) / eflow_temperature - nmars_tempered
 
+        elflows = tl.where(nmars_tempered == -float("inf"), -float("inf"), elflows) # a parent of probability 0 passes no flow
         elflows_max = tl.max(elflows, axis = 0)
         eflows = tl.log(tl.sum(tl.exp(elflows - elflows_max[None,:]), axis = 0)) + elflows_max
         eflows = tl.where((elflows_max == -float("inf")) | (emars == -float("inf")), -float("inf"), eflows)
@@ -352,6 +355,7 @@ def _bk_triton_large_sparse_tempered_ele_kernel(node_flows, element_flows, node_
     
     elflows = nflows + (lpars[:,:,None] + emars[:,None,:]) / eflow_temperature - nmars_tempered
 
+    elflows = tl.where(nmars_tempered == -float("inf"), -float("inf"), elflows) # a parent of probability 0 passes no flow
     elflows_max = tl.max(elflows, axis = 1)
     eflows = tl.log(tl.sum(tl.exp(elflows - elflows_max[:,None,:]), axis = 1)) + elflows_max
     eflows = tl.where((elflows_max == -float("inf")) | (emars == -float("inf")), -float("inf"), eflows)

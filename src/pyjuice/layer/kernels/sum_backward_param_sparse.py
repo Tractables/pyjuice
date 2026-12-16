@@ -94,8 +94,8 @@ def _bk_triton_sparse_par_kernel(node_flows, node_mars, element_mars, mparams, p
 
                 if logspace_flows:
                     plflows = nflows[None,:] + emars - nmars[None,:]
-                    plflows = tl.where(nmars[None,:] == -float("inf"),
-                        nflows[None,:],
+                    plflows = tl.where(nmars[None,:] == -float("inf"), # a parent of probability 0 passes no flow
+                        -float("inf"),
                         plflows
                     )
                     plflows_max = tl.max(plflows, axis = 1)
@@ -104,7 +104,7 @@ def _bk_triton_sparse_par_kernel(node_flows, node_mars, element_mars, mparams, p
                         tl.exp(tl.log(tl.sum(tl.exp(plflows - plflows_max[:,None]), axis = 1)) + plflows_max)
                     )
                 else:
-                    pflows = tl.sum(nflows[None,:] * tl.exp(emars - nmars[None,:]), axis = 1)
+                    pflows = tl.sum(tl.where(nmars[None,:] == -float("inf"), 0.0, nflows[None,:] * tl.exp(emars - nmars[None,:])), axis = 1)
 
             acc += pflows
 
@@ -176,8 +176,8 @@ def _bk_triton_sparse_tempered_par_kernel(node_flows, node_mars_tempered, elemen
         nflows = tl.load(nflows_ptr, mask = mask_batch, other = 0.0) # [BLOCK_B]
 
         plflows = nflows[None,:] + emars / pflow_temperature - nmars_tempered[None,:]
-        plflows = tl.where(nmars_tempered[None,:] == -float("inf"),
-            nflows[None,:],
+        plflows = tl.where(nmars_tempered[None,:] == -float("inf"), # a parent of probability 0 passes no flow
+            -float("inf"),
             plflows
         )
         plflows_max = tl.max(plflows, axis = 1)

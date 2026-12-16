@@ -44,6 +44,13 @@ __device__ __forceinline__ void bar_sync(int id, int count) {
 __device__ __forceinline__ void bar_arrive(int id, int count) {
     asm volatile("bar.arrive %0, %1;" ::"r"(id), "r"(count) : "memory");
 }
+// bar_sync that also returns whether `pred` holds in any of the `count` threads
+__device__ __forceinline__ int bar_sync_or(int id, int count, int pred) {
+    int r;
+    asm volatile("{\n\t.reg .pred p, q;\n\tsetp.ne.s32 p, %1, 0;\n\tbar.red.or.pred q, %2, %3, p;\n\tselp.s32 %0, 1, 0, q;\n\t}"
+                 : "=r"(r) : "r"(pred), "r"(id), "r"(count) : "memory");
+    return r;
+}
 // ids: 1 + s = stage s FULL (producers arrive, consumers sync); 3 + s = stage s EMPTY (consumers arrive, producers
 // sync); 5 = the consumers among themselves; 0 is __syncthreads.
 
@@ -158,6 +165,7 @@ __global__ void __launch_bounds__((WM * WN + PW) * 32) tlmm_pipe_kernel(
     clear(tCrL);
     CUTE_UNROLL
     for (int i = 0; i < size(tCrM); i++) tCrM(i) = -INFINITY;
+    float Mcol = -INFINITY;                          // the running maximum of the column this thread takes (BN <= NC)
 
     for (int kt = 0; kt < knt; kt++) {
         int s = kt & 1;
@@ -177,13 +185,17 @@ __global__ void __launch_bounds__((WM * WN + PW) * 32) tlmm_pipe_kernel(
             sMx4[part * BN + b] = mx;
         }
         bar_sync(5, NC);
+        // `halves`: some column's maximum is more than 80 from its running one (as in tlmm_forward_sum.cu)
+        int far = 0;
         for (int b = tid; b < BN; b += NC) {
             float mx = sMx4[b];
             CUTE_UNROLL
             for (int q = 1; q < NC / BN; q++) mx = fmaxf(mx, sMx4[q * BN + b]);
             sMx[b] = mx;
+            far |= Mcol != -INFINITY && mx != -INFINITY && fabsf(Mcol - mx) > 80.f;
+            Mcol = fmaxf(Mcol, mx);
         }
-        bar_sync(5, NC);
+        const int halves = bar_sync_or(5, NC, far);
 
         // B operand[b, e] = exp(element - max) in bf16 (8 lanes via float4)
         for (int i = tid; i < (BN * BK) / 8; i += NC) {
@@ -192,14 +204,14 @@ __global__ void __launch_bounds__((WM * WN + PW) * 32) tlmm_pipe_kernel(
             float mx4 = sMx[bb + 4], mx5 = sMx[bb + 5], mx6 = sMx[bb + 6], mx7 = sMx[bb + 7];
             const float* sv = &sEm[e * BN + bb];
             bfloat16_t r[8];
-            r[0] = static_cast<bfloat16_t>((mx0 == -INFINITY) ? 0.f : __expf(sv[0] - mx0));
-            r[1] = static_cast<bfloat16_t>((mx1 == -INFINITY) ? 0.f : __expf(sv[1] - mx1));
-            r[2] = static_cast<bfloat16_t>((mx2 == -INFINITY) ? 0.f : __expf(sv[2] - mx2));
-            r[3] = static_cast<bfloat16_t>((mx3 == -INFINITY) ? 0.f : __expf(sv[3] - mx3));
-            r[4] = static_cast<bfloat16_t>((mx4 == -INFINITY) ? 0.f : __expf(sv[4] - mx4));
-            r[5] = static_cast<bfloat16_t>((mx5 == -INFINITY) ? 0.f : __expf(sv[5] - mx5));
-            r[6] = static_cast<bfloat16_t>((mx6 == -INFINITY) ? 0.f : __expf(sv[6] - mx6));
-            r[7] = static_cast<bfloat16_t>((mx7 == -INFINITY) ? 0.f : __expf(sv[7] - mx7));
+            r[0] = static_cast<bfloat16_t>((mx0 == -INFINITY) ? 0.f : scaled_exp(sv[0] - mx0));
+            r[1] = static_cast<bfloat16_t>((mx1 == -INFINITY) ? 0.f : scaled_exp(sv[1] - mx1));
+            r[2] = static_cast<bfloat16_t>((mx2 == -INFINITY) ? 0.f : scaled_exp(sv[2] - mx2));
+            r[3] = static_cast<bfloat16_t>((mx3 == -INFINITY) ? 0.f : scaled_exp(sv[3] - mx3));
+            r[4] = static_cast<bfloat16_t>((mx4 == -INFINITY) ? 0.f : scaled_exp(sv[4] - mx4));
+            r[5] = static_cast<bfloat16_t>((mx5 == -INFINITY) ? 0.f : scaled_exp(sv[5] - mx5));
+            r[6] = static_cast<bfloat16_t>((mx6 == -INFINITY) ? 0.f : scaled_exp(sv[6] - mx6));
+            r[7] = static_cast<bfloat16_t>((mx7 == -INFINITY) ? 0.f : scaled_exp(sv[7] - mx7));
             *(float4*)&sBt(bb, e) = *(const float4*)r;
         }
         bar_sync(5, NC);
@@ -211,18 +223,24 @@ __global__ void __launch_bounds__((WM * WN + PW) * 32) tlmm_pipe_kernel(
         clear(tCrS); cute::gemm(mma, tCrA, tCrB, tCrS);
 
         // online log-sum-exp: merge this tile's (partial = tCrS, max = mxk) into the running (L = tCrL, M = tCrM)
-        CUTE_UNROLL
-        for (int i = 0; i < size(tCrS); i++) {
-            int b = get<1>(tCcC(i));
-            float mxk = sMx[b];
-            float partial = tCrS(i), Mo = tCrM(i), Lo = tCrL(i);
-            float nM = fmaxf(Mo, mxk);
-            if (nM != -INFINITY) {
-                float pa = (Mo == -INFINITY) ? 0.f : Lo * __expf(Mo - nM);
-                float pcc = (mxk == -INFINITY) ? 0.f : partial * __expf(mxk - nM);
-                tCrL(i) = pa + pcc; tCrM(i) = nM;
+        auto merge = [&](auto rescale) {
+            CUTE_UNROLL
+            for (int i = 0; i < size(tCrS); i++) {
+                int b = get<1>(tCcC(i));
+                float mxk = sMx[b];
+                float partial = tCrS(i), Mo = tCrM(i), Lo = tCrL(i);
+                float nM = fmaxf(Mo, mxk);
+                if (nM != -INFINITY) {
+                    float pa = (Mo == -INFINITY) ? 0.f : rescale(Lo, Mo - nM);
+                    float pcc = (mxk == -INFINITY) ? 0.f : rescale(partial, mxk - nM);
+                    tCrL(i) = pa + pcc; tCrM(i) = nM;
+                }
             }
-        }
+        };
+        // a flagged tile: halves only where this element's own difference is below -80, the plain factor elsewhere (so an
+        // element's bits do not depend on which columns share its block)
+        if (halves) merge([](float x, float d) { return d < -80.f ? mul_exp(x, d) : x * __expf(d); });
+        else merge([](float x, float d) { return x * __expf(d); });
         bar_sync(5, NC);                             // sMx and sBt are reused by the next tile
     }
     CUTE_UNROLL
@@ -230,7 +248,7 @@ __global__ void __launch_bounds__((WM * WN + PW) * 32) tlmm_pipe_kernel(
         int m = get<0>(tCcC(i)), b = get<1>(tCcC(i));
         if (m < BM && b < BN)
             node_mars[(off_nid + (long)tile_id * BM + m) * (long)batch + b0 + b] =
-                (tCrM(i) == -INFINITY) ? -INFINITY : (logf(tCrL(i)) + tCrM(i));
+                (tCrM(i) == -INFINITY) ? -INFINITY : (scaled_log(tCrL(i)) + tCrM(i));
     }
 }
 

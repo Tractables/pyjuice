@@ -117,7 +117,7 @@ __global__ void __launch_bounds__(NT) prepass_kernel(const float* element_mars, 
     CUTE_UNROLL
     for (int j = 0; j < EP; j++)
         bx[(tile * BK + part * EP + j) * (long)batch + b0 + b] =
-            __float2bfloat16((m == -INFINITY) ? 0.f : __expf(v[j] - m));
+            __float2bfloat16((m == -INFINITY) ? 0.f : scaled_exp(v[j] - m));
     if (part == 0) mx[tile * (long)batch + b0 + b] = m;
 }
 
@@ -246,17 +246,26 @@ __global__ void __launch_bounds__((WM * WN + PW) * 32) tlmm_prepass_kernel(
                 // the online log-sum-exp's merge of tile t, per column: the other kernels' expressions on the same
                 // values (M the running max, mxk the tile's), alpha = 1 and beta = 0 where they leave L as it is
                 float* f = stF(s);
+                // a column whose maxima are more than 80 apart (exp of the difference alone near fp32's least normal) takes
+                // halves (`mul_exp`'s), its al stored negated; the tile's flag (some column does) is the sign of every be
+                auto apart = [](float a, float b) { return a != -INFINITY && b != -INFINITY && fabsf(a - b) > 80.f; };
+                bool far = false;
+                CUTE_UNROLL
+                for (int j = 0; j < BN / 32; j++) far |= apart(Mrun[j], mnext[j]);
+                const float sg = __any_sync(0xffffffffu, far) ? -1.f : 1.f;
                 CUTE_UNROLL
                 for (int j = 0; j < BN / 32; j++) {
                     float mxk = mnext[j], Mo = Mrun[j];
                     float nM = fmaxf(Mo, mxk);
+                    const bool hv = apart(Mo, mxk);
+                    auto fac = [hv](float d) { return hv ? exp2f(d * 0.7213475204444817f) : __expf(d); };
                     float al, be;
                     if (nM != -INFINITY) {
-                        al = (Mo == -INFINITY) ? 0.f : __expf(Mo - nM);
-                        be = (mxk == -INFINITY) ? 0.f : __expf(mxk - nM);
+                        al = (Mo == -INFINITY) ? 0.f : fac(Mo - nM);
+                        be = (mxk == -INFINITY) ? 0.f : fac(mxk - nM);
                     } else { al = 1.f; be = 0.f; }
                     Mrun[j] = nM;
-                    f[ptid + 32 * j] = al; f[BN + ptid + 32 * j] = be; f[2 * BN + ptid + 32 * j] = nM;
+                    f[ptid + 32 * j] = hv ? -al : al; f[BN + ptid + 32 * j] = sg * be; f[2 * BN + ptid + 32 * j] = nM;
                 }
                 if (t + 1 < knt) {
                     CUTE_UNROLL
@@ -309,10 +318,21 @@ __global__ void __launch_bounds__((WM * WN + PW) * 32) tlmm_prepass_kernel(
         // held the kernel to one thread block an SM -- MEASURED 102-108 registers at 384 threads), then the stage
         // released
         const float* f = stF(s);
-        CUTE_UNROLL
-        for (int i = 0; i < size(tCrS); i++) {
-            int b = get<1>(tCcC(i));
-            tCrL(i) = __fadd_rn(__fmul_rn(tCrL(i), f[b]), __fmul_rn(tCrS(i), f[BN + b]));
+        if (!(__float_as_uint(f[BN]) >> 31)) {         // the one-factor rescale (no column's maxima 80 apart)
+            CUTE_UNROLL
+            for (int i = 0; i < size(tCrS); i++) {
+                int b = get<1>(tCcC(i));
+                tCrL(i) = __fadd_rn(__fmul_rn(tCrL(i), f[b]), __fmul_rn(tCrS(i), f[BN + b]));
+            }
+        } else {                                         // per column: halves (al negated) applied twice, else as above
+            CUTE_UNROLL
+            for (int i = 0; i < size(tCrS); i++) {
+                int b = get<1>(tCcC(i));
+                const float a = f[b], c = -f[BN + b];
+                tCrL(i) = (__float_as_uint(a) >> 31)
+                    ? __fadd_rn(__fmul_rn(__fmul_rn(tCrL(i), -a), -a), __fmul_rn(__fmul_rn(tCrS(i), c), c))
+                    : __fadd_rn(__fmul_rn(tCrL(i), a), __fmul_rn(tCrS(i), c));
+            }
         }
         if (kt + ST < knt) bar_arrive(1 + ST + s, NTH);    // EMPTY: the stage is consumed (only where it is refilled)
     }
@@ -324,7 +344,7 @@ __global__ void __launch_bounds__((WM * WN + PW) * 32) tlmm_prepass_kernel(
         const float Mf = fM[b];
         if (split == 1) {
             node_mars[(off_nid + (long)tile_id * BM + m) * (long)batch + b0 + b] =
-                (Mf == -INFINITY) ? -INFINITY : (logf(tCrL(i)) + Mf);
+                (Mf == -INFINITY) ? -INFINITY : (scaled_log(tCrL(i)) + Mf);
         } else {
             const long idx = ((long)sp * rows_total + (long)nblock * block_size + (long)tile_id * BM + m) * batch + b0 + b;
             part[idx] = tCrL(i);
@@ -352,9 +372,9 @@ __global__ void merge_kernel(float* __restrict__ node_mars, const float* part, c
         float L = 0.f;
         for (int z = 0; z < split; z++) {
             const float mz = Mp[(long)z * stride];
-            if (mz != -INFINITY) L += Lp[(long)z * stride] * __expf(mz - M);
+            if (mz != -INFINITY) L += mul_exp(Lp[(long)z * stride], mz - M);
         }
-        r = logf(L) + M;
+        r = scaled_log(L) + M;
     }
     node_mars[(nids[row / block_size] + row % block_size) * (long)batch + b] = r;
 }

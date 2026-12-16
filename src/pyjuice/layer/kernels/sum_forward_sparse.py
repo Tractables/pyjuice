@@ -17,6 +17,7 @@ else:
     tlmath = tl.math
 
 from pyjuice.utils.kernel_launcher import triton_jit
+from pyjuice.layer.kernels import _scaled_exp, _scaled_log, _SCALE_DOWN
 
 
 
@@ -52,11 +53,11 @@ def _fw_triton_sparse_kernel(node_mars, element_mars, mparams, nids, cids, pids,
     # Compute max and subtract (only when using LL or GeneralLL propagation method)
     if propagation_alg_id == 0:
         emars_max = tl.max(emars, axis = 0)
-        emars = tl.exp(emars - emars_max[None,:])
+        emars = _scaled_exp(emars - emars_max[None,:])
     
     if propagation_alg_id == 2:
         emars_max = tl.max(emars, axis = 0)
-        emars = tl.exp((emars - emars_max[None,:]) * alpha)
+        emars = _scaled_exp((emars - emars_max[None,:]) * alpha)
         emars_max *= alpha
 
     # Initialize pointers to `node_mars`
@@ -75,7 +76,7 @@ def _fw_triton_sparse_kernel(node_mars, element_mars, mparams, nids, cids, pids,
         epars = tl.load(epars_ptr).to(tl.float32)
 
         if propagation_alg_id == 0:
-            nmars = tl.where(emars_max == -float("inf"), -float("inf"), tl.log(tl.sum(emars * epars[:,None], axis = 0)) + emars_max)
+            nmars = tl.where(emars_max == -float("inf"), -float("inf"), _scaled_log(tl.sum(emars * epars[:,None], axis = 0)) + emars_max)
 
         if propagation_alg_id == 1:
             nmars = tl.max(emars + tl.log(epars)[:,None], axis = 0)
@@ -83,12 +84,12 @@ def _fw_triton_sparse_kernel(node_mars, element_mars, mparams, nids, cids, pids,
         if propagation_alg_id == 2:
             epars = tl.exp(tl.log(epars) * alpha)
 
-            nmars = (tl.log(tl.sum(emars * epars[:,None], axis = 0)) + emars_max) * (1.0 / alpha)
+            nmars = (_scaled_log(tl.sum(emars * epars[:,None], axis = 0)) + emars_max) * (1.0 / alpha)
 
         tl.store(nmars_ptr, nmars, mask = mask_batch)
 
         if pflow_tempered_enabled:
-            nmars_tempered = tl.log(tl.sum(tlmath.pow(emars * epars[:,None], 1.0 / pflow_temperature), axis = 0)) + emars_max / pflow_temperature
+            nmars_tempered = tl.log(tl.sum(tlmath.pow(emars * epars[:,None] * _SCALE_DOWN, 1.0 / pflow_temperature), axis = 0)) + emars_max / pflow_temperature
 
             tl.store(nmars_tempered_ptr, nmars_tempered, mask = mask_batch)
 
@@ -139,16 +140,16 @@ def _fw_triton_large_sparse_kernel(node_mars, element_mars, mparams, nids, cids,
     # Compute max and subtract (only when using LL or GeneralLL propagation method)
     if propagation_alg_id == 0:
         emars_max = tl.max(emars, axis = 1)
-        emars = tl.exp(emars - emars_max[:,None,:])
+        emars = _scaled_exp(emars - emars_max[:,None,:])
 
     if propagation_alg_id == 2:
         emars_max = tl.max(emars, axis = 1)
-        emars = tl.exp((emars - emars_max[:,None,:]) * alpha)
+        emars = _scaled_exp((emars - emars_max[:,None,:]) * alpha)
         emars_max *= alpha
 
     # Compute sum node marginals
     if propagation_alg_id == 0:
-        nmars = tl.where(emars_max == -float("inf"), -float("inf"), tl.log(tl.sum(emars * epars[:,:,None], axis = 1)) + emars_max)
+        nmars = tl.where(emars_max == -float("inf"), -float("inf"), _scaled_log(tl.sum(emars * epars[:,:,None], axis = 1)) + emars_max)
 
     if propagation_alg_id == 1:
         nmars = tl.max(emars + tl.log(epars)[:,:,None], axis = 1)
@@ -156,7 +157,7 @@ def _fw_triton_large_sparse_kernel(node_mars, element_mars, mparams, nids, cids,
     if propagation_alg_id == 2:
         epars = tl.exp(tl.log(epars) * alpha)
 
-        nmars = (tl.log(tl.sum(emars * epars[:,:,None], axis = 1)) + emars_max) * (1.0 / alpha)
+        nmars = (_scaled_log(tl.sum(emars * epars[:,:,None], axis = 1)) + emars_max) * (1.0 / alpha)
 
     # Initialize pointers to `node_mars`
     off_nids = tl.load(nids + nblock_ids) # [TILE_SIZE_M]
@@ -167,7 +168,7 @@ def _fw_triton_large_sparse_kernel(node_mars, element_mars, mparams, nids, cids,
     tl.store(nmars_ptr, nmars, mask = (mask_m[:,None] & mask_batch[None,:]))
 
     if pflow_tempered_enabled:
-        nmars_tempered = tl.log(tl.sum(tlmath.pow(emars * epars[:,None], 1.0 / pflow_temperature), axis = 0)) + emars_max / pflow_temperature
+        nmars_tempered = tl.log(tl.sum(tlmath.pow(emars * epars[:,None] * _SCALE_DOWN, 1.0 / pflow_temperature), axis = 0)) + emars_max / pflow_temperature
 
         nmars_ptr = node_mars_tempered + \
             (off_nids + tile_ids)[:,None] * batch_size + \

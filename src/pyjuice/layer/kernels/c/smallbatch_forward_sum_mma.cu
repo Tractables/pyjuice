@@ -231,7 +231,7 @@ __global__ void __launch_bounds__((WM * WN + PW) * 32) sbmma_kernel(
                 const float M = Mc[q];
                 __align__(16) bfloat16_t u[8];
                 CUTE_UNROLL
-                for (int j = 0; j < 8; j++) u[j] = static_cast<bfloat16_t>((M == -INFINITY) ? 0.f : __expf(xv[q][j] - M));
+                for (int j = 0; j < 8; j++) u[j] = static_cast<bfloat16_t>((M == -INFINITY) ? 0.f : scaled_exp(xv[q][j] - M));
                 *(uint4*)&sBt(c, e8) = *(const uint4*)u;
             }
             if (t + 1 < knt) load_x(t + 1);
@@ -285,7 +285,7 @@ __global__ void __launch_bounds__((WM * WN + PW) * 32) sbmma_kernel(
         if (split == 1) {
             if (b0 + b < batch)
                 node_mars[row_node(m) * (long)batch + b0 + b] =
-                    (Mf == -INFINITY || tCrL(i) <= 0.f) ? -INFINITY : (logf(tCrL(i)) + Mf);
+                    (Mf == -INFINITY || tCrL(i) <= 0.f) ? -INFINITY : (scaled_log(tCrL(i)) + Mf);
         } else {
             // (row = node block x block_size + node: a grouped tile's blocks are consecutive)
             const long idx = ((long)sp * rows_total + (long)nb0 * block_size + row_off + m) * bpad + b0 + b;
@@ -315,9 +315,9 @@ __global__ void merge_kernel(float* __restrict__ node_mars, const float* __restr
         float L = 0.f;
         for (int z = 0; z < split; z++) {
             const float mz = Mp[(long)z * stride];
-            if (mz != -INFINITY) L += Lp[(long)z * stride] * __expf(mz - M);
+            if (mz != -INFINITY) L += mul_exp(Lp[(long)z * stride], mz - M);
         }
-        r = (L <= 0.f) ? -INFINITY : logf(L) + M;
+        r = (L <= 0.f) ? -INFINITY : scaled_log(L) + M;
     }
     node_mars[(nids[row / block_size] + row % block_size) * (long)batch + b] = r;
 }

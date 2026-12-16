@@ -17,7 +17,7 @@ else:
     tlmath = tl.math
 
 from pyjuice.utils.kernel_launcher import triton_jit
-from pyjuice.layer.kernels import _round_to_tf32
+from pyjuice.layer.kernels import _round_to_tf32, _logaddexp, _scaled_exp, _scaled_log
 
 
 
@@ -92,14 +92,14 @@ def _fw_triton_block_sparse_tlmm_kernel(node_mars, element_mars, mparams, nids, 
             if propagation_alg_id == 0:
                 # LL propagation method
                 emars_max = tl.max(emars, axis = 0)[None,:]
-                emars_sub = tl.where(emars_max != -float("inf"), tl.exp(emars - emars_max), 0.0)
+                emars_sub = tl.where(emars_max != -float("inf"), _scaled_exp(emars - emars_max), 0.0)
 
             if propagation_alg_id == 2:
                 # GeneralLL propagation method
 
                 emars_max = tl.max(emars, axis = 0)[None,:]
                 # Compute p_i^{alpha} for every i
-                emars_sub = tl.where(emars_max != -float("inf"), tl.exp((emars - emars_max) * alpha), 0.0)
+                emars_sub = tl.where(emars_max != -float("inf"), _scaled_exp((emars - emars_max) * alpha), 0.0)
                 # Compute w_i^{alpha} for every i
                 epars = tl.exp(tl.log(epars) * alpha)
 
@@ -117,16 +117,10 @@ def _fw_triton_block_sparse_tlmm_kernel(node_mars, element_mars, mparams, nids, 
                 # Built-in matmul kernel of triton + float32 (a TF32 dot: see `_round_to_tf32`)
                 nmars = tl.dot(_round_to_tf32(epars), _round_to_tf32(emars_sub))
 
-            acc = tl.where(emars_max > acc,
-                tl.log(nmars + tl.exp(acc - emars_max) + 1e-24) + emars_max,
-                tl.where(acc != -float("inf"),
-                    tl.log(tl.exp(emars_max - acc) * nmars + 1.0) + acc,
-                    -float("inf")
-                )
-            )
+            acc = _logaddexp(acc, _scaled_log(nmars) + emars_max)
 
             if pflow_tempered_enabled:
-                emars_sub = tl.where(emars_max != -float("inf"), tl.exp((emars - emars_max) / pflow_temperature), 0.0)
+                emars_sub = tl.where(emars_max != -float("inf"), _scaled_exp((emars - emars_max) / pflow_temperature), 0.0)
                 epars = tlmath.pow(epars, 1.0 / pflow_temperature)
                 emars_max /= pflow_temperature
 
@@ -141,13 +135,7 @@ def _fw_triton_block_sparse_tlmm_kernel(node_mars, element_mars, mparams, nids, 
                     # Built-in matmul kernel of triton + float32 (a TF32 dot: see `_round_to_tf32`)
                     nmars = tl.dot(_round_to_tf32(epars), _round_to_tf32(emars_sub))
 
-                acc_tempered = tl.where(emars_max > acc_tempered,
-                    tl.log(nmars + tl.exp(acc_tempered - emars_max) + 1e-24) + emars_max,
-                    tl.where(acc_tempered != -float("inf"),
-                        tl.log(tl.exp(emars_max - acc_tempered) * nmars + 1.0) + acc_tempered,
-                        -float("inf")
-                    )
-                )
+                acc_tempered = _logaddexp(acc_tempered, _scaled_log(nmars) + emars_max)
 
         # Increment `epars_ptr`
         pids_inc = tl.load(pids_inc_ptr)
@@ -240,14 +228,14 @@ def _fw_triton_block_sparse_csmm1_kernel(node_mars, element_mars, mparams, nids,
             if propagation_alg_id == 0:
                 # LL propagation method
                 emars_max = tl.max(emars, axis = 0)[None,:]
-                emars_sub = tl.where(emars_max != -float("inf"), tl.exp(emars - emars_max), 0.0)
+                emars_sub = tl.where(emars_max != -float("inf"), _scaled_exp(emars - emars_max), 0.0)
 
             if propagation_alg_id == 2:
                 # GeneralLL propagation method
 
                 emars_max = tl.max(emars, axis = 0)[None,:]
                 # Compute p_i^{alpha} for every i
-                emars_sub = tl.where(emars_max != -float("inf"), tl.exp((emars - emars_max) * alpha), 0.0)
+                emars_sub = tl.where(emars_max != -float("inf"), _scaled_exp((emars - emars_max) * alpha), 0.0)
                 # Compute w_i^{alpha} for every i
                 epars = tl.exp(tl.log(epars) * alpha)
 
@@ -266,16 +254,10 @@ def _fw_triton_block_sparse_csmm1_kernel(node_mars, element_mars, mparams, nids,
                 # axis-0 form on purpose -- see `_BROADCAST_SUM_NOTE` in pyjuice/layer/kernels/__init__.py
                 nmars = tl.sum(tl.trans(epars)[:,:,None] * emars_sub[:,None,:], axis = 0)
 
-            acc = tl.where(emars_max > acc,
-                tl.log(nmars + tl.exp(acc - emars_max) + 1e-24) + emars_max,
-                tl.where(acc != -float("inf"),
-                    tl.log(tl.exp(emars_max - acc) * nmars + 1.0) + acc,
-                    -float("inf")
-                )
-            )
+            acc = _logaddexp(acc, _scaled_log(nmars) + emars_max)
 
             if pflow_tempered_enabled:
-                emars_sub = tl.where(emars_max != -float("inf"), tl.exp((emars - emars_max) / pflow_temperature), 0.0)
+                emars_sub = tl.where(emars_max != -float("inf"), _scaled_exp((emars - emars_max) / pflow_temperature), 0.0)
                 epars = tlmath.pow(epars, 1.0 / pflow_temperature)
                 emars_max /= pflow_temperature
 
@@ -289,13 +271,7 @@ def _fw_triton_block_sparse_csmm1_kernel(node_mars, element_mars, mparams, nids,
                     # axis-0 form on purpose -- see `_BROADCAST_SUM_NOTE` in pyjuice/layer/kernels/__init__.py
                     nmars = tl.sum(tl.trans(epars)[:,:,None] * emars_sub[:,None,:], axis = 0)
 
-                acc_tempered = tl.where(emars_max > acc_tempered,
-                    tl.log(nmars + tl.exp(acc_tempered - emars_max) + 1e-24) + emars_max,
-                    tl.where(acc_tempered != -float("inf"),
-                        tl.log(tl.exp(emars_max - acc_tempered) * nmars + 1.0) + acc_tempered,
-                        -float("inf")
-                    )
-                )
+                acc_tempered = _logaddexp(acc_tempered, _scaled_log(nmars) + emars_max)
 
         # Increment `epars_ptr`
         pids_inc = tl.load(pids_inc_ptr)
@@ -388,14 +364,14 @@ def _fw_triton_block_sparse_csmm2_kernel(node_mars, element_mars, mparams, nids,
             if propagation_alg_id == 0:
                 # LL propagation method
                 emars_max = tl.max(emars, axis = 1)
-                emars_sub = tl.where(emars_max[:,None] != -float("inf"), tl.exp(emars - emars_max[:,None]), 0.0)
+                emars_sub = tl.where(emars_max[:,None] != -float("inf"), _scaled_exp(emars - emars_max[:,None]), 0.0)
 
             if propagation_alg_id == 2:
                 # GeneralLL propagation method
 
                 emars_max = tl.max(emars, axis = 1)
                 # Compute p_i^{alpha} for every i
-                emars_sub = tl.where(emars_max[:,None] != -float("inf"), tl.exp((emars - emars_max[:,None]) * alpha), 0.0)
+                emars_sub = tl.where(emars_max[:,None] != -float("inf"), _scaled_exp((emars - emars_max[:,None]) * alpha), 0.0)
                 # Compute w_i^{alpha} for every i
                 epars = tl.exp(tl.log(epars) * alpha)
 
@@ -406,16 +382,10 @@ def _fw_triton_block_sparse_csmm2_kernel(node_mars, element_mars, mparams, nids,
             # axis-0 form on purpose -- see `_BROADCAST_SUM_NOTE` in pyjuice/layer/kernels/__init__.py
             nmars = tl.sum(tl.trans(epars)[:,:,None] * tl.trans(emars_sub)[:,None,:], axis = 0)
 
-            acc = tl.where(emars_max[None,:] > acc,
-                tl.log(nmars + tl.exp(acc - emars_max[None,:]) + 1e-24) + emars_max[None,:],
-                tl.where(acc != -float("inf"), 
-                    tl.log(tl.exp(emars_max[None,:] - acc) * nmars + 1.0) + acc,
-                    -float("inf")
-                )
-            )
+            acc = _logaddexp(acc, _scaled_log(nmars) + emars_max[None,:])
 
             if pflow_tempered_enabled:
-                emars_sub = tl.where(emars_max != -float("inf"), tl.exp((emars - emars_max) / pflow_temperature), 0.0)
+                emars_sub = tl.where(emars_max != -float("inf"), _scaled_exp((emars - emars_max) / pflow_temperature), 0.0)
                 epars = tlmath.pow(epars, 1.0 / pflow_temperature)
                 emars_max /= pflow_temperature
 
@@ -423,13 +393,7 @@ def _fw_triton_block_sparse_csmm2_kernel(node_mars, element_mars, mparams, nids,
                 # axis-0 form on purpose -- see `_BROADCAST_SUM_NOTE` in pyjuice/layer/kernels/__init__.py
                 nmars = tl.sum(tl.trans(epars)[:,:,None] * tl.trans(emars_sub)[:,None,:], axis = 0)
 
-                acc_tempered = tl.where(emars_max[None,:] > acc_tempered,
-                    tl.log(nmars + tl.exp(acc_tempered - emars_max[None,:]) + 1e-24) + emars_max[None,:],
-                    tl.where(acc_tempered != -float("inf"), 
-                        tl.log(tl.exp(emars_max[None,:] - acc_tempered) * nmars + 1.0) + acc_tempered,
-                        -float("inf")
-                    )
-                )
+                acc_tempered = _logaddexp(acc_tempered, _scaled_log(nmars) + emars_max[None,:])
 
         # Increment `epars_ptr`
         pids_inc = tl.load(pids_inc_ptr)
