@@ -976,7 +976,7 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
             return lls.clone()
 
     def _plan_param_flow_stores(self, B: int, flows_memory: float, pflow_temperature: float, propagation_alg,
-                                defer: bool, mode = None):
+                                defer: bool, mode = None, frozen: frozenset = frozenset()):
         """The pass's parameter-flow STORES. At `flows_memory = 0` every slot of `param_flows` is reset before the
         layers add their flows; instead, walking the sum layers in backward order, a partition whose kernel can store
         (`SumLayer.param_flow_slot_plan`) and whose slots no earlier writer of the pass touched STORES them -- the reset
@@ -985,7 +985,8 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
         layer's `_pf_store_flags` (partition -> stores) for the pass -- read only by a backward given `pf_store_first`, the
         circuit's option for this pass, so a layer's backward called on its own accumulates; the plan is cached per (batch, options). At any
         other memory the flows are scaled as before and nothing stores. Returns the ranges to zero, or None for all.
-        The input layers' flow buffers are separate and untouched."""
+        The input layers' flow buffers are separate and untouched. `frozen`: the layers (by `id`) that write no
+        parameter flows this pass (`_frozen_layers`): their slots are not stored, so zeroed."""
         groups = self.inner_layer_groups
         sums = self.__dict__.get("_pf_sum_layers")
         if sums is None:                                   # (the sum layers in backward order, once)
@@ -999,7 +1000,7 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
                 self.__dict__["_pf_applied_key"] = None
             return None
         key = (B, float(pflow_temperature), propagation_alg if isinstance(propagation_alg, str) else tuple(propagation_alg),
-               bool(defer), mode, self.num_param_flows)
+               bool(defer), mode, self.num_param_flows, frozen)
         plans = self.__dict__.setdefault("_pf_store_plans", {})
         plan = plans.get(key)
         if plan is None:
@@ -1009,6 +1010,9 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
             for lid, layer in sums:
                 alg = propagation_alg if isinstance(propagation_alg, str) else propagation_alg[lid]
                 f = {}
+                if id(layer) in frozen:                    # (writes nothing: stores nothing, its slots zeroed)
+                    flags.append(f)
+                    continue
                 for pid, (ranges, capable) in enumerate(layer.param_flow_slot_plan(B, pflow_temperature, alg, defer, mode)):
                     store = capable and not _ranges_overlap(seen, ranges)
                     f[pid] = store
@@ -1153,9 +1157,11 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
             # parameter-flow kernels read for the time of their call)
             pf_defer = sum_layer_pre_backward_callback is None and sum_layer_post_backward_callback is None and \
                 pmask is None
+            # (the plain sum layers whose every node group is frozen, `freeze_params`: no parameter flows)
+            frozen_ids = self._frozen_layers() if compute_param_flows else frozenset()
             if compute_param_flows:
                 zero_ranges = self._plan_param_flow_stores(B, flows_memory, pflow_temperature, propagation_alg, pf_defer,
-                                                           kwargs.get("mode"))
+                                                           kwargs.get("mode"), frozen_ids)
                 self.init_param_flows(flows_memory = flows_memory, _zero_ranges = zero_ranges)
             else:
                 self._plan_param_flow_stores(B, 1.0, pflow_temperature, propagation_alg, pf_defer)   # (flags cleared)
@@ -1232,7 +1238,15 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
                         extra = sum_opts if layer_id - 1 not in fused_bk else \
                             dict(sum_opts, stream_children = self.__dict__["_fused_child_tables"][layer_id - 1])
                         run = _group_backward(layer_group)
-                        if id(layer_group) in given:
+                        if frozen_ids and any(id(l) in frozen_ids for l in layer_group.layers):
+                            # (a frozen layer's element flows alone: the group's layers one by one)
+                            ef = dict(extra, param_flows = None, denom_param_flows = None, defer_param_flows = False,
+                                      pf_store_first = False)
+                            ops = dict(op_params = op) if id(layer_group) in given else {}
+                            for l in layer_group.layers:
+                                l.backward(node_flows, element_flows, node_mars, element_mars, params, propagation_alg = alg,
+                                           **ops, **(ef if id(l) in frozen_ids else extra))
+                        elif id(layer_group) in given:
                             run(node_flows, element_flows, node_mars, element_mars, params, propagation_alg = alg,
                                 op_params = op, **extra)
                         else:
@@ -1281,7 +1295,8 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
             self._run_inner_pass(_run_inner_layers, 1,
                                  (self.node_flows, self.element_flows, self.node_mars, self.element_mars, self.params),
                                  self._graph_key_options(sum_opts, propagation_alg = propagation_alg,
-                                                         param_operands = op_groups, stream_fusion_bk = fused_bk),
+                                                         param_operands = op_groups, stream_fusion_bk = fused_bk,
+                                                         frozen_layers = frozen_ids),
                                  record = use_graphs and record, apply = use_graphs and apply_cudagraph,
                                  record_on_repeat = on_repeat, reads_layer_states = True)
             if use_graphs and record:

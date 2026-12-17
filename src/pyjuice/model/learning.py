@@ -76,7 +76,9 @@ class _LearningMixin:
         before: EM exactly so (a node's update reads its own flows alone); the gradient optimizers' projection onto
         normalized parameters reads the frozen values as they are. For parameters that are not the model's to learn --
         a fixed start distribution, fixed mixture weights. Writes outside the optimizers (`set_params` before
-        compiling, writes into `params`) are not affected.
+        compiling, writes into `params`) are not affected. A plain sum layer (no parameterization) whose every node group
+        is frozen computes no parameter flows in the backward (their slots in `param_flows` stay as they were, zero after
+        `init_param_flows`); its element flows are as before.
 
         :param nodes: a sum node group of this circuit (`CircuitNodes`), or an iterable of them; a tied group freezes
             its source, and so every copy of it. Input node groups are not supported (their layers update all their
@@ -107,6 +109,23 @@ class _LearningMixin:
     def _frozen_param_ranges(self) -> list:
         """The frozen groups' ranges in `params`, `(start, end)`."""
         return [tuple(ns._param_range) for ns in self._frozen_nodes().values()]
+
+    def _frozen_layers(self) -> frozenset:
+        """The plain sum layers (no parameterization), by `id`, whose every node group is frozen (`freeze_params`; a tied
+        one by its source): no update reads their parameter flows, so the backward computes none (their element flows as
+        always). A parameterized layer's flows also feed its parameterization's gradients: kept."""
+        frozen = self._frozen_nodes()
+        if not frozen:
+            return frozenset()
+        key = frozenset(frozen)
+        hit = self.__dict__.get("_frozen_layers_")
+        if hit is not None and hit[0] == key:
+            return hit[1]
+        out = frozenset(id(layer) for group in self.inner_layer_groups if group.is_sum() for layer in group.layers
+                        if getattr(layer, "parameterization", None) is None and
+                        all(id(ns.get_source_ns() if ns.is_tied() else ns) in frozen for ns in layer.nodes))
+        self.__dict__["_frozen_layers_"] = (key, out)
+        return out
 
     def _param_owners(self, nodes, name: str) -> list:
         """`nodes` (a group or an iterable of them) as the groups that own their parameters: each a sum node group of

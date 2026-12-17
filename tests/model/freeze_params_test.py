@@ -18,16 +18,17 @@ NUM_CATS = 5
 B = 96
 
 
-def _build(seed = 0):
+def _build(seed = 0, gated = True):
     """6 variables: a sum group over x0 x1 and its TIED copy over x2 x3, a gated group (BlockScale, the conditional
-    update) over x4 x5, a group with partial edges over their product, the root -> (root, {name: group})"""
+    update; gated = False: a plain one) over x4 x5, a group with partial edges over their product, the root -> (root,
+    {name: group})"""
     torch.manual_seed(seed)
     with juice.set_block_size(4):
         i = [inputs(v, num_node_blocks = 2, dist = dists.Categorical(num_cats = NUM_CATS)) for v in range(6)]
         a = summate(multiply(i[0], i[1]), num_node_blocks = 2)
         b = a.duplicate(multiply(i[2], i[3]), tie_params = True)
         g = summate(multiply(i[4], i[5]), num_node_blocks = 2,
-                    parameterization = BlockScale(ch_block_size = 2, apply_z_correction = True))
+                    parameterization = BlockScale(ch_block_size = 2, apply_z_correction = True) if gated else None)
         p = summate(multiply(a, b, g), num_node_blocks = 2, edge_ids = torch.tensor([[0, 1], [0, 1]]))
         root = summate(multiply(p), num_node_blocks = 1, block_size = 1)
     torch.manual_seed(seed)
@@ -35,8 +36,8 @@ def _build(seed = 0):
     return root, dict(a = a, b = b, g = g, p = p, root = root, i0 = i[0])
 
 
-def _circuit(dev, seed = 0, **kw):
-    root, groups = _build(seed)
+def _circuit(dev, seed = 0, gated = True, **kw):
+    root, groups = _build(seed, gated)
     pc = juice.compile(root, verbose = False, **kw).to(dev)
     return pc, groups
 
@@ -186,3 +187,73 @@ def test_freeze_params_refuses_what_it_cannot_freeze():
     with pytest.raises(TypeError):
         pc.freeze_params(["root"])
     assert pc.frozen_params == ()
+
+
+def _pf_slots(pc, groups, names):
+    """a mask over `param_flows` of the named groups' slots (a tied copy's: its source's)"""
+    m = torch.zeros(pc.param_flows.numel(), dtype = torch.bool, device = pc.param_flows.device)
+    for n in names:
+        ns = groups[n].get_source_ns() if groups[n].is_tied() else groups[n]
+        m[ns._param_flow_range[0]:ns._param_flow_range[1]] = True
+    return m
+
+
+@cuda_only
+@pytest.mark.parametrize("graphs", [False, True])
+@pytest.mark.parametrize("frozen_names, skipped", [(("root",), True), (("a",), True), (("p", "root"), True), (("g",), False)])
+def test_frozen_plain_layers_compute_no_param_flows(frozen_names, skipped, graphs):
+    """a plain sum layer whose node groups are all frozen writes no parameter flows (its slots stay zero); every other
+    slot, the node and element flows as without the freeze -- at flows_memory 0 and 1, eager and with CUDA graphs; a
+    parameterized layer (BlockScale) keeps its flows"""
+    dev = torch.device("cuda:0")
+    pcs = {}
+    for name in ("plain", "frozen"):
+        pc, groups = _circuit(dev)
+        pc.cuda_graphs = graphs
+        if name == "frozen":
+            pc.freeze_params([groups[n] for n in frozen_names])
+        pcs[name] = (pc, groups)
+    pc_f, groups = pcs["frozen"]
+    assert bool(pc_f._frozen_layers()) == skipped
+    for rep in range(3):                                                 # (graphs: the second records, the third replays)
+        res = {}
+        for name, (pc, gr) in pcs.items():
+            x, ext = _flows(pc, gr, dev)
+            pc.backward(x, sum_external_params = ext, flows_memory = 1.0)     # (an accumulating pass after the storing one)
+            res[name] = (pc.param_flows.clone(), pc.node_flows.clone(), pc.element_flows.clone())
+        froz = _pf_slots(pc_f, groups, frozen_names)
+        (pf0, nf0, ef0), (pf1, nf1, ef1) = res["plain"], res["frozen"]
+        assert torch.allclose(nf1, nf0, rtol = 1e-5, atol = 1e-6) and torch.allclose(ef1, ef0, rtol = 1e-5, atol = 1e-6)
+        assert torch.allclose(pf1[~froz], pf0[~froz], rtol = 1e-5, atol = 1e-7)
+        assert bool((pf0[froz] != 0).any())                              # (there are flows to skip)
+        if skipped:
+            assert bool((pf1[froz] == 0).all()), (frozen_names, rep)
+        else:
+            assert torch.allclose(pf1[froz], pf0[froz], rtol = 1e-5, atol = 1e-7)
+    # unfrozen again: the flows come back (a new plan and graph key)
+    pc_f.unfreeze_params([groups[n] for n in frozen_names])
+    assert not pc_f._frozen_layers()
+    x, ext = _flows(pc_f, groups, dev)
+    x0, ext0 = _flows(*pcs["plain"], dev)
+    assert torch.allclose(pc_f.param_flows, pcs["plain"][0].param_flows, rtol = 1e-5, atol = 1e-7)
+
+
+@cuda_only
+def test_frozen_plain_layers_with_param_flows_mask():
+    """the backward's `param_flows_mask` with frozen layers: the frozen slots zero, the others as without the freeze
+    (the gated group plain here: BlockScale takes no mask)"""
+    dev = torch.device("cuda:0")
+    out = []
+    for freeze in (False, True):
+        pc, groups = _circuit(dev, gated = False)
+        if freeze:
+            pc.freeze_params([groups["root"], groups["p"]])
+        torch.manual_seed(3)
+        x = torch.randint(0, NUM_CATS, [B, 6], device = dev)
+        mask = torch.arange(B, device = dev) % 3 != 0
+        pc(x)
+        pc.backward(x, flows_memory = 0.0, param_flows_mask = mask)
+        out.append((pc.param_flows.clone(), _pf_slots(pc, groups, ("root", "p"))))
+    (pf0, froz), (pf1, _) = out
+    assert bool((pf1[froz] == 0).all()) and bool((pf0[froz] != 0).any())
+    assert torch.allclose(pf1[~froz], pf0[~froz], rtol = 1e-5, atol = 1e-7)
