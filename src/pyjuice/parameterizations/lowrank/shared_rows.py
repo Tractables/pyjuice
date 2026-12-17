@@ -8,8 +8,9 @@ sample that reads the row and every node vector that reads the slice.
 
 The logits from fp16 MMAs: at the default precision of the fp16-ROUNDED factors (A' = fl16(log2 e A), B' = fl16(B): one
 MMA a k16), as the default precision's fused kernels (`lowrank_exp_sum_h.cu`) take them; at `precision = "fp32"` of the
-factors split hi + lo (three MMAs a k16: ~2^-22 a factor). `dA`, `dB` one fp16 MMA a k16 (G fp16, the factors' hi parts);
-every probability-space sum fp32:
+factors split hi + lo (three MMAs a k16: ~2^-22 a factor). `dA`, `dB` from G split hi + lo too (fp16 each: ~2^-22 of G
+-- a probability -- and 11 more bits of range than one fp16) with the factors' hi parts, A's lo part too at "fp32"; every
+probability-space sum fp32:
 
 * forward: a CTA an item (a row, up to `QF` of its samples) of a family -- the logits chunk by chunk of the children, each
   row's terms times each sample's factors on the children, summed in fp32; A', B' kept (fp16) for the backward;

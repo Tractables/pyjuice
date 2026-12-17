@@ -33,8 +33,9 @@
 // (registers); the logits, then each sample: q_v =
 // 2^(L' + U_v + lu'_v) (a warp's children without member v's mass skipped), t = 2^(L' + c' + a2') -- an exponential
 // each, exact --, G += sign (q_0 + q_1 - t), the statistics (a negative sample's phases exchanged), the element flows
-// and dC (a reduce-scatter over the warp's lanes, stored). Then (one barrier) dA = G B'^T (the chunk's part added:
-// red.v2), dB = ln 2 A'^T G (the chunk's own: stored) from fp16 G (units of 2^-E).
+// and dC (a reduce-scatter over the warp's lanes, stored). Then dA = G B'^T (the chunk's part added: red.v2), dB = ln 2
+// A'^T G (the chunk's own: stored) from G split hi + 2^-11 lo (fp16 each, units of 2^-E: ~2^-22 of G, and 11 more bits
+// of range -- an edge's flow difference is a probability: a lone fp16 G lost the small ones, the "others" column's sum).
 //
 // Layouts: the circuit's buffers [rows, batch]; theta block-major (`LowRank._geometry`'s grid); the factors by TERM
 // (`LowRank`'s `terms`; one term: the pair (A, B)), up to NTERM, ranks K_t (the first K_0 ranks term 0's): A_t,r [M][K_t],
@@ -753,8 +754,9 @@ __global__ void __launch_bounds__(NT, 1) sr_fw_kernel(
 #endif
 
 // TERMS 1: A' and B' the forward's fp16 copies; 3: A' hi / lo the forward's copies, each warp's B fragments read raw
-// (fp32) into registers and split there, B's hi part stored for dA. dA and dB one fp16 MMA a k16 (G fp16, the factors'
-// hi parts; dB A's lo part too at three terms)
+// (fp32) into registers and split there, B's hi part stored for dA. G split hi + 2^-11 lo (fp16 each; its lo parts over
+// the samples' node terms, free once the samples are done): dA = G_hi B'_hi + 2^-11 G_lo B'_hi, dB = A'_hi G_hi + 2^-11
+// (A'_hi G_lo + A'_lo G_hi) (A'_lo: three terms)
 template <int KP, int TERMS>
 struct BwGeo {
     static_assert(KP == 32 || KP == 64, "ranks padded to 32 or 64");
@@ -771,6 +773,7 @@ struct BwGeo {
     static constexpr int CRW = 2 * BTN * 2;                   // words: the members' children's rows (int64)
     static constexpr int WORDS = TA * AH + BH + GH + ALW + RHW + ORW + CRW;
     static_assert(WORDS * 4 + 1024 <= 102400 / 2, "two CTAs an SM");
+    static_assert(GH <= ALW + RHW, "G's lo parts over the node terms' room");
 };
 
 template <int KP, int TERMS, bool GRADS, bool FLOWS, bool DENOM, bool TT>
@@ -1113,15 +1116,28 @@ __global__ void __launch_bounds__(NTB, 2) sr_bw_kernel(
             }
         }
         PROF_MARK(3)
-        if (GRADS) {                                                     // G (fp16, units of 2^-E) into sG
-#pragma unroll
-            for (int h = 0; h < 2; h++)
-                stsm4(uG + ((16 * (2 * h + (lq >> 1)) + 8 * (lq & 1) + lr) * Gm::BROW + 4 * w) * 4,
-                      pack_h2(G[2 * h][0] * gsc, G[2 * h][1] * gsc), pack_h2(G[2 * h][2] * gsc, G[2 * h][3] * gsc),
-                      pack_h2(G[2 * h + 1][0] * gsc, G[2 * h + 1][1] * gsc),
-                      pack_h2(G[2 * h + 1][2] * gsc, G[2 * h + 1][3] * gsc));
+        unsigned glo[2][4];                                              // G's lo parts (stored after [B])
+        if (GRADS) {                                                     // G = hi + 2^-11 lo (fp16 each, units of 2^-E): hi
+#pragma unroll                                                           //  into sG
+            for (int h = 0; h < 2; h++) {
+                unsigned ghi[4];
+                split_h2(G[2 * h][0] * gsc, G[2 * h][1] * gsc, ghi[0], glo[h][0]);
+                split_h2(G[2 * h][2] * gsc, G[2 * h][3] * gsc, ghi[1], glo[h][1]);
+                split_h2(G[2 * h + 1][0] * gsc, G[2 * h + 1][1] * gsc, ghi[2], glo[h][2]);
+                split_h2(G[2 * h + 1][2] * gsc, G[2 * h + 1][3] * gsc, ghi[3], glo[h][3]);
+                stsm4(uG + ((16 * (2 * h + (lq >> 1)) + 8 * (lq & 1) + lr) * Gm::BROW + 4 * w) * 4, ghi[0], ghi[1], ghi[2],
+                      ghi[3]);
+            }
         }
-        __syncthreads();                                                 // [B] the item's G (and B's hi part)
+        __syncthreads();                                                 // [B] the item's G hi (and B's hi part); every
+        const uint32_t uGl = uAL;                                        //  warp done with the samples' node terms
+        if (GRADS) {
+#pragma unroll                                                           // G's lo parts over the node terms' room
+            for (int h = 0; h < 2; h++)
+                stsm4(uGl + ((16 * (2 * h + (lq >> 1)) + 8 * (lq & 1) + lr) * Gm::BROW + 4 * w) * 4, glo[h][0], glo[h][1],
+                      glo[h][2], glo[h][3]);
+            __syncthreads();                                             // [B'] G's lo parts
+        }
         PROF_MARK(4)
         if (GRADS) {
             // dA = G B'^T over the chunk's 64 children: the warp's 16 nodes (ng) x KP / 2 ranks (hh), added into the row's
@@ -1130,19 +1146,27 @@ __global__ void __launch_bounds__(NTB, 2) sr_bw_kernel(
             float da[NTA][4];
 #pragma unroll
             for (int x = 0; x < NTA; x++) da[x][0] = da[x][1] = da[x][2] = da[x][3] = 0.f;
-            const uint32_t oGa = uG + ((16 * ng + 8 * (lq & 1) + lr) * Gm::BROW + 4 * (lq >> 1)) * 4;
+            const uint32_t oGa = ((16 * ng + 8 * (lq & 1) + lr) * Gm::BROW + 4 * (lq >> 1)) * 4;
+            auto dA_pass = [&](uint32_t gbase) {
 #pragma unroll
-            for (int kk = 0; kk < BTN / 16; kk++) {
-                unsigned ga[4];
-                ldsm4(ga, oGa + 32 * kk);
+                for (int kk = 0; kk < BTN / 16; kk++) {
+                    unsigned ga[4];
+                    ldsm4(ga, gbase + oGa + 32 * kk);
 #pragma unroll
-                for (int pp = 0; pp < NTA / 2; pp++) {
-                    unsigned bt[4];
-                    ldsm4(bt, uB + ((rb + 16 * pp + 8 * (lq >> 1) + lr) * Gm::BROW + 4 * (lq & 1)) * 4 + 32 * kk);
-                    mma_acc(da[2 * pp], ga, bt[0], bt[1]);
-                    mma_acc(da[2 * pp + 1], ga, bt[2], bt[3]);
+                    for (int pp = 0; pp < NTA / 2; pp++) {
+                        unsigned bt[4];
+                        ldsm4(bt, uB + ((rb + 16 * pp + 8 * (lq >> 1) + lr) * Gm::BROW + 4 * (lq & 1)) * 4 + 32 * kk);
+                        mma_acc(da[2 * pp], ga, bt[0], bt[1]);
+                        mma_acc(da[2 * pp + 1], ga, bt[2], bt[3]);
+                    }
                 }
-            }
+            };
+            dA_pass(uGl);                                                // (G's lo part: 2^-11 of it, first)
+#pragma unroll
+            for (int x = 0; x < NTA; x++)
+#pragma unroll
+                for (int y = 0; y < 4; y++) da[x][y] *= LO_DOWN;
+            dA_pass(uG);
             float* const dAr0 = term_gA(tf0, r);
             float* const dAr1 = TT && K0 < K ? term_gA(tf1, r) : nullptr;
             const int rA = 16 * ng + g;
@@ -1172,7 +1196,7 @@ __global__ void __launch_bounds__(NTB, 2) sr_bw_kernel(
             float db[MT][4];
 #pragma unroll
             for (int x = 0; x < MT; x++) db[x][0] = db[x][1] = db[x][2] = db[x][3] = 0.f;
-            auto dB_pass = [&](uint32_t base) {
+            auto dB_pass = [&](uint32_t base, uint32_t gbase) {
 #pragma unroll
                 for (int kk = 0; kk < 4; kk++) {
                     unsigned aa[4];
@@ -1180,20 +1204,19 @@ __global__ void __launch_bounds__(NTB, 2) sr_bw_kernel(
 #pragma unroll
                     for (int pp = 0; pp < MT / 2; pp++) {
                         unsigned bb[4];
-                        ldsm4t(bb, uG + ((16 * kk + 8 * (lq & 1) + lr) * Gm::BROW + 4 * (nt0 + 2 * pp + (lq >> 1))) * 4);
+                        ldsm4t(bb, gbase + ((16 * kk + 8 * (lq & 1) + lr) * Gm::BROW + 4 * (nt0 + 2 * pp + (lq >> 1))) * 4);
                         mma_acc(db[2 * pp], aa, bb[0], bb[1]);
                         mma_acc(db[2 * pp + 1], aa, bb[2], bb[3]);
                     }
                 }
             };
-            if constexpr (TERMS == 3) {                                  // (A's lo part: 2^-11 of it, first)
-                dB_pass(uA + Gm::AH * 4);
+            dB_pass(uA, uGl);                                            // (the lo parts: 2^-11 of them, first -- G's, and
+            if constexpr (TERMS == 3) dB_pass(uA + Gm::AH * 4, uG);      //  A's at three terms)
 #pragma unroll
-                for (int x = 0; x < MT; x++)
+            for (int x = 0; x < MT; x++)
 #pragma unroll
-                    for (int y = 0; y < 4; y++) db[x][y] *= LO_DOWN;
-            }
-            dB_pass(uA);
+                for (int y = 0; y < 4; y++) db[x][y] *= LO_DOWN;
+            dB_pass(uA, uG);
             const float sc = LN2 * gun;
             float* const gBr0 = term_gB(tf0, r);                          // (each term's row: a rank's chosen, no branch)
             float* const gBr1 = TT && K0 < K ? term_gB(tf1, r) : gBr0;

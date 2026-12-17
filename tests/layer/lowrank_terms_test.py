@@ -209,8 +209,12 @@ def test_terms_kernels_match_torch(precision):
     assert took == lowrank_layers > 0                                   # (every LowRank layer through the kernels)
     assert _rel(cu["ll"], th["ll"]) < 1e-5
     for i, (a, b) in enumerate(zip(cu["grads"], th["grads"])):
-        # (dA, dB from the fp16 G of the kernels' products; dC -- slots 4 and 7 --, an fp32 sum over the nodes)
-        assert _rel(a, b) < (1e-4 if i in (4, 7) else 3e-3)
+        # (dA, dB from G split hi + lo -- ~2^-22 of a probability -- and the factors' hi parts: at "fp32" dA keeps B's fp16
+        #  rounding (log space, slots 0, 2 and 5), every other one fp32's; dC -- slots 4 and 7 --, an fp32 sum over the nodes)
+        assert _rel(a, b) < (1e-3 if precision == "fp32" and i in (0, 2, 5) else 5e-5), i
+    # (the emission's first term's shared column: the sum over the 48 children that read it -- small flows each, what a
+    #  lone fp16 G rounds away)
+    assert _rel(cu["grads"][1][..., TOP], th["grads"][1][..., TOP]) < 3e-5
     assert _rel(cu["pf"], th["pf"]) < 1e-4
     assert _rel(cu["dn"], th["dn"]) < 1e-4
     for a, b in ((cu["nf"], th["nf"]), (cu["ef"], th["ef"])):

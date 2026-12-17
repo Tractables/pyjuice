@@ -186,8 +186,9 @@ def test_shared_rows_kernels_match_torch(precision):
     assert took > 0
     assert _rel(cu["ll"], th["ll"]) < 1e-5
     for i, (a, b) in enumerate(zip(cu["grads"], th["grads"])):
-        # (dA, dB from the fp16 G of the kernels' products; dC, an fp32 sum over the nodes)
-        assert _rel(a, b) < (3e-3 if i % 3 < 2 else 1e-4)
+        # (dA, dB from G split hi + lo -- ~2^-22 of a probability -- and the factors' hi parts: at "fp32" dA keeps B's fp16
+        #  rounding (log space), every other one fp32's; dC, an fp32 sum over the nodes)
+        assert _rel(a, b) < (1e-3 if precision == "fp32" and i % 3 == 0 else 5e-5 if i % 3 == 1 else 1e-4), i
     assert _rel(cu["pf"], th["pf"]) < 1e-4
     assert _rel(cu["dn"], th["dn"]) < 1e-4
     for a, b in ((cu["nf"], th["nf"]), (cu["ef"], th["ef"])):
