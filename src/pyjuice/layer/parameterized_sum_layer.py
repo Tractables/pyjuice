@@ -893,7 +893,7 @@ class ParameterizedSumLayer(SumLayer):
         fallback = None
         if sc is not None and not (getattr(self.parameterization, "fuses_stream_children", False) and self._bk_fusion_ready(
                 node_flows.size(1), params.dtype, op_params is not None and self.parameterization.reads_param_operands
-                and self.__dict__.get("_reads_param_operands", False), param_flows is not None)):
+                and self.__dict__.get("_reads_param_operands", False), param_flows is not None, sc[0].size(1))):
             form_elements(element_mars, node_mars, sc)
             fallback, sc = sc, None
         self.__dict__["_bk_stream_children"] = sc
@@ -994,31 +994,36 @@ class ParameterizedSumLayer(SumLayer):
         per_node[sid:eid] = (flows if pmask is None else flows * pmask[None, :]).sum(dim = 1)
         self.parameterization.accumulate_denom_top_down(self, per_node, denom_param_flows, 1.0)
 
-    def _bk_fusion_ready(self, batch_size: int, dtype: torch.dtype, op: bool, param_flows: bool) -> bool:
+    def _bk_fusion_ready(self, batch_size: int, dtype: torch.dtype, op: bool, param_flows: bool,
+                         width: int = 2) -> bool:
         """`SumLayer._bk_fusion_ready`, a gated call's by the parameterization's records (`_stream_fusion_bk`)."""
         if not self.__dict__.get("_bk_gated_call", False):
-            return super()._bk_fusion_ready(batch_size, dtype, op, param_flows)
+            return super()._bk_fusion_ready(batch_size, dtype, op, param_flows, width)
         if getattr(self.parameterization, "stream_fusion_bk", None) is not None:   # (its own answer, asked every call)
-            return self._stream_fusion_bk(batch_size, dtype, op, param_flows)
+            return self._stream_fusion_bk(batch_size, dtype, op, param_flows, width)
         memo = self.__dict__.setdefault("_bk_fusion_ready_g", {})
-        key = (batch_size, dtype, op, param_flows)
+        key = (batch_size, dtype, op, param_flows, width)
         hit = memo.get(key)
         if hit is None:
-            hit = memo[key] = self._stream_fusion_bk(batch_size, dtype, op, param_flows)
+            hit = memo[key] = self._stream_fusion_bk(batch_size, dtype, op, param_flows, width)
         return hit
 
-    def _stream_fusion_bk(self, batch_size: int, dtype: torch.dtype, op: bool, param_flows: bool) -> bool:
+    def _stream_fusion_bk(self, batch_size: int, dtype: torch.dtype, op: bool, param_flows: bool,
+                          width: int = 2) -> bool:
         """`SumLayer._stream_fusion_bk` for this layer's last kind of call: a gated one's by its parameterization --
         what it answers itself where it makes the backward's flows (`SumParameterization.stream_fusion_bk`), else the
         records its backward keeps of the standard kernels (`_bk_stream_parts_g`: its element flows on the split
-        kernel; with parameter flows `_bk_par_deferred_g`, deferred) --, the plain one's by the standard backward's."""
+        kernel; with parameter flows `_bk_par_deferred_g`, deferred; products of two children) --, the plain one's by
+        the standard backward's."""
         if not self.__dict__.get("_bk_gated_call", False):
-            return super()._stream_fusion_bk(batch_size, dtype, op, param_flows)
+            return super()._stream_fusion_bk(batch_size, dtype, op, param_flows, width)
         if not getattr(self.parameterization, "fuses_stream_children", False):
             return False
         own = getattr(self.parameterization, "stream_fusion_bk", None)
         if own is not None:
-            return bool(own(self, batch_size, dtype, op, param_flows))
+            return bool(own(self, batch_size, dtype, op, param_flows, width))
+        if width != 2:
+            return False
         parts = self.__dict__.get("_bk_stream_parts_g", {}).get((batch_size, dtype, op))
         if not parts or not all(parts.get(pid) for pid in range(self.num_bk_partitions)):
             return False

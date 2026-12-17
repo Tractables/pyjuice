@@ -84,12 +84,20 @@ class _BackwardMixin:
         gviews = kwargs.get("sum_external_params_grad")
         fresh = getattr(gviews, "fresh", False)                 # (destinations not zeroed: each one's first writer here
                                                                 #  initializes it -- `init` below)
+        sc = layer.__dict__.get("_bk_stream_children")
+        sr = self._shared_rows_bk(layer, ns_tensors, ns_grad_tensors, node_mars, element_mars, params, param_flows,
+                                  gviews, kwargs)
+        if sr is not None:                                      # (the forward took the shared-rows kernels, which serve
+            from . import shared_rows                           #  this backward: the product group below to them too)
+            return shared_rows.backward(self, layer, ns_tensors, ns_grad_tensors, node_flows, element_flows,
+                                        node_mars, element_mars, params, param_flows, denom_param_flows, kwargs,
+                                        gviews, fresh, *sr, stream_children = sc)
         geos = [self._geometry(layer, ns_info, dev) for ns_info, _ in ns_tensors]
         # (the product group below handed over: its children's values read and their flows written by the fp16
-        #  kernels, else formed / scattered here)
-        sc = layer.__dict__.get("_bk_stream_children")
-        if sc is not None and not all(self._h_bk_ok(layer, ns_info, grads, node_flows, element_flows)
-                                      for (ns_info, _), grads in zip(ns_tensors, ns_grad_tensors)):
+        #  kernels -- products of two children --, else formed / scattered here)
+        if sc is not None and not (sc[0].size(1) == 2 and all(
+                self._h_bk_ok(layer, ns_info, grads, node_flows, element_flows)
+                for (ns_info, _), grads in zip(ns_tensors, ns_grad_tensors))):
             from pyjuice.layer.fused_children import form_elements, scatter_flows
             form_elements(element_mars, node_mars, sc)
             self._post_backward(layer, ns_tensors, ns_grad_tensors, geos, None, node_flows, element_flows, node_mars,
@@ -113,21 +121,10 @@ class _BackwardMixin:
 
         want_denom = param_flows is not None and denom_param_flows is not None and self.apply_z_correction
         # (the samples' rows of the factors, `external_params_rows`; `child_log_prior`; `terms`; the samples whose flows
-        #  the statistics take, `param_flows_mask`; their signs, `LL_SIGNS_KWARG`: the shared-rows pass -- the other fused
-        #  kernels read a sample's own pair of factors and take every sample's flows as they come)
-        rows = kwargs.get(lowrank_forward._rows_kwarg())
-        pmask = kwargs.get("param_flows_mask") if param_flows is not None else None
-        signs = kwargs.get(_signs_kwarg()) if param_flows is not None else None
-        shared = rows is not None or self.child_log_prior or self.terms is not None or pmask is not None or \
-            signs is not None
-        fold = getattr(gviews, "fold", None) if gviews is not None else None
-        if shared and layer.__dict__.get("_lr_shared") is not None:    # (the forward took the shared-rows kernels)
-            from . import shared_rows
-            if shared_rows.serves(self, layer, ns_tensors, node_mars, element_mars, params, kwargs,
-                                  grads = next((g for g in ns_grad_tensors if g is not None), None), fold = fold):
-                return shared_rows.backward(self, layer, ns_tensors, ns_grad_tensors, node_flows, element_flows,
-                                            node_mars, element_mars, params, param_flows, denom_param_flows, kwargs,
-                                            gviews, fresh, pmask, signs, fold)
+        #  the statistics take, `param_flows_mask`; their signs, `LL_SIGNS_KWARG`: the torch pass where the shared-rows
+        #  kernels do not serve, `_shared_rows_bk` -- the other fused kernels read a sample's own pair of factors and
+        #  take every sample's flows as they come)
+        rows, pmask, signs, shared, fold = self._shared_regime(param_flows, gviews, kwargs)
 
         for (ns_info, tensors), grads, geo in zip(ns_tensors, ns_grad_tensors, geos):
             denom = denom_param_flows if want_denom else None
@@ -183,6 +180,34 @@ class _BackwardMixin:
                     (g.copy_ if init else g.add_)(v)
 
         return None
+
+    def _shared_regime(self, param_flows, gviews, kwargs) -> tuple:
+        """`(rows, pmask, signs, shared, fold)` of a backward: the map of rows (`external_params_rows`), the samples
+        whose flows the statistics take (`param_flows_mask`) and their signs (`LL_SIGNS_KWARG`) -- with parameter flows
+        --, whether it reads the factors as the shared-rows kernels do (those, `child_log_prior` or `terms`), and the
+        gradients' fold into the rows."""
+        rows = kwargs.get(lowrank_forward._rows_kwarg())
+        pmask = kwargs.get("param_flows_mask") if param_flows is not None else None
+        signs = kwargs.get(_signs_kwarg()) if param_flows is not None else None
+        shared = rows is not None or self.child_log_prior or self.terms is not None or pmask is not None or \
+            signs is not None
+        fold = getattr(gviews, "fold", None) if gviews is not None else None
+        return rows, pmask, signs, shared, fold
+
+    def _shared_rows_bk(self, layer, ns_tensors, ns_grad_tensors, node_mars, element_mars, params, param_flows, gviews,
+                        kwargs):
+        """`(pmask, signs, fold)` where the shared-rows kernels take this backward -- the forward took them and they
+        serve the call (`shared_rows.serves`) --, else None."""
+        if layer.__dict__.get("_lr_shared") is None:
+            return None
+        _, pmask, signs, shared, fold = self._shared_regime(param_flows, gviews, kwargs)
+        if not shared:
+            return None
+        from . import shared_rows
+        if not shared_rows.serves(self, layer, ns_tensors, node_mars, element_mars, params, kwargs,
+                                  grads = next((g for g in ns_grad_tensors if g is not None), None), fold = fold):
+            return None
+        return pmask, signs, fold
 
     def _h_bk_ok(self, layer, ns_info, grads, node_flows, element_flows) -> bool:
         """Whether a node vector's backward goes through the fp16 kernels (`_exp_sum_backward_fused`): its forward took

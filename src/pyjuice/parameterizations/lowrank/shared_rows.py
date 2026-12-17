@@ -239,9 +239,29 @@ def _sizes(desc, fams):
     return geo["M"], geo["N"], desc.rank, Nb, cbs, bs
 
 
-def forward(desc, layer, ns_tensors, node_mars, element_mars, params, kwargs) -> None:
+def _node_rows(layer, crow: torch.Tensor, children):
+    """The node rows of the members' children (`crow`, element rows) where they are products of one child (``children``,
+    the product group below handed over: `(table, first_row)`) -- each product's value its child's, its flow its
+    child's -- else None: products of two, or a row the group does not hold. Made once a table (one sync)."""
+    table, first = children
+    if table.size(1) != 1:
+        return None
+    hit = layer.__dict__.get("_sr_node_rows")
+    if hit is not None and hit[0] is table and hit[1] is crow:
+        return hit[2]
+    rel = crow - first
+    inside = (rel >= 0) & (rel < table.size(0))
+    nodes = table[:, 0].to(torch.int64)[rel.clamp(0, table.size(0) - 1)]
+    nodes = nodes if bool((inside & (nodes > 0)).all()) else None
+    layer.__dict__["_sr_node_rows"] = (table, crow, nodes)
+    return nodes
+
+
+def forward(desc, layer, ns_tensors, node_mars, element_mars, params, kwargs, children = None) -> None:
     """The layer's node values and each node vector's `log Z` (`_lr_state`, `[B, M]`: one tensor for a family's members);
-    what the backward reads kept on the layer (`_lr_shared`)."""
+    what the backward reads kept on the layer (`_lr_shared`). ``children``: the product group below handed over
+    (`stream_children`, its forward not run): products of one child read as their child's node values through the row
+    table (`_node_rows`), else formed first."""
     from .forward import _rows_kwarg
     mod = _module()
     dev = node_mars.device
@@ -251,6 +271,14 @@ def forward(desc, layer, ns_tensors, node_mars, element_mars, params, kwargs) ->
     rows = kwargs.get(_rows_kwarg())
     order, pos, R, itf, itb = _plan(kwargs, rows, B, fams[0][0][1][0].size(0), dev)
     tab, crow = _table(desc, layer, fams, dev)
+    kids, rows_of = element_mars, crow                          # (the children's values: their buffer, its rows)
+    if children is not None:
+        nodes = _node_rows(layer, crow, children)
+        if nodes is None:
+            from pyjuice.layer.fused_children import form_elements
+            form_elements(element_mars, node_mars, children)
+        else:
+            kids, rows_of = node_mars, nodes
     M, N, K, Nb, cbs, bs = _sizes(desc, fams)
     KP = 32 if K <= 32 else 64
     NP = -(-N // BTN) * BTN
@@ -262,7 +290,7 @@ def forward(desc, layer, ns_tensors, node_mars, element_mars, params, kwargs) ->
     # (the factors' fp16 copies for the backward: A' -- its hi and lo parts at three terms --, one term's B')
     AP = torch.empty(R, F, 2 if terms == 3 else 1, 64, KP, dtype = torch.float16, device = dev)
     BP = torch.empty(R, F, KP, NP, dtype = torch.float16, device = dev) if terms == 1 else None
-    mod.sr_forward(tab, itf, order, pos, params, element_mars, crow, node_mars, LZ, LT, U, MX, AP, BP, B, M, N, NP, K, F,
+    mod.sr_forward(tab, itf, order, pos, params, kids, rows_of, node_mars, LZ, LT, U, MX, AP, BP, B, M, N, NP, K, F,
                    Nb, cbs, bs, KP, terms, _general(desc))
     state = layer.__dict__["_lr_state"] = dict()
     layer.__dict__["_lr_h"] = dict()
@@ -273,10 +301,12 @@ def forward(desc, layer, ns_tensors, node_mars, element_mars, params, kwargs) ->
 
 
 def backward(desc, layer, ns_tensors, ns_grad_tensors, node_flows, element_flows, node_mars, element_mars, params,
-             param_flows, denom_param_flows, kwargs, gviews, fresh, pmask, signs, fold) -> None:
+             param_flows, denom_param_flows, kwargs, gviews, fresh, pmask, signs, fold, stream_children = None) -> None:
     """The layer's element flows, the gradients (`dA`, `dB` a row's -- the map's, folded with the signs -- `dC` a sample's
     times its sign) and the statistics (F+, each member's W) of the samples `pmask` holds, a negative one's phases
-    exchanged."""
+    exchanged. ``stream_children``: the product group below handed over (its passes not run; its children of one
+    parent element each, their log-space flows -inf before): its products' flows stored as their children's node flows
+    -- through the row table for products of one child (`_node_rows`), else written as element flows and scattered."""
     mod = _module()
     dev = node_flows.device
     B = node_flows.size(1)
@@ -312,6 +342,14 @@ def backward(desc, layer, ns_tensors, ns_grad_tensors, node_flows, element_flows
         signs = signs.float()
     if pmask is not None and pmask.dtype != torch.bool:
         pmask = pmask.bool()
-    mod.sr_backward(tab, itb, run_len, order, pos, params, node_flows, node_mars, crow, LZ, LT, U, MX, AL, RH, SCE, AP, BP,
-                    gsign, signs, pmask, rows, element_flows, param_flows, denom_param_flows if want_denom else None,
+    flows, rows_of, scatter = element_flows, crow, stream_children    # (the children's flows: their buffer, its rows)
+    if stream_children is not None:
+        nodes = _node_rows(layer, crow, stream_children)
+        if nodes is not None:
+            flows, rows_of, scatter = node_flows, nodes, None
+    mod.sr_backward(tab, itb, run_len, order, pos, params, node_flows, node_mars, rows_of, LZ, LT, U, MX, AL, RH, SCE,
+                    AP, BP, gsign, signs, pmask, rows, flows, param_flows, denom_param_flows if want_denom else None,
                     want_grads, init, B, M, N, NP, K, F, R, Nb, cbs, bs, KP, terms, _general(desc))
+    if scatter is not None:
+        from pyjuice.layer.fused_children import scatter_flows
+        scatter_flows(node_flows, element_flows, scatter, crow)

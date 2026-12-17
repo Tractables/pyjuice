@@ -8,7 +8,9 @@ statistics mask (a negative sample's statistics phase-exchanged).
   sample, the copies their own slices, the positive and negative samples' statistics from separate backwards exchanged
   by hand;
 * the CUDA kernels (`kernels/c/lowrank_shared_rows.cu`) against the torch passes on the same circuit and inputs, at the
-  default precision (fp16-rounded factors: the inputs pre-rounded so both evaluate one model) and at "fp32".
+  default precision (fp16-rounded factors: the inputs pre-rounded so both evaluate one model) and at "fp32";
+* the products of one child below the emissions (`multiply(inputs(...))`) left to the kernels, which read their values
+  and store their flows through the children's node rows, against a circuit that runs the product layer's passes.
 """
 
 import pytest
@@ -19,6 +21,8 @@ from pyjuice.nodes import inputs, multiply, summate, set_block_size
 from pyjuice.nodes.distributions import LatentSoftEvidence
 from pyjuice.parameterizations import LowRank
 from pyjuice.parameterizations.lowrank import shared_rows
+from pyjuice.layer.fused_children import element_children
+import pyjuice.layer.kernels.autotune as autotune
 
 LOG2E = 1.4426950408889634
 N, K, S, RE, RT, BS = 32, 64, 3, 8, 4, 16
@@ -224,3 +228,38 @@ def test_param_flows_weights_scale_free(kernels):
     for a, b in zip(gc, g1):
         assert _rel(a, b * c) < 1e-5
     assert _rel(pf0, pf1 * c) < 1e-5 and abs(cf0 - cf1 * c) <= 1e-6 * abs(cf1 * c)     # (the default: scaled with the loss)
+
+
+@pytest.mark.parametrize("precision", ["auto", "fp32"])
+def test_identity_products_fused_compute_the_unfused_bits(precision, monkeypatch):
+    """The products of one child below the emission layers left to the shared-rows kernels (`stream_children` of width 1:
+    `TensorCircuit._stream_fusion_groups`, `_stream_fusion_bk_groups`), which read their values and store their flows
+    through the children's node rows (`shared_rows._node_rows`), the product layer's passes not launched -- against a
+    circuit never fusing, over differentiable calls with a map of rows, signed weights and a statistics mask: the
+    log-likelihoods and the node flows to the bit, the gradients and the statistics to their summation order (the
+    kernels' atomics)."""
+    if not torch.cuda.is_available() or shared_rows._module() is None:
+        pytest.skip("the shared-rows CUDA kernels are not available here")
+    real_pick = autotune.pick
+
+    def pick(key, cands, bench, *a, **k):                  # (the decisions steered to the fused copies, after every
+        if key[0] not in ("prod_stream_fusion", "prod_stream_fusion_bk"):     # candidate's trial has run)
+            return real_pick(key, cands, bench, *a, **k)
+        for c in cands:
+            bench(c)
+        return "fused"
+    monkeypatch.setattr(autotune, "pick", pick)
+    (pc, _), (p0, _) = _chain(True, True, precision), _chain(True, True, precision)
+    p0._stream_fusion_groups = lambda *a, **k: frozenset()
+    p0._stream_fusion_bk_groups = lambda *a, **k: frozenset()
+    ts, rows, ev, w, pmask = _inputs(False)
+    for step in range(3):
+        a, b = _call(pc, ts, rows, ev, w, pmask), _call(p0, ts, rows, ev, w, pmask)
+        assert torch.equal(a["ll"], b["ll"]) and torch.equal(a["nf"], b["nf"]), step
+        for x, y in zip(a["grads"], b["grads"]):
+            assert _rel(x, y) < 1e-5, step
+        assert _rel(a["pf"], b["pf"]) < 1e-5 and _rel(a["dn"], b["dn"]) < 1e-5, step
+    tables, B = element_children(pc), ev.size(0)
+    for state in ("_stream_fusion_", "_stream_fusion_bk_"):
+        fused = [v for key, v in pc.__dict__[state].items() if key[0] == B and isinstance(v, frozenset)]
+        assert fused and any(tables[k][0].size(1) == 1 for k in fused[0]), state
