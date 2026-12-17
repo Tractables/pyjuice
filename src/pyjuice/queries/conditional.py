@@ -36,6 +36,12 @@ def conditional(pc: TensorCircuit, data: torch.Tensor, missing_mask: Optional[to
     :param data: data of size [B, num_vars] (hard evidence) or a custom shape paired with `fw_input_fn`
     :type data: torch.Tensor
 
+    Soft evidence of `LatentSoftEvidence` inputs (`latent_evidence_logp = [B, ext_num_vars, num_latents]`): each target
+    latent-evidence variable's conditional over its states, `[B, len(target_vars), num_latents]`, given the evidence of
+    the variables that are not targets -- the targets' own evidence left out (opened, as missing variables'); entry
+    `[b, r, i]` the share of the likelihood through state `i` of `target_vars[r]`, normalized (`P(o | e)` on a smooth,
+    decomposable circuit).
+
     :param missing_mask: a boolean mask indicating marginalized variables; the size can be [num_vars] or [B, num_vars]
     :type missing_mask: torch.Tensor
 

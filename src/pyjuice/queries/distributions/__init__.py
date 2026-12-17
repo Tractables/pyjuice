@@ -16,7 +16,7 @@ A layer whose distribution has no module here is refused: the query then needs i
 ``bk_input_fn``.
 """
 
-from . import categorical, discrete_logistic, external_categorical, softevi_categorical
+from . import categorical, discrete_logistic, external_categorical, latent_softevi, softevi_categorical
 
 
 MODULES = {
@@ -24,18 +24,29 @@ MODULES = {
     "DiscreteLogistic": discrete_logistic,
     "ExternProductCategorical": external_categorical,
     "ExternSoftEvidenceCategorical": softevi_categorical,
+    "LatentSoftEvidence": latent_softevi,
 }
+
+
+def _module(layer):
+    """The query module of ``layer``'s distribution (grouped `LatentSoftEvidence` layers: `LatentSoftEvidence_g<k>`, the
+    same module), or None."""
+    sig = layer.dist_signature
+    module = MODULES.get(sig)
+    if module is None and sig.startswith("LatentSoftEvidence_g"):
+        module = latent_softevi
+    return module
 
 
 def takes_node_runs(layer) -> bool:
     """Whether the forward of ``layer`` can compute some of its nodes only (``node_runs``): its module says so, and the
     layer runs no post-processing kernels over all of its nodes."""
-    return bool(getattr(MODULES.get(layer.dist_signature), "NODE_RUNS", False)) and not layer.post_fw_fns
+    return bool(getattr(_module(layer), "NODE_RUNS", False)) and not layer.post_fw_fns
 
 
 def forward(layer, inputs, node_mars, **kwargs) -> None:
     """The forward pass of the input layer ``layer``, by its distribution's module."""
-    module = MODULES.get(layer.dist_signature)
+    module = _module(layer)
     if module is None:
         raise TypeError(f"Unknown/unsupported layer type {type(layer)} for the forward pass. Please implement and provide your own `fw_input_fn`.")
 
@@ -45,7 +56,7 @@ def forward(layer, inputs, node_mars, **kwargs) -> None:
 def backward(layer, inputs, node_flows, node_mars, over_candidates: bool = False, **kwargs):
     """The conditional probabilities the input layer ``layer`` gives, by its distribution's module -- over the
     candidates of its soft evidence where ``over_candidates`` (a module that sets ``OVER_CANDIDATES``)."""
-    module = MODULES.get(layer.dist_signature)
+    module = _module(layer)
     if module is None:
         raise TypeError(f"Unknown/unsupported layer type {type(layer)} for the backward pass. Please implement and provide your own `bk_input_fn`.")
     if over_candidates:
