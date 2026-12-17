@@ -866,6 +866,13 @@ __global__ void __launch_bounds__(NTB, 2) sr_bw_kernel(
         cp_commit();
     };
 
+    float lt[4][4];                                                      // the warp's log2 theta (the logits' C operand): the
+#pragma unroll                                                           //  CTA's family and children for all its items
+    for (int mt = 0; mt < 4; mt++) {
+        const float* lp = LT + ((long)f * 64 + 16 * mt + g) * NP + jw;
+        const float2 x0 = *reinterpret_cast<const float2*>(lp), x1 = *reinterpret_cast<const float2*>(lp + 8 * NP);
+        lt[mt][0] = x0.x; lt[mt][1] = x0.y; lt[mt][2] = x1.x; lt[mt][3] = x1.y;
+    }
     float Fp[16], W0[16], W1[16];                                        // element 4 mt + c
 #pragma unroll
     for (int e = 0; e < 16; e++) Fp[e] = W0[e] = W1[e] = 0.f;
@@ -893,9 +900,9 @@ __global__ void __launch_bounds__(NTB, 2) sr_bw_kernel(
             continue;
         }
         issue(it);
-        // loads whose latency the staging covers: (three terms) the warp's B fragments raw, the warp's log2 theta (the
-        // logits' C operand), the first sample's children's values (registers, a sample ahead from here on). (Loaded an
-        // item ahead instead, they spill: their spill stores wait for the loads)
+        // loads whose latency the staging covers: (three terms) the warp's B fragments raw, the first sample's children's
+        // values (registers, a sample ahead from here on). (Loaded an item ahead instead, they spill: their spill stores
+        // wait for the loads)
         float nb[KS][4];
         if constexpr (TERMS == 3) {                                      // (a rank's term's B, at the child's column)
             const float* const b0 = term_B(tf0, r) + cb0;
@@ -910,13 +917,6 @@ __global__ void __launch_bounds__(NTB, 2) sr_bw_kernel(
                     const float* const p = (!TT || k < K0) ? b0 + k * w0 : b1 + (k - K0) * w1;
                     nb[ks][x] = (jb < N && k < K) ? *p : 0.f;
                 }
-        }
-        float lt[4][4];
-#pragma unroll
-        for (int mt = 0; mt < 4; mt++) {
-            const float* lp = LT + ((long)f * 64 + 16 * mt + g) * NP + jw;
-            const float2 x0 = *reinterpret_cast<const float2*>(lp), x1 = *reinterpret_cast<const float2*>(lp + 8 * NP);
-            lt[mt][0] = x0.x; lt[mt][1] = x0.y; lt[mt][2] = x1.x; lt[mt][3] = x1.y;
         }
         float2 nc = *reinterpret_cast<const float2*>(Uc + (long)pa * NP);
         float2 n0 = *reinterpret_cast<const float2*>(U0 + (long)pa * NP);
