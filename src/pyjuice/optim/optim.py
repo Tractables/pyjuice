@@ -108,6 +108,8 @@ class CircuitOptimizer():
             return
 
         tensors = [self.pc._params_for_update()]       # below fp32: the master copy, stored back after
+        frozen = self.pc._frozen_param_ranges()          # (`freeze_params`: equal on every rank -- kept as they are,
+        kept = [tensors[0][ps:pe].clone() for ps, pe in frozen]   #  not the mean, which may round)
         for layer in self.pc.input_layer_group:
             p = getattr(layer, "params", None)
             if p is not None:
@@ -122,6 +124,8 @@ class CircuitOptimizer():
                 else:
                     dist.all_reduce(p, op = dist.ReduceOp.SUM, group = self.ddp_group)
                 p.div_(ws)
+            for (ps, pe), v in zip(frozen, kept):
+                tensors[0][ps:pe].copy_(v)
         self.pc._store_updated_params()
 
     def _post_update_sync(self):
