@@ -1125,10 +1125,10 @@ __global__ void __launch_bounds__(NTB, 2) sr_bw_kernel(
                     u += __shfl_xor_sync(FULL, u, 8);
                     u += __shfl_xor_sync(FULL, u, 4);
                     const int j = jw + (h2 ? 1 : 0);
-                    if ((g & 3) == 0 && j < N) {
-                        float* const d = gC + sOR[q] * gcs + j;
+                    if ((g & 3) == 0 && j < N) {                         // (adding: a reduction, not a read -- one writer
+                        float* const d = gC + sOR[q] * gcs + j;          //  an element; no wait for the old value)
                         if (init) __stcs(d, gs * u);
-                        else *d += gs * u;
+                        else red_add(d, gs * u);
                     }
                 }
             } else {
@@ -1158,7 +1158,7 @@ __global__ void __launch_bounds__(NTB, 2) sr_bw_kernel(
                                 if (gC != nullptr) {
                                     float* const d = gC + s * gcs + j;
                                     if (init) *d = gs * u3[m];
-                                    else *d += gs * u3[m];
+                                    else red_add(d, gs * u3[m]);
                                 }
                             }
                         }
@@ -1313,14 +1313,10 @@ __global__ void __launch_bounds__(NTB, 2) sr_bw_kernel(
                         red_add(d + mp[j + 1], db[x][2 * h + 1] * sc);
                         continue;
                     }
-                    float2* const d = reinterpret_cast<float2*>(dBr + kl * N + j);
-                    float2 v = make_float2(db[x][2 * h] * sc, db[x][2 * h + 1] * sc);
-                    if (!(first && init)) {
-                        const float2 o = *d;
-                        v.x += o.x;
-                        v.y += o.y;
-                    }
-                    __stcs(d, v);                                          // (written once: evict first)
+                    float* const d = dBr + kl * N + j;
+                    const float v0 = db[x][2 * h] * sc, v1 = db[x][2 * h + 1] * sc;
+                    if (first && init) __stcs(reinterpret_cast<float2*>(d), make_float2(v0, v1));   // (written once)
+                    else red_add2(d, v0, v1);                           // (added: one writer, no wait for the old value)
                 }
             }
             if constexpr (XA) {                                          // the exact dA: B's lo part over A's

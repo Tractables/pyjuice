@@ -26,11 +26,12 @@ import pyjuice.layer.kernels.autotune as autotune
 
 LOG2E = 1.4426950408889634
 N, K, S, RE, RT, BS = 32, 64, 3, 8, 4, 16
-COUNTS = [2, 0, 10, 4]                                  # samples a block row (row 1 none; row 2 more than an item)
+COUNTS = [2, 0, 13, 4]                                  # samples a block row (row 1 none; row 2 more than an item: QB 10)
 
 
-def _chain(cb, alias, precision):
-    """A chain of S positions, each emitting a hard and a soft copy of its slot; tied emissions and transitions."""
+def _chain(cb, alias, precision, tr_alias = False):
+    """A chain of S positions, each emitting a hard and a soft copy of its slot; tied emissions and transitions (one
+    slice of the "tr" group for all of them where `tr_alias`: the later layers' gradients added into the first's)."""
     rk_e, rk_t = (RE, RT) if cb else (RE + 1, RT + 1)
     with set_block_size(block_size = BS):
         first = {}
@@ -65,13 +66,13 @@ def _chain(cb, alias, precision):
         pc.register_external_params_group("em", [(hard[p], soft[p]) for p in range(S)])
     else:
         pc.register_external_params_group("em", [hard[p] for p in range(S)] + [soft[p] for p in range(S)])
-    pc.register_external_params_group("tr", [tr[p] for p in range(S - 1)])
+    pc.register_external_params_group("tr", [tuple(tr[p] for p in range(S - 1))] if tr_alias else [tr[p] for p in range(S - 1)])
     for layer in pc.input_layer_group:
         layer.add_missing_flows = lambda *a, **k: None
     return pc, first
 
 
-def _inputs(rounded):
+def _inputs(rounded, tr_slices = S - 1):
     """The blocks' factors (fp16-rounded as the default precision's kernels round them where `rounded`), the samples'
     terms, the map of rows, the evidence (hard copies one slot, soft copies any), signed weights and the flow mask."""
     dev = torch.device("cuda:0")
@@ -81,7 +82,7 @@ def _inputs(rounded):
     rB = (lambda t: t.half().float()) if rounded else (lambda t: t)
     randn = lambda *shape: torch.randn(*shape, device = dev, generator = g)
     ts = (rA(randn(nblk, S * N, RE) * 0.5), rB(randn(nblk, S * RE, K) * 0.5), randn(B, S * K) - 1.0,
-          rA(randn(nblk, (S - 1) * N, RT) * 0.5), rB(randn(nblk, (S - 1) * RT, N) * 0.5), randn(B, (S - 1) * N) * 0.5)
+          rA(randn(nblk, tr_slices * N, RT) * 0.5), rB(randn(nblk, tr_slices * RT, N) * 0.5), randn(B, tr_slices * N) * 0.5)
     rows = torch.repeat_interleave(torch.arange(nblk, device = dev), torch.tensor(COUNTS, device = dev))
     rows = rows[torch.randperm(B, device = dev, generator = g)]        # (the samples of a row not contiguous)
     ev = torch.full((B, 2 * S, K), -1.0e4, device = dev)
@@ -169,11 +170,13 @@ def test_shared_rows_torch_matches_per_sample():
 
 
 @pytest.mark.parametrize("precision", ["auto", "fp32"])
-def test_shared_rows_kernels_match_torch(precision):
+@pytest.mark.parametrize("tr_alias", [False, True])
+def test_shared_rows_kernels_match_torch(precision, tr_alias):
+    """(tr_alias: the transitions read one slice -- every layer after the first adds its gradients into the first's)"""
     if not torch.cuda.is_available() or shared_rows._module() is None:
         pytest.skip("the shared-rows CUDA kernels are not available here")
-    pc, _ = _chain(True, True, precision)
-    ts, rows, ev, w, pmask = _inputs(precision != "fp32")
+    pc, _ = _chain(True, True, precision, tr_alias = tr_alias)
+    ts, rows, ev, w, pmask = _inputs(precision != "fp32", tr_slices = 1 if tr_alias else S - 1)
     shared_rows_enabled = shared_rows.ENABLED
     try:
         shared_rows.ENABLED = True
