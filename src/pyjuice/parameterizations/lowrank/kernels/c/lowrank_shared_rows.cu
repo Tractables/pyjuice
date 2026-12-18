@@ -187,9 +187,13 @@ __global__ void __launch_bounds__(256) sr_theta_kernel(const float* __restrict__
 // U [F][3][B][NP] by position: slot v (a member) = log2 e (C_s[j] + its child value), slot 2 = log2 e C_s[j] (0 without
 // C; -inf past N); MXU [F][3][B] their max over the children. A block a tile of 32 children x 32 samples of a (family,
 // member), turned through shared memory (the circuit's rows read 32 samples a warp, U written 32 children a warp)
+// (sstride > 0: the children's values from a SOURCE in samples' rows -- child j of sample s at emars[s sstride +
+//  crow[cr + j]], `crow` then the members' children's offsets in a row: an input distribution's evidence read in place
+//  of the circuit's rows, `Distribution.value_source` -- read along the children, no turn through shared memory)
 __global__ void __launch_bounds__(256) sr_em_kernel(const float* __restrict__ emars, const long* __restrict__ tab,
                                                     const long* __restrict__ crow, const long* __restrict__ pos,
-                                                    float* __restrict__ U, int* __restrict__ MXU, int B, int N, int NP) {
+                                                    float* __restrict__ U, int* __restrict__ MXU, int B, int N, int NP,
+                                                    long sstride) {
     __shared__ float tile[32][33];
     const int f = blockIdx.z >> 1, v = blockIdx.z & 1;
     const long* fb = tab + (long)f * F_STRIDE;
@@ -198,19 +202,22 @@ __global__ void __launch_bounds__(256) sr_em_kernel(const float* __restrict__ em
     const float* C = reinterpret_cast<const float*>(fb[T_C]);
     const long cs = fb[T_CS];
     const int j0 = blockIdx.x * 32, s0 = blockIdx.y * 32, tx = threadIdx.x, ty = threadIdx.y;
+    if (sstride == 0) {
 #pragma unroll
-    for (int k = 0; k < 4; k++) {
-        const int j = j0 + ty + 8 * k, s = s0 + tx;
-        tile[ty + 8 * k][tx] = (j < N && s < B) ? emars[crow[cr + j] * (long)B + s] : NEG;
+        for (int k = 0; k < 4; k++) {
+            const int j = j0 + ty + 8 * k, s = s0 + tx;
+            tile[ty + 8 * k][tx] = (j < N && s < B) ? emars[crow[cr + j] * (long)B + s] : NEG;
+        }
+        __syncthreads();
     }
-    __syncthreads();
 #pragma unroll
     for (int k = 0; k < 4; k++) {
         const int s = s0 + ty + 8 * k, j = j0 + tx;
         if (s >= B) continue;                                    // (a warp's: one sample)
         const long ps = pos[s];
         const float c = j < N ? (C != nullptr ? C[(long)s * cs + j] * LOG2E : 0.f) : NEG;
-        const float u = j < N ? fmaf(tile[tx][ty + 8 * k], LOG2E, c) : NEG;
+        const float x = sstride == 0 ? tile[tx][ty + 8 * k] : (j < N ? emars[(long)s * sstride + crow[cr + j]] : NEG);
+        const float u = j < N ? fmaf(x, LOG2E, c) : NEG;
         U[(((long)f * 3 + v) * B + ps) * NP + j] = u;
         if (v == 0) U[(((long)f * 3 + 2) * B + ps) * NP + j] = c;
         float mu = u, mc = c;
@@ -1426,7 +1433,8 @@ void sr_forward(torch::Tensor tab, torch::Tensor items, torch::Tensor order, tor
                 torch::Tensor emars, torch::Tensor crow, torch::Tensor nmars, torch::Tensor LZ, torch::Tensor LT,
                 torch::Tensor U, torch::Tensor MX, c10::optional<torch::Tensor> AP, c10::optional<torch::Tensor> BP,
                 int64_t B, int64_t M, int64_t N, int64_t NP, int64_t K, int64_t nf, int64_t Nb, int64_t cbs, int64_t bs,
-                int64_t KP, int64_t TERMS, bool TT) {
+                int64_t KP, int64_t TERMS, bool TT, int64_t src_stride) {
+    TORCH_CHECK(src_stride >= 0, "the source's row stride");
     TORCH_CHECK(params.scalar_type() == torch::kFloat32 && emars.scalar_type() == torch::kFloat32 &&
                 nmars.scalar_type() == torch::kFloat32, "float32 buffers and parameters");
     TORCH_CHECK(M >= 1 && M <= 64 && K >= 1 && K <= 64 && N % 4 == 0 && NP % BTN == 0, "the shared-rows kernels' shapes");
@@ -1442,7 +1450,8 @@ void sr_forward(torch::Tensor tab, torch::Tensor items, torch::Tensor order, tor
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     sr_em_kernel<<<dim3((unsigned)(NP / 32), (unsigned)((B + 31) / 32), (unsigned)(nf * 2)), dim3(32, 8), 0, stream>>>(
         emars.data_ptr<float>(), tab_ptr(tab), crow.data_ptr<int64_t>(),
-        reinterpret_cast<const long*>(pos.data_ptr<int64_t>()), U.data_ptr<float>(), MXU, (int)B, (int)N, (int)NP);
+        reinterpret_cast<const long*>(pos.data_ptr<int64_t>()), U.data_ptr<float>(), MXU, (int)B, (int)N, (int)NP,
+        (long)src_stride);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     const dim3 grid((unsigned)items.size(0), (unsigned)nf);
     const auto* itp = reinterpret_cast<const int4*>(items.data_ptr<int>());
@@ -1540,7 +1549,12 @@ void sr_backward(torch::Tensor tab, torch::Tensor items, int64_t run_len, torch:
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("sr_items", &sr_items, "the shared-rows kernels' work lists from the rows' sample ranges");
-    m.def("sr_forward", &sr_forward, "the shared-rows forward: node values, log Z, the factors' fp16 copies");
+    m.def("sr_forward", &sr_forward, "the shared-rows forward: node values, log Z, the factors' fp16 copies",
+          py::arg("tab"), py::arg("items"), py::arg("order"), py::arg("pos"), py::arg("params"), py::arg("emars"),
+          py::arg("crow"), py::arg("nmars"), py::arg("LZ"), py::arg("LT"), py::arg("U"), py::arg("MX"), py::arg("AP"),
+          py::arg("BP"), py::arg("B"), py::arg("M"), py::arg("N"), py::arg("NP"), py::arg("K"), py::arg("nf"),
+          py::arg("Nb"), py::arg("cbs"), py::arg("bs"), py::arg("KP"), py::arg("TERMS"), py::arg("TT"),
+          py::arg("src_stride") = 0);
     m.def("sr_backward", &sr_backward, "the shared-rows backward: element flows, gradients, statistics",
           py::arg("tab"), py::arg("items"), py::arg("run_len"), py::arg("order"), py::arg("pos"), py::arg("params"),
           py::arg("nflows"), py::arg("nmars"), py::arg("crow"), py::arg("LZ"), py::arg("LT"), py::arg("U"), py::arg("MX"),

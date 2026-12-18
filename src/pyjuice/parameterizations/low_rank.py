@@ -243,6 +243,13 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameteriza
     fuses_stream_children = True
 
     @property
+    def reads_value_sources(self) -> bool:
+        """Takes a children's source with the product group below (`SumParameterization.reads_value_sources`): the
+        shared-rows kernels read it in place of the children's rows; every other pass has the products' values formed
+        from it first."""
+        return True
+
+    @property
     def skips_child_flows(self) -> bool:
         """Its children's flows left out where no one reads them (`SumParameterization.skips_child_flows`): the
         `"exp_sum"` form's, by the shared-rows kernels' lean backward (`shared_rows.backward(child_flows = False)`); its

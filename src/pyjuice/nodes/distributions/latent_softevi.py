@@ -234,6 +234,24 @@ class LatentSoftEvidence(Distribution):
             return "LatentSoftEvidence"
         return f"LatentSoftEvidence_g{self.group_size}"
 
+    def value_source(self, layer, kwargs):
+        """`Distribution.value_source`: with `latent_evidence_logp` given, the evidence itself -- node `(v, i)` reads
+        `E[b, lvid(v), nid(i) // group_size]` (its offsets made once for an evidence shape, kept on the layer)."""
+        E = kwargs.get("latent_evidence_logp")
+        if E is None or layer.num_vars_per_node != 1 or not E.is_cuda or E.dtype != torch.float32 or \
+                not E.is_contiguous() or E.dim() != 3:
+            return None
+        num_vars, num_latents = _layer_latent_dims(layer)
+        g = layer.nodes[0].dist.group_size
+        if E.size(1) < num_vars or E.size(2) < (num_latents + g - 1) // g:
+            return None
+        key = (E.size(1), E.size(2), E.device)
+        hit = layer.__dict__.get("_latent_softevi_offsets")
+        if hit is None or hit[0] != key:
+            offs = layer.var_idmapping[layer.vids.view(-1)].to(E.device) * E.size(2) + layer.nids.to(E.device) // g
+            hit = layer.__dict__["_latent_softevi_offsets"] = (key, offs.contiguous())
+        return E, E.size(1) * E.size(2), hit[1]
+
     def post_fw_writes_all(self, layer, kwargs) -> bool:
         """With `latent_evidence_logp` given, its post-processing kernel writes every node of the layer (the zeros of
         `fw_mar_fn` never read)."""

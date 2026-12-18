@@ -317,3 +317,69 @@ def test_unread_input_flows_left_out(precision, monkeypatch):
     lo, hi = pc.input_layer_group[0]._output_ind_range
     assert bool(torch.isfinite(b["nf"][lo:hi]).any())                       # (written where kept)
     assert not bool(torch.isfinite(c["nf"][lo:hi]).any())                   # (left at -inf where no one reads them)
+
+
+@pytest.mark.parametrize("precision", ["auto", "fp32"])
+def test_value_sources_leave_the_input_layer_unrun(precision, monkeypatch):
+    """A differentiable forward keeps no input node's value (`keep_input_values`: False by default there): once the fusion
+    of the products of one child is settled, the `LatentSoftEvidence` layer is not run and the emissions read its evidence
+    (`Distribution.value_source`, `TensorCircuit._value_sources`) -- the log-likelihoods and every other node's value bit
+    for bit, the gradients and the statistics as a forward that runs the layer (`keep_input_values = True`), its rows nan
+    from the forward on: read by no one. The same through the torch passes (the shared-rows kernels off: the products'
+    values formed from the source, `form_elements_source`). A plain forward runs the layer."""
+    if not torch.cuda.is_available() or shared_rows._module() is None:
+        pytest.skip("the shared-rows CUDA kernels are not available here")
+    real_pick = autotune.pick
+
+    def pick(key, cands, bench, *a, **k):
+        if key[0] not in ("prod_stream_fusion", "prod_stream_fusion_bk"):
+            return real_pick(key, cands, bench, *a, **k)
+        for c in cands:
+            bench(c)
+        return "fused"
+    monkeypatch.setattr(autotune, "pick", pick)
+    pc, _ = _chain(True, True, precision)
+    ts, rows, ev, w, pmask = _inputs(False)
+    leaf = [layer for layer in pc.input_layer_group if isinstance(layer.dist, LatentSoftEvidence)][0]
+    lo, hi = leaf._output_ind_range
+    other = torch.ones(pc.num_nodes, dtype = torch.bool, device = ev.device)
+    other[lo:hi] = False
+    runs = [0]
+    real_forward = leaf.forward
+
+    def counted(*a, **k):
+        runs[0] += 1
+        return real_forward(*a, **k)
+    leaf.forward = counted
+    x = torch.zeros(ev.size(0), 2 * S, dtype = torch.long, device = ev.device)
+
+    def call(keep, poison):
+        ts_ = [t.clone().requires_grad_(True) for t in ts]
+        pc.init_param_flows(flows_memory = 0.0)
+        ll = pc(x, external_params = {"em": tuple(ts_[:3]), "tr": tuple(ts_[3:])}, external_params_rows = rows,
+                latent_evidence_logp = ev, differentiable = True, param_flows_mask = pmask, keep_input_values = keep)
+        nm = pc.node_mars.clone()
+        if poison:
+            pc.node_mars[lo:hi] = float("nan")
+        (ll.view(-1) * w).sum().backward()
+        return dict(ll = ll.detach().clone(), nm = nm, grads = [t.grad.clone() for t in ts_], pf = pc.param_flows.clone(),
+                    dn = pc.denom_param_flows.clone())
+
+    for _ in range(3):                                          # (the second forward settles the products' fusion)
+        call(True, False)
+    for kernels in (True, False):
+        monkeypatch.setattr(shared_rows, "ENABLED", kernels)
+        n = runs[0]
+        a = call(None, True)
+        assert runs[0] == n, "a differentiable forward: the input layer left unrun"
+        b = call(True, False)
+        assert runs[0] == n + 1
+        assert torch.equal(a["ll"], b["ll"]) and torch.equal(a["nm"][other], b["nm"][other])
+        for g, h in zip(a["grads"], b["grads"]):
+            assert bool(torch.isfinite(g).all()) and _rel(g, h) < 1e-5
+        assert _rel(a["pf"], b["pf"]) < 1e-5 and _rel(a["dn"], b["dn"]) < 1e-5
+    n = runs[0]
+    with torch.no_grad():
+        pc(x, external_params = {"em": tuple(ts[:3]), "tr": tuple(ts[3:])}, external_params_rows = rows,
+           latent_evidence_logp = ev)
+    assert runs[0] == n + 1, "a plain forward runs it"

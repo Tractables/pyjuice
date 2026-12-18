@@ -99,8 +99,8 @@ class _BackwardMixin:
         if sc is not None and not (sc[0].size(1) == 2 and all(
                 self._h_bk_ok(layer, ns_info, grads, node_flows, element_flows)
                 for (ns_info, _), grads in zip(ns_tensors, ns_grad_tensors))):
-            from pyjuice.layer.fused_children import form_elements, scatter_flows
-            form_elements(element_mars, node_mars, sc)
+            from pyjuice.layer.fused_children import form_elements_again, scatter_flows
+            form_elements_again(layer, element_mars, node_mars, sc)
             self._post_backward(layer, ns_tensors, ns_grad_tensors, geos, None, node_flows, element_flows, node_mars,
                                 element_mars, params, param_flows, denom_param_flows, gviews, fresh, kwargs)
             scatter_flows(node_flows, element_flows, sc, layer._element_rows())

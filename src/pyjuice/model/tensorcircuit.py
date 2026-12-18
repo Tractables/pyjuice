@@ -5,7 +5,7 @@ import torch
 import torch.nn as nn
 from collections import OrderedDict
 from functools import partial
-from typing import Optional, Sequence, Callable, Union
+from typing import Optional, Sequence, Callable, Union, Tuple
 
 from pyjuice.nodes import CircuitNodes
 from pyjuice.layer.sum_layer import PRECISIONS, _pop_removed_precision_flags
@@ -561,7 +561,8 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
                 dst.copy_(src)                               # (round to nearest even, as the kernels round)
         return op
 
-    def _stream_fusion_groups(self, batch_size: int, sum_opts: dict, propagation_alg, op_groups) -> frozenset:
+    def _stream_fusion_groups(self, batch_size: int, sum_opts: dict, propagation_alg, op_groups,
+                              peek: bool = False) -> Optional[frozenset]:
         """The product layer groups (by index) whose forward the sum group above forms in its stream kernels' pre-pass
         in a forward at this batch size (`SumLayer.forward`'s `stream_children`), the product layer's forward not
         launched then: where every layer of that sum group is a plain `SumLayer` whose settled forward runs the stream
@@ -572,7 +573,8 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
         settles the layers' launches), and kept; none before, nor for a pass of another regime (not LL, tempered), nor
         for a pair one of whose sum layers does not honor those options (`SumLayer.stream_fusion_accepts`: a plain
         layer none, a parameterized one what its parameterization says). Asked outside the pass: the trials run on the
-        live buffers, whose rows the pass then computes again."""
+        live buffers, whose rows the pass then computes again. ``peek``: the decision kept for such a call, or None where
+        none is settled yet -- nothing run, nothing kept."""
         pt = sum_opts.get("pflow_temperature", 1.0)
         if propagation_alg != "LL" or pt != 1.0 or not self.node_mars.is_cuda:
             return frozenset()
@@ -582,6 +584,8 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
         seen = state.get(key)
         if isinstance(seen, frozenset):
             return seen
+        if peek:
+            return None
         if seen is None:                                     # (the first: the layers' launches settle in it)
             state[key] = 1
             return frozenset()
@@ -622,6 +626,63 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
                 fused.append(k)
         state[key] = frozenset(fused)
         return state[key]
+
+    def _value_sources(self, fused: frozenset, kwargs: dict, batch_size: int) -> Tuple[dict, frozenset]:
+        """A forward that keeps no input node's value (`forward(keep_input_values = False)`), with the product groups
+        `fused` handed to the sum groups above them: `({sum group: children_source}, the input layers not run)` -- the
+        input layers (by index) whose distribution gives this call's node values as a tensor (`Distribution.value_source`)
+        and whose every reader is such a sum group taking the source (`_value_source_plan`); a `children_source` is
+        `(src, row_stride, offsets, first_node)`."""
+        avail = {}
+        for idx, layer in enumerate(self.input_layer_group):
+            if layer.parameterization is not None:      # (an external parameterization writes the values itself)
+                continue
+            vs = layer.dist.value_source(layer, kwargs)
+            if vs is not None and vs[0].numel() == batch_size * vs[1]:
+                avail[idx] = vs
+        if not avail:
+            return {}, frozenset()
+        groups, skipped = self._value_source_plan(fused, frozenset(avail))
+        return ({k: (*avail[idx], self.input_layer_group[idx]._output_ind_range[0]) for k, idx in groups.items()},
+                skipped)
+
+    def _value_source_plan(self, fused: frozenset, avail: frozenset) -> Tuple[dict, frozenset]:
+        """`_value_sources`' structural part, decided once per (fused groups, input layers with a source) -- device reads
+        of the product groups' children (`element_children`): a sum group k + 1 reads input layer i's source where the
+        product group k below it is fused, of one child a product, every child a node of layer i (or the dummy node),
+        and every layer of the sum group a parameterized one whose parameterization takes a source
+        (`SumParameterization.reads_value_sources`); layer i is not run where no other product group reads its nodes."""
+        key = (fused, avail)
+        memo = self.__dict__.setdefault("_value_source_plans", {})
+        if key in memo:
+            return memo[key]
+        from pyjuice.layer.fused_children import element_children
+        tables = self.__dict__.get("_fused_child_tables")
+        if tables is None or len(tables) != len(self.inner_layer_groups):
+            tables = self.__dict__["_fused_child_tables"] = element_children(self)
+        ranges = {i: self.input_layer_group[i]._output_ind_range for i in avail}
+        groups, reads = {}, {}                          # (sum group -> layer; product group -> the layers it reads)
+        for k, lg in enumerate(self.inner_layer_groups):
+            if tables[k] is None:
+                continue
+            ch = tables[k][0].long()
+            reads[k] = {i for i, (lo, hi) in ranges.items() if bool(((ch >= lo) & (ch < hi)).any())}
+            if k not in fused or ch.size(1) != 1 or len(reads[k]) != 1 or k + 1 >= len(self.inner_layer_groups):
+                continue
+            (i,) = reads[k]
+            lo, hi = ranges[i]
+            c = ch[:, 0]
+            if not bool((((c >= lo) & (c < hi)) | (c == 0)).all()):
+                continue
+            if all(getattr(getattr(layer, "parameterization", None), "reads_value_sources", False)
+                   for layer in self.inner_layer_groups[k + 1]):
+                groups[k + 1] = i
+        # (a layer read by a product group whose sum group does not take its source: run as ever)
+        needed = {i for k, rd in reads.items() for i in rd if groups.get(k + 1) != i}
+        used = set(groups.values()) - needed
+        groups = {k1: i for k1, i in groups.items() if i in used}
+        memo[key] = (groups, frozenset(used))
+        return memo[key]
 
     def _unread_input_layers(self, kwargs: dict, compute_param_flows: bool) -> frozenset:
         """The input layers (by index) whose backward reads none of their nodes' flows in a call with these options: no
@@ -761,7 +822,8 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
                 cache: Optional[dict] = None, return_cache: bool = False, record_cudagraph: Optional[bool] = None, 
                 apply_cudagraph: bool = True, 
                 propagation_alg: Optional[Union[str,Sequence[str]]] = None, pflow_temperature: float = 1.0, 
-                _inner_layers_only: bool = False, _no_buffer_reset: bool = False, **kwargs):
+                _inner_layers_only: bool = False, _no_buffer_reset: bool = False,
+                keep_input_values: Optional[bool] = None, **kwargs):
         """
         Forward evaluation of the PC.
 
@@ -783,6 +845,16 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
 
         :param apply_cudagraph: replay a graph recorded under exactly this call's signature, if there is one
         :type apply_cudagraph: bool
+
+        :param keep_input_values: False: the caller reads no input node's value after the call. An input layer whose
+            distribution gives its nodes' values as a tensor of the call (`Distribution.value_source`: the evidence of a
+            `LatentSoftEvidence` layer), and whose every reader is a sum layer group that takes over the product group
+            between them (products of one child, `stream_children`) and reads such a source
+            (`SumParameterization.reads_value_sources`), is then not run: those groups read the values there
+            (`_value_sources`). Its rows of `node_mars` are left as they were set. None (the default): False for a
+            differentiable call (`differentiable = True`), True otherwise. Not taken with CUDA graphs, a missing mask, a
+            cache, custom input functions or tempered flows
+        :type keep_input_values: Optional[bool]
 
         :param differentiable: (keyword) return log-likelihoods differentiable in the call's tensors that require grad --
             external parameters (`external_params`) and evidence with a gradient (`categorical_evidence_logp`, ...) --,
@@ -874,29 +946,11 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
 
             ## Run forward pass ##
 
-            # Input layers
-            if not _inner_layers_only:
-                for idx, layer in enumerate(self.input_layer_group):
-                    if input_layer_fn is None:
-                        layer(inputs, self.node_mars, **kwargs)
-
-                    elif isinstance(input_layer_fn, str):
-                        assert hasattr(layer, input_layer_fn), f"Custom input function `{input_layer_fn}` not found for layer type {type(layer)}."
-                        getattr(layer, input_layer_fn)(inputs, self.node_mars, **kwargs)
-
-                    elif isinstance(input_layer_fn, Callable):
-                        ret = input_layer_fn(layer, inputs, self.node_mars, **kwargs)
-
-                        # If the layer is not handled by `input_layer_fn`, we assume it will return `False`
-                        if not ret and ret is not None:
-                            layer(inputs, self.node_mars, **kwargs)
-
-                    else:
-                        raise ValueError(f"Custom input function should be either a `str` or a `Callable`. Found {type(input_layer_fn)} instead.")
-
-            # Inner layers. Besides the buffers, everything they are given is in `sum_opts`, and a recorded
-            # graph is keyed on that dict (`_graph_key_options`), so no option can reach a captured pass
-            # without being part of its key.
+            # The inner layers' options (`sum_opts`, below) and whether the pass may record or replay a graph: made before
+            # the input layers -- which neither reads -- for the input layers a forward keeping no input node's value
+            # leaves unrun (`keep_input_values`, `_value_sources`: a sum group reads their nodes' values from the call's
+            # tensor instead, on the settled fusion of product groups -- never inside a recorded pass)
+            keep_inputs = (not differentiable) if keep_input_values is None else bool(keep_input_values)
             sum_opts = dict(kwargs, precision = self.precision, pflow_temperature = pflow_temperature)
             if self.__dict__.get("_sums_read_inputs", False):
                 # (a sum whose parameters read the leaf beside it reads the inputs: `SumParameterization.reads_sibling_leaf`)
@@ -916,6 +970,49 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
                 # `LowRank(top_k)` sums' latency mode; a call without it might be followed by `backward`, which
                 # recomputes)
                 sum_opts["_no_backward"] = True
+            # A `fast_inference` scope may turn graphs on for the whole block, so callers need not
+            # thread `record_cudagraph` through every call. Its contract -- parameters, and the
+            # buffers a capture bakes pointers to, do not move -- is what makes that sound, and the
+            # scope frees what it captured on exit.
+            from pyjuice.utils.fast_inference import cudagraphs_allowed, register_cudagraph_owner
+            if record_cudagraph or cudagraphs_allowed():
+                record, on_repeat = True, False
+            elif record_cudagraph is None:
+                record, on_repeat = self.cuda_graphs, True          # the circuit's default: OFF unless compiled with it
+            else:
+                record, on_repeat = False, False
+            sources, skipped = {}, frozenset()
+            if not keep_inputs and not record and input_layer_fn is None and cache is None and not return_cache and \
+                    not _inner_layers_only and not pflow_tempered_enabled and kwargs.get("missing_mask") is None:
+                fused0 = self._stream_fusion_groups(B, sum_opts, propagation_alg, op_groups, peek = True)
+                if fused0:
+                    sources, skipped = self._value_sources(fused0, kwargs, B)
+
+            # Input layers
+            if not _inner_layers_only:
+                for idx, layer in enumerate(self.input_layer_group):
+                    if idx in skipped:                  # (its nodes' values read from its source: `_value_sources`)
+                        continue
+                    if input_layer_fn is None:
+                        layer(inputs, self.node_mars, **kwargs)
+
+                    elif isinstance(input_layer_fn, str):
+                        assert hasattr(layer, input_layer_fn), f"Custom input function `{input_layer_fn}` not found for layer type {type(layer)}."
+                        getattr(layer, input_layer_fn)(inputs, self.node_mars, **kwargs)
+
+                    elif isinstance(input_layer_fn, Callable):
+                        ret = input_layer_fn(layer, inputs, self.node_mars, **kwargs)
+
+                        # If the layer is not handled by `input_layer_fn`, we assume it will return `False`
+                        if not ret and ret is not None:
+                            layer(inputs, self.node_mars, **kwargs)
+
+                    else:
+                        raise ValueError(f"Custom input function should be either a `str` or a `Callable`. Found {type(input_layer_fn)} instead.")
+
+            # Inner layers. Besides the buffers, everything they are given is in `sum_opts` (made above), and a
+            # recorded graph is keyed on that dict (`_graph_key_options`), so no option can reach a captured pass
+            # without being part of its key.
 
             def _run_inner_layers():
                 # The buffers and parameters looked up once, and a group without hooks called at its `forward` -- what
@@ -937,6 +1034,8 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
                         alg = propagation_alg[layer_id] if per_layer_alg else propagation_alg
                         extra = sum_opts if layer_id - 1 not in fused else \
                             dict(sum_opts, stream_children = self.__dict__["_fused_child_tables"][layer_id - 1])
+                        if layer_id in sources:         # (its products' children's values: `_value_sources`)
+                            extra = dict(extra, children_source = sources[layer_id])
                         if id(layer_group) in given:
                             run(node_mars, element_mars, params, propagation_alg = alg, op_params = op, **extra)
                         else:
@@ -945,17 +1044,6 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
                     else:
                         raise ValueError(f"Unknown layer type {type(layer)}.")
 
-            # A `fast_inference` scope may turn graphs on for the whole block, so callers need not
-            # thread `record_cudagraph` through every call. Its contract -- parameters, and the
-            # buffers a capture bakes pointers to, do not move -- is what makes that sound, and the
-            # scope frees what it captured on exit.
-            from pyjuice.utils.fast_inference import cudagraphs_allowed, register_cudagraph_owner
-            if record_cudagraph or cudagraphs_allowed():
-                record, on_repeat = True, False
-            elif record_cudagraph is None:
-                record, on_repeat = self.cuda_graphs, True          # the circuit's default: OFF unless compiled with it
-            else:
-                record, on_repeat = False, False
             # (the copy's buffer made outside a capture; whether this pass makes the copy -- eagerly or replayed from a
             # graph, which runs none of `_run_inner_layers` -- kept for the backward that follows)
             made = bool(op_groups) and self._param_operands(B, refresh = False) is not None
@@ -966,9 +1054,16 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
             # (the product layer groups this pass leaves to the stream kernels of the sum group above: decided before
             # the pass, outside a capture)
             fused = self._stream_fusion_groups(B, sum_opts, propagation_alg, op_groups)
+            if skipped and any(k - 1 not in fused for k in sources):
+                # (the fusion moved since it was read for the sources: the input layers left out run now, and every
+                # sum group reads their rows)
+                for idx in sorted(skipped):
+                    self.input_layer_group[idx](inputs, self.node_mars, **kwargs)
+                sources, skipped = {}, frozenset()
             self._run_inner_pass(_run_inner_layers, 0, (self.node_mars, self.element_mars, self.params),
                                  self._graph_key_options(sum_opts, propagation_alg = propagation_alg,
-                                                         param_operands = op_groups, stream_fusion = fused),
+                                                         param_operands = op_groups, stream_fusion = fused,
+                                                         value_sources = frozenset(sources)),
                                  record = record, apply = apply_cudagraph, record_on_repeat = on_repeat)
             self.__dict__["_param_operands_made"] = made
             if record:

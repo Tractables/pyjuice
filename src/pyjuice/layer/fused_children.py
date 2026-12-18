@@ -50,6 +50,37 @@ def form_elements(element_mars: torch.Tensor, node_mars: torch.Tensor, children:
         raise ValueError("`stream_children`: products of one or two children only.")
 
 
+def form_elements_source(element_mars: torch.Tensor, node_mars: torch.Tensor, children: Tuple[torch.Tensor, int],
+                         source) -> None:
+    """`form_elements` for products of one child where the children's values are in a SOURCE rather than in
+    ``node_mars`` (`children_source`: `(src, row_stride, offsets, first_node)` -- node `c`'s value for sample `b` at
+    `src.reshape(-1)[b * row_stride + offsets[c - first_node]]`, `Distribution.value_source`; a child outside that
+    layer read from ``node_mars``): what a layer handed the product group below and a source does where its own
+    kernels do not read the source."""
+    table, first = children
+    if table.size(1) != 1:
+        raise ValueError("`children_source`: products of one child only.")
+    src, stride, offs, lo = source
+    ch = table[:, 0].long()
+    B = element_mars.size(1)
+    element_mars[first:first + table.size(0)] = node_mars[ch]
+    inside = (ch >= lo) & (ch < lo + offs.numel())
+    rows = inside.nonzero()[:, 0]
+    element_mars[first + rows] = src.reshape(B, stride)[:, offs[ch[rows] - lo]].t()
+
+
+def form_elements_again(layer, element_mars: torch.Tensor, node_mars: torch.Tensor,
+                        children: Tuple[torch.Tensor, int]) -> None:
+    """`form_elements` in a BACKWARD (the product group below handed over, the layer's fused kernels not taking it): from
+    the children's source where the layer's last forward was handed one (`_fw_children_source`, set by
+    `ParameterizedSumLayer.forward`: the input layer below then not run, its rows of ``node_mars`` not the values)."""
+    src = layer.__dict__.get("_fw_children_source")
+    if src is not None:
+        form_elements_source(element_mars, node_mars, children, src)
+    else:
+        form_elements(element_mars, node_mars, children)
+
+
 def scatter_flows(node_flows: torch.Tensor, element_flows: torch.Tensor, children: Tuple[torch.Tensor, int],
                   rows: torch.Tensor) -> None:
     """Write the element flows of ``rows`` (int64 element rows) as their children's node flows (``children``: the

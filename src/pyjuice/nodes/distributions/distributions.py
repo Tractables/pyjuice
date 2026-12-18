@@ -153,6 +153,16 @@ class Distribution():
         """
         return None
 
+    def value_source(self, layer, kwargs):
+        """
+        The layer's node values in this forward as a gather from a tensor of the call, or None: `(src, row_stride,
+        offsets)` -- node `i`'s (layer-local) value for sample `b` is `src.reshape(-1)[b * row_stride + offsets[i]]`,
+        `src` float32 and contiguous, `offsets` int64 on its device. A forward that keeps no input node's value
+        (`TensorCircuit.forward(keep_input_values = False)`) may then leave the layer unrun and have the sum layers above
+        it read its nodes' values there (`SumParameterization.reads_value_sources`).
+        """
+        return None
+
     def post_fw_writes_all(self, layer, kwargs) -> bool:
         """
         Whether this forward's post-processing kernels (`post_fw_fns`, as their conditions select them for `kwargs`)

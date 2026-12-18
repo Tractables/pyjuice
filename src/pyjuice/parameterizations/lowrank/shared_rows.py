@@ -258,11 +258,31 @@ def _node_rows(layer, crow: torch.Tensor, children):
     return nodes
 
 
-def forward(desc, layer, ns_tensors, node_mars, element_mars, params, kwargs, children = None) -> None:
+def _source_offsets(layer, crow: torch.Tensor, children, source):
+    """The members' children's offsets in a sample's row of ``source`` (`children_source`: `(src, row_stride, offsets,
+    first_node)`, `Distribution.value_source`) where the product group below (``children``) is of one child a product
+    and every member's child is a node of the source's layer -- the kernels then read the source (`sr_em`'s source
+    mode) --, else None. Made once a (row table, source's offsets) pair (one sync)."""
+    nodes = _node_rows(layer, crow, children)
+    if nodes is None:
+        return None
+    offs, lo = source[2], source[3]
+    hit = layer.__dict__.get("_sr_source_offsets")
+    if hit is not None and hit[0] is nodes and hit[1] is offs:
+        return hit[2]
+    rel = nodes - lo
+    soff = offs[rel.clamp(0, offs.numel() - 1)].contiguous() if bool(((rel >= 0) & (rel < offs.numel())).all()) else None
+    layer.__dict__["_sr_source_offsets"] = (nodes, offs, soff)
+    return soff
+
+
+def forward(desc, layer, ns_tensors, node_mars, element_mars, params, kwargs, children = None, source = None) -> None:
     """The layer's node values and each node vector's `log Z` (`_lr_state`, `[B, M]`: one tensor for a family's members);
     what the backward reads kept on the layer (`_lr_shared`). ``children``: the product group below handed over
     (`stream_children`, its forward not run): products of one child read as their child's node values through the row
-    table (`_node_rows`), else formed first."""
+    table (`_node_rows`), else formed first. ``source``: their children's values in a tensor of the call
+    (`children_source`, the input layer below not run): read there (`_source_offsets`), else the products' values formed
+    from it."""
     from .forward import _rows_kwarg
     mod = _module()
     dev = node_mars.device
@@ -273,7 +293,15 @@ def forward(desc, layer, ns_tensors, node_mars, element_mars, params, kwargs, ch
     order, pos, R, itf, itb = _plan(kwargs, rows, B, fams[0][0][1][0].size(0), dev)
     tab, crow = _table(desc, layer, fams, dev)
     kids, rows_of = element_mars, crow                          # (the children's values: their buffer, its rows)
-    if children is not None:
+    stride = 0                                                  # (> 0: the values from a source, a sample's row)
+    if children is not None and source is not None:
+        soff = _source_offsets(layer, crow, children, source)
+        if soff is None:
+            from pyjuice.layer.fused_children import form_elements_source
+            form_elements_source(element_mars, node_mars, children, source)
+        else:
+            kids, rows_of, stride = source[0], soff, source[1]
+    elif children is not None:
         nodes = _node_rows(layer, crow, children)
         if nodes is None:
             from pyjuice.layer.fused_children import form_elements
@@ -292,7 +320,7 @@ def forward(desc, layer, ns_tensors, node_mars, element_mars, params, kwargs, ch
     AP = torch.empty(R, F, 2 if terms == 3 else 1, 64, KP, dtype = torch.float16, device = dev)
     BP = torch.empty(R, F, KP, NP, dtype = torch.float16, device = dev) if terms == 1 else None
     mod.sr_forward(tab, itf, order, pos, params, kids, rows_of, node_mars, LZ, LT, U, MX, AP, BP, B, M, N, NP, K, F,
-                   Nb, cbs, bs, KP, terms, _general(desc))
+                   Nb, cbs, bs, KP, terms, _general(desc), src_stride = stride)
     state = layer.__dict__["_lr_state"] = dict()
     layer.__dict__["_lr_h"] = dict()
     for f, fam in enumerate(fams):
