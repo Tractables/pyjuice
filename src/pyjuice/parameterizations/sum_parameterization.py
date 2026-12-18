@@ -113,6 +113,14 @@ class SumParameterization():
     #: `replaces_shared_forward` makes it own the node values.
     replaces_shared_backward: bool = False
 
+    #: Whether this parameterization's backward can leave out its children's flows where no one reads them: a call of
+    #: `TensorCircuit.backward(keep_input_flows = False)` whose input layers below a layer's product group read none of
+    #: their nodes' flows (no parameter flows to make, no evidence gradient asked) hands the layer `skip_child_flows`
+    #: (`ParameterizedSumLayer.backward`: the layer's `_bk_skip_child_flows`), and such a parameterization's kernels then
+    #: make neither the element flows nor the children's node flows -- the gradients and the statistics as ever.
+    #: `False` -- the default -- writes them all.
+    skips_child_flows: bool = False
+
     #: Whether a backward of the layers this parameterization serves takes `param_flows_mask` (`TensorCircuit.backward`):
     #: the samples whose flows its parameter flows -- and denominator flows -- take, every sample's node flows and
     #: gradients as without it. `False` -- the default -- refuses a mask (NotImplementedError) where it would serve a

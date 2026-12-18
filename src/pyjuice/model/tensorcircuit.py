@@ -623,6 +623,51 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
         state[key] = frozenset(fused)
         return state[key]
 
+    def _unread_input_layers(self, kwargs: dict, compute_param_flows: bool) -> frozenset:
+        """The input layers (by index) whose backward reads none of their nodes' flows in a call with these options: no
+        external parameterization, no parameter flows to make (none at all, or `compute_param_flows` off), and none of
+        the distribution's post-backward kernels asked (`Distribution.post_bp_fns`' conditions: an evidence gradient)."""
+        out = []
+        for idx, layer in enumerate(self.input_layer_group):
+            if layer.parameterization is not None:
+                continue
+            pf = getattr(layer, "param_flows", None)
+            if compute_param_flows and pf is not None and pf.numel() > 0:
+                continue
+            if any(cond(layer, kwargs) for _, cond, _ in getattr(layer.dist, "post_bp_fns", ())):
+                continue
+            out.append(idx)
+        return frozenset(out)
+
+    def _unread_child_groups(self, unread_inputs: frozenset, fused_bk: frozenset) -> frozenset:
+        """The sum layer groups (by index) of a backward whose children's flows no one reads: the group above a product
+        group it takes over (`fused_bk`) whose every child is a node of the input layers `unread_inputs` (or the dummy
+        node), every layer of it a parameterized one whose parameterization can leave those flows out
+        (`SumParameterization.skips_child_flows`). Decided once per set (a device read: the product groups' children)."""
+        key = (unread_inputs, fused_bk)
+        memo = self.__dict__.setdefault("_unread_child_groups_memo", {})
+        if key in memo:
+            return memo[key]
+        tables = self.__dict__.get("_fused_child_tables")
+        out = []
+        if tables is not None and fused_bk:
+            unread = torch.zeros(self.num_nodes, dtype = torch.bool, device = self.node_mars.device)
+            unread[0] = True                                      # (the dummy node: a product's padding)
+            for idx in unread_inputs:
+                lo, hi = self.input_layer_group[idx]._output_ind_range
+                unread[lo:hi] = True
+            groups = self.inner_layer_groups
+            for k in sorted(fused_bk):
+                if k + 1 >= len(groups) or tables[k] is None:
+                    continue
+                if not all(getattr(getattr(layer, "parameterization", None), "skips_child_flows", False)
+                           for layer in groups[k + 1]):
+                    continue
+                if bool(unread[tables[k][0].reshape(-1).long()].all()):
+                    out.append(k + 1)
+        memo[key] = frozenset(out)
+        return memo[key]
+
     def _stream_fusion_bk_groups(self, batch_size: int, sum_opts: dict, propagation_alg, op_groups) -> frozenset:
         """The product layer groups (by index) whose backward this backward leaves to the sum group above: that group's
         element flows by the stream kernel with the product fused into its merge, which writes the product's children's
@@ -1060,6 +1105,7 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
                  temper_eflow: bool = False,
                  compute_external_grads: bool = True,
                  param_flows_mask: Optional[torch.Tensor] = None,
+                 keep_input_flows: bool = True,
                  **kwargs):
         """
         Backward evaluation of the PC that computes node flows as well as parameter flows.
@@ -1082,6 +1128,14 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
 
         :param record_cudagraph: as in :func:`forward`; a backward given layer callbacks always runs eagerly
         :type record_cudagraph: Optional[bool]
+
+        :param keep_input_flows: False: the caller reads no input node's flow after the call (the differentiable mode's
+            backward). The input layers that read none of their nodes' flows either -- no parameter flows to make, no
+            evidence gradient asked (`_unread_input_layers`) -- are not run, and a sum layer group whose children are all
+            such nodes, through the product group below it that it takes over (`stream_children`), is told so
+            (`skip_child_flows`): its parameterization's kernels may leave those flows out
+            (`SumParameterization.skips_child_flows`). Their rows of `node_flows` are then left as they were set.
+        :type keep_input_flows: bool
 
         :param apply_cudagraph: as in :func:`forward`
         :type apply_cudagraph: bool
@@ -1240,6 +1294,8 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
                         alg = propagation_alg if isinstance(propagation_alg, str) else propagation_alg[layer_id]
                         extra = sum_opts if layer_id - 1 not in fused_bk else \
                             dict(sum_opts, stream_children = self.__dict__["_fused_child_tables"][layer_id - 1])
+                        if layer_id in skip_groups:
+                            extra = dict(extra, skip_child_flows = True)
                         run = _group_backward(layer_group)
                         if frozen_ids and any(id(l) in frozen_ids for l in layer_group.layers):
                             # (a frozen layer's element flows alone: the group's layers one by one)
@@ -1297,11 +1353,15 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
                 self._fix_graph_inputs(sum_opts, record, apply_cudagraph)
             fused_bk = (self._stream_fusion_bk_groups(B, sum_opts, propagation_alg, op_groups)
                         if no_callbacks and not _disable_buffer_init and cache is None else frozenset())
+            # (the input layers whose nodes' flows no one reads, and the sum groups that may leave their children's out)
+            unread_inputs = frozenset() if keep_input_flows or input_layer_fn is not None or return_cache else \
+                self._unread_input_layers(kwargs, compute_param_flows)
+            skip_groups = self._unread_child_groups(unread_inputs, fused_bk) if unread_inputs else frozenset()
             self._run_inner_pass(_run_inner_layers, 1,
                                  (self.node_flows, self.element_flows, self.node_mars, self.element_mars, self.params),
                                  self._graph_key_options(sum_opts, propagation_alg = propagation_alg,
                                                          param_operands = op_groups, stream_fusion_bk = fused_bk,
-                                                         frozen_layers = frozen_ids),
+                                                         frozen_layers = frozen_ids, skip_child_flows = skip_groups),
                                  record = use_graphs and record, apply = use_graphs and apply_cudagraph,
                                  record_on_repeat = on_repeat, reads_layer_states = True)
             if use_graphs and record:
@@ -1310,6 +1370,8 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
             # Compute backward pass for all input layers
             if not _inner_layers_only:
                 for idx, layer in enumerate(self.input_layer_group):
+                    if idx in unread_inputs:                    # (reads none of its nodes' flows: nothing to do)
+                        continue
                     if input_layer_fn is None:
                         # (an input layer with an external parameterization is told whether parameter flows are wanted)
                         extra = {} if layer.parameterization is None else {"_compute_param_flows": compute_param_flows}

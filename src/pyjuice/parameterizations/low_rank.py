@@ -241,6 +241,14 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameteriza
     #: A forward may be handed the product layer below, its own forward not run (`stream_fusion_plan`): the mixture's
     #: virtual batch reads the products' values from their children, every other pass forms them first
     fuses_stream_children = True
+
+    @property
+    def skips_child_flows(self) -> bool:
+        """Its children's flows left out where no one reads them (`SumParameterization.skips_child_flows`): the
+        `"exp_sum"` form's, by the shared-rows kernels' lean backward (`shared_rows.backward(child_flows = False)`); its
+        other passes write them all."""
+        return self.top_k is None and self.form == "exp_sum"
+
     @property
     def reads_param_operands(self) -> bool:
         """The virtual batch's plain kernels take the circuit's bf16 copy of tied fp32 parameters

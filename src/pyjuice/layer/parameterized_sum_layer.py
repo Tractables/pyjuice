@@ -866,6 +866,10 @@ class ParameterizedSumLayer(SumLayer):
         # (the product layer group below handed to this call, its passes not run: `SumLayer.backward`'s)
         sc = kwargs.pop("stream_children", None)
         self.__dict__["_bk_gated_call"] = len(ns_tensors) > 0
+        # (the children's flows read by no one in this call -- `TensorCircuit.backward(keep_input_flows = False)` --: a
+        #  parameterization whose kernels can leave them out does, `SumParameterization.skips_child_flows`)
+        skip = bool(kwargs.pop("skip_child_flows", False))
+        self.__dict__["_bk_skip_child_flows"] = skip
 
         if len(ns_tensors) == 0:
             # Nothing supplied for this layer -> it is a plain sum layer
@@ -930,14 +934,14 @@ class ParameterizedSumLayer(SumLayer):
         pkey, expected = self._backward_plan_key(ns_tensors, ns_grad_tensors, node_flows, node_mars, params,
                                                  param_flows, denom_param_flows, propagation_alg, kwargs)
         if pkey is not None:
-            pkey = None if pmask is not None else pkey + (op is not None, sc is not None)
+            pkey = None if pmask is not None else pkey + (op is not None, sc is not None, skip)
         if pkey is not None:
             plan = LaunchPlans.of(self).lookup(pkey)
             if plan is not None:
                 for launch in plan:
                     launch(node_flows, element_flows, node_mars, element_mars, params, param_flows, denom_param_flows,
                            kwargs)
-                if fallback is not None:
+                if fallback is not None and not skip:
                     scatter_flows(node_flows, element_flows, fallback, self._element_rows())
                 return None
         elif LaunchPlans.nested():
@@ -978,7 +982,7 @@ class ParameterizedSumLayer(SumLayer):
 
         if pkey is not None:
             LaunchPlans.of(self).store(pkey, rec, expected)
-        if fallback is not None:
+        if fallback is not None and not skip:
             scatter_flows(node_flows, element_flows, fallback, self._element_rows())
         return None
 

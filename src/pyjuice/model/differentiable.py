@@ -137,7 +137,7 @@ class _DifferentiableLLs(torch.autograd.Function):
                                                                           # were released by an earlier backward of the
                                                                           # graph: this call's values)
             pc.backward(inputs, ll_weights = run, compute_param_flows = ctx.pmask is not None,
-                        param_flows_mask = ctx.pmask, logspace_flows = True,
+                        param_flows_mask = ctx.pmask, logspace_flows = True, keep_input_flows = False,
                         allow_modify_flows = False, **rest, **evi_grads, **fold,
                         **({EXTERNAL_PARAMS_GRAD_KWARG: ext_grads} if ext_grads else {}))
             pc._release_external_params_grads()                           # (the destinations: autograd's from here)

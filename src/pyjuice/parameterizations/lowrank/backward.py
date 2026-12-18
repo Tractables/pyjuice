@@ -91,7 +91,8 @@ class _BackwardMixin:
             from . import shared_rows                           #  this backward: the product group below to them too)
             return shared_rows.backward(self, layer, ns_tensors, ns_grad_tensors, node_flows, element_flows,
                                         node_mars, element_mars, params, param_flows, denom_param_flows, kwargs,
-                                        gviews, fresh, *sr, stream_children = sc)
+                                        gviews, fresh, *sr, stream_children = sc,
+                                        child_flows = not layer.__dict__.get("_bk_skip_child_flows", False))
         geos = [self._geometry(layer, ns_info, dev) for ns_info, _ in ns_tensors]
         # (the product group below handed over: its children's values read and their flows written by the fp16
         #  kernels -- products of two children --, else formed / scattered here)
