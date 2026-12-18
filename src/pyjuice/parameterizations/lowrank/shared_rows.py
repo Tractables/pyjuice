@@ -9,8 +9,8 @@ sample that reads the row and every node vector that reads the slice.
 The logits from fp16 MMAs: at the default precision of the fp16-ROUNDED factors (A' = fl16(log2 e A), B' = fl16(B): one
 MMA a k16), as the default precision's fused kernels (`lowrank_exp_sum_h.cu`) take them; at `precision = "fp32"` of the
 factors split hi + lo (three MMAs a k16: ~2^-22 a factor). `dA`, `dB` from G split hi + lo too (fp16 each: ~2^-22 of G
--- a probability -- and 11 more bits of range than one fp16) with the factors' hi parts, A's lo part too at "fp32"; every
-probability-space sum fp32:
+-- a probability -- and 11 more bits of range than one fp16) with the factors' hi parts, A's lo part too at "fp32" (and
+B's, `LowRank(grad_precision = "fp32")`: dA at fp32's accuracy too); every probability-space sum fp32:
 
 * forward: a CTA an item (a row, up to `QF` of its samples) of a family -- the logits chunk by chunk of the children, each
   row's terms times each sample's factors on the children, summed in fp32; A', B' kept (fp16) for the backward;
@@ -348,9 +348,11 @@ def backward(desc, layer, ns_tensors, ns_grad_tensors, node_flows, element_flows
         nodes = _node_rows(layer, crow, stream_children)
         if nodes is not None:
             flows, rows_of, scatter = node_flows, nodes, None
+    # (the exact dA -- B's lo half too -- where the factors are split: `LowRank(grad_precision = "fp32")`)
+    xa = want_grads and terms == 3 and getattr(desc, "grad_precision", "auto") == "fp32"
     mod.sr_backward(tab, itb, run_len, order, pos, params, node_flows, node_mars, rows_of, LZ, LT, U, MX, AL, RH, SCE,
                     AP, BP, gsign, signs, pmask, rows, flows, param_flows, denom_param_flows if want_denom else None,
-                    want_grads, init, B, M, N, NP, K, F, R, Nb, cbs, bs, KP, terms, _general(desc))
+                    want_grads, init, B, M, N, NP, K, F, R, Nb, cbs, bs, KP, terms, _general(desc), XA = xa)
     if scatter is not None:
         from pyjuice.layer.fused_children import scatter_flows
         scatter_flows(node_flows, element_flows, scatter, crow)

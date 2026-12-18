@@ -756,7 +756,8 @@ __global__ void __launch_bounds__(NT, 1) sr_fw_kernel(
 // TERMS 1: A' and B' the forward's fp16 copies; 3: A' hi / lo the forward's copies, each warp's B fragments read raw
 // (fp32) into registers and split there, B's hi part stored for dA. G split hi + 2^-11 lo (fp16 each; its lo parts over
 // the samples' node terms, free once the samples are done): dA = G_hi B'_hi + 2^-11 G_lo B'_hi, dB = A'_hi G_hi + 2^-11
-// (A'_hi G_lo + A'_lo G_hi) (A'_lo: three terms)
+// (A'_hi G_lo + A'_lo G_hi) (A'_lo: three terms). XA (three terms, the EXACT dA: `LowRank(grad_precision = "fp32")`): dB
+// first, then B's lo part over A's (no longer read) and dA + 2^-11 G_hi B'_lo -- the factors' fp32 in both gradients
 template <int KP, int TERMS>
 struct BwGeo {
     static_assert(KP == 32 || KP == 64, "ranks padded to 32 or 64");
@@ -774,9 +775,10 @@ struct BwGeo {
     static constexpr int WORDS = TA * AH + BH + GH + ALW + RHW + ORW + CRW;
     static_assert(WORDS * 4 + 1024 <= 102400 / 2, "two CTAs an SM");
     static_assert(GH <= ALW + RHW, "G's lo parts over the node terms' room");
+    static_assert(TA == 1 || BH <= AH, "B's lo part over A's lo part (the exact dA)");
 };
 
-template <int KP, int TERMS, bool GRADS, bool FLOWS, bool DENOM, bool TT>
+template <int KP, int TERMS, bool GRADS, bool FLOWS, bool DENOM, bool TT, bool XA>
 __global__ void __launch_bounds__(NTB, 2) sr_bw_kernel(
         const long* __restrict__ tab, const int4* __restrict__ items, int n_items, int run_len,
         const long* __restrict__ order, const float* __restrict__ LT, const float* __restrict__ U,
@@ -786,6 +788,7 @@ __global__ void __launch_bounds__(NTB, 2) sr_bw_kernel(
         float* __restrict__ denom, int B, int M, int N, int NP, int K, int nf, int R, int Nb, int cbs, int bs,
         int init, unsigned long long* __restrict__ prof) {
     using Gm = BwGeo<KP, TERMS>;
+    static_assert(!XA || (TERMS == 3 && GRADS), "the exact dA: three terms, the gradients");
     constexpr int KS = Gm::KS, TA = Gm::TA;
     extern __shared__ __align__(128) float smf[];
     unsigned* const sAh = reinterpret_cast<unsigned*>(smf);              // [TA][64][AROW]: A' (hi, lo)
@@ -845,6 +848,21 @@ __global__ void __launch_bounds__(NTB, 2) sr_bw_kernel(
         const int v = x / BTN, j = j0 + x - v * BTN;
         sCR[x] = (v < nv && j < N) ? crow[fb[T_CR0 + v] + j] : 0;
     }
+    // (three terms) the warp's B fragments raw, row r's: a rank's term's B at the child's column
+    auto load_b = [&](int r_, float (&nb_)[KS][4]) {
+        const float* const b0 = term_B(tf0, r_) + cb0;
+        const float* const b1 = TT && K0 < K ? term_B(tf1, r_) + cb1 : b0;
+        const long w0 = TT ? tf0[TF_W] : N, w1 = TT && K0 < K ? tf1[TF_W] : 0;
+#pragma unroll
+        for (int ks = 0; ks < KS; ks++)
+#pragma unroll
+            for (int x = 0; x < 4; x++) {
+                const int k = 16 * ks + 2 * tq + (x & 1) + 8 * (x >> 1);
+                // (the address chosen, then one load: a choice of loads compiles to a branch a load, serialized)
+                const float* const p = (!TT || k < K0) ? b0 + k * w0 : b1 + (k - K0) * w1;
+                nb_[ks][x] = (jb < N && k < K) ? *p : 0.f;
+            }
+    };
 
     // an item's staged operands: A' (TA parts) [64][KP], one term B' [KP][its BTN children] (the forward's fp16
     // copies), its samples' node terms, rho_1 and indices (position-ordered: contiguous)
@@ -907,20 +925,7 @@ __global__ void __launch_bounds__(NTB, 2) sr_bw_kernel(
         // values (registers, a sample ahead from here on). (Loaded an item ahead instead, they spill: their spill stores
         // wait for the loads)
         float nb[KS][4];
-        if constexpr (TERMS == 3) {                                      // (a rank's term's B, at the child's column)
-            const float* const b0 = term_B(tf0, r) + cb0;
-            const float* const b1 = TT && K0 < K ? term_B(tf1, r) + cb1 : b0;
-            const long w0 = TT ? tf0[TF_W] : N, w1 = TT && K0 < K ? tf1[TF_W] : 0;
-#pragma unroll
-            for (int ks = 0; ks < KS; ks++)
-#pragma unroll
-                for (int x = 0; x < 4; x++) {
-                    const int k = 16 * ks + 2 * tq + (x & 1) + 8 * (x >> 1);
-                    // (the address chosen, then one load: a choice of loads compiles to a branch a load, serialized)
-                    const float* const p = (!TT || k < K0) ? b0 + k * w0 : b1 + (k - K0) * w1;
-                    nb[ks][x] = (jb < N && k < K) ? *p : 0.f;
-                }
-        }
+        if constexpr (TERMS == 3) load_b(r, nb);
         float2 nc = *reinterpret_cast<const float2*>(Uc + (long)pa * NP);
         float2 n0 = *reinterpret_cast<const float2*>(U0 + (long)pa * NP);
         float2 n1 = nv > 1 ? *reinterpret_cast<const float2*>(U1 + (long)pa * NP) : make_float2(NEG, NEG);
@@ -1143,52 +1148,57 @@ __global__ void __launch_bounds__(NTB, 2) sr_bw_kernel(
             // dA = G B'^T over the chunk's 64 children: the warp's 16 nodes (ng) x KP / 2 ranks (hh), added into the row's
             constexpr int NTA = KP / 16;                                 // (rank n-tiles a warp)
             const int rb = hh * (KP / 2);
-            float da[NTA][4];
-#pragma unroll
-            for (int x = 0; x < NTA; x++) da[x][0] = da[x][1] = da[x][2] = da[x][3] = 0.f;
             const uint32_t oGa = ((16 * ng + 8 * (lq & 1) + lr) * Gm::BROW + 4 * (lq >> 1)) * 4;
-            auto dA_pass = [&](uint32_t gbase) {
+            const uint32_t uBl = uA + Gm::AH * 4;                        // (XA: B's lo part, over A's once dB is made)
+            auto dA_all = [&]() {
+                float da[NTA][4];
 #pragma unroll
-                for (int kk = 0; kk < BTN / 16; kk++) {
-                    unsigned ga[4];
-                    ldsm4(ga, gbase + oGa + 32 * kk);
+                for (int x = 0; x < NTA; x++) da[x][0] = da[x][1] = da[x][2] = da[x][3] = 0.f;
+                auto dA_pass = [&](uint32_t gbase, uint32_t bbase) {
 #pragma unroll
-                    for (int pp = 0; pp < NTA / 2; pp++) {
-                        unsigned bt[4];
-                        ldsm4(bt, uB + ((rb + 16 * pp + 8 * (lq >> 1) + lr) * Gm::BROW + 4 * (lq & 1)) * 4 + 32 * kk);
-                        mma_acc(da[2 * pp], ga, bt[0], bt[1]);
-                        mma_acc(da[2 * pp + 1], ga, bt[2], bt[3]);
+                    for (int kk = 0; kk < BTN / 16; kk++) {
+                        unsigned ga[4];
+                        ldsm4(ga, gbase + oGa + 32 * kk);
+#pragma unroll
+                        for (int pp = 0; pp < NTA / 2; pp++) {
+                            unsigned bt[4];
+                            ldsm4(bt, bbase + ((rb + 16 * pp + 8 * (lq >> 1) + lr) * Gm::BROW + 4 * (lq & 1)) * 4 + 32 * kk);
+                            mma_acc(da[2 * pp], ga, bt[0], bt[1]);
+                            mma_acc(da[2 * pp + 1], ga, bt[2], bt[3]);
+                        }
                     }
-                }
-            };
-            dA_pass(uGl);                                                // (G's lo part: 2^-11 of it, first)
+                };
+                dA_pass(uGl, uB);                                        // (the lo parts: 2^-11 of them, first -- G's,
+                if constexpr (XA) dA_pass(uG, uBl);                      //  and B's for the exact dA)
 #pragma unroll
-            for (int x = 0; x < NTA; x++)
+                for (int x = 0; x < NTA; x++)
 #pragma unroll
-                for (int y = 0; y < 4; y++) da[x][y] *= LO_DOWN;
-            dA_pass(uG);
-            float* const dAr0 = term_gA(tf0, r);
-            float* const dAr1 = TT && K0 < K ? term_gA(tf1, r) : nullptr;
-            const int rA = 16 * ng + g;
+                    for (int y = 0; y < 4; y++) da[x][y] *= LO_DOWN;
+                dA_pass(uG, uB);
+                float* const dAr0 = term_gA(tf0, r);
+                float* const dAr1 = TT && K0 < K ? term_gA(tf1, r) : nullptr;
+                const int rA = 16 * ng + g;
 #pragma unroll
-            for (int x = 0; x < NTA; x++) {
-                const int k = rb + 8 * x + 2 * tq;
-                const bool s = TT && k >= K0;                            // (a pair k, k + 1 one term's: K0 even where
-                const int kt = s ? K - K0 : K0, kl = s ? k - K0 : k;     //  there is a term 1)
+                for (int x = 0; x < NTA; x++) {
+                    const int k = rb + 8 * x + 2 * tq;
+                    const bool s = TT && k >= K0;                        // (a pair k, k + 1 one term's: K0 even where
+                    const int kt = s ? K - K0 : K0, kl = s ? k - K0 : k; //  there is a term 1)
 #pragma unroll
-                for (int h = 0; h < 2; h++) {
-                    const int i = rA + 8 * h;
-                    if (i < M && k < K) {
-                        float* const d = (s ? dAr1 : dAr0) + (long)i * kt + kl;
-                        const float v0 = da[x][2 * h] * gun, v1 = da[x][2 * h + 1] * gun;
-                        if ((kt & 1) == 0) red_add2(d, v0, v1);
-                        else {
-                            red_add(d, v0);
-                            if (kl + 1 < kt) red_add(d + 1, v1);
+                    for (int h = 0; h < 2; h++) {
+                        const int i = rA + 8 * h;
+                        if (i < M && k < K) {
+                            float* const d = (s ? dAr1 : dAr0) + (long)i * kt + kl;
+                            const float v0 = da[x][2 * h] * gun, v1 = da[x][2 * h + 1] * gun;
+                            if ((kt & 1) == 0) red_add2(d, v0, v1);
+                            else {
+                                red_add(d, v0);
+                                if (kl + 1 < kt) red_add(d + 1, v1);
+                            }
                         }
                     }
                 }
-            }
+            };
+            if constexpr (!XA) dA_all();
             PROF_MARK(5)
             // dB = ln 2 A'^T G over the 64 nodes: the warp's rank m-tile mt, its MT child n-tiles from nt0
             constexpr int MT = KP / 16;
@@ -1267,6 +1277,23 @@ __global__ void __launch_bounds__(NTB, 2) sr_bw_kernel(
                     }
                     *d = v;
                 }
+            }
+            if constexpr (XA) {                                          // the exact dA: B's lo part over A's
+                __syncthreads();                                         // [D] dB made: A's lo part no longer read
+                float nbx[KS][4];
+                load_b(r, nbx);                                          // (the warp's B fragments again: L2's)
+                unsigned bxh[KS][2], bxl[KS][2];
+#pragma unroll
+                for (int ks = 0; ks < KS; ks++) {
+                    split_h2(nbx[ks][0], nbx[ks][1], bxh[ks][0], bxl[ks][0]);
+                    split_h2(nbx[ks][2], nbx[ks][3], bxh[ks][1], bxl[ks][1]);
+                }
+#pragma unroll
+                for (int ks = 0; ks < KS; ks += 2)                       // (B's layout, as its hi part's for dA)
+                    stsm4t(uBl + ((16 * (ks + (lq >> 1)) + 8 * (lq & 1) + lr) * Gm::BROW + 4 * w) * 4, bxl[ks][0],
+                           bxl[ks][1], bxl[ks + 1][0], bxl[ks + 1][1]);
+                __syncthreads();                                         // [D'] B's lo part
+                dA_all();
             }
         }
         PROF_MARK(6)
@@ -1381,7 +1408,7 @@ void sr_backward(torch::Tensor tab, torch::Tensor items, int64_t run_len, torch:
                  c10::optional<torch::Tensor> pmask, c10::optional<torch::Tensor> rows, torch::Tensor eflows,
                  c10::optional<torch::Tensor> pflows, c10::optional<torch::Tensor> denom, bool grads, bool init,
                  int64_t B, int64_t M, int64_t N, int64_t NP, int64_t K, int64_t nf, int64_t R, int64_t Nb, int64_t cbs,
-                 int64_t bs, int64_t KP, int64_t TERMS, bool TT, c10::optional<torch::Tensor> prof) {
+                 int64_t bs, int64_t KP, int64_t TERMS, bool TT, c10::optional<torch::Tensor> prof, bool XA) {
     const at::cuda::CUDAGuard guard(nflows.device());
     auto stream = at::cuda::getCurrentCUDAStream();
     const int* const MXU = MX.data_ptr<int>();
@@ -1408,30 +1435,32 @@ void sr_backward(torch::Tensor tab, torch::Tensor items, int64_t run_len, torch:
     TORCH_CHECK(ap != nullptr && (TERMS == 3 || bp != nullptr), "the forward's copies");
     const bool flows = pf != nullptr, den = flows && dn != nullptr;
     unsigned long long* pr = prof.has_value() ? reinterpret_cast<unsigned long long*>(prof->data_ptr<int64_t>()) : nullptr;
-#define SR_BW(KPV, TV, GR, FL, DN)                                                                                    \
-    if (TT) SR_BW_TT(KPV, TV, GR, FL, DN, true) else SR_BW_TT(KPV, TV, GR, FL, DN, false)
-#define SR_BW_TT(KPV, TV, GR, FL, DN, TTV)                                                                            \
+#define SR_BW(KPV, TV, GR, FL, DN, XAV)                                                                               \
+    if (TT) SR_BW_TT(KPV, TV, GR, FL, DN, true, XAV) else SR_BW_TT(KPV, TV, GR, FL, DN, false, XAV)
+#define SR_BW_TT(KPV, TV, GR, FL, DN, TTV, XAV)                                                                       \
     {                                                                                                                 \
         static bool attr = false;                                                                                     \
         if (!attr) {                                                                                                  \
-            smem_attr(sr_bw_kernel<KPV, TV, GR, FL, DN, TTV>, BwGeo<KPV, TV>::WORDS * 4);                              \
-            C10_CUDA_CHECK(cudaFuncSetAttribute(sr_bw_kernel<KPV, TV, GR, FL, DN, TTV>,                                \
+            smem_attr(sr_bw_kernel<KPV, TV, GR, FL, DN, TTV, XAV>, BwGeo<KPV, TV>::WORDS * 4);                         \
+            C10_CUDA_CHECK(cudaFuncSetAttribute(sr_bw_kernel<KPV, TV, GR, FL, DN, TTV, XAV>,                           \
                                                 cudaFuncAttributePreferredSharedMemoryCarveout, 100));                \
             attr = true;                                                                                              \
         }                                                                                                             \
-        sr_bw_kernel<KPV, TV, GR, FL, DN, TTV><<<grid, NTB, BwGeo<KPV, TV>::WORDS * 4, stream>>>(                     \
+        sr_bw_kernel<KPV, TV, GR, FL, DN, TTV, XAV><<<grid, NTB, BwGeo<KPV, TV>::WORDS * 4, stream>>>(                \
             tab_ptr(tab), itp, n_items, (int)run_len, reinterpret_cast<const long*>(order.data_ptr<int64_t>()),       \
             LT.data_ptr<float>(), U.data_ptr<float>(), reinterpret_cast<const float4*>(AL.data_ptr<float>()),        \
             RH.data_ptr<float>(), SCE.data_ptr<int>(), ap, bp, params.data_ptr<float>(),                              \
             reinterpret_cast<const long*>(crow.data_ptr<int64_t>()), eflows.data_ptr<float>(), pf, dn, (int)B, (int)M,\
             (int)N, (int)NP, (int)K, (int)nf, (int)R, (int)Nb, (int)cbs, (int)bs, init ? 1 : 0, pr);                  \
     }
-#define SR_BW_F(KPV, TV, GR)                                                                                          \
-    if (den) SR_BW(KPV, TV, GR, true, true) else if (flows) SR_BW(KPV, TV, GR, true, false)                           \
-    else SR_BW(KPV, TV, GR, false, false)
+#define SR_BW_F(KPV, TV, GR, XAV)                                                                                     \
+    if (den) SR_BW(KPV, TV, GR, true, true, XAV) else if (flows) SR_BW(KPV, TV, GR, true, false, XAV)                 \
+    else SR_BW(KPV, TV, GR, false, false, XAV)
 #define SR_BW_G(KPV, TV) \
-    if (grads) SR_BW_F(KPV, TV, true) else SR_BW_F(KPV, TV, false)
-    if (TERMS == 3) {
+    if (grads) SR_BW_F(KPV, TV, true, false) else SR_BW_F(KPV, TV, false, false)
+    if (TERMS == 3 && grads && XA) {                                     // (the exact dA)
+        if (KP == 64) SR_BW_F(64, 3, true, true) else SR_BW_F(32, 3, true, true)
+    } else if (TERMS == 3) {
         if (KP == 64) SR_BW_G(64, 3) else SR_BW_G(32, 3)
     } else {
         if (KP == 64) SR_BW_G(64, 1) else SR_BW_G(32, 1)
@@ -1453,5 +1482,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("pmask"), py::arg("rows"), py::arg("eflows"), py::arg("pflows"), py::arg("denom"), py::arg("grads"),
           py::arg("init"), py::arg("B"), py::arg("M"), py::arg("N"), py::arg("NP"), py::arg("K"), py::arg("nf"),
           py::arg("R"), py::arg("Nb"), py::arg("cbs"), py::arg("bs"), py::arg("KP"), py::arg("TERMS"), py::arg("TT"),
-          py::arg("prof") = py::none());
+          py::arg("prof") = py::none(), py::arg("XA") = false);
 }
