@@ -915,3 +915,54 @@ if __name__ == "__main__":
     test_hmm_latent_soft_evidence_coexists_with_soft_evidence_categorical()
     test_hmm_latent_soft_evidence_off_matches_plain_hmm()
     test_hmm_latent_soft_evidence_does_not_perturb_em()
+
+
+@pytest.mark.parametrize("group_size", [1, 3])
+@pytest.mark.parametrize("logspace_flows", [True, False])
+def test_latent_soft_evidence_cuda_kernels_match_triton(group_size, logspace_flows, monkeypatch):
+    """The CUDA kernels (`c_kernels/latent_softevi.cu`: tiled transposes) against the Triton ones: the forward's node
+    values bit for bit, every one of them (the layer's own zeros are not written under evidence), and the evidence's
+    gradient (a group's nodes added: atomics, any order) -- at sizes that are no multiple of the 64 x 64 tiles: 100
+    latents, 3 variables, a batch of 70."""
+    from pyjuice.nodes.distributions import c_kernels
+    if not c_kernels.latent_softevi_forward_available():
+        pytest.skip("the CUDA kernels do not build here")
+
+    device = torch.device("cuda:0")
+    num_latents, num_cats, batch_size, npos = 100, 5, 70, 3
+    num_groups = (num_latents + group_size - 1) // group_size
+
+    torch.manual_seed(0)
+    roots = []
+    for p in range(npos):
+        ni_emit = juice.inputs(2 * p, num_nodes = num_latents, dist = dists.Categorical(num_cats = num_cats))
+        ni_lat = juice.inputs(2 * p + 1, num_nodes = num_latents, dist = dists.LatentSoftEvidence(group_size = group_size))
+        roots.append(juice.summate(juice.multiply(ni_emit, ni_lat), num_nodes = 1))
+    ns = juice.summate(juice.multiply(*roots), num_nodes = 1)
+    ns.init_parameters(perturbation = 2.0)
+    pc = juice.compile(ns)
+    pc.to(device)
+
+    data = torch.randint(0, num_cats, [batch_size, 2 * npos], device = device)
+    E = torch.randn([batch_size, npos, num_groups], device = device).contiguous()
+    layer = [l for l in pc.input_layer_group if isinstance(l.dist, dists.LatentSoftEvidence)][0]
+    lo, hi = layer._output_ind_range
+
+    def run():
+        lls = pc(data, latent_evidence_logp = E)
+        vals = pc.node_mars[lo:hi].clone()
+        grad = torch.full_like(E, float("nan"))                      # (the call zeroes it)
+        pc.backward(data, logspace_flows = logspace_flows, latent_evidence_logp = E, latent_evidence_logp_grad = grad)
+        return lls, vals, grad
+
+    lls, vals, grad = run()
+    monkeypatch.setattr(c_kernels, "latent_softevi_forward_available", lambda: False)
+    lls_t, vals_t, grad_t = run()
+
+    assert torch.equal(vals, vals_t)
+    assert torch.equal(lls, lls_t)
+    # (node i: E[b, its variable's index, its latent's group])
+    ref = E[:, layer.var_idmapping[layer.vids.view(-1)], layer.nids // group_size].t()
+    assert torch.equal(vals, ref)
+    assert not torch.isnan(grad).any()
+    assert torch.allclose(grad, grad_t, rtol = 1e-5, atol = 1e-7)

@@ -153,6 +153,14 @@ class Distribution():
         """
         return None
 
+    def post_fw_writes_all(self, layer, kwargs) -> bool:
+        """
+        Whether this forward's post-processing kernels (`post_fw_fns`, as their conditions select them for `kwargs`)
+        write the value of every node of `layer`: the layer's own kernel (`fw_mar_fn` over all its nodes), whose values
+        they would overwrite, is then not run.
+        """
+        return False
+
     def preprocess_fw_kwargs(self, layer, kwargs):
         """
         Rewrite the forward's `kwargs` in place, before any post-processing kernel is dispatched.
