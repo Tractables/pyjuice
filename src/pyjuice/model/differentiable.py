@@ -18,7 +18,14 @@ read (`EXTERNAL_PARAMS_GRAD_SIGNS_KWARG`): no gradient a sample is kept. The cir
 parameters get no gradient here: their EM statistics are a backward of their own, on the pass they train on -- or, with
 the call's `param_flows_mask` (the samples of that pass), this backward's too: the flows of those samples added into
 the parameter flows (`backward(param_flows_mask = ...)`), weighted by |w| as every flow of the pass is, and so is the EM
-step's normalizer (`_cum_flow`).
+step's normalizer (`_cum_flow`). A sample of negative weight adds its statistics with their phases exchanged where the
+parameterization keeps a denominator statistic (`LowRank`'s "exp_sum" form: its F+ into F-, its F- into F+, so that F+ -
+F- is the gradient of the signed sum and both stay counts; `LL_SIGNS_KWARG`).
+
+With the call's `param_flows_weights` the statistics take those weights instead of w: the backward runs at |v| (the
+signs v's), and each sample's gradients are scaled by w / |v| (folded into the rows with the signs) -- the statistics
+then do not depend on how the loss is normalized (a loss divided by a batch's count gives gradients so divided, and
+the statistics of the paths' own weights), as when they are gathered by a backward of their own.
 
 A conditional in one call -- both of its passes one batch, the samples of a pass reading the same rows of tensors:
 
@@ -35,7 +42,7 @@ from __future__ import annotations
 import torch
 
 from pyjuice.layer.parameterized_sum_layer import EXTERNAL_PARAMS_KWARG, EXTERNAL_PARAMS_GRAD_KWARG, \
-    EXTERNAL_PARAMS_ROWS_KWARG, EXTERNAL_PARAMS_GRAD_SIGNS_KWARG
+    EXTERNAL_PARAMS_ROWS_KWARG, EXTERNAL_PARAMS_GRAD_SIGNS_KWARG, LL_SIGNS_KWARG
 
 
 def _evidence_names(pc) -> set:
@@ -83,8 +90,8 @@ class _DifferentiableLLs(torch.autograd.Function):
     """`lls` as an op of the call's tensors that require grad (`differentiable_entries`); see the module's notes."""
 
     @staticmethod
-    def forward(ctx, lls, pc, inputs, given, entries, pmask, *tensors):
-        ctx.pc, ctx.inputs, ctx.given, ctx.entries, ctx.pmask = pc, inputs, given, entries, pmask
+    def forward(ctx, lls, pc, inputs, given, entries, pmask, sweights, *tensors):
+        ctx.pc, ctx.inputs, ctx.given, ctx.entries, ctx.pmask, ctx.sweights = pc, inputs, given, entries, pmask, sweights
         ctx.run = pc.__dict__.get("_num_runs", 0)                        # (this forward's place among the circuit's passes)
         return lls.clone()
 
@@ -100,9 +107,22 @@ class _DifferentiableLLs(torch.autograd.Function):
         # weights gives zero gradients and adds nothing to the EM statistics)
         rest = {k: v for k, v in given.items() if k != EXTERNAL_PARAMS_KWARG}
         sign = torch.where(w < 0, -1.0, 1.0)
-        # (with a map of rows the backward folds the samples' gradients into the tensors' rows, each times its sign: the
-        # destinations have the tensors' own batch)
-        fold = {EXTERNAL_PARAMS_GRAD_SIGNS_KWARG: sign} if rows is not None else {}
+        v = ctx.sweights
+        if v is None:                                                     # (the statistics at |w|: a sample's gradients
+            run, mult, ssign = w.abs(), sign, sign                        #  its flows times its sign)
+        else:                                                             # (at |v|: a sample's gradients its flows times
+            v = v.float()                                                 #  w / |v|, its statistics' phases v's)
+            run = v.abs()
+            mult = torch.where(run > 0, w / run.clamp_min(1e-38), torch.zeros_like(w))
+            ssign = torch.where(v < 0, -1.0, 1.0)
+            torch._assert_async(((run > 0) | (w == 0)).all(), "`param_flows_weights`: 0 where the upstream gradient is not")
+        # (with a map of rows the backward folds the samples' gradients into the tensors' rows, each times its multiplier:
+        # the destinations have the tensors' own batch)
+        fold = {EXTERNAL_PARAMS_GRAD_SIGNS_KWARG: mult} if rows is not None else {}
+        # (where the backward takes parameter flows, the samples' signs too: a parameterization that keeps a denominator
+        #  statistic adds a negative sample's phases exchanged -- `LL_SIGNS_KWARG`)
+        if ctx.pmask is not None:
+            fold = dict(fold, **{LL_SIGNS_KWARG: ssign})
         # (the external gradients' destinations unzeroed: the backward initializes every one it is handed -- zeroed, or
         # stored by its first writer, or copied out of its own buffer; the evidence's are added into, from zero)
         ext_grads = {}
@@ -116,7 +136,7 @@ class _DifferentiableLLs(torch.autograd.Function):
                 pc(inputs, **given)                                       # (another pass ran since, or this one's tensors
                                                                           # were released by an earlier backward of the
                                                                           # graph: this call's values)
-            pc.backward(inputs, ll_weights = w.abs(), compute_param_flows = ctx.pmask is not None,
+            pc.backward(inputs, ll_weights = run, compute_param_flows = ctx.pmask is not None,
                         param_flows_mask = ctx.pmask, logspace_flows = True,
                         allow_modify_flows = False, **rest, **evi_grads, **fold,
                         **({EXTERNAL_PARAMS_GRAD_KWARG: ext_grads} if ext_grads else {}))
@@ -135,5 +155,5 @@ class _DifferentiableLLs(torch.autograd.Function):
                 if g.size(0) != w.size(0):
                     out.append(g.to(t.dtype))                         # (evidence of the rows' batch: signed and folded)
                     continue
-            out.append((g * sign.view(-1, *([1] * (g.dim() - 1))).to(g.dtype)).to(t.dtype))
-        return (None, None, None, None, None, None, *out)
+            out.append((g * mult.view(-1, *([1] * (g.dim() - 1))).to(g.dtype)).to(t.dtype))
+        return (None, None, None, None, None, None, None, *out)

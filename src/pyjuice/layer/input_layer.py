@@ -695,7 +695,9 @@ class InputLayer(Layer, nn.Module):
             return None
         kwargs.pop("param_flows_mask", None)
         kept = None
-        if pmask is not None and self.param_flows is not None:
+        # (a leaf without parameter flows -- evidence-only distributions, `num_param_flows` 0 -- has nothing for the mask
+        # to keep out: its rows neither saved nor masked)
+        if pmask is not None and self.param_flows is not None and self.param_flows.numel() > 0:
             grads = [k for k in getattr(self.dist, "call_kwargs", ()) if k.endswith("_grad") and kwargs.get(k) is not None]
             if grads:
                 raise NotImplementedError(f"`param_flows_mask` with the gradients {grads}: the plain leaf's kernels "

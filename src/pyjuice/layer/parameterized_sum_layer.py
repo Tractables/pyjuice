@@ -39,6 +39,12 @@ EXTERNAL_PARAMS_ROWS_KWARG = "external_params_rows"
 # its sign (the destinations' `fold`; `SumParameterization.takes_external_rows`)
 EXTERNAL_PARAMS_GRAD_SIGNS_KWARG = "_external_params_grad_signs"
 
+# Backward kwarg (private: `pc(..., differentiable = True)`'s, where its backward takes parameter flows) -- one sign a
+# sample, its upstream weight's (the backward runs at |w|): a parameterization that keeps a denominator statistic adds a
+# negative sample's statistics with their phases exchanged -- its F+ into F-, its F- into F+ -- so that F+ - F- is the
+# gradient of the signed sum and both stay counts (`LowRank`'s "exp_sum" passes; `SumParameterization.takes_ll_signs`)
+LL_SIGNS_KWARG = "_ll_signs"
+
 # Query kwarg (private: `juice.queries.conditional`'s and `juice.queries.sample`'s) -- a dict an inner layer's pass
 # records into what an input layer's read-out or draw needs of it, keyed as the two agree (`LowRank(top_k)`: a reading
 # sum's posterior counts of its leaf's slots, `SumParameterization.input_conditional`; the slot its draw took,
@@ -142,7 +148,8 @@ class StagedExternalParams(dict):
 
     A mapping of gradient destinations with a `fold` -- `(rows [B], signs [B])`, the private fold of
     `EXTERNAL_PARAMS_GRAD_SIGNS_KWARG` -- has the external tensors' own batch: a writer adds each sample's gradient into
-    the row it read (`rows[b]`) times its sign (the parameterizations that read through the map,
+    the row it read (`rows[b]`) times its multiplier -- its sign; with a differentiable call's `param_flows_weights`, its
+    upstream gradient over the weight its flows were taken at -- (the parameterizations that read through the map,
     :func:`SumParameterization.takes_external_rows`, write it so).
     """
     fresh = False
@@ -243,8 +250,19 @@ class StagedExternalParams(dict):
             torch._foreach_zero_(list(tensors))
 
 
+def slot_shapes(ns, parameterization, batch_size: int, call_batch: Optional[int] = None) -> Tuple:
+    """`parameterization.tensor_shapes(ns, batch_size)`, the slots it reads by sample (`per_sample_slots`) at
+    `call_batch` where that is given: the call's batch, where `external_params_rows` maps the samples onto the others'
+    rows (their batch `batch_size`)."""
+    shapes = parameterization.tensor_shapes(ns, batch_size)
+    if call_batch is None or call_batch == batch_size:
+        return shapes
+    own = parameterization.per_sample_slots(ns)
+    return tuple(((call_batch,) + tuple(sh[1:])) if slot in own else sh for slot, sh in enumerate(shapes))
+
+
 def validate_external_tensors(ns, parameterization, tensors: Any, batch_size: int, device,
-                              require_contiguous: bool = True) -> Tuple:
+                              require_contiguous: bool = True, call_batch: Optional[int] = None) -> Tuple:
     """
     Check externally supplied tensors against the layout the parameterization declares.
 
@@ -255,18 +273,20 @@ def validate_external_tensors(ns, parameterization, tensors: Any, batch_size: in
                                about to be *copied* into the staging buffer, which handles arbitrary
                                strides -- so the caller may hand over slices of whatever their own
                                head produced without paying for a `.contiguous()` per node.
+    :param call_batch: the call's batch where the tensors are read through a map of rows (`batch_size` then the
+                       map's tensors'): the slots read by sample have it (`slot_shapes`)
     """
     # The declared shapes are a function of the node and the batch size: computed once per pair (~1-2 us a call, and
     # every forward and backward validates each node's tensors), cached on the parameterization next to the node.
     shape_cache = parameterization.__dict__.setdefault("_tensor_shapes_cache", {})
-    hit = shape_cache.get((id(ns), batch_size))
+    hit = shape_cache.get((id(ns), batch_size, call_batch))
     if hit is not None and hit[0] is ns:
         shapes = hit[1]
     else:
-        shapes = parameterization.tensor_shapes(ns, batch_size)
+        shapes = slot_shapes(ns, parameterization, batch_size, call_batch)
         if len(shape_cache) >= 256:
             shape_cache.clear()
-        shape_cache[(id(ns), batch_size)] = (ns, shapes)
+        shape_cache[(id(ns), batch_size, call_batch)] = (ns, shapes)
 
     if torch.is_tensor(tensors):
         tensors = (tensors,)
@@ -873,7 +893,7 @@ class ParameterizedSumLayer(SumLayer):
         fallback = None
         if sc is not None and not (getattr(self.parameterization, "fuses_stream_children", False) and self._bk_fusion_ready(
                 node_flows.size(1), params.dtype, op_params is not None and self.parameterization.reads_param_operands
-                and self.__dict__.get("_reads_param_operands", False), param_flows is not None)):
+                and self.__dict__.get("_reads_param_operands", False), param_flows is not None, sc[0].size(1))):
             form_elements(element_mars, node_mars, sc)
             fallback, sc = sc, None
         self.__dict__["_bk_stream_children"] = sc
@@ -974,31 +994,36 @@ class ParameterizedSumLayer(SumLayer):
         per_node[sid:eid] = (flows if pmask is None else flows * pmask[None, :]).sum(dim = 1)
         self.parameterization.accumulate_denom_top_down(self, per_node, denom_param_flows, 1.0)
 
-    def _bk_fusion_ready(self, batch_size: int, dtype: torch.dtype, op: bool, param_flows: bool) -> bool:
+    def _bk_fusion_ready(self, batch_size: int, dtype: torch.dtype, op: bool, param_flows: bool,
+                         width: int = 2) -> bool:
         """`SumLayer._bk_fusion_ready`, a gated call's by the parameterization's records (`_stream_fusion_bk`)."""
         if not self.__dict__.get("_bk_gated_call", False):
-            return super()._bk_fusion_ready(batch_size, dtype, op, param_flows)
+            return super()._bk_fusion_ready(batch_size, dtype, op, param_flows, width)
         if getattr(self.parameterization, "stream_fusion_bk", None) is not None:   # (its own answer, asked every call)
-            return self._stream_fusion_bk(batch_size, dtype, op, param_flows)
+            return self._stream_fusion_bk(batch_size, dtype, op, param_flows, width)
         memo = self.__dict__.setdefault("_bk_fusion_ready_g", {})
-        key = (batch_size, dtype, op, param_flows)
+        key = (batch_size, dtype, op, param_flows, width)
         hit = memo.get(key)
         if hit is None:
-            hit = memo[key] = self._stream_fusion_bk(batch_size, dtype, op, param_flows)
+            hit = memo[key] = self._stream_fusion_bk(batch_size, dtype, op, param_flows, width)
         return hit
 
-    def _stream_fusion_bk(self, batch_size: int, dtype: torch.dtype, op: bool, param_flows: bool) -> bool:
+    def _stream_fusion_bk(self, batch_size: int, dtype: torch.dtype, op: bool, param_flows: bool,
+                          width: int = 2) -> bool:
         """`SumLayer._stream_fusion_bk` for this layer's last kind of call: a gated one's by its parameterization --
         what it answers itself where it makes the backward's flows (`SumParameterization.stream_fusion_bk`), else the
         records its backward keeps of the standard kernels (`_bk_stream_parts_g`: its element flows on the split
-        kernel; with parameter flows `_bk_par_deferred_g`, deferred) --, the plain one's by the standard backward's."""
+        kernel; with parameter flows `_bk_par_deferred_g`, deferred; products of two children) --, the plain one's by
+        the standard backward's."""
         if not self.__dict__.get("_bk_gated_call", False):
-            return super()._stream_fusion_bk(batch_size, dtype, op, param_flows)
+            return super()._stream_fusion_bk(batch_size, dtype, op, param_flows, width)
         if not getattr(self.parameterization, "fuses_stream_children", False):
             return False
         own = getattr(self.parameterization, "stream_fusion_bk", None)
         if own is not None:
-            return bool(own(self, batch_size, dtype, op, param_flows))
+            return bool(own(self, batch_size, dtype, op, param_flows, width))
+        if width != 2:
+            return False
         parts = self.__dict__.get("_bk_stream_parts_g", {}).get((batch_size, dtype, op))
         if not parts or not all(parts.get(pid) for pid in range(self.num_bk_partitions)):
             return False

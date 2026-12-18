@@ -63,6 +63,90 @@ class _LearningMixin:
                                    nchs[keep].contiguous(), cum_pflows, metadata]
         return kwargs
 
+    # ---------------------------------------------------------------------------------------------
+    # Frozen node groups: parameters no update moves
+    # ---------------------------------------------------------------------------------------------
+
+    def freeze_params(self, nodes) -> None:
+        """
+        Keep the parameters of sum node groups as they are: no update moves them. `mini_batch_em` and the optimizers
+        built on it -- :class:`~pyjuice.optim.Anemone`, :class:`~pyjuice.optim.MiniBatchEM`,
+        :class:`~pyjuice.optim.FullBatchEM`, :class:`~pyjuice.optim.SGD`, :class:`~pyjuice.optim.Adam` -- leave them
+        bit for bit (their update kernels skip the groups' blocks: no extra work) and update every other group as
+        before: EM exactly so (a node's update reads its own flows alone); the gradient optimizers' projection onto
+        normalized parameters reads the frozen values as they are. For parameters that are not the model's to learn --
+        a fixed start distribution, fixed mixture weights. Writes outside the optimizers (`set_params` before
+        compiling, writes into `params`) are not affected. A plain sum layer (no parameterization) whose every node group
+        is frozen computes no parameter flows in the backward (their slots in `param_flows` stay as they were, zero after
+        `init_param_flows`); its element flows are as before.
+
+        :param nodes: a sum node group of this circuit (`CircuitNodes`), or an iterable of them; a tied group freezes
+            its source, and so every copy of it. Input node groups are not supported (their layers update all their
+            nodes).
+        :type nodes: Union[CircuitNodes, Iterable[CircuitNodes]]
+        """
+        for ns in self._param_owners(nodes, "freeze_params"):
+            self._frozen_nodes()[id(ns)] = ns
+
+    def unfreeze_params(self, nodes) -> None:
+        """
+        Let the updates move the parameters of node groups frozen by `freeze_params` again.
+
+        :param nodes: as `freeze_params`'s (a group not frozen: nothing to do)
+        :type nodes: Union[CircuitNodes, Iterable[CircuitNodes]]
+        """
+        for ns in self._param_owners(nodes, "unfreeze_params"):
+            self._frozen_nodes().pop(id(ns), None)
+
+    @property
+    def frozen_params(self) -> tuple:
+        """The sum node groups whose parameters no update moves (`freeze_params`; a tied group by its source)."""
+        return tuple(self._frozen_nodes().values())
+
+    def _frozen_nodes(self) -> dict:
+        return self.__dict__.setdefault("_frozen_param_nodes", {})
+
+    def _frozen_param_ranges(self) -> list:
+        """The frozen groups' ranges in `params`, `(start, end)`."""
+        return [tuple(ns._param_range) for ns in self._frozen_nodes().values()]
+
+    def _frozen_layers(self) -> frozenset:
+        """The plain sum layers (no parameterization), by `id`, whose every node group is frozen (`freeze_params`; a tied
+        one by its source): no update reads their parameter flows, so the backward computes none (their element flows as
+        always). A parameterized layer's flows also feed its parameterization's gradients: kept."""
+        frozen = self._frozen_nodes()
+        if not frozen:
+            return frozenset()
+        key = frozenset(frozen)
+        hit = self.__dict__.get("_frozen_layers_")
+        if hit is not None and hit[0] == key:
+            return hit[1]
+        out = frozenset(id(layer) for group in self.inner_layer_groups if group.is_sum() for layer in group.layers
+                        if getattr(layer, "parameterization", None) is None and
+                        all(id(ns.get_source_ns() if ns.is_tied() else ns) in frozen for ns in layer.nodes))
+        self.__dict__["_frozen_layers_"] = (key, out)
+        return out
+
+    def _param_owners(self, nodes, name: str) -> list:
+        """`nodes` (a group or an iterable of them) as the groups that own their parameters: each a sum node group of
+        this circuit, a tied one by its source."""
+        from pyjuice.nodes import CircuitNodes
+        groups = [nodes] if isinstance(nodes, CircuitNodes) else list(nodes)
+        owners = []
+        for ns in groups:
+            if not isinstance(ns, CircuitNodes):
+                raise TypeError(f"`{name}` takes node groups (`CircuitNodes`), got {type(ns).__name__}.")
+            if ns.is_input():
+                raise NotImplementedError(f"`{name}`: input node groups are not supported -- their layers update all "
+                                          f"their nodes ({ns}).")
+            if not ns.is_sum():
+                raise ValueError(f"`{name}`: only sum node groups hold parameters ({ns}).")
+            src = ns.get_source_ns() if ns.is_tied() else ns
+            if not self._has_node(ns) or not src.provided("_param_range"):
+                raise ValueError(f"`{name}`: {ns} is not a node group of this circuit.")
+            owners.append(src)
+        return owners
+
     def mini_batch_em(self, step_size: float, pseudocount: float = 0.0, keep_zero_params: bool = False,
                       step_size_rescaling: bool = False, use_cudagraph: bool = False,
                       _apply_denom_correction: bool = True):
@@ -149,10 +233,14 @@ class _LearningMixin:
             denom_param_flows = self.denom_param_flows if _apply_denom_correction else None
             corrections = ([] if denom_param_flows is None
                            else list(self._denom_correction_nss().items()))
+            # (the frozen groups, `freeze_params`: no update at all -- left out of both)
+            frozen = self._frozen_param_ranges()
+            if frozen:
+                corrections = [(ns, s) for ns, s in corrections if tuple(ns._param_range) not in frozen]
 
             # Normalize and update parameters. The skipped ranges' results were previously computed here
             # and then overwritten -- ~94% of the sum parameters on a gated HMM.
-            exclude = [ns._param_range for ns, _ in corrections]
+            exclude = [ns._param_range for ns, _ in corrections] + frozen
             # Below fp32: the update on the fp32 master copy, stored in the same pass
             params = self.params if self.params.dtype == torch.float32 else self._params_master(sync = False)
             master = None if params is self.params else params

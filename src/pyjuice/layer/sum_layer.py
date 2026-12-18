@@ -733,11 +733,15 @@ class SumLayer(Layer, nn.Module):
         kernels honor none: for any such option the circuit keeps the product layer's passes."""
         return not extra
 
-    def _stream_fusion_bk(self, batch_size: int, dtype: torch.dtype, op: bool, param_flows: bool) -> bool:
+    def _stream_fusion_bk(self, batch_size: int, dtype: torch.dtype, op: bool, param_flows: bool,
+                          width: int = 2) -> bool:
         """Whether a backward of this layer at ``batch_size`` (its parameters' ``dtype``, given the bf16 copy or not:
-        ``op``; with parameter flows or not) can take `stream_children`: every backward partition's element flows
-        settled on the whole-partition stream kernel (recorded by the full dispatch: `_bk_stream_parts`), and with
-        parameter flows every forward partition's deferred (`_bk_par_deferred`), the fused modules available."""
+        ``op``; with parameter flows or not) can take `stream_children` of products of ``width`` children: products of
+        two (the fused merge's), every backward partition's element flows settled on the whole-partition stream kernel
+        (recorded by the full dispatch: `_bk_stream_parts`), and with parameter flows every forward partition's deferred
+        (`_bk_par_deferred`), the fused modules available."""
+        if width != 2:
+            return False
         parts = self.__dict__.get("_bk_stream_parts", {}).get((batch_size, dtype, op))
         if not parts or not all(parts.get(pid) for pid in range(self.num_bk_partitions)):
             return False
@@ -1017,7 +1021,8 @@ class SumLayer(Layer, nn.Module):
         self.__dict__["_bk_op_params"] = op
         fallback = None
         if stream_children is not None and not self._bk_fusion_ready(node_flows.size(1), params.dtype, op is not None,
-                                                                      param_flows is not None):
+                                                                      param_flows is not None,
+                                                                      stream_children[0].size(1)):
             # (this call's partitions not all settled on the fused kernels -- another shape than the decision's: the
             # product layer's values formed for the kernels that read them, the backward as without the tables, and its
             # element flows written as the children's node flows after: the bits of the product layer's passes)
@@ -1179,13 +1184,14 @@ class SumLayer(Layer, nn.Module):
                 for chids, cbs in zip(self.partitioned_chids, self.cs_block_sizes)])
         return rows
 
-    def _bk_fusion_ready(self, batch_size: int, dtype: torch.dtype, op: bool, param_flows: bool) -> bool:
+    def _bk_fusion_ready(self, batch_size: int, dtype: torch.dtype, op: bool, param_flows: bool,
+                         width: int = 2) -> bool:
         """`_stream_fusion_bk` for a call, kept until the records it reads change (one lookup a call)."""
         memo = self.__dict__.setdefault("_bk_fusion_ready_", {})
-        key = (batch_size, dtype, op, param_flows)
+        key = (batch_size, dtype, op, param_flows, width)
         hit = memo.get(key)
         if hit is None:
-            hit = memo[key] = self._stream_fusion_bk(batch_size, dtype, op, param_flows)
+            hit = memo[key] = self._stream_fusion_bk(batch_size, dtype, op, param_flows, width)
         return hit
 
     def is_sum(self):

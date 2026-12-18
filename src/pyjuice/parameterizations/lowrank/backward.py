@@ -14,6 +14,15 @@ from .forward import exp_sum_bf16, exp_sum_fused, exp_sum_module
 
 
 _EMPTY = {}
+_SIGNS_KW = []
+
+
+def _signs_kwarg() -> str:
+    """`LL_SIGNS_KWARG` (the layer module imports this one: looked up once)."""
+    if not _SIGNS_KW:
+        from pyjuice.layer.parameterized_sum_layer import LL_SIGNS_KWARG
+        _SIGNS_KW.append(LL_SIGNS_KWARG)
+    return _SIGNS_KW[0]
 
 
 def _empty(device) -> torch.Tensor:
@@ -75,12 +84,20 @@ class _BackwardMixin:
         gviews = kwargs.get("sum_external_params_grad")
         fresh = getattr(gviews, "fresh", False)                 # (destinations not zeroed: each one's first writer here
                                                                 #  initializes it -- `init` below)
+        sc = layer.__dict__.get("_bk_stream_children")
+        sr = self._shared_rows_bk(layer, ns_tensors, ns_grad_tensors, node_mars, element_mars, params, param_flows,
+                                  gviews, kwargs)
+        if sr is not None:                                      # (the forward took the shared-rows kernels, which serve
+            from . import shared_rows                           #  this backward: the product group below to them too)
+            return shared_rows.backward(self, layer, ns_tensors, ns_grad_tensors, node_flows, element_flows,
+                                        node_mars, element_mars, params, param_flows, denom_param_flows, kwargs,
+                                        gviews, fresh, *sr, stream_children = sc)
         geos = [self._geometry(layer, ns_info, dev) for ns_info, _ in ns_tensors]
         # (the product group below handed over: its children's values read and their flows written by the fp16
-        #  kernels, else formed / scattered here)
-        sc = layer.__dict__.get("_bk_stream_children")
-        if sc is not None and not all(self._h_bk_ok(layer, ns_info, grads, node_flows, element_flows)
-                                      for (ns_info, _), grads in zip(ns_tensors, ns_grad_tensors)):
+        #  kernels -- products of two children --, else formed / scattered here)
+        if sc is not None and not (sc[0].size(1) == 2 and all(
+                self._h_bk_ok(layer, ns_info, grads, node_flows, element_flows)
+                for (ns_info, _), grads in zip(ns_tensors, ns_grad_tensors))):
             from pyjuice.layer.fused_children import form_elements, scatter_flows
             form_elements(element_mars, node_mars, sc)
             self._post_backward(layer, ns_tensors, ns_grad_tensors, geos, None, node_flows, element_flows, node_mars,
@@ -103,10 +120,34 @@ class _BackwardMixin:
                                                                 #  synchronized every layer)
 
         want_denom = param_flows is not None and denom_param_flows is not None and self.apply_z_correction
+        # (the samples' rows of the factors, `external_params_rows`; `child_log_prior`; `terms`; the samples whose flows
+        #  the statistics take, `param_flows_mask`; their signs, `LL_SIGNS_KWARG`: the torch pass where the shared-rows
+        #  kernels do not serve, `_shared_rows_bk` -- the other fused kernels read a sample's own pair of factors and
+        #  take every sample's flows as they come)
+        rows, pmask, signs, shared, fold = self._shared_regime(param_flows, gviews, kwargs)
 
         for (ns_info, tensors), grads, geo in zip(ns_tensors, ns_grad_tensors, geos):
             denom = denom_param_flows if want_denom else None
             init = fresh and gviews.claim(grads)                # (the node vector its destination's first writer)
+            if shared:
+                assert self.form == "exp_sum", "the map of rows, `child_log_prior`, `param_flows_mask`: \"exp_sum\"'s"
+                if own:
+                    element_flows.index_fill_(0, geo["kids"], -float("inf"))
+                A, Bm = (t.float() for t in self._as_given(tensors))
+                rows_ = slice(ns_info.nid_start, ns_info.nid_end)
+                lef, Fp, Fm = self._backward_exp_sum_shared(
+                    A, Bm, self._dense_params(geo, params), self._child_values(geo, element_mars),
+                    node_flows[rows_, :].t(), node_mars[rows_, :].t(), state[id(ns_info.ns)], param_flows is not None,
+                    want_denom, grads, self._log_prior_of(tensors), rows, pmask, signs, fold, init)
+                kids = geo["kids"]
+                element_flows[kids, :] = torch.logaddexp(element_flows[kids, :],
+                                                         lef.t()[geo["cols"], :].to(element_flows.dtype))
+                if param_flows is not None:
+                    self._scatter_add(geo, param_flows, ns_info.ns._param_flow_range[0], Fp)
+                if want_denom:
+                    off = self._denom_offsets(layer)[id(ns_info.ns)][0]
+                    self._scatter_add(geo, denom_param_flows, off, Fm)
+                continue
             if self._exp_sum_backward_fused(layer, ns_info, tensors, grads, geo, node_flows, element_flows, node_mars,
                                             element_mars, params, param_flows, denom, exp_sum_bf16(kwargs), init, own,
                                             sc):
@@ -135,11 +176,38 @@ class _BackwardMixin:
                 off = self._denom_offsets(layer)[id(ns_info.ns)][0]
                 self._scatter_add(geo, denom_param_flows, off, Fm)
             if grads is not None:                                   # (the buffers in the storage's layout)
-                gA, gB = self._to_stored(dA, dB)
-                (grads[0].copy_ if init else grads[0].add_)(gA)
-                (grads[1].copy_ if init else grads[1].add_)(gB)
+                for g, v in zip(grads, self._to_stored(dA, dB)):
+                    (g.copy_ if init else g.add_)(v)
 
         return None
+
+    def _shared_regime(self, param_flows, gviews, kwargs) -> tuple:
+        """`(rows, pmask, signs, shared, fold)` of a backward: the map of rows (`external_params_rows`), the samples
+        whose flows the statistics take (`param_flows_mask`) and their signs (`LL_SIGNS_KWARG`) -- with parameter flows
+        --, whether it reads the factors as the shared-rows kernels do (those, `child_log_prior` or `terms`), and the
+        gradients' fold into the rows."""
+        rows = kwargs.get(lowrank_forward._rows_kwarg())
+        pmask = kwargs.get("param_flows_mask") if param_flows is not None else None
+        signs = kwargs.get(_signs_kwarg()) if param_flows is not None else None
+        shared = rows is not None or self.child_log_prior or self.terms is not None or pmask is not None or \
+            signs is not None
+        fold = getattr(gviews, "fold", None) if gviews is not None else None
+        return rows, pmask, signs, shared, fold
+
+    def _shared_rows_bk(self, layer, ns_tensors, ns_grad_tensors, node_mars, element_mars, params, param_flows, gviews,
+                        kwargs):
+        """`(pmask, signs, fold)` where the shared-rows kernels take this backward -- the forward took them and they
+        serve the call (`shared_rows.serves`) --, else None."""
+        if layer.__dict__.get("_lr_shared") is None:
+            return None
+        _, pmask, signs, shared, fold = self._shared_regime(param_flows, gviews, kwargs)
+        if not shared:
+            return None
+        from . import shared_rows
+        if not shared_rows.serves(self, layer, ns_tensors, node_mars, element_mars, params, kwargs,
+                                  grads = next((g for g in ns_grad_tensors if g is not None), None), fold = fold):
+            return None
+        return pmask, signs, fold
 
     def _h_bk_ok(self, layer, ns_info, grads, node_flows, element_flows) -> bool:
         """Whether a node vector's backward goes through the fp16 kernels (`_exp_sum_backward_fused`): its forward took
@@ -256,6 +324,68 @@ class _BackwardMixin:
         if want_denom:                                                       # sum_b f theta_b -> W, free of theta
             Fm = torch.where(theta > 0, Fm / theta, torch.zeros_like(Fm))
         return torch.cat(lef, dim = 0), Fp, Fm, dA, dB
+
+    def _backward_exp_sum_shared(self, A, Bm, theta, lc, lf, ln, lz, want_flows, want_denom, grads = None, C = None,
+                                 rows = None, pmask = None, signs = None, fold = None, init = False):
+        """
+        `_backward_exp_sum` with the samples' rows of the factors (`rows`), `child_log_prior`'s `C` (by sample), the samples
+        whose flows the statistics take (`pmask`) and their signs (`signs`) -> `(log element flows [B, N], F+ [M, N], W
+        [M, N])`, the gradients written into `grads` as the destinations take them: each sample's at its own place, or
+        where they fold (`fold = (rows, signs)`) `A`'s and `B`'s into the row it read times its sign and `C`'s at its own
+        place times its sign. `init`: the destinations unzeroed, written first here. A sample of negative sign adds its
+        F+ (`q`) to F- and its F- (`f theta_b`) to F+.
+        """
+        ltheta = theta.log()
+        M, N = ltheta.shape
+        lu = self._log_ratio(lf, ln + lz)                                    # log f / (n Z)
+        lv = self._log_ratio(lf, lz)                                         # log f / Z
+        lef = []
+        Fp = torch.zeros(M, N, dtype = torch.float32, device = theta.device) if want_flows else None
+        Fm = torch.zeros(M, N, dtype = torch.float32, device = theta.device) if want_denom else None
+        if grads is not None and init:
+            for g in grads:
+                g.zero_()
+        into, sgn = fold if fold is not None else (None, None)
+        for s, e in self._chunks(lc.size(0), ltheta.numel()):
+            Ab, Bb = self._factors(A, Bm, s, e, rows)
+            lw = torch.bmm(Ab, Bb)
+            lw += ltheta[None, :, :]
+            if C is not None:
+                lw += C[s:e, None, :]                                        # log theta g
+            lq = lw + lu[s:e, :, None]
+            lq += lc[s:e, None, :]                                           # log q
+            lef.append(torch.logsumexp(lq, dim = 1))                         # [b, N]
+            q = lq.exp_()
+            t = (lw + lv[s:e, :, None]).exp_()                               # f theta_b
+            if want_flows or want_denom:
+                w = torch.ones(e - s, dtype = q.dtype, device = q.device)
+                if pmask is not None:
+                    w = w * pmask[s:e].to(w.dtype)
+                neg = torch.zeros_like(w) if signs is None else (signs[s:e] < 0).to(w.dtype)
+                wp, wn = w * (1.0 - neg), w * neg                            # (a negative sample's phases exchanged)
+                if want_flows:
+                    Fp += torch.einsum("b,bij->ij", wp, q) + torch.einsum("b,bij->ij", wn, t)
+                if want_denom:
+                    Fm += torch.einsum("b,bij->ij", wp, t) + torch.einsum("b,bij->ij", wn, q)
+            if grads is not None:
+                q -= t                                                       # dLL / d log g
+                fac = self._to_stored(torch.bmm(q, Bb.transpose(1, 2)), torch.bmm(Ab.transpose(1, 2), q))
+                dC = q.sum(dim = 1) if C is not None else None
+                gC = grads[self.prior_slot] if C is not None else None
+                if into is None:                                             # (the factors' slots first, `C` last)
+                    for g, v in zip(grads, fac):
+                        (g[s:e].copy_ if init else g[s:e].add_)(v)
+                    if dC is not None:
+                        (gC[s:e].copy_ if init else gC[s:e].add_)(dC)
+                else:
+                    sg = sgn[s:e].to(q.dtype)
+                    for g, v in zip(grads, fac):
+                        g.index_add_(0, into[s:e], v * sg[:, None, None])
+                    if dC is not None:
+                        (gC[s:e].copy_ if init else gC[s:e].add_)(dC * sg[:, None])
+        if want_denom:                                                       # sum_b f theta_b -> W, free of theta
+            Fm = torch.where(theta > 0, Fm / theta, torch.zeros_like(Fm))
+        return torch.cat(lef, dim = 0), Fp, Fm
 
     def _backward_sum_exp(self, A, Bm, theta, lc, lf, ln, lz, want_flows, want_denom, want_grads):
         theta64 = theta.double()

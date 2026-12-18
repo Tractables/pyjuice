@@ -268,6 +268,15 @@ class SumParameterization():
         """
         return False
 
+    def per_sample_slots(self, ns) -> tuple:
+        """
+        The slots of `ns`'s tensors read BY SAMPLE also where `external_params_rows` maps the samples onto rows of the
+        others (:func:`takes_external_rows`): their batch is the call's, the others' the map's tensors' own; their
+        gradients stay per sample (where the destinations fold, each times its sample's sign). Such slots are read in
+        place (:func:`reads_in_place`). None by default.
+        """
+        return ()
+
     def reads_in_place(self, ns) -> bool:
         """
         Whether the FORWARD pass hands `ns`'s tensors to the layers as the caller gave them -- views of the

@@ -124,6 +124,47 @@ def get_exp_sum_h_module():
     return _exp_sum_h_module
 
 
+_shared_rows_module = None
+_shared_rows_attempted = False
+
+
+def get_shared_rows_module():
+    """The "exp_sum" form's passes over shared rows (`lowrank_shared_rows.cu`: a row's factors read by several samples,
+    `child_log_prior`, several node vectors on one slice -- `shared_rows.py`), or None if unavailable (warns once; silently
+    below compute capability 9.0, whose stmatrix and vector reductions they take): the layer then keeps its torch
+    passes. Plain CUDA."""
+    global _shared_rows_module, _shared_rows_attempted
+
+    if _shared_rows_attempted:
+        return _shared_rows_module
+
+    _shared_rows_attempted = True
+
+    if not ENABLE_CUDA_KERNELS:
+        return None
+
+    import torch
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (9, 0):
+        return None
+
+    flags = _compile_flags()
+    if flags is None:
+        return None
+
+    from pyjuice.utils.cuda_ext import jit_load
+    try:
+        _shared_rows_module = jit_load(
+            "pyjuice_lowrank_shared_rows_cuda",
+            sources = [os.path.join(_THIS_DIR, "lowrank_shared_rows.cu")],
+            extra_cuda_cflags = flags, verbose = False)
+    except Exception as e:
+        warnings.warn(
+            f"pyjuice CUDA kernel 'pyjuice_lowrank_shared_rows_cuda' failed to compile ({type(e).__name__}: {e}). "
+            "The shared-rows passes keep their torch passes.", RuntimeWarning)
+        _shared_rows_module = None
+    return _shared_rows_module
+
+
 _top_k_module = None
 _top_k_attempted = False
 

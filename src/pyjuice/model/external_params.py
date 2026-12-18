@@ -16,7 +16,7 @@ from pyjuice.nodes import CircuitNodes
 from pyjuice.layer import StagedExternalParams, EXTERNAL_PARAMS_KWARG, EXTERNAL_PARAMS_GRAD_KWARG, \
                           EXTERNAL_PARAMS_BUFFER_KWARG, EXTERNAL_PARAMS_GRAD_BUFFER_KWARG, EXTERNAL_PARAMS_ROWS_KWARG, \
                           EXTERNAL_PARAMS_GRAD_SIGNS_KWARG
-from pyjuice.layer.parameterized_sum_layer import GroupSlice, validate_external_tensors
+from pyjuice.layer.parameterized_sum_layer import GroupSlice, validate_external_tensors, slot_shapes
 from pyjuice.parameterizations.sum_parameterization import SumParameterization
 
 
@@ -355,10 +355,15 @@ class _ExternalParamsMixin:
         :note: for a parameterization with several tensors per node (low-rank factors, say) the value
                is a tuple of concatenated tensors, one per slot, each split the same way.
 
+        :note: an entry of `nodes` may be several nodes -- a tuple or a list -- that read the SAME slice: one
+               tensor serves them all, and their gradients add up in it (two copies of a position in a circuit
+               that reads it twice, say). Such a group is read in place only (its nodes' parameterization reads
+               the caller's tensors where they lie, `SumParameterization.reads_in_place`).
+
         :param name: the key to use in `sum_external_params`
         :type name: str
 
-        :param nodes: the nodes this group addresses, in slice order
+        :param nodes: the nodes this group addresses, in slice order (an entry: a node, or nodes sharing a slice)
         :type nodes: Sequence[CircuitNodes]
 
         :param dim: axis of the concatenation. Defaults to 1, the first non-batch axis; `0` is the
@@ -371,6 +376,15 @@ class _ExternalParamsMixin:
         assert len(nodes) > 0, f"External-parameter group '{name}' is empty."
         assert dim != 0, \
             "`dim = 0` is the batch axis; a group concatenates along a PARAMETER axis (default 1)."
+        # (an entry of several nodes: they read one slice -- the nodes listed flat, each its slice's index)
+        flat, slice_of = [], []
+        for i, entry in enumerate(nodes):
+            members = list(entry) if isinstance(entry, (tuple, list)) else [entry]
+            assert len(members) > 0, f"External-parameter group '{name}': entry {i} lists no node."
+            flat.extend(members)
+            slice_of.extend([i] * len(members))
+        aliased = len(flat) != len(nodes)
+        nodes = flat
 
         seen = set()
         for ns in nodes:
@@ -417,15 +431,29 @@ class _ExternalParamsMixin:
                         f"External-parameter group '{name}': node {i}'s slot-{slot} shape {tuple(got)} "
                         f"disagrees with node 0's {tuple(ref)} on an axis other than {axis}."
                     )
+        if aliased:                                             # (the nodes of one slice: one shape)
+            first = {}
+            for i, sl in enumerate(slice_of):
+                j = first.setdefault(sl, i)
+                assert tuple(map(tuple, shapes[i])) == tuple(map(tuple, shapes[j])), \
+                    f"External-parameter group '{name}': the nodes of entry {sl} read one slice, so they need one " \
+                    f"shape; got {tuple(map(tuple, shapes[j]))} and {tuple(map(tuple, shapes[i]))}."
 
         self.external_params_groups[name] = (list(nodes), int(dim))
+        self.__dict__.setdefault("_ext_group_slices", {})[name] = slice_of if aliased else None
         self._forget_group_plans()
+
+    def _group_slices(self, name: str) -> Optional[list]:
+        """The slice each node of group `name` reads (its entry's index: nodes listed together share one), or None where
+        every node reads its own (the i-th node the i-th slice)."""
+        return self.__dict__.get("_ext_group_slices", {}).get(name)
 
     def unregister_external_params_group(self, name: str) -> None:
         """Remove a group registered by :func:`register_external_params_group`."""
         assert name in self.external_params_groups, \
             f"No external-parameter group named '{name}'."
         del self.external_params_groups[name]
+        self.__dict__.get("_ext_group_slices", {}).pop(name, None)
         self._forget_group_plans()
 
     def _forget_group_plans(self) -> None:
@@ -451,6 +479,8 @@ class _ExternalParamsMixin:
         Every precondition is checked rather than assumed; anything unmet just returns None and the
         per-member path runs.
         """
+        if self._group_slices(name) is not None:              # (nodes sharing a slice: read in place only)
+            return None
         nodes, dim = self.external_params_groups[name]
 
         # `dim = 1` is what makes the concatenated axis the OUTERMOST storage axis, so that
@@ -501,6 +531,8 @@ class _ExternalParamsMixin:
         if key in memo:
             return memo[key]
         memo[key] = None
+        if self._group_slices(name) is not None:                # (nodes sharing a slice: read in place only)
+            return None
         nodes, dim = self.external_params_groups[name]
         if dim != 1 or not all(self._ext_ns_static(ns) == (True, ns) for ns in nodes):
             return None
@@ -562,6 +594,8 @@ class _ExternalParamsMixin:
         `storage_perm`, the default `to_storage`), each its own slots, of one shape, their slots evenly spaced in the
         buffer in the group's order (ascending) -- then a slot's members are `[T, B, n]` of the buffer (a stride a
         member) and the concatenation's `[B, T, n]` permuted. Else None: the per-node path takes it."""
+        if self._group_slices(name) is not None:              # (nodes sharing a slice: read in place only)
+            return None
         nodes, dim = self.external_params_groups[name]
         if dim != 1 or len(nodes) < 2:
             return None
@@ -620,6 +654,11 @@ class _ExternalParamsMixin:
                 f"`{EXTERNAL_PARAMS_KWARG}` names an unregistered external-parameter group: '{key}'. " \
                 f"Register it with `pc.register_external_params_group('{key}', [...])`."
             nodes, dim = self.external_params_groups[key]
+            if self._group_slices(key) is not None:
+                raise NotImplementedError(
+                    f"External-parameter group '{key}' has nodes sharing a slice: it is read in place only -- its "
+                    f"tensors float32 (or a dtype its nodes' parameterization takes) on the circuit's device, every "
+                    f"axis past the batch contiguous, the concatenation along the first axis after the batch.")
 
             if torch.is_tensor(tensors):
                 tensors = (tensors,)
@@ -714,7 +753,11 @@ class _ExternalParamsMixin:
             # so a staged dict really does come back round, and clearing here would break it.
             return None
 
+        # (the call's own batch where a map gives the samples their rows: the slots read by sample have it,
+        #  `SumParameterization.per_sample_slots`; None without a map)
+        call_batch = None
         if kwargs.get(EXTERNAL_PARAMS_ROWS_KWARG) is not None:
+            call_batch = batch_size
             batch_size = self._external_rows_batch(ns2tensors, kwargs, batch_size, owns_forward_state)
             if owns_forward_state:
                 self._staged_external_rows = kwargs[EXTERNAL_PARAMS_ROWS_KWARG]
@@ -751,7 +794,14 @@ class _ExternalParamsMixin:
         in_place, in_place_versions = {}, []
         keys = frozenset(ns2tensors)
         ns2tensors, in_place, in_place_versions, group_cats = self._take_in_place(
-            ns2tensors, batch_size, self._external_params_device())
+            ns2tensors, batch_size, self._external_params_device(), call_batch = call_batch)
+        if call_batch is not None and call_batch != batch_size:
+            for key in ns2tensors:                              # (a slot of the call's batch has no place in the buffer)
+                for ns in (self.external_params_groups[key][0] if isinstance(key, str) else (key,)):
+                    assert not ns.parameterization.per_sample_slots(ns), \
+                        f"`{EXTERNAL_PARAMS_ROWS_KWARG}`: {ns}'s tensors have slots read by sample; they are read in " \
+                        f"place only -- float32 (or a dtype its parameterization takes), every axis past the batch " \
+                        f"contiguous."
         if in_place and not ns2tensors:
             # (every entry read in place: what the steps below make of it -- the nodes whose storage group was
             # supplied, each handed its group's tensors, in the buffer's order -- from a plan kept per (keys,
@@ -893,7 +943,7 @@ class _ExternalParamsMixin:
             self._staged_external_params = views
 
     def _group_in_place_views(self, key: str, tensors, batch_size: int, device, aligned16: bool = False,
-                              lazy: bool = False):
+                              lazy: bool = False, call_batch: Optional[int] = None):
         """`{ns: its views}` of a group's concatenated `tensors`, split along the group's axis -- where that is the first
         after the batch and each tensor is fp32 (values: or a dtype every member takes, `external_dtypes`) on `device`,
         of the concatenation's exact shape, every axis past the batch contiguous (so is each member's view) --, else
@@ -902,16 +952,24 @@ class _ExternalParamsMixin:
         of a multiple of 4 floats (the concatenation's base and batch stride so, each member's offset a multiple of 4
         floats: kept with the extents). `lazy`: `(template, cats)` instead -- each member's `GroupSlice` (its starts and
         extents, kept with the plan) and the group's tensors this call: no view made (`StagedExternalParams.group_cats`
-        makes them where read)."""
+        makes them where read). `call_batch`: the call's batch where a map of rows gives the tensors a batch of their
+        own (`batch_size`): the slots read by sample have it (`slot_shapes`)."""
         memo = self.__dict__.setdefault("_ext_group_in_place", {})
-        plan = memo.get((key, batch_size))
+        plan = memo.get((key, batch_size, call_batch))
         if plan is None:
             nodes, dim = self.external_params_groups[key]
-            shapes = [tuple(tuple(sh) for sh in ns.parameterization.tensor_shapes(ns, batch_size)) for ns in nodes]
+            # (the slice each node reads: its own, or its entry's where nodes share one -- `_group_slices`; the extents
+            #  below are the slices', each taken from its first node)
+            of = self._group_slices(key) or list(range(len(nodes)))
+            firsts = {}
+            for i, sl in enumerate(of):
+                firsts.setdefault(sl, i)
+            shapes = [tuple(tuple(sh) for sh in slot_shapes(nodes[firsts[sl]], nodes[firsts[sl]].parameterization,
+                                                            batch_size, call_batch)) for sl in sorted(firsts)]
             slots = []
             for slot in range(len(shapes[0])):
                 sizes = [sh[slot] for sh in shapes]
-                if len(sizes[0]) < 3 or dim % len(sizes[0]) != 1 or \
+                if len(sizes[0]) < 2 or dim % len(sizes[0]) != 1 or \
                         any(sz[:1] + sz[2:] != sizes[0][:1] + sizes[0][2:] for sz in sizes):
                     slots = None
                     break
@@ -922,12 +980,12 @@ class _ExternalParamsMixin:
             if slots:
                 starts = [list(itertools.accumulate([0] + sizes[:-1])) for _, sizes, _ in slots]
                 all_sizes = tuple(list(sizes) for _, sizes, _ in slots)
-                template = {ns: GroupSlice(key, i, [st[i] for st in starts], [sl[1][i] for sl in slots], all_sizes)
-                            for i, ns in enumerate(nodes)}
-            plan = memo[(key, batch_size)] = (nodes, slots, template) if slots else False
+                template = {ns: GroupSlice(key, of[i], [st[of[i]] for st in starts], [sl[1][of[i]] for sl in slots],
+                                           all_sizes) for i, ns in enumerate(nodes)}
+            plan = memo[(key, batch_size, call_batch)] = (nodes, slots, template, of) if slots else False
         if plan is False:
             return None
-        nodes, slots, template = plan
+        nodes, slots, template, of = plan
         cats = (tensors,) if torch.is_tensor(tensors) else tuple(tensors) if isinstance(tensors, (tuple, list)) else ()
         if len(cats) != len(slots):
             return None
@@ -945,9 +1003,10 @@ class _ExternalParamsMixin:
                 splits.append(torch.split(cat, sizes, dim = 1))
         if lazy:
             return template, cats
-        return dict(zip(nodes, zip(*splits)))
+        per_slice = list(zip(*splits))                          # (nodes of one slice: one tuple, one destination)
+        return {ns: per_slice[of[i]] for i, ns in enumerate(nodes)}
 
-    def _take_in_place(self, ns2tensors: dict, batch_size: int, device) -> tuple:
+    def _take_in_place(self, ns2tensors: dict, batch_size: int, device, call_batch: Optional[int] = None) -> tuple:
         """`(the rest of ns2tensors, {ns: its tensors}, [(tensor, version)], {group key: its tensors})`: the entries
         whose nodes all read their tensors in place taken out of `ns2tensors` -- a group's split along its axis, a
         member's entry its `GroupSlice` (made into views where read: `StagedExternalParams.group_cats`) --,
@@ -965,14 +1024,14 @@ class _ExternalParamsMixin:
                 rest[key] = tensors
                 continue
             if isinstance(key, str):
-                lazy = self._group_in_place_views(key, tensors, batch_size, device, lazy = True)
+                lazy = self._group_in_place_views(key, tensors, batch_size, device, lazy = True, call_batch = call_batch)
                 if lazy is not None:
                     mine, cats_of[key] = lazy
                 else:
                     mine = None
             else:
                 ts = validate_external_tensors(key, key.parameterization, tensors, batch_size, device,
-                                               require_contiguous = False)
+                                               require_contiguous = False, call_batch = call_batch)
                 mine = {key: ts} if all(t.size(0) > 0 and _inner_contiguous(t) for t in ts) else None
             if mine is None:
                 rest[key] = tensors
@@ -1117,7 +1176,7 @@ class _ExternalParamsMixin:
                     f"`{kwarg_name}` contains a node that this PC did not compile with an external " \
                     f"parameterization: {ns}. Construct it with `pyjuice.summate(..., parameterization = ...)`."
 
-    def _take_in_place_grads(self, dsts: dict, batch_size: int) -> tuple:
+    def _take_in_place_grads(self, dsts: dict, batch_size: int, call_batch: Optional[int] = None) -> tuple:
         """`(the rest of dsts, {ns: its destinations}, [the caller's tensors to zero])`: the destinations the layers add
         into themselves, so no copy-out -- an entry every node of which read its tensors in place in the forward
         (`reads_in_place`), its tensors fp32 on the buffer's device with every axis past the batch contiguous and
@@ -1154,10 +1213,11 @@ class _ExternalParamsMixin:
                 rest[key] = tensors
                 continue
             if isinstance(key, str):
-                mine = self._group_in_place_views(key, tensors, batch_size, device, aligned16 = True)
+                mine = self._group_in_place_views(key, tensors, batch_size, device, aligned16 = True,
+                                                  call_batch = call_batch)
             else:
                 ts = validate_external_tensors(key, key.parameterization, tensors, batch_size, device,
-                                               require_contiguous = False)
+                                               require_contiguous = False, call_batch = call_batch)
                 mine = {key: ts} if all(t.size(0) > 0 and _inner_contiguous(t) and t.data_ptr() % 16 == 0 and
                                         t.stride(0) % 4 == 0 for t in ts) else None
             if mine is None:
@@ -1216,8 +1276,9 @@ class _ExternalParamsMixin:
         # destinations and the copy-out happens once the backward is done; `get_external_params_grad`
         # keeps working either way.
         dsts = kwargs.pop(EXTERNAL_PARAMS_GRAD_KWARG, None)
-        # (one sign a sample, the private fold of `pc(..., differentiable = True)`: the destinations at the tensors' own
-        # batch, each sample's gradient added into the row it read times its sign -- `StagedExternalParams.fold`; left in
+        # (one multiplier a sample -- its sign, or its upstream gradient over its statistics' weight --, the private fold of
+        # `pc(..., differentiable = True)`: the destinations at the tensors' own batch, each sample's gradient added into
+        # the row it read times its multiplier -- `StagedExternalParams.fold`; left in
         # the call's keywords for the layers whose evidence has the rows' batch, its gradients folded alike)
         signs = kwargs.get(EXTERNAL_PARAMS_GRAD_SIGNS_KWARG)
         fold = None
@@ -1225,9 +1286,13 @@ class _ExternalParamsMixin:
             rows = self.__dict__.get("_staged_external_rows")
             assert rows is not None, \
                 f"`{EXTERNAL_PARAMS_GRAD_SIGNS_KWARG}` folds the gradients into the rows of a map the forward read; it read none."
-            assert signs.numel() == batch_size, f"`{EXTERNAL_PARAMS_GRAD_SIGNS_KWARG}`: one sign a sample ({batch_size})."
+            assert signs.numel() == batch_size, f"`{EXTERNAL_PARAMS_GRAD_SIGNS_KWARG}`: one multiplier a sample ({batch_size})."
             fold = (rows, signs.to(device = rows.device, dtype = torch.float32))
+            # (the slots read by sample keep the call's batch: `per_sample_slots`)
+            call_batch = batch_size if self._staged_external_batch != batch_size else None
             batch_size = self._staged_external_batch
+        else:
+            call_batch = None
         self._external_grad_dsts = None
         self._external_grad_groups = None
         in_place_grads, zero = {}, []
@@ -1238,7 +1303,14 @@ class _ExternalParamsMixin:
             assert self._staged_external_params is not None, \
                 f"`{EXTERNAL_PARAMS_GRAD_KWARG}` was given, but the forward pass received no external " \
                 f"parameters."
-            dsts, in_place_grads, zero = self._take_in_place_grads(dsts, batch_size)
+            dsts, in_place_grads, zero = self._take_in_place_grads(dsts, batch_size, call_batch)
+            if call_batch is not None:
+                for key in dsts:                                # (a slot of the call's batch: written in place only)
+                    for ns in (self.external_params_groups[key][0] if isinstance(key, str) else (key,)):
+                        assert not ns.parameterization.per_sample_slots(ns), \
+                            f"`{EXTERNAL_PARAMS_GRAD_KWARG}` under a fold: {ns}'s destinations have slots of the " \
+                            f"call's batch; they are written in place only -- float32, every axis past the batch " \
+                            f"contiguous, 16-byte aligned runs."
             dsts = self._take_whole_grad_groups(dsts, batch_size)
             dsts = self._expand_external_params_groups(dsts, batch_size)
             for ns, tensors in dsts.items():

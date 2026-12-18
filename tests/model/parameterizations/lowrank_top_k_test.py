@@ -391,9 +391,11 @@ def test_rows_map_reads_the_rows_it_names():
 
 
 def test_rows_map_needs_a_parameterization_that_reads_through_it():
+    # (the "sum_exp" form reads its factors a sample's own: the map refused; "exp_sum" reads through it --
+    #  tests/layer/lowrank_shared_rows_test.py)
     with juice.set_block_size(4):
         leaf = inputs(0, num_node_blocks = 1, dist = dists.Categorical(num_cats = V))
-        ns = summate(leaf, num_node_blocks = 1, parameterization = LowRank(rank = 2))
+        ns = summate(leaf, num_node_blocks = 1, parameterization = LowRank(rank = 2, form = "sum_exp"))
         root = summate(multiply(ns, inputs(1, num_node_blocks = 1, dist = dists.Categorical(num_cats = V))),
                        num_node_blocks = 1, block_size = 1)
     pc = juice.compile(root)

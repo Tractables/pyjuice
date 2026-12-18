@@ -62,6 +62,15 @@ EXP_SUM_H_STREAM = True
 EXP_SUM_H_ONE = True
 
 
+def _rows_kwarg() -> str:
+    """`EXTERNAL_PARAMS_ROWS_KWARG` (the layer module imports this one: looked up once)."""
+    k = _ONCE.get("rows_kw")
+    if k is None:
+        from pyjuice.layer.parameterized_sum_layer import EXTERNAL_PARAMS_ROWS_KWARG
+        k = _ONCE["rows_kw"] = EXTERNAL_PARAMS_ROWS_KWARG
+    return k
+
+
 def exp_sum_bf16(kwargs) -> bool:
     """The fused kernels' products in bf16 (the default precision) or three-term TF32 (`precision = "fp32"`)."""
     return kwargs.get("precision", "auto") != "fp32"
@@ -199,6 +208,23 @@ def exp_sum_fused(desc, geo, tensors, params, node_mars, element_mars) -> bool:
     return exp_sum_module() is not None
 
 
+def _pairs_only(children, node_mars, element_mars):
+    """``children`` (the product group below handed over, `stream_children`) for the passes whose kernels take products
+    of two children (the virtual batch, `top_k`); products of one child -- the shared-rows kernels' -- formed here and
+    None handed on."""
+    if children is None or children[0].size(1) == 2:
+        return children
+    from pyjuice.layer.fused_children import form_elements
+    form_elements(element_mars, node_mars, children)
+    return None
+
+
+def _shared_rows_last(layer) -> bool:
+    """Whether the layer's last forward went through the shared-rows kernels (`shared_rows.forward`: what its backward
+    reads kept, `_lr_shared`; the virtual batch's keeps a tuple of `_lr_state`)."""
+    return layer.__dict__.get("_lr_shared") is not None and isinstance(layer.__dict__.get("_lr_state"), dict)
+
+
 class _ForwardMixin:
     """The forward of :class:`~pyjuice.parameterizations.low_rank.LowRank`, a base of it."""
 
@@ -209,30 +235,41 @@ class _ForwardMixin:
         below (``children``) to this layer's forward: taken where the forward goes through the mixture's virtual batch,
         whose `expand` then reads each product's value from its two children; with `top_k`, for products of two
         children: its kernels read each child's value as its product's through the table, its torch passes have the
-        values formed first (`top_k.sum_forward`)."""
+        values formed first (`top_k.sum_forward`); for products of one child, where the layer's last forward went
+        through the shared-rows kernels (`_shared_rows_last`), which read each child's value as its product's through
+        their row table (`shared_rows.forward`)."""
         if self.top_k is not None:
             return (children,) if children[0].size(1) == 2 else None
+        if children[0].size(1) == 1:
+            return (children,) if _shared_rows_last(layer) else None
         return (children,) if lowrank_virtual.fuses(self, layer, children) else None
 
-    def stream_fusion_bk(self, layer, batch_size: int, dtype, op: bool, param_flows: bool) -> bool:
+    def stream_fusion_bk(self, layer, batch_size: int, dtype, op: bool, param_flows: bool, width: int = 2) -> bool:
         """What `ParameterizedSumLayer._stream_fusion_bk` asks, for the circuit's decision and at every backward
-        handed the product group below (`_bk_stream_children`: its forward and backward not run): taken where this
-        layer's last forward went through the virtual batch (a backward at another batch size than that forward's is
-        refused whatever this says), whose backward then reads each product's value from its two children and writes
-        its flow as theirs; or through the fp16 exp_sum kernels (`_h_stream_bk`), whose backward does; with `top_k`,
-        always: its kernels store each child's flow as its product's children's through the table, its torch passes
-        write the element flows then the children's (`top_k.sum_backward`)."""
+        handed the product group below (`_bk_stream_children`: its forward and backward not run), products of
+        ``width`` children: of two, taken where this layer's last forward went through the virtual batch (a backward at
+        another batch size than that forward's is refused whatever this says), whose backward then reads each product's
+        value from its two children and writes its flow as theirs; or through the fp16 exp_sum kernels
+        (`_h_stream_bk`), whose backward does; with `top_k`, always: its kernels store each child's flow as its
+        product's children's through the table, its torch passes write the element flows then the children's
+        (`top_k.sum_backward`). Of one child, where the last forward went through the shared-rows kernels at this
+        batch, whose backward stores each product's flow as its child's through their row table
+        (`shared_rows.backward`)."""
         if self.top_k is not None:
-            return True
+            return width == 2
         if isinstance(layer.__dict__.get("_lr_state"), tuple):
-            return lowrank_virtual.fuses_bk()
-        return self._h_stream_bk(layer, batch_size)
+            return width == 2 and lowrank_virtual.fuses_bk()
+        if _shared_rows_last(layer):
+            return width == 1 and layer.__dict__["_lr_shared"][4].size(1) == batch_size     # (`LZ` [F, B, M])
+        return width == 2 and self._h_stream_bk(layer, batch_size)
 
     def stream_fusion_accepts(self, layer, extra: frozenset) -> bool:
         """`SumParameterization.stream_fusion_accepts`: with `top_k`, any options -- the product layer below changes
         only where its passes read the children's values and write their flows, whatever the call's other options (the
-        tokens, the evidence, the masks, the map of rows, a query's records); else the plain regime's alone."""
-        return self.top_k is not None or not extra
+        tokens, the evidence, the masks, the map of rows, a query's records); so where the layer's last forward went
+        through the shared-rows kernels (`_shared_rows_last`), which read their children through a table of rows
+        whatever the options; else the plain regime's alone."""
+        return self.top_k is not None or not extra or _shared_rows_last(layer)
 
     def forward(self, layer, ns_info, tensors, node_mars, element_mars, params, **kwargs) -> None:
         raise NotImplementedError("`LowRank` is served by `forward_layer`.")
@@ -248,21 +285,30 @@ class _ForwardMixin:
         if self.top_k is not None:                              # (the per-candidate form: the product layer below to it)
             from . import top_k as lowrank_top_k
             return lowrank_top_k.sum_forward(self, layer, ns_tensors, node_mars, element_mars, params, kwargs,
-                                             children = children)
+                                             children = _pairs_only(children, node_mars, element_mars))
         if lowrank_virtual.serves(self, layer, node_mars, element_mars):
             return lowrank_virtual.forward(self, layer, ns_tensors, node_mars, element_mars, params, kwargs,
-                                           stream_children = children)
-        if children is not None:                                # (handed the product layer: its values, as it forms them)
-            from pyjuice.layer.fused_children import form_elements
-            form_elements(element_mars, node_mars, children)
+                                           stream_children = _pairs_only(children, node_mars, element_mars))
 
         state = layer.__dict__["_lr_state"] = dict()
         rounded = layer.__dict__["_lr_h"] = dict()             # (the node vectors the fp16-rounded kernels took: their
                                                                 #  factors' fp16 copy, or empty -- read in place)
         holder = _staged(kwargs)
+        # (the samples' rows of the factors where a map gives them, `external_params_rows`; `child_log_prior`'s `C` by
+        #  sample; `terms`: none is the other fused kernels', which read a sample's own pair of factors)
+        rows = kwargs.get(_rows_kwarg())
+        shared = rows is not None or self.child_log_prior or self.terms is not None
+        layer.__dict__["_lr_shared"] = None
+        if shared and self.form == "exp_sum":                   # (the shared-rows kernels: a tile a (row, slice))
+            from . import shared_rows
+            if shared_rows.serves(self, layer, ns_tensors, node_mars, element_mars, params, kwargs):
+                return shared_rows.forward(self, layer, ns_tensors, node_mars, element_mars, params, kwargs, children)
+        if children is not None:                                # (handed the product layer: its values, as it forms them)
+            from pyjuice.layer.fused_children import form_elements
+            form_elements(element_mars, node_mars, children)
         for ns_info, tensors in ns_tensors:
             geo = self._geometry(layer, ns_info, node_mars.device)
-            if exp_sum_fused(self, geo, tensors, params, node_mars, element_mars):
+            if not shared and exp_sum_fused(self, geo, tensors, params, node_mars, element_mars):
                 _, _, Nb, cbs, bs = geo["grid"]
                 if exp_sum_h(self, kwargs):
                     given = _ahead_take(holder, ns_info.ns, tensors)       # (its copy, made by the forward before)
@@ -287,7 +333,7 @@ class _ForwardMixin:
             lc = self._child_values(geo, element_mars)
 
             if self.form == "exp_sum":
-                ln, lz = self._forward_exp_sum(A, Bm, theta.log(), lc)
+                ln, lz = self._forward_exp_sum(A, Bm, theta.log(), lc, self._log_prior_of(tensors), rows)
             else:
                 ln, lz = self._forward_sum_exp(A, Bm, theta.double(), lc)
 
@@ -301,12 +347,28 @@ class _ForwardMixin:
         step = max(1, LOWRANK_CHUNK_CELLS // max(cells, 1))
         return [(s, min(s + step, batch)) for s in range(0, batch, step)]
 
-    def _forward_exp_sum(self, A, Bm, ltheta, lc) -> Tuple[torch.Tensor, torch.Tensor]:
-        """`(log n, log Z)`, both `[B, M]`: `log w = log theta + A @ B` per sample, `Z = sum_j w`, `n = sum_j w c / Z`."""
+    def _log_prior_of(self, tensors) -> Optional[torch.Tensor]:
+        """`child_log_prior`'s `C [B, N]` (by sample) as float32, or None."""
+        return tensors[self.prior_slot].float() if self.child_log_prior else None
+
+    @staticmethod
+    def _factors(A, Bm, s: int, e: int, rows):
+        """Samples `s .. e`'s factors: their own rows, or the rows the map gives them (`rows`)."""
+        if rows is None:
+            return A[s:e], Bm[s:e]
+        r = rows[s:e]
+        return A.index_select(0, r), Bm.index_select(0, r)
+
+    def _forward_exp_sum(self, A, Bm, ltheta, lc, C = None, rows = None) -> Tuple[torch.Tensor, torch.Tensor]:
+        """`(log n, log Z)`, both `[B, M]`: `log w = log theta + A @ B (+ C)` per sample, `Z = sum_j w`, `n = sum_j w c /
+        Z`. `rows`: sample b's factors are row `rows[b]` of `A`, `B` (`C`, `lc` by sample)."""
         ln, lz = [], []
-        for s, e in self._chunks(A.size(0), ltheta.numel()):
-            lw = torch.bmm(A[s:e], Bm[s:e])                                  # [b, M, N]
+        for s, e in self._chunks(lc.size(0), ltheta.numel()):
+            Ab, Bb = self._factors(A, Bm, s, e, rows)
+            lw = torch.bmm(Ab, Bb)                                           # [b, M, N]
             lw += ltheta[None, :, :]
+            if C is not None:
+                lw += C[s:e, None, :]
             lz.append(torch.logsumexp(lw, dim = 2))
             lw += lc[s:e, None, :]
             ls = torch.logsumexp(lw, dim = 2)

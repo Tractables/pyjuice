@@ -136,11 +136,15 @@ class GradientOptimizer(CircuitOptimizer):
         # On parameters stored below fp32, their fp32 master copy -- stored back before the partition pass below reads
         # `params` (`param_dtype`)
         sum_params = self.pc._params_for_update()
-        sgd_par_update(sum_params, self.pc.param_flows, par_update_kwargs = self.pc.par_update_kwargs,
+        frozen = self.pc._frozen_param_ranges()                 # (`freeze_params`: their blocks left out, the clamp
+        kept = [sum_params[ps:pe].clone() for ps, pe in frozen]  #  undone on them)
+        sgd_par_update(sum_params, self.pc.param_flows, par_update_kwargs = self.pc._par_update_kwargs_excluding(frozen),
                        lr = lr_eff, keep_zero_params = False)
         for layer in self.pc.input_layer_group:
             sgd_input_layer_update(layer, lr = lr_eff)
         self._clamp_params(sum_params)
+        for (ps, pe), v in zip(frozen, kept):
+            sum_params[ps:pe].copy_(v)
         self.pc._store_updated_params()
 
         # (7) renormalize the (now unnormalized) circuit back onto the normalized manifold.
