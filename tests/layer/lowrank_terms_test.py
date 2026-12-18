@@ -4,7 +4,8 @@ through its `child_columns` -- against the same model given as one dense pair `(
 their `B_t` read column by column and stacked, made by autograd ops from the terms' tensors, so the reference's
 gradients are the terms' tensors' own); and the shared-rows CUDA kernels (`kernels/c/lowrank_shared_rows.cu`, the terms read
 in place) against the torch passes on the same circuit, at the default precision (fp16-rounded factors: the inputs
-pre-rounded so both evaluate one model) and at "fp32".
+pre-rounded so both evaluate one model) and at "fp32" -- there with `grad_precision = "fp32"` too (dA from B's lo half as well:
+every factor's gradient at fp32's accuracy).
 
 The circuit: a chain of S positions, each emitting a hard and a soft copy of its slot (a group entry of two nodes on one
 slice), samples reading their factors through `external_params_rows`, `child_log_prior`, one differentiable call with
@@ -173,6 +174,13 @@ def test_terms_descriptor():
     assert em != LowRank(rank = RE1 + RE2, child_log_prior = True)
     assert em != LowRank(terms = (LowRankTerm(RE1, child_columns = EM_COLS[::-1]), LowRankTerm(RE2)), child_log_prior = True)
     assert pickle.loads(pickle.dumps(em)) == em
+    ex = LowRank(terms = _em_terms(), child_log_prior = True, grad_precision = "fp32")
+    assert ex != em and ex.get_signature() == em.get_signature() + "_g32"
+    assert pickle.loads(pickle.dumps(ex)) == ex and pickle.loads(pickle.dumps(ex)).grad_precision == "fp32"
+    with pytest.raises(AssertionError):
+        LowRank(rank = 4, grad_precision = "fp16")
+    with pytest.raises(AssertionError):                                 # (the shared-rows kernels' option)
+        LowRank(rank = 4, form = "sum_exp", grad_precision = "fp32")
     with pytest.raises(AssertionError):
         LowRank(rank = 5, terms = _em_terms())                          # (not the terms' ranks' sum)
     with pytest.raises(AssertionError):
@@ -222,3 +230,27 @@ def test_terms_kernels_match_torch(precision):
         assert bool((fa <= fb).all())                                   # (the kernels' finite flows the torch passes' too)
         assert float((a[fa] - b[fa]).abs().max()) < 1e-3
         assert not bool((fb & ~fa).any()) or float(b[fb & ~fa].max()) < -1.0e3     # (e^-1e4 there: 0 in fp32)
+
+
+def test_terms_exact_dA_kernels_match_torch():
+    """`LowRank(grad_precision = "fp32")` at the circuit's precision "fp32": the kernels' dA from B's lo half too -- every
+    factor's gradient at fp32's accuracy against the torch passes (by default dA keeps B's fp16 rounding: ~2e-4 here)."""
+    if not torch.cuda.is_available() or shared_rows._module() is None:
+        pytest.skip("the shared-rows CUDA kernels are not available here")
+    pc, _ = _chain(LowRank(terms = _em_terms(), child_log_prior = True, grad_precision = "fp32"),
+                   LowRank(terms = _tr_terms(), child_log_prior = True, grad_precision = "fp32"), "fp32")
+    em, tr, rows, ev, w, pmask = _inputs(False)
+    shared_rows_enabled = shared_rows.ENABLED
+    try:
+        shared_rows.ENABLED = True
+        cu = _call(pc, em, tr, rows, ev, w, pmask, dense = False)
+        shared_rows.ENABLED = False
+        th = _call(pc, em, tr, rows, ev, w, pmask, dense = False)
+    finally:
+        shared_rows.ENABLED = shared_rows_enabled
+    assert _rel(cu["ll"], th["ll"]) < 1e-5
+    for i, (a, b) in enumerate(zip(cu["grads"], th["grads"])):
+        assert _rel(a, b) < 5e-5, i
+    assert _rel(cu["pf"], th["pf"]) < 1e-4
+    assert _rel(cu["dn"], th["dn"]) < 1e-4
+

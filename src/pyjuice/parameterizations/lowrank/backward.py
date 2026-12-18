@@ -91,15 +91,16 @@ class _BackwardMixin:
             from . import shared_rows                           #  this backward: the product group below to them too)
             return shared_rows.backward(self, layer, ns_tensors, ns_grad_tensors, node_flows, element_flows,
                                         node_mars, element_mars, params, param_flows, denom_param_flows, kwargs,
-                                        gviews, fresh, *sr, stream_children = sc)
+                                        gviews, fresh, *sr, stream_children = sc,
+                                        child_flows = not layer.__dict__.get("_bk_skip_child_flows", False))
         geos = [self._geometry(layer, ns_info, dev) for ns_info, _ in ns_tensors]
         # (the product group below handed over: its children's values read and their flows written by the fp16
         #  kernels -- products of two children --, else formed / scattered here)
         if sc is not None and not (sc[0].size(1) == 2 and all(
                 self._h_bk_ok(layer, ns_info, grads, node_flows, element_flows)
                 for (ns_info, _), grads in zip(ns_tensors, ns_grad_tensors))):
-            from pyjuice.layer.fused_children import form_elements, scatter_flows
-            form_elements(element_mars, node_mars, sc)
+            from pyjuice.layer.fused_children import form_elements_again, scatter_flows
+            form_elements_again(layer, element_mars, node_mars, sc)
             self._post_backward(layer, ns_tensors, ns_grad_tensors, geos, None, node_flows, element_flows, node_mars,
                                 element_mars, params, param_flows, denom_param_flows, gviews, fresh, kwargs)
             scatter_flows(node_flows, element_flows, sc, layer._element_rows())

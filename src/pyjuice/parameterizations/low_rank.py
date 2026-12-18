@@ -213,6 +213,16 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameteriza
                            spread goes from 0.3 to 4 nats, against bf16's 2e-5 .. 8e-4 and 1e-4 .. 1e-2; no entry
                            made 0). Under precision "fp32" the products stay fp32. The gradients are not affected.
     :type flow_precision: str
+
+    :param grad_precision: `"auto"` (default) or `"fp32"`, an OPT-IN for the shared-rows kernels at the circuit's
+                           precision "fp32" (`"exp_sum"` read through `external_params_rows`, `child_log_prior` or
+                           `terms`: `lowrank.shared_rows`): the factors' gradients there are tensor-core products of
+                           their hi + lo halves (fp16 each) -- dB of A's and G's halves, at fp32's accuracy either way;
+                           dA of G's halves and, by default, B's hi half alone (each entry of B rounded to fp16: ~2^-11
+                           relative, a log-space rounding), under `"fp32"` of B's lo half too (~2^-22, as the forward's
+                           logits): one more tensor-core pass and two barriers a work item of the backward. At the
+                           circuit's default precision the factors are fp16 already and the option changes nothing.
+    :type grad_precision: str
     """
 
     #: The node values are not the shared ones corrected: the scale differs for every pair, so they are made here
@@ -231,6 +241,21 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameteriza
     #: A forward may be handed the product layer below, its own forward not run (`stream_fusion_plan`): the mixture's
     #: virtual batch reads the products' values from their children, every other pass forms them first
     fuses_stream_children = True
+
+    @property
+    def reads_value_sources(self) -> bool:
+        """Takes a children's source with the product group below (`SumParameterization.reads_value_sources`): the
+        shared-rows kernels read it in place of the children's rows; every other pass has the products' values formed
+        from it first."""
+        return True
+
+    @property
+    def skips_child_flows(self) -> bool:
+        """Its children's flows left out where no one reads them (`SumParameterization.skips_child_flows`): the
+        `"exp_sum"` form's, by the shared-rows kernels' lean backward (`shared_rows.backward(child_flows = False)`); its
+        other passes write them all."""
+        return self.top_k is None and self.form == "exp_sum"
+
     @property
     def reads_param_operands(self) -> bool:
         """The virtual batch's plain kernels take the circuit's bf16 copy of tied fp32 parameters
@@ -255,7 +280,8 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameteriza
 
     def __init__(self, rank: Optional[int] = None, form: str = "exp_sum", apply_z_correction: bool = True,
                  tie_external: bool = False, flow_precision: str = "bf16", top_k: Optional[int] = None,
-                 child_log_prior: bool = False, terms: Optional[Sequence[LowRankTerm]] = None):
+                 child_log_prior: bool = False, terms: Optional[Sequence[LowRankTerm]] = None,
+                 grad_precision: str = "auto"):
         super(LowRank, self).__init__()
 
         if terms is not None:
@@ -276,6 +302,9 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameteriza
         assert top_k is None or form == "exp_sum", "`top_k` is a form of the \"exp_sum\" scale."
         assert not child_log_prior or (form == "exp_sum" and top_k is None), \
             "`child_log_prior` is a form of the \"exp_sum\" scale without `top_k`."
+        assert grad_precision in ("auto", "fp32"), f"`grad_precision` must be \"auto\" or \"fp32\", got {grad_precision!r}."
+        assert grad_precision == "auto" or (form == "exp_sum" and top_k is None), \
+            "`grad_precision = \"fp32\"` is the shared-rows kernels' (the \"exp_sum\" scale without `top_k`)."
 
         self.rank = rank
         self.form = form
@@ -285,6 +314,7 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameteriza
         self.top_k = top_k
         self.child_log_prior = bool(child_log_prior)
         self.terms = terms
+        self.grad_precision = grad_precision
 
     # ------------------------------------------------------------------ identity
 
@@ -292,16 +322,17 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameteriza
         return f"LowRank_{self.form}_r{self.rank}" + ("" if self.apply_z_correction else "_noz") + \
             ("_tied" if self.tie_external else "") + ("_f8" if self.flow_precision == "fp8" else "") + \
             ("" if self.top_k is None else f"_k{self.top_k}") + ("_lp" if self.child_log_prior else "") + \
-            ("" if self.terms is None else "_t" + "+".join(t.signature() for t in self.terms))
+            ("" if self.terms is None else "_t" + "+".join(t.signature() for t in self.terms)) + \
+            ("_g32" if self.grad_precision == "fp32" else "")
 
     def _get_constructor(self):
         return LowRank, {"rank": self.rank, "form": self.form, "apply_z_correction": self.apply_z_correction,
                          "tie_external": self.tie_external, "flow_precision": self.flow_precision, "top_k": self.top_k,
-                         "child_log_prior": self.child_log_prior, "terms": self.terms}
+                         "child_log_prior": self.child_log_prior, "terms": self.terms, "grad_precision": self.grad_precision}
 
     def __reduce__(self):
         return (self.__class__, (self.rank, self.form, self.apply_z_correction, self.tie_external, self.flow_precision,
-                                 self.top_k, self.child_log_prior, self.terms))
+                                 self.top_k, self.child_log_prior, self.terms, self.grad_precision))
 
     def validate_ns(self, ns) -> None:
         """On input nodes: a `SoftEvidenceCategorical` leaf (its candidates are what `top_k` counts), with `top_k`; never

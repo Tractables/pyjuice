@@ -8,6 +8,7 @@ from typing import Tuple, Optional, Any
 
 from .distributions import Distribution
 from pyjuice.utils.kernel_launcher import triton_jit
+from . import c_kernels
 
 
 def _layer_latent_dims(layer):
@@ -42,6 +43,26 @@ def _check_evidence_tensor(layer, tensor, name, batch_size):
     assert tensor.size(2) >= num_groups, \
         f"`{name}` has {tensor.size(2)} latent groups, but the layer defines {num_groups} " \
         f"({num_latents} nodes per variable at group_size {group_size})."
+
+
+def _stores_cover_every_slot(layer, tensor):
+    """
+    Whether the backward's stores write every slot of `tensor` (`[B, ext_num_vars, num_latents]`): group size 1 (plain
+    stores), the tensor's shape the layer's own, and the layer's nodes a one-to-one map onto its slots (checked once a
+    layer: a device read, cached like `_layer_latent_dims`).
+    """
+    if layer.nodes[0].dist.group_size != 1:
+        return False
+    num_vars, num_latents = _layer_latent_dims(layer)
+    if tensor.size(1) != num_vars or tensor.size(2) != num_latents:
+        return False
+    full = getattr(layer, "_latent_softevi_one_to_one", None)
+    if full is None:
+        slots = layer.var_idmapping[layer.vids.view(-1)] * num_latents + layer.nids
+        full = slots.numel() == num_vars * num_latents and \
+            bool(torch.bincount(slots, minlength = num_vars * num_latents).eq(1).all())
+        layer._latent_softevi_one_to_one = full
+    return full
 
 
 def _condition_apply_fw_kernel(layer, kwargs):
@@ -82,8 +103,9 @@ def _prep_args_apply_bk_kernel(layer, kwargs):
     # At `group_size = 1` every `(b, lvid, nid)` slot is written by exactly one node and the kernel uses
     # a plain store; above that, a slot is shared by a group and the kernel accumulates into it. Either
     # way the zeroing is what makes untouched slots (padding latents/variables) well-defined -- and it is
-    # required for the accumulating case to be correct.
-    latent_evidence_logp_grad.zero_()
+    # required for the accumulating case to be correct. Not needed where the stores cover every slot.
+    if not _stores_cover_every_slot(layer, latent_evidence_logp_grad):
+        latent_evidence_logp_grad.zero_()
 
     target_kwargs["latent_evidence_logp_grad_ptr"] = latent_evidence_logp_grad
 
@@ -98,6 +120,48 @@ def _prep_args_apply_bk_kernel(layer, kwargs):
     target_kwargs["BLOCK_SIZE"] = 1024
 
     return target_kwargs, None
+
+
+class _ForwardPost:
+    """The forward's post-processing kernel as `InputLayer._run_post` launches one (`kernel[grid](**kwargs)`): the CUDA
+    transpose of `c_kernels/latent_softevi.cu` (read along the nodes, written along the samples) where it builds and
+    `node_mars` is a plain float32 buffer, else the Triton kernel (its lanes along the batch: each lane's read a whole
+    evidence row apart)."""
+
+    def __init__(self, triton_kernel):
+        self.triton_kernel = triton_kernel
+
+    def __getitem__(self, grid):
+        def launch(**kw):
+            nm = kw["node_mars_ptr"]
+            if nm.is_cuda and nm.dtype == torch.float32 and nm.is_contiguous() and kw["num_vars_per_node"] == 1 and \
+                    c_kernels.latent_softevi_forward_available():
+                c_kernels.latent_softevi_forward(kw["latent_evidence_logp_ptr"], nm, kw["vids_ptr"], kw["var_idmapping_ptr"],
+                                                 kw["nids_ptr"], kw["node_offset"], kw["layer_num_nodes"],
+                                                 kw["group_size"])
+            else:
+                self.triton_kernel[grid](**kw)
+        return launch
+
+
+class _BackwardPost:
+    """The backward's post-processing kernel (the evidence's gradient), launched as `_ForwardPost` is: the CUDA tiles
+    the other way round where it builds and `node_flows` is a plain float32 buffer, else the Triton kernel."""
+
+    def __init__(self, triton_kernel):
+        self.triton_kernel = triton_kernel
+
+    def __getitem__(self, grid):
+        def launch(**kw):
+            nf = kw["node_flows_ptr"]
+            if nf.is_cuda and nf.dtype == torch.float32 and nf.is_contiguous() and kw["num_vars_per_node"] == 1 and \
+                    c_kernels.latent_softevi_forward_available():
+                c_kernels.latent_softevi_backward(nf, kw["latent_evidence_logp_grad_ptr"], kw["vids_ptr"],
+                                                  kw["var_idmapping_ptr"], kw["nids_ptr"], kw["node_offset"],
+                                                  kw["layer_num_nodes"], kw["group_size"], kw["logspace_flows"])
+            else:
+                self.triton_kernel[grid](**kw)
+        return launch
 
 
 class LatentSoftEvidence(Distribution):
@@ -150,11 +214,11 @@ class LatentSoftEvidence(Distribution):
         self.group_size = group_size
 
         self.post_fw_fns = [
-            (self.fw_kernel, _condition_apply_fw_kernel, _prep_args_apply_fw_kernel)
+            (_ForwardPost(self.fw_kernel), _condition_apply_fw_kernel, _prep_args_apply_fw_kernel)
         ]
 
         self.post_bp_fns = [
-            (self.bk_kernel, _condition_apply_bk_kernel, _prep_args_apply_bk_kernel)
+            (_BackwardPost(self.bk_kernel), _condition_apply_bk_kernel, _prep_args_apply_bk_kernel)
         ]
 
     def get_signature(self):
@@ -169,6 +233,29 @@ class LatentSoftEvidence(Distribution):
         if self.group_size == 1:
             return "LatentSoftEvidence"
         return f"LatentSoftEvidence_g{self.group_size}"
+
+    def value_source(self, layer, kwargs):
+        """`Distribution.value_source`: with `latent_evidence_logp` given, the evidence itself -- node `(v, i)` reads
+        `E[b, lvid(v), nid(i) // group_size]` (its offsets made once for an evidence shape, kept on the layer)."""
+        E = kwargs.get("latent_evidence_logp")
+        if E is None or layer.num_vars_per_node != 1 or not E.is_cuda or E.dtype != torch.float32 or \
+                not E.is_contiguous() or E.dim() != 3:
+            return None
+        num_vars, num_latents = _layer_latent_dims(layer)
+        g = layer.nodes[0].dist.group_size
+        if E.size(1) < num_vars or E.size(2) < (num_latents + g - 1) // g:
+            return None
+        key = (E.size(1), E.size(2), E.device)
+        hit = layer.__dict__.get("_latent_softevi_offsets")
+        if hit is None or hit[0] != key:
+            offs = layer.var_idmapping[layer.vids.view(-1)].to(E.device) * E.size(2) + layer.nids.to(E.device) // g
+            hit = layer.__dict__["_latent_softevi_offsets"] = (key, offs.contiguous())
+        return E, E.size(1) * E.size(2), hit[1]
+
+    def post_fw_writes_all(self, layer, kwargs) -> bool:
+        """With `latent_evidence_logp` given, its post-processing kernel writes every node of the layer (the zeros of
+        `fw_mar_fn` never read)."""
+        return _condition_apply_fw_kernel(layer, kwargs)
 
     def requires_external_inputs(self):
         """

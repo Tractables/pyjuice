@@ -473,7 +473,8 @@ class InputLayer(Layer, nn.Module):
             replaced = self.parameterization is not None and self.parameterization.input_forward_replaces(self, given[1])
 
             if not _apply_missing_mask_only:
-                if self._mars_kernel is not None and not replaced:
+                # (not where the distribution's post-processing kernels write every node value of the layer this call)
+                if self._mars_kernel is not None and not replaced and not self.dist.post_fw_writes_all(self, kwargs):
                     self._mars_kernel[grid](
                         params_ptr = self.params, 
                         node_mars_ptr = node_mars, 
@@ -764,8 +765,9 @@ class InputLayer(Layer, nn.Module):
             # accumulate into means nothing to do; node / element flows come from the inner layers and
             # are unaffected. Reached by a direct `pc.backward(compute_param_flows = False)`; queries
             # pass a flow-only `input_layer_fn` and never come through here.
+            # (nor where `param_flows` is empty -- an evidence-only distribution: nothing to accumulate either)
             if (not cuda_handled) and self.provided("_flows_kernel") and self._flows_kernel is not None \
-                    and self.param_flows is not None:
+                    and self.param_flows is not None and self.param_flows.numel() > 0:
                 self._flows_kernel[grid](
                     params_ptr = self.params,
                     param_flows_ptr = self.param_flows,

@@ -9,8 +9,8 @@ sample that reads the row and every node vector that reads the slice.
 The logits from fp16 MMAs: at the default precision of the fp16-ROUNDED factors (A' = fl16(log2 e A), B' = fl16(B): one
 MMA a k16), as the default precision's fused kernels (`lowrank_exp_sum_h.cu`) take them; at `precision = "fp32"` of the
 factors split hi + lo (three MMAs a k16: ~2^-22 a factor). `dA`, `dB` from G split hi + lo too (fp16 each: ~2^-22 of G
--- a probability -- and 11 more bits of range than one fp16) with the factors' hi parts, A's lo part too at "fp32"; every
-probability-space sum fp32:
+-- a probability -- and 11 more bits of range than one fp16) with the factors' hi parts, A's lo part too at "fp32" (and
+B's, `LowRank(grad_precision = "fp32")`: dA at fp32's accuracy too); every probability-space sum fp32:
 
 * forward: a CTA an item (a row, up to `QF` of its samples) of a family -- the logits chunk by chunk of the children, each
   row's terms times each sample's factors on the children, summed in fp32; A', B' kept (fp16) for the backward;
@@ -30,7 +30,7 @@ import torch
 #: Members of one family the kernels take (node vectors reading one slice)
 VMAX = 2
 #: Samples an item of the forward, of the backward; children a CTA of the backward (the kernels' constants)
-QF, QB, BTN = 4, 8, 64
+QF, QB, BTN = 4, 10, 64
 #: The backward's CTAs: about this many waves of the device's SMs (two CTAs an SM; each a run of rows: F+ and W added
 #: once a run)
 BW_WAVES = 16
@@ -258,11 +258,31 @@ def _node_rows(layer, crow: torch.Tensor, children):
     return nodes
 
 
-def forward(desc, layer, ns_tensors, node_mars, element_mars, params, kwargs, children = None) -> None:
+def _source_offsets(layer, crow: torch.Tensor, children, source):
+    """The members' children's offsets in a sample's row of ``source`` (`children_source`: `(src, row_stride, offsets,
+    first_node)`, `Distribution.value_source`) where the product group below (``children``) is of one child a product
+    and every member's child is a node of the source's layer -- the kernels then read the source (`sr_em`'s source
+    mode) --, else None. Made once a (row table, source's offsets) pair (one sync)."""
+    nodes = _node_rows(layer, crow, children)
+    if nodes is None:
+        return None
+    offs, lo = source[2], source[3]
+    hit = layer.__dict__.get("_sr_source_offsets")
+    if hit is not None and hit[0] is nodes and hit[1] is offs:
+        return hit[2]
+    rel = nodes - lo
+    soff = offs[rel.clamp(0, offs.numel() - 1)].contiguous() if bool(((rel >= 0) & (rel < offs.numel())).all()) else None
+    layer.__dict__["_sr_source_offsets"] = (nodes, offs, soff)
+    return soff
+
+
+def forward(desc, layer, ns_tensors, node_mars, element_mars, params, kwargs, children = None, source = None) -> None:
     """The layer's node values and each node vector's `log Z` (`_lr_state`, `[B, M]`: one tensor for a family's members);
     what the backward reads kept on the layer (`_lr_shared`). ``children``: the product group below handed over
     (`stream_children`, its forward not run): products of one child read as their child's node values through the row
-    table (`_node_rows`), else formed first."""
+    table (`_node_rows`), else formed first. ``source``: their children's values in a tensor of the call
+    (`children_source`, the input layer below not run): read there (`_source_offsets`), else the products' values formed
+    from it."""
     from .forward import _rows_kwarg
     mod = _module()
     dev = node_mars.device
@@ -273,7 +293,15 @@ def forward(desc, layer, ns_tensors, node_mars, element_mars, params, kwargs, ch
     order, pos, R, itf, itb = _plan(kwargs, rows, B, fams[0][0][1][0].size(0), dev)
     tab, crow = _table(desc, layer, fams, dev)
     kids, rows_of = element_mars, crow                          # (the children's values: their buffer, its rows)
-    if children is not None:
+    stride = 0                                                  # (> 0: the values from a source, a sample's row)
+    if children is not None and source is not None:
+        soff = _source_offsets(layer, crow, children, source)
+        if soff is None:
+            from pyjuice.layer.fused_children import form_elements_source
+            form_elements_source(element_mars, node_mars, children, source)
+        else:
+            kids, rows_of, stride = source[0], soff, source[1]
+    elif children is not None:
         nodes = _node_rows(layer, crow, children)
         if nodes is None:
             from pyjuice.layer.fused_children import form_elements
@@ -292,7 +320,7 @@ def forward(desc, layer, ns_tensors, node_mars, element_mars, params, kwargs, ch
     AP = torch.empty(R, F, 2 if terms == 3 else 1, 64, KP, dtype = torch.float16, device = dev)
     BP = torch.empty(R, F, KP, NP, dtype = torch.float16, device = dev) if terms == 1 else None
     mod.sr_forward(tab, itf, order, pos, params, kids, rows_of, node_mars, LZ, LT, U, MX, AP, BP, B, M, N, NP, K, F,
-                   Nb, cbs, bs, KP, terms, _general(desc))
+                   Nb, cbs, bs, KP, terms, _general(desc), src_stride = stride)
     state = layer.__dict__["_lr_state"] = dict()
     layer.__dict__["_lr_h"] = dict()
     for f, fam in enumerate(fams):
@@ -302,12 +330,15 @@ def forward(desc, layer, ns_tensors, node_mars, element_mars, params, kwargs, ch
 
 
 def backward(desc, layer, ns_tensors, ns_grad_tensors, node_flows, element_flows, node_mars, element_mars, params,
-             param_flows, denom_param_flows, kwargs, gviews, fresh, pmask, signs, fold, stream_children = None) -> None:
+             param_flows, denom_param_flows, kwargs, gviews, fresh, pmask, signs, fold, stream_children = None,
+             child_flows: bool = True) -> None:
     """The layer's element flows, the gradients (`dA`, `dB` a row's -- the map's, folded with the signs -- `dC` a sample's
     times its sign) and the statistics (F+, each member's W) of the samples `pmask` holds, a negative one's phases
     exchanged. ``stream_children``: the product group below handed over (its passes not run; its children of one
     parent element each, their log-space flows -inf before): its products' flows stored as their children's node flows
-    -- through the row table for products of one child (`_node_rows`), else written as element flows and scattered."""
+    -- through the row table for products of one child (`_node_rows`), else written as element flows and scattered.
+    ``child_flows`` False (with the gradients): the children's flows read by no one -- neither made nor written (the
+    kernels' lean variant: `dC` alone from the sums over the nodes)."""
     mod = _module()
     dev = node_flows.device
     B = node_flows.size(1)
@@ -344,13 +375,17 @@ def backward(desc, layer, ns_tensors, ns_grad_tensors, node_flows, element_flows
     if pmask is not None and pmask.dtype != torch.bool:
         pmask = pmask.bool()
     flows, rows_of, scatter = element_flows, crow, stream_children    # (the children's flows: their buffer, its rows)
-    if stream_children is not None:
+    if not child_flows and want_grads:                          # (read by no one: not made)
+        flows, scatter = None, None
+    elif stream_children is not None:
         nodes = _node_rows(layer, crow, stream_children)
         if nodes is not None:
             flows, rows_of, scatter = node_flows, nodes, None
+    # (the exact dA -- B's lo half too -- where the factors are split: `LowRank(grad_precision = "fp32")`)
+    xa = want_grads and terms == 3 and getattr(desc, "grad_precision", "auto") == "fp32"
     mod.sr_backward(tab, itb, run_len, order, pos, params, node_flows, node_mars, rows_of, LZ, LT, U, MX, AL, RH, SCE,
                     AP, BP, gsign, signs, pmask, rows, flows, param_flows, denom_param_flows if want_denom else None,
-                    want_grads, init, B, M, N, NP, K, F, R, Nb, cbs, bs, KP, terms, _general(desc))
+                    want_grads, init, B, M, N, NP, K, F, R, Nb, cbs, bs, KP, terms, _general(desc), XA = xa)
     if scatter is not None:
         from pyjuice.layer.fused_children import scatter_flows
         scatter_flows(node_flows, element_flows, scatter, crow)

@@ -26,11 +26,12 @@ import pyjuice.layer.kernels.autotune as autotune
 
 LOG2E = 1.4426950408889634
 N, K, S, RE, RT, BS = 32, 64, 3, 8, 4, 16
-COUNTS = [2, 0, 10, 4]                                  # samples a block row (row 1 none; row 2 more than an item)
+COUNTS = [2, 0, 13, 4]                                  # samples a block row (row 1 none; row 2 more than an item: QB 10)
 
 
-def _chain(cb, alias, precision):
-    """A chain of S positions, each emitting a hard and a soft copy of its slot; tied emissions and transitions."""
+def _chain(cb, alias, precision, tr_alias = False):
+    """A chain of S positions, each emitting a hard and a soft copy of its slot; tied emissions and transitions (one
+    slice of the "tr" group for all of them where `tr_alias`: the later layers' gradients added into the first's)."""
     rk_e, rk_t = (RE, RT) if cb else (RE + 1, RT + 1)
     with set_block_size(block_size = BS):
         first = {}
@@ -65,13 +66,13 @@ def _chain(cb, alias, precision):
         pc.register_external_params_group("em", [(hard[p], soft[p]) for p in range(S)])
     else:
         pc.register_external_params_group("em", [hard[p] for p in range(S)] + [soft[p] for p in range(S)])
-    pc.register_external_params_group("tr", [tr[p] for p in range(S - 1)])
+    pc.register_external_params_group("tr", [tuple(tr[p] for p in range(S - 1))] if tr_alias else [tr[p] for p in range(S - 1)])
     for layer in pc.input_layer_group:
         layer.add_missing_flows = lambda *a, **k: None
     return pc, first
 
 
-def _inputs(rounded):
+def _inputs(rounded, tr_slices = S - 1):
     """The blocks' factors (fp16-rounded as the default precision's kernels round them where `rounded`), the samples'
     terms, the map of rows, the evidence (hard copies one slot, soft copies any), signed weights and the flow mask."""
     dev = torch.device("cuda:0")
@@ -81,7 +82,7 @@ def _inputs(rounded):
     rB = (lambda t: t.half().float()) if rounded else (lambda t: t)
     randn = lambda *shape: torch.randn(*shape, device = dev, generator = g)
     ts = (rA(randn(nblk, S * N, RE) * 0.5), rB(randn(nblk, S * RE, K) * 0.5), randn(B, S * K) - 1.0,
-          rA(randn(nblk, (S - 1) * N, RT) * 0.5), rB(randn(nblk, (S - 1) * RT, N) * 0.5), randn(B, (S - 1) * N) * 0.5)
+          rA(randn(nblk, tr_slices * N, RT) * 0.5), rB(randn(nblk, tr_slices * RT, N) * 0.5), randn(B, tr_slices * N) * 0.5)
     rows = torch.repeat_interleave(torch.arange(nblk, device = dev), torch.tensor(COUNTS, device = dev))
     rows = rows[torch.randperm(B, device = dev, generator = g)]        # (the samples of a row not contiguous)
     ev = torch.full((B, 2 * S, K), -1.0e4, device = dev)
@@ -169,11 +170,13 @@ def test_shared_rows_torch_matches_per_sample():
 
 
 @pytest.mark.parametrize("precision", ["auto", "fp32"])
-def test_shared_rows_kernels_match_torch(precision):
+@pytest.mark.parametrize("tr_alias", [False, True])
+def test_shared_rows_kernels_match_torch(precision, tr_alias):
+    """(tr_alias: the transitions read one slice -- every layer after the first adds its gradients into the first's)"""
     if not torch.cuda.is_available() or shared_rows._module() is None:
         pytest.skip("the shared-rows CUDA kernels are not available here")
-    pc, _ = _chain(True, True, precision)
-    ts, rows, ev, w, pmask = _inputs(precision != "fp32")
+    pc, _ = _chain(True, True, precision, tr_alias = tr_alias)
+    ts, rows, ev, w, pmask = _inputs(precision != "fp32", tr_slices = 1 if tr_alias else S - 1)
     shared_rows_enabled = shared_rows.ENABLED
     try:
         shared_rows.ENABLED = True
@@ -238,7 +241,9 @@ def test_identity_products_fused_compute_the_unfused_bits(precision, monkeypatch
     through the children's node rows (`shared_rows._node_rows`), the product layer's passes not launched -- against a
     circuit never fusing, over differentiable calls with a map of rows, signed weights and a statistics mask: the
     log-likelihoods and the node flows to the bit, the gradients and the statistics to their summation order (the
-    kernels' atomics)."""
+    kernels' atomics). The input nodes' flows excepted: a differentiable call's backward reads none of them
+    (`keep_input_flows = False`), and once the emissions take their products over they leave them out
+    (`SumParameterization.skips_child_flows`); the circuit that never fuses writes them."""
     if not torch.cuda.is_available() or shared_rows._module() is None:
         pytest.skip("the shared-rows CUDA kernels are not available here")
     real_pick = autotune.pick
@@ -254,9 +259,12 @@ def test_identity_products_fused_compute_the_unfused_bits(precision, monkeypatch
     p0._stream_fusion_groups = lambda *a, **k: frozenset()
     p0._stream_fusion_bk_groups = lambda *a, **k: frozenset()
     ts, rows, ev, w, pmask = _inputs(False)
+    inner = torch.ones(pc.num_nodes, dtype = torch.bool, device = ev.device)
+    for layer in pc.input_layer_group:
+        inner[layer._output_ind_range[0]:layer._output_ind_range[1]] = False
     for step in range(3):
         a, b = _call(pc, ts, rows, ev, w, pmask), _call(p0, ts, rows, ev, w, pmask)
-        assert torch.equal(a["ll"], b["ll"]) and torch.equal(a["nf"], b["nf"]), step
+        assert torch.equal(a["ll"], b["ll"]) and torch.equal(a["nf"][inner], b["nf"][inner]), step
         for x, y in zip(a["grads"], b["grads"]):
             assert _rel(x, y) < 1e-5, step
         assert _rel(a["pf"], b["pf"]) < 1e-5 and _rel(a["dn"], b["dn"]) < 1e-5, step
@@ -264,3 +272,114 @@ def test_identity_products_fused_compute_the_unfused_bits(precision, monkeypatch
     for state in ("_stream_fusion_", "_stream_fusion_bk_"):
         fused = [v for key, v in pc.__dict__[state].items() if key[0] == B and isinstance(v, frozenset)]
         assert fused and any(tables[k][0].size(1) == 1 for k in fused[0]), state
+
+
+@pytest.mark.parametrize("precision", ["auto", "fp32"])
+def test_unread_input_flows_left_out(precision, monkeypatch):
+    """A differentiable call's backward reads no input node's flow (`TensorCircuit.backward(keep_input_flows = False)`), and
+    the emissions, which take the products of one child below them over, leave their children's flows out
+    (`skip_child_flows`: the shared-rows kernels' lean backward) -- the log-likelihoods, the gradients, the statistics and
+    every other node's flow as the same circuit's with them written (a direct backward, `keep_input_flows` True)."""
+    if not torch.cuda.is_available() or shared_rows._module() is None:
+        pytest.skip("the shared-rows CUDA kernels are not available here")
+    real_pick = autotune.pick
+
+    def pick(key, cands, bench, *a, **k):
+        if key[0] not in ("prod_stream_fusion", "prod_stream_fusion_bk"):
+            return real_pick(key, cands, bench, *a, **k)
+        for c in cands:
+            bench(c)
+        return "fused"
+    monkeypatch.setattr(autotune, "pick", pick)
+    pc, _ = _chain(True, True, precision)
+    ts, rows, ev, w, pmask = _inputs(False)
+    inner = torch.ones(pc.num_nodes, dtype = torch.bool, device = ev.device)
+    for layer in pc.input_layer_group:
+        inner[layer._output_ind_range[0]:layer._output_ind_range[1]] = False
+    for _ in range(2):                                          # (the second backward settles the fusions)
+        a = _call(pc, ts, rows, ev, w, pmask)
+    real_backward = type(pc).backward
+
+    def keep(self, *args, **kwargs):                            # the same call, the input nodes' flows written
+        kwargs["keep_input_flows"] = True
+        return real_backward(self, *args, **kwargs)
+    monkeypatch.setattr(type(pc), "backward", keep)
+    b = _call(pc, ts, rows, ev, w, pmask)
+    monkeypatch.setattr(type(pc), "backward", real_backward)
+    c = _call(pc, ts, rows, ev, w, pmask)
+    skipped = [layer for lg in pc.inner_layer_groups for layer in lg if layer.__dict__.get("_bk_skip_child_flows", False)]
+    assert skipped, "the emissions told their children's flows are read by no one"
+    for x, y in ((a, b), (c, b)):
+        assert torch.equal(x["ll"], y["ll"]) and torch.equal(x["nf"][inner], y["nf"][inner])
+        for g, h in zip(x["grads"], y["grads"]):
+            assert _rel(g, h) < 1e-5
+        assert _rel(x["pf"], y["pf"]) < 1e-5 and _rel(x["dn"], y["dn"]) < 1e-5
+    lo, hi = pc.input_layer_group[0]._output_ind_range
+    assert bool(torch.isfinite(b["nf"][lo:hi]).any())                       # (written where kept)
+    assert not bool(torch.isfinite(c["nf"][lo:hi]).any())                   # (left at -inf where no one reads them)
+
+
+@pytest.mark.parametrize("precision", ["auto", "fp32"])
+def test_value_sources_leave_the_input_layer_unrun(precision, monkeypatch):
+    """A differentiable forward keeps no input node's value (`keep_input_values`: False by default there): once the fusion
+    of the products of one child is settled, the `LatentSoftEvidence` layer is not run and the emissions read its evidence
+    (`Distribution.value_source`, `TensorCircuit._value_sources`) -- the log-likelihoods and every other node's value bit
+    for bit, the gradients and the statistics as a forward that runs the layer (`keep_input_values = True`), its rows nan
+    from the forward on: read by no one. The same through the torch passes (the shared-rows kernels off: the products'
+    values formed from the source, `form_elements_source`). A plain forward runs the layer."""
+    if not torch.cuda.is_available() or shared_rows._module() is None:
+        pytest.skip("the shared-rows CUDA kernels are not available here")
+    real_pick = autotune.pick
+
+    def pick(key, cands, bench, *a, **k):
+        if key[0] not in ("prod_stream_fusion", "prod_stream_fusion_bk"):
+            return real_pick(key, cands, bench, *a, **k)
+        for c in cands:
+            bench(c)
+        return "fused"
+    monkeypatch.setattr(autotune, "pick", pick)
+    pc, _ = _chain(True, True, precision)
+    ts, rows, ev, w, pmask = _inputs(False)
+    leaf = [layer for layer in pc.input_layer_group if isinstance(layer.dist, LatentSoftEvidence)][0]
+    lo, hi = leaf._output_ind_range
+    other = torch.ones(pc.num_nodes, dtype = torch.bool, device = ev.device)
+    other[lo:hi] = False
+    runs = [0]
+    real_forward = leaf.forward
+
+    def counted(*a, **k):
+        runs[0] += 1
+        return real_forward(*a, **k)
+    leaf.forward = counted
+    x = torch.zeros(ev.size(0), 2 * S, dtype = torch.long, device = ev.device)
+
+    def call(keep, poison):
+        ts_ = [t.clone().requires_grad_(True) for t in ts]
+        pc.init_param_flows(flows_memory = 0.0)
+        ll = pc(x, external_params = {"em": tuple(ts_[:3]), "tr": tuple(ts_[3:])}, external_params_rows = rows,
+                latent_evidence_logp = ev, differentiable = True, param_flows_mask = pmask, keep_input_values = keep)
+        nm = pc.node_mars.clone()
+        if poison:
+            pc.node_mars[lo:hi] = float("nan")
+        (ll.view(-1) * w).sum().backward()
+        return dict(ll = ll.detach().clone(), nm = nm, grads = [t.grad.clone() for t in ts_], pf = pc.param_flows.clone(),
+                    dn = pc.denom_param_flows.clone())
+
+    for _ in range(3):                                          # (the second forward settles the products' fusion)
+        call(True, False)
+    for kernels in (True, False):
+        monkeypatch.setattr(shared_rows, "ENABLED", kernels)
+        n = runs[0]
+        a = call(None, True)
+        assert runs[0] == n, "a differentiable forward: the input layer left unrun"
+        b = call(True, False)
+        assert runs[0] == n + 1
+        assert torch.equal(a["ll"], b["ll"]) and torch.equal(a["nm"][other], b["nm"][other])
+        for g, h in zip(a["grads"], b["grads"]):
+            assert bool(torch.isfinite(g).all()) and _rel(g, h) < 1e-5
+        assert _rel(a["pf"], b["pf"]) < 1e-5 and _rel(a["dn"], b["dn"]) < 1e-5
+    n = runs[0]
+    with torch.no_grad():
+        pc(x, external_params = {"em": tuple(ts[:3]), "tr": tuple(ts[3:])}, external_params_rows = rows,
+           latent_evidence_logp = ev)
+    assert runs[0] == n + 1, "a plain forward runs it"

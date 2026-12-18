@@ -208,15 +208,24 @@ def exp_sum_fused(desc, geo, tensors, params, node_mars, element_mars) -> bool:
     return exp_sum_module() is not None
 
 
-def _pairs_only(children, node_mars, element_mars):
+def _pairs_only(children, node_mars, element_mars, source = None):
     """``children`` (the product group below handed over, `stream_children`) for the passes whose kernels take products
-    of two children (the virtual batch, `top_k`); products of one child -- the shared-rows kernels' -- formed here and
-    None handed on."""
+    of two children (the virtual batch, `top_k`); products of one child -- the shared-rows kernels' -- formed here (from
+    ``source`` where one came with them: `children_source`) and None handed on."""
     if children is None or children[0].size(1) == 2:
         return children
-    from pyjuice.layer.fused_children import form_elements
-    form_elements(element_mars, node_mars, children)
+    _form(children, node_mars, element_mars, source)
     return None
+
+
+def _form(children, node_mars, element_mars, source = None):
+    """The handed-over products' values written into ``element_mars``: from their children's rows, or from the children's
+    source (`children_source`, `form_elements_source`)."""
+    from pyjuice.layer.fused_children import form_elements, form_elements_source
+    if source is not None:
+        form_elements_source(element_mars, node_mars, children, source)
+    else:
+        form_elements(element_mars, node_mars, children)
 
 
 def _shared_rows_last(layer) -> bool:
@@ -282,13 +291,14 @@ class _ForwardMixin:
         self._require_full_supply(layer, ns_tensors)
 
         children = kwargs.pop("stream_children", None)
+        source = kwargs.pop("children_source", None)            # (their children's values elsewhere: `reads_value_sources`)
         if self.top_k is not None:                              # (the per-candidate form: the product layer below to it)
             from . import top_k as lowrank_top_k
             return lowrank_top_k.sum_forward(self, layer, ns_tensors, node_mars, element_mars, params, kwargs,
-                                             children = _pairs_only(children, node_mars, element_mars))
+                                             children = _pairs_only(children, node_mars, element_mars, source))
         if lowrank_virtual.serves(self, layer, node_mars, element_mars):
             return lowrank_virtual.forward(self, layer, ns_tensors, node_mars, element_mars, params, kwargs,
-                                           stream_children = _pairs_only(children, node_mars, element_mars))
+                                           stream_children = _pairs_only(children, node_mars, element_mars, source))
 
         state = layer.__dict__["_lr_state"] = dict()
         rounded = layer.__dict__["_lr_h"] = dict()             # (the node vectors the fp16-rounded kernels took: their
@@ -302,10 +312,10 @@ class _ForwardMixin:
         if shared and self.form == "exp_sum":                   # (the shared-rows kernels: a tile a (row, slice))
             from . import shared_rows
             if shared_rows.serves(self, layer, ns_tensors, node_mars, element_mars, params, kwargs):
-                return shared_rows.forward(self, layer, ns_tensors, node_mars, element_mars, params, kwargs, children)
+                return shared_rows.forward(self, layer, ns_tensors, node_mars, element_mars, params, kwargs, children,
+                                           source = source)
         if children is not None:                                # (handed the product layer: its values, as it forms them)
-            from pyjuice.layer.fused_children import form_elements
-            form_elements(element_mars, node_mars, children)
+            _form(children, node_mars, element_mars, source)
         for ns_info, tensors in ns_tensors:
             geo = self._geometry(layer, ns_info, node_mars.device)
             if not shared and exp_sum_fused(self, geo, tensors, params, node_mars, element_mars):

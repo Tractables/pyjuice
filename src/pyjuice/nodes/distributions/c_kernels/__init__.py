@@ -123,3 +123,28 @@ def softevi_rows_epilogue(params, node_mars, Z, log_ex_p, data, vids, s_pids, ni
                           node_offset, num_latents):
     _rows_module.softevi_rows_epilogue(params, node_mars, Z, log_ex_p, data, vids, s_pids, nids, var_idmapping,
                                        int(layer_num_nodes), int(B), int(node_offset), int(num_latents))
+
+
+_lsevi_module = None
+_lsevi_attempted = False
+
+
+def latent_softevi_forward_available() -> bool:
+    """Whether LatentSoftEvidence's CUDA forward (`latent_softevi.cu`) is usable (lazily JIT-compiles once)."""
+    global _lsevi_module, _lsevi_attempted
+    if not _lsevi_attempted:
+        _lsevi_attempted = True
+        _lsevi_module = _jit_plain("pyjuice_latent_softevi", "latent_softevi.cu")
+    return _lsevi_module is not None
+
+
+def latent_softevi_forward(latent_evidence_logp, node_mars, vids, var_idmapping, nids, node_offset, layer_num_nodes,
+                           group_size):
+    _lsevi_module.lsevi_forward(latent_evidence_logp, node_mars, vids, var_idmapping, nids, int(node_offset),
+                                int(layer_num_nodes), int(group_size))
+
+
+def latent_softevi_backward(node_flows, latent_evidence_logp_grad, vids, var_idmapping, nids, node_offset, layer_num_nodes,
+                            group_size, logspace_flows):
+    _lsevi_module.lsevi_backward(node_flows, latent_evidence_logp_grad, vids, var_idmapping, nids, int(node_offset),
+                                 int(layer_num_nodes), int(group_size), bool(logspace_flows))

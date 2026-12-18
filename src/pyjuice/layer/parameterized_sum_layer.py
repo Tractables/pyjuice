@@ -18,7 +18,7 @@ _NULL_CONTEXT = contextlib.nullcontext()
 _NO_BW_HOOKS = dict(_ext_bw_ele_hook = None, _ext_bw_par_hook = None, _ext_bw_par_sb_hook = None,
                     _ext_bw_par_triton_hook = None)
 from .sum_layer import SumLayer
-from .fused_children import form_elements, scatter_flows
+from .fused_children import form_elements, form_elements_again, form_elements_source, scatter_flows
 
 
 # Forward kwarg carrying the per-sample external tensors, keyed by `ns` instance:
@@ -777,8 +777,12 @@ class ParameterizedSumLayer(SumLayer):
 
         # A call the layer's parameterization settled (`_settled_forward`): what the path below does at it, from a record
         # of the choices an earlier call made -- or, returning False, nothing, the path below then
+        # (the source of the handed-over products' children's values this forward was given, for its backward's
+        # fallbacks: `form_elements_again` -- None where none was)
+        self.__dict__["_fw_children_source"] = kwargs.get("children_source")
         settled = self.__dict__.get("_settled_forward")
-        if settled is not None and settled(self, node_mars, element_mars, params, propagation_alg, op_params, kwargs):
+        if settled is not None and "children_source" not in kwargs and \
+                settled(self, node_mars, element_mars, params, propagation_alg, op_params, kwargs):
             return None
         if kwargs.get("partition_runs") is not None:
             raise ValueError("An external-parameter sum layer computes whole partitions: no `partition_runs`.")
@@ -788,9 +792,16 @@ class ParameterizedSumLayer(SumLayer):
         # to the plain forward where nothing was supplied for this layer, to a parameterization that forms the node
         # values itself and takes them (`fuses_stream_children`), else its values formed here for what reads them
         sc = kwargs.pop("stream_children", None)
+        # (and a source of those products' children's values, `children_source` -- the input layer below them not run:
+        # `TensorCircuit.forward(keep_input_values = False)` --, read by the parameterization that takes them, else the
+        # products' values formed from it here and the plain passes handed none)
+        src = kwargs.pop("children_source", None)
         gated = len(ns_tensors) > 0
         takes = gated and self.parameterization.replaces_shared_forward and \
             getattr(self.parameterization, "fuses_stream_children", False)
+        if src is not None and sc is not None and not (takes and self.parameterization.reads_value_sources):
+            form_elements_source(element_mars, node_mars, sc, src)
+            sc, src = None, None
         if sc is not None and gated and not takes:
             form_elements(element_mars, node_mars, sc)
 
@@ -813,6 +824,8 @@ class ParameterizedSumLayer(SumLayer):
             kwargs["op_params"] = op_params
         if takes and sc is not None:
             kwargs["stream_children"] = sc
+            if src is not None:
+                kwargs["children_source"] = src
         self.parameterization.forward_layer(
             self, ns_tensors, node_mars, element_mars, params,
             propagation_alg = propagation_alg, **kwargs
@@ -866,6 +879,10 @@ class ParameterizedSumLayer(SumLayer):
         # (the product layer group below handed to this call, its passes not run: `SumLayer.backward`'s)
         sc = kwargs.pop("stream_children", None)
         self.__dict__["_bk_gated_call"] = len(ns_tensors) > 0
+        # (the children's flows read by no one in this call -- `TensorCircuit.backward(keep_input_flows = False)` --: a
+        #  parameterization whose kernels can leave them out does, `SumParameterization.skips_child_flows`)
+        skip = bool(kwargs.pop("skip_child_flows", False))
+        self.__dict__["_bk_skip_child_flows"] = skip
 
         if len(ns_tensors) == 0:
             # Nothing supplied for this layer -> it is a plain sum layer
@@ -894,7 +911,7 @@ class ParameterizedSumLayer(SumLayer):
         if sc is not None and not (getattr(self.parameterization, "fuses_stream_children", False) and self._bk_fusion_ready(
                 node_flows.size(1), params.dtype, op_params is not None and self.parameterization.reads_param_operands
                 and self.__dict__.get("_reads_param_operands", False), param_flows is not None, sc[0].size(1))):
-            form_elements(element_mars, node_mars, sc)
+            form_elements_again(self, element_mars, node_mars, sc)
             fallback, sc = sc, None
         self.__dict__["_bk_stream_children"] = sc
 
@@ -930,14 +947,14 @@ class ParameterizedSumLayer(SumLayer):
         pkey, expected = self._backward_plan_key(ns_tensors, ns_grad_tensors, node_flows, node_mars, params,
                                                  param_flows, denom_param_flows, propagation_alg, kwargs)
         if pkey is not None:
-            pkey = None if pmask is not None else pkey + (op is not None, sc is not None)
+            pkey = None if pmask is not None else pkey + (op is not None, sc is not None, skip)
         if pkey is not None:
             plan = LaunchPlans.of(self).lookup(pkey)
             if plan is not None:
                 for launch in plan:
                     launch(node_flows, element_flows, node_mars, element_mars, params, param_flows, denom_param_flows,
                            kwargs)
-                if fallback is not None:
+                if fallback is not None and not skip:
                     scatter_flows(node_flows, element_flows, fallback, self._element_rows())
                 return None
         elif LaunchPlans.nested():
@@ -978,7 +995,7 @@ class ParameterizedSumLayer(SumLayer):
 
         if pkey is not None:
             LaunchPlans.of(self).store(pkey, rec, expected)
-        if fallback is not None:
+        if fallback is not None and not skip:
             scatter_flows(node_flows, element_flows, fallback, self._element_rows())
         return None
 
