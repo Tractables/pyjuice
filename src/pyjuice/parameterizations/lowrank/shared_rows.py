@@ -30,7 +30,7 @@ import torch
 #: Members of one family the kernels take (node vectors reading one slice)
 VMAX = 2
 #: Samples an item of the forward, of the backward; children a CTA of the backward (the kernels' constants)
-QF, QB, BTN = 4, 8, 64
+QF, QB, BTN = 4, 10, 64
 #: The backward's CTAs: about this many waves of the device's SMs (two CTAs an SM; each a run of rows: F+ and W added
 #: once a run)
 BW_WAVES = 16
@@ -302,12 +302,15 @@ def forward(desc, layer, ns_tensors, node_mars, element_mars, params, kwargs, ch
 
 
 def backward(desc, layer, ns_tensors, ns_grad_tensors, node_flows, element_flows, node_mars, element_mars, params,
-             param_flows, denom_param_flows, kwargs, gviews, fresh, pmask, signs, fold, stream_children = None) -> None:
+             param_flows, denom_param_flows, kwargs, gviews, fresh, pmask, signs, fold, stream_children = None,
+             child_flows: bool = True) -> None:
     """The layer's element flows, the gradients (`dA`, `dB` a row's -- the map's, folded with the signs -- `dC` a sample's
     times its sign) and the statistics (F+, each member's W) of the samples `pmask` holds, a negative one's phases
     exchanged. ``stream_children``: the product group below handed over (its passes not run; its children of one
     parent element each, their log-space flows -inf before): its products' flows stored as their children's node flows
-    -- through the row table for products of one child (`_node_rows`), else written as element flows and scattered."""
+    -- through the row table for products of one child (`_node_rows`), else written as element flows and scattered.
+    ``child_flows`` False (with the gradients): the children's flows read by no one -- neither made nor written (the
+    kernels' lean variant: `dC` alone from the sums over the nodes)."""
     mod = _module()
     dev = node_flows.device
     B = node_flows.size(1)
@@ -344,7 +347,9 @@ def backward(desc, layer, ns_tensors, ns_grad_tensors, node_flows, element_flows
     if pmask is not None and pmask.dtype != torch.bool:
         pmask = pmask.bool()
     flows, rows_of, scatter = element_flows, crow, stream_children    # (the children's flows: their buffer, its rows)
-    if stream_children is not None:
+    if not child_flows and want_grads:                          # (read by no one: not made)
+        flows, scatter = None, None
+    elif stream_children is not None:
         nodes = _node_rows(layer, crow, stream_children)
         if nodes is not None:
             flows, rows_of, scatter = node_flows, nodes, None
