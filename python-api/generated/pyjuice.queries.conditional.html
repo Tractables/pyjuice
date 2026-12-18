@@ -108,6 +108,17 @@
 <dd class="field-odd"><ul class="simple">
 <li><p><strong>pc</strong> (<a class="reference internal" href="../tensorcircuit.html#pyjuice.TensorCircuit" title="pyjuice.TensorCircuit"><em>TensorCircuit</em></a>) – the input PC</p></li>
 <li><p><strong>data</strong> (<em>torch.Tensor</em>) – data of size [B, num_vars] (hard evidence) or a custom shape paired with <cite>fw_input_fn</cite></p></li>
+</ul>
+</dd>
+</dl>
+<p>Soft evidence of <cite>LatentSoftEvidence</cite> inputs (<cite>latent_evidence_logp = [B, ext_num_vars, num_latents]</cite>): each target
+latent-evidence variable’s conditional over its states, <cite>[B, len(target_vars), num_latents]</cite>, given the evidence of
+the variables that are not targets – the targets’ own evidence left out (opened, as missing variables’); entry
+<cite>[b, r, i]</cite> the share of the likelihood through state <cite>i</cite> of <cite>target_vars[r]</cite>, normalized (<cite>P(o | e)</cite> on a smooth,
+decomposable circuit).</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
 <li><p><strong>missing_mask</strong> (<em>torch.Tensor</em>) – a boolean mask indicating marginalized variables; the size can be [num_vars] or [B, num_vars]</p></li>
 <li><p><strong>fw_input_fn</strong> (<em>Optional</em><em>[</em><em>Union</em><em>[</em><a class="reference external" href="https://docs.python.org/3/builtins/stdtypes.html#str" title="(in Python v3.15)"><em>str</em></a><em>,</em><em>Callable</em><em>]</em><em>]</em>) – an optional custom function for the forward pass of input layers</p></li>
 <li><p><strong>bk_input_fn</strong> (<em>Optional</em><em>[</em><em>Union</em><em>[</em><a class="reference external" href="https://docs.python.org/3/builtins/stdtypes.html#str" title="(in Python v3.15)"><em>str</em></a><em>,</em><em>Callable</em><em>]</em><em>]</em>) – an optional custom function for the backward pass of input layers</p></li>
