@@ -153,7 +153,7 @@ def _plan(kwargs, rows, B: int, ext: int, device) -> tuple:
     pass's staged external tensors: every layer of the pass reads the same map), without a host sync."""
     from .forward import _staged
     holder = _staged(kwargs)
-    key = (B, ext, None if rows is None else rows._version)
+    key = (B, ext, None if rows is None or rows.is_inference() else rows._version)
     if holder is not None:
         got = holder.__dict__.get("_sr_plan")
         if got is not None and got[0] is rows and got[1] == key:

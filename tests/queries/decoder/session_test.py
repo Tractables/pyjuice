@@ -536,6 +536,27 @@ def test_a_session_draws_under_its_own_external_parameters(kind, before):
 
 
 @cuda_only
+@pytest.mark.parametrize("kind", list(EXTERNAL))
+def test_external_parameters_made_under_inference_mode(kind):
+    """A decoding loop's: the parameters, the evidence and the queries under `torch.inference_mode`, whose tensors have no
+    version counter to tell an in-place write by."""
+    pc, V, B, inputs, _ = _model(kind)
+    steps = _steps("left_to_right", B, V, False, inputs, np.random.default_rng(3))
+    want = _queries(pc, steps, inputs)
+    with torch.inference_mode():
+        ext = {ns: tuple(t.clone() for t in ((ts,) if torch.is_tensor(ts) else ts))
+               for ns, ts in inputs["sum_external_params"].items()}
+        steps = [(x.clone(), miss.clone(), query, targets) for x, miss, query, targets in steps]
+        once = _queries(pc, steps[:2], dict(sum_external_params = ext))
+        with juice.decoder(pc, sum_external_params = ext) as decoder:
+            got = [decoder.marginal(x, missing_mask = miss) if query == "marginal" else
+                   decoder.conditional(x, missing_mask = miss, target_vars = targets) for x, miss, query, targets in steps]
+            assert decoder.sample(steps[0][0], missing_mask = steps[0][1]).shape == (B, V)
+    for g, w in zip(once + got, want[:2] + want):
+        assert torch.allclose(g, w, atol = 1e-4 if w.dim() == 2 else 1e-5, rtol = 1e-5)
+
+
+@cuda_only
 def test_unconditional_samples_and_the_refusals():
     """Without evidence a session draws as `juice.queries.sample` does, under the same seed, its per-sample inputs as
     one gate per drawn sample and giving the count; the forms that mean nothing are refused."""

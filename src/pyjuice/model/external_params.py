@@ -16,7 +16,7 @@ from pyjuice.nodes import CircuitNodes
 from pyjuice.layer import StagedExternalParams, EXTERNAL_PARAMS_KWARG, EXTERNAL_PARAMS_GRAD_KWARG, \
                           EXTERNAL_PARAMS_BUFFER_KWARG, EXTERNAL_PARAMS_GRAD_BUFFER_KWARG, EXTERNAL_PARAMS_ROWS_KWARG, \
                           EXTERNAL_PARAMS_GRAD_SIGNS_KWARG
-from pyjuice.layer.parameterized_sum_layer import GroupSlice, validate_external_tensors, slot_shapes
+from pyjuice.layer.parameterized_sum_layer import GroupSlice, validate_external_tensors, slot_shapes, tensor_version
 from pyjuice.parameterizations.sum_parameterization import SumParameterization
 
 
@@ -1038,7 +1038,7 @@ class _ExternalParamsMixin:
                 continue
             taken.update(mine)
             for t in ((tensors,) if torch.is_tensor(tensors) else tensors):
-                versions.append((t, t._version))
+                versions.append((t, tensor_version(t)))
         return rest, taken, versions, cats_of
 
     def _ext_ns_static(self, ns) -> tuple:
@@ -1127,7 +1127,7 @@ class _ExternalParamsMixin:
             # (the tensors the forward read in place are the caller's own: a backward after one of them was written
             # in place would interpret `node_mars` with other parameters than made it)
             for t, version in getattr(staged, "in_place_versions", ()):
-                if t._version != version:
+                if tensor_version(t) != version:
                     raise RuntimeError(
                         "An external-parameter tensor that the forward pass read in place was modified in place "
                         "before the backward pass. Run the forward again, or hand the forward a copy.")

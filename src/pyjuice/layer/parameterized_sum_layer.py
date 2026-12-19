@@ -250,6 +250,12 @@ class StagedExternalParams(dict):
             torch._foreach_zero_(list(tensors))
 
 
+def tensor_version(t: torch.Tensor) -> Optional[int]:
+    """`t`'s version counter (`Tensor._version`: what an in-place write to it or to a view of it moves), None where it has
+    none -- a tensor made under `torch.inference_mode`, whose in-place writes cannot be told."""
+    return None if t.is_inference() else t._version
+
+
 def slot_shapes(ns, parameterization, batch_size: int, call_batch: Optional[int] = None) -> Tuple:
     """`parameterization.tensor_shapes(ns, batch_size)`, the slots it reads by sample (`per_sample_slots`) at
     `call_batch` where that is given: the call's batch, where `external_params_rows` maps the samples onto the others'
