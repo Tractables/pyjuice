@@ -180,7 +180,8 @@ def _plan(kwargs, rows, B: int, ext: int, device) -> tuple:
 
 def _table(desc, layer, fams, device, grads = None, param_flows = None, denom = None):
     """The family table (`F_STRIDE` int64 a family, built as Python lists: one copy to the GPU) and the members'
-    children's rows `[sum N]` (kept on the layer: its structure's)."""
+    children's rows `[sum N]`, in the members' order -- which is the call's: node vectors given the same tensors are one
+    family -- (kept on the layer an order)."""
     rows_cat, rows_at = [], 0
     offs = desc._denom_offsets(layer) if denom is not None else None
     tab = []
@@ -216,9 +217,10 @@ def _table(desc, layer, fams, device, grads = None, param_flows = None, denom = 
             for v, (info_v, _, geo_v) in enumerate(fam):
                 row[T_DN0 + v] = offs[id(info_v.ns)][0] + geo_v["grid"][0]
         tab.append(row)
-    crow = layer.__dict__.get("_sr_crow")
-    if crow is None or crow.device != device or crow.numel() != rows_at:
-        crow = layer.__dict__["_sr_crow"] = torch.cat(rows_cat).to(device = device, dtype = torch.int64)
+    kept, order = layer.__dict__.setdefault("_sr_crow", {}), (device, tuple(id(info.ns) for fam in fams for info, _, _ in fam))
+    crow = kept.get(order)
+    if crow is None:
+        crow = kept[order] = torch.cat(rows_cat).to(device = device, dtype = torch.int64)
     return torch.tensor(tab, dtype = torch.int64, pin_memory = True).to(device, non_blocking = True), crow
 
 
