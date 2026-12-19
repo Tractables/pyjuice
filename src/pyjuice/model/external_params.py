@@ -459,7 +459,8 @@ class _ExternalParamsMixin:
     def _forget_group_plans(self) -> None:
         """Drop what is kept per group name (its rows, its in-place split, its storage owners) and per set of names
         supplied (the in-place staging's plan): a name registered again may name other nodes."""
-        for memo in ("_ext_group_rows", "_ext_group_in_place", "_ext_owner_sets", "_ext_in_place_plans"):
+        for memo in ("_ext_group_rows", "_ext_group_in_place", "_ext_owner_sets", "_ext_in_place_plans",
+                     "_ext_entry_shapes"):
             self.__dict__.pop(memo, None)
 
     def _group_fast_stage(self, name: str, tensors, views: dict, batch_size: int,
@@ -941,6 +942,68 @@ class _ExternalParamsMixin:
         kwargs[EXTERNAL_PARAMS_BUFFER_KWARG] = self.__dict__[name]
         if owns_forward_state:
             self._staged_external_params = views
+
+    def _check_external_entries(self, given: dict, batch_size: int) -> None:
+        """Check the tensors of every entry of `given` -- a node's, or a registered group's concatenated ones -- before any
+        is staged: how many, their shapes, dtypes and device. (The names: :func:`_check_external_params_kwargs`.)"""
+        memo, device = self.__dict__.setdefault("_ext_entry_shapes", {}), self._external_params_device()
+        for key, tensors in given.items():
+            hit = memo.get((key, batch_size))
+            if hit is None:
+                if isinstance(key, str):
+                    nodes, dim = self.external_params_groups[key]
+                    of = self._group_slices(key) or range(len(nodes))
+                    first = {}                                 # (nodes sharing a slice: one of them)
+                    for ns, sl in zip(nodes, of):
+                        first.setdefault(sl, ns)
+                    sizes = [ns.parameterization.tensor_shapes(ns, batch_size) for ns in first.values()]
+                    shapes = []
+                    for slot, shape in enumerate(sizes[0]):
+                        axis = dim % len(shape)
+                        shapes.append(tuple(sum(sz[slot][axis] for sz in sizes) if d == axis else n
+                                            for d, n in enumerate(shape)))
+                else:
+                    nodes, shapes = [key], [tuple(sh) for sh in key.parameterization.tensor_shapes(key, batch_size)]
+                dtypes = set.intersection(*({torch.float32, *ns.parameterization.external_dtypes(ns)} for ns in nodes))
+                hit = memo[(key, batch_size)] = (shapes, dtypes)
+            shapes, dtypes = hit
+            tensors = (tensors,) if torch.is_tensor(tensors) else tensors
+            assert isinstance(tensors, (tuple, list)) and all(torch.is_tensor(t) for t in tensors), \
+                f"`{EXTERNAL_PARAMS_KWARG}`: the entry of {key!r} should be a tensor or a tuple of tensors."
+            got = [tuple(t.shape) for t in tensors]
+            assert got == shapes, f"`{EXTERNAL_PARAMS_KWARG}`: {key!r} takes tensors of shapes {shapes}, got {got}."
+            for t in tensors:
+                assert t.dtype in dtypes, f"`{EXTERNAL_PARAMS_KWARG}`: {key!r} takes {sorted(map(str, dtypes))}, got {t.dtype}."
+                assert t.device == device, \
+                    f"`{EXTERNAL_PARAMS_KWARG}`: a tensor of {key!r} is on {t.device}, the circuit on {device}."
+
+    def _restage_external_params(self, kwargs: dict, given: dict, batch_size: int, name: str) -> list:
+        """
+        Give some nodes new tensors in a staging of the caller's own: `kwargs`, what :func:`_stage_external_params` made
+        of it under a `name` that is not the forward's (or nothing staged yet). The nodes `given` names -- by node or by
+        group, as `sum_external_params` does -- and those sharing their storage take the new ones: a node staged by copy
+        its values, in its place in the buffer, one read in place the caller's tensors. Every other node keeps what it
+        has. Returns the nodes that took new ones.
+
+        The mapping left in `kwargs` is a NEW one: what the passes kept on the old -- copies made of its tensors ahead of
+        their use, known by address and version -- could otherwise be taken for copies of the new.
+        """
+        new = {EXTERNAL_PARAMS_KWARG: given}
+        self._stage_external_params(new, batch_size, name = name)
+        fresh, old = new[EXTERNAL_PARAMS_KWARG], kwargs.get(EXTERNAL_PARAMS_KWARG)
+        # (the entries as they lie -- `dict`'s own methods --: no view of a group's tensors made)
+        merged = StagedExternalParams(dict.items(old) if old is not None else ())
+        dict.update(merged, dict.items(fresh))
+        cats = {**((old.group_cats if old is not None else None) or {}), **(fresh.group_cats or {})}
+        read = {entry.key for entry in dict.values(merged) if type(entry) is GroupSlice}
+        merged.group_cats = {key: cat for key, cat in cats.items() if key in read} or None
+        took = {self._ext_ns_static(ns)[1] for ns in dict.keys(fresh)}
+        merged.in_place_owners = (set(getattr(old, "in_place_owners", None) or ()) - took) | \
+            set(getattr(fresh, "in_place_owners", None) or ())
+        kwargs[EXTERNAL_PARAMS_KWARG] = merged
+        if new[EXTERNAL_PARAMS_BUFFER_KWARG] is not None or EXTERNAL_PARAMS_BUFFER_KWARG not in kwargs:
+            kwargs[EXTERNAL_PARAMS_BUFFER_KWARG] = new[EXTERNAL_PARAMS_BUFFER_KWARG]
+        return list(dict.keys(fresh))
 
     def _group_in_place_views(self, key: str, tensors, batch_size: int, device, aligned16: bool = False,
                               lazy: bool = False, call_batch: Optional[int] = None):

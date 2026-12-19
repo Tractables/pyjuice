@@ -235,6 +235,8 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, _SampleMixin, S
     #: ... and so are both flows
     replaces_shared_backward = True
     computes_external_grads = True
+    #: Factors (and a prior) of zeros: every pair's scale the same, gone in the normalizer
+    zeros_are_neutral = True
 
     @property
     def honors_param_flows_mask(self) -> bool:

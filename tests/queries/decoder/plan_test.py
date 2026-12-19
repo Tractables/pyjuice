@@ -8,7 +8,11 @@ evaluation's. Sequences: left to right, diffusion-like (several positions per st
 (values changed, observed, marginalized again), marginals and conditionals mixed; on an HMM, an HCLT, a PD, and a
 hand-built circuit with a sum over inputs, a three-child product, a group shared by two products, and two
 decompositions of the root's scope. The cuts of the variables changed since the root was last valid against the
-circuit's induced trees, enumerated: each must contain exactly one of a cut's groups.
+circuit's induced trees, enumerated: each must contain exactly one of a cut's groups. And sequences whose steps also
+change the parameters of some groups, drawn -- sums' weights and input groups' distributions --: every value read must
+equal the full evaluation's under the current evidence and parameters, and the pass read only what a layer's last forward
+kept under its groups' current parameters; the groups a change leaves valid, against the definition (a value computed
+again is the same), so that no more is invalidated than has to be.
 """
 
 import itertools
@@ -101,6 +105,74 @@ class Reference:
                 logits = lg if logits is None else np.logaddexp(logits, lg)
             rows.append(np.exp(logits - np.logaddexp.reduce(logits, axis = 1, keepdims = True)))
         return np.stack(rows, axis = 1)
+
+
+class Parameters:
+    """The parameters of a :class:`Reference`'s sum and input groups, changed group by group."""
+
+    def __init__(self, ref, rng):
+        self.ref, self.rng = ref, rng
+        self.groups = [g for g in range(len(ref.s.groups)) if ref.s.kind[g] != PROD]
+
+    def change(self, groups):
+        """New distributions, drawn, for ``groups``: a sum's weights, an input group's over the categories."""
+        for g in groups:
+            i = 0 if self.ref.s.kind[g] == SUM else 1
+            old = self.ref.info[g][i]
+            new = np.log(self.rng.dirichlet(np.ones(old.shape[1]), size = old.shape[0]))
+            self.ref.info[g] = self.ref.info[g][:i] + (new,) + self.ref.info[g][i + 1:]
+
+
+class CheckedSession:
+    """Runs plans on a cache, every value read compared with the full evaluation's (``IN``, ``OUT``) of the current
+    evidence and parameters -- random float64 numbers: a stale one differs --; ``forwards``: the parameter version each
+    sum group's last forward ran under, which a pass through it has to find current."""
+
+    def __init__(self, planner, ref):
+        self.planner, self.ref, self.s = planner, ref, planner.structure
+        self.kept_in, self.kept_out = {}, {}
+        self.version = np.zeros(self.s.kind.size, dtype = np.int64)
+        self.forwards = np.full(self.s.kind.size, -1, dtype = np.int64)
+
+    def truth(self, IN, OUT):
+        self.IN, self.OUT = IN, OUT
+
+    def get_in(self, g, x, miss):
+        if self.s.kind[g] == PROD:
+            return self.ref.inside(g, lambda c: self.get_in(c, x, miss), x, miss)
+        assert g in self.kept_in, f"read the inside of group {g}, never computed"
+        np.testing.assert_allclose(self.kept_in[g], self.IN[g], rtol = 1e-9, atol = 1e-9, err_msg = f"a stale inside: {g}")
+        return self.kept_in[g]
+
+    def get_out(self, g):
+        if g == self.s.root:
+            return np.zeros_like(self.OUT[g])
+        assert g in self.kept_out, f"read the outside of group {g}, never computed"
+        np.testing.assert_allclose(self.kept_out[g], self.OUT[g], rtol = 1e-9, atol = 1e-9,
+                                   err_msg = f"a stale outside: {g}")
+        return self.kept_out[g]
+
+    def run(self, plan, x, miss, targets = None):
+        for g in plan.recompute:
+            self.kept_in[g] = self.ref.inside(g, lambda c: self.get_in(c, x, miss), x, miss)
+            self.forwards[g] = self.version[g]
+        if targets is None:
+            if plan.cut.size == 0:
+                return self.get_in(self.s.root, x, miss)[0]
+            return np.logaddexp.reduce([np.logaddexp.reduce(self.get_in(k, x, miss) + self.get_out(k), axis = 0)
+                                        for k in plan.cut], axis = 0)
+        out = {g: self.get_out(g) for g in plan.seeds}
+        for g in itertools.chain(plan.seeds, plan.visited):
+            if self.s.kind[g] == SUM:
+                assert self.forwards[g] == self.version[g], f"a pass through group {g}, its last forward of other parameters"
+        for g in plan.visited:
+            acc = np.full([self.s.num_nodes[g], x.shape[0]], -np.inf)
+            for p in self.s.par_idx[self.s.par_ptr[g]:self.s.par_ptr[g + 1]]:
+                acc = np.logaddexp(acc, self.ref.outside_from(g, p, out[p], lambda c: self.get_in(c, x, miss)))
+            out[g] = acc
+            if self.s.kind[g] != PROD:
+                self.kept_out[g] = acc
+        return self.ref.conditional(targets, out)
 
 
 class Session:
@@ -310,6 +382,129 @@ def test_plans_where_a_backward_reads_what_the_forward_kept(kind, sequence, shar
     rng = np.random.default_rng(0)
     steps = dict(left_to_right = _left_to_right, diffusion = _diffusion, random = _random)[sequence](_num_vars(root), rng)
     _run(root, steps, keeps_values = share)
+
+
+@pytest.mark.parametrize("kind", ["hmm", "hclt", "pd", "hand"])
+@pytest.mark.parametrize("sequence", ["left_to_right", "diffusion", "random"])
+@pytest.mark.parametrize("share", [0.0, 0.5])
+@pytest.mark.parametrize("most", [1, 4])
+def test_plans_where_parameters_change(kind, sequence, share, most):
+    """Every step of a sequence changes the parameters of up to ``most`` groups, drawn (a third of the steps: of none);
+    ``share`` of the sum groups keep their children's values from a forward (`keeps_values`)."""
+    root = _circuit(kind)
+    planner = Planner(root)
+    s, rng = planner.structure, np.random.default_rng(11)
+    ref = Reference(s)
+    params, sess = Parameters(ref, rng), CheckedSession(planner, ref)
+    keeps = np.random.default_rng(7).random(s.kind.size) < share
+    steps = dict(left_to_right = _left_to_right, diffusion = _diffusion, random = _random)[sequence](_num_vars(root), rng)
+    prev, changes, valid = None, 0, 0
+    for x, miss, query, targets in steps:
+        n = int(rng.integers(0, most + 1)) if rng.random() < 0.67 else 0
+        groups = rng.choice(params.groups, size = min(n, len(params.groups)), replace = False)
+        params.change(groups)
+        sess.version[groups] += 1
+        planner.observe(_changed(prev, x, miss))
+        planner.observe_params(groups)
+        changes += len(groups)
+        prev = (x.copy(), miss.copy())
+        IN, OUT = ref.full(x, miss)
+        sess.truth(IN, OUT)
+        for g in np.flatnonzero(planner.in_ok):                      # what is called valid is, read by this plan or not
+            sess.get_in(int(g), x, miss)
+        for g in np.flatnonzero(planner.out_ok):
+            sess.get_out(int(g))
+        valid += int(planner.in_ok.sum()) + int(planner.out_ok.sum()) - 1
+        if query == "marginal":
+            plan = planner.marginal()
+            np.testing.assert_allclose(sess.run(plan, x, miss), IN[s.root][0], rtol = 1e-9, atol = 1e-9)
+        else:
+            plan = planner.conditional(targets, keeps_values = keeps)
+            np.testing.assert_allclose(sess.run(plan, x, miss, targets), ref.conditional(targets, OUT), rtol = 1e-9,
+                                       atol = 1e-12)
+            for g in plan.seeds:
+                if keeps[g] and s.kind[g] == SUM:
+                    sess.get_in(int(g), x, miss)
+        planner.commit(plan)
+    assert changes > 0 and valid > 0
+
+
+@pytest.mark.parametrize("kind", ["hmm", "hclt", "pd", "hand"])
+def test_a_parameter_change_invalidates_no_more_than_it_changes(kind):
+    """One group's parameters changed at a time, everything valid before: the insides that stay valid are those that did
+    not change -- all of them --, and so are the outsides of the groups whose scope holds the group's (elsewhere a tree
+    may or may not pass through both: those are given up)."""
+    root = _circuit(kind)
+    planner = Planner(root)
+    s = planner.structure
+    ref = Reference(s)
+    params = Parameters(ref, np.random.default_rng(3))
+    rng = np.random.default_rng(4)
+    x, miss = rng.integers(0, NUM_CATS, (2, s.num_vars)), rng.random((2, s.num_vars)) < 0.3
+    sums_and_inputs = np.array([g for g in range(s.kind.size) if s.kind[g] != PROD])
+    for g in params.groups:
+        IN0, OUT0 = ref.full(x, miss)
+        params.change([g])
+        IN1, OUT1 = ref.full(x, miss)
+        planner.in_ok[sums_and_inputs], planner.out_ok[sums_and_inputs] = 1, 1
+        planner.observe_params([g])
+        for h in sums_and_inputs:
+            same_in, same_out = np.allclose(IN0[h], IN1[h], rtol = 1e-12), np.allclose(OUT0[h], OUT1[h], rtol = 1e-12)
+            assert same_in or not planner.in_ok[h], (g, h)
+            assert same_out or not planner.out_ok[h], (g, h)
+            if same_in:                                              # (below or beside it)
+                assert planner.in_ok[h] or _is_above(s, h, g), (g, h)
+            if _is_above(s, h, g):
+                assert planner.out_ok[h], (g, h)
+
+
+def _is_above(s, h, g):
+    """Whether group ``h`` is ``g`` or an ancestor of it."""
+    above, stack = {g}, [g]
+    while stack:
+        for p in s.par_idx[s.par_ptr[stack[-1]]:s.par_ptr[stack.pop() + 1]]:
+            if p not in above:
+                above.add(int(p))
+                stack.append(int(p))
+    return h in above
+
+
+def test_left_to_right_with_each_steps_own_parameters():
+    """An HMM decoded token by token, the transition into each step given new parameters when the step comes (made of the
+    tokens before it): past the first steps a conditional recomputes a constant number of groups -- the newly observed
+    variable's input group, the new transition -- and visits a constant number."""
+    root = juice.structures.HMM(seq_length = 12, num_latents = 4, num_emits = NUM_CATS)
+    root.init_parameters(perturbation = 2.0)
+    planner = Planner(root)
+    s = planner.structure
+    ref = Reference(s)
+    sess, params = CheckedSession(planner, ref), Parameters(ref, np.random.default_rng(5))
+    V = s.num_vars
+    x = np.random.default_rng(1).integers(0, NUM_CATS, (2, V))
+    miss = np.ones((2, V), dtype = bool)
+    # the sum group whose scope is the variables from t on: the transition into step t (t = 0: the root)
+    into = {}
+    for g in range(s.kind.size):
+        if s.kind[g] == SUM:
+            into[int(ref.scope_vars[g].min())] = g
+    assert sorted(into) == list(range(V - 1)) or sorted(into) == list(range(V))
+    prev, recomputed, visited = None, [], []
+    for t in range(V):
+        planner.observe(_changed(prev, x, miss))
+        if t in into:
+            params.change([into[t]])
+            sess.version[into[t]] += 1
+            planner.observe_params([into[t]])
+        prev = (x.copy(), miss.copy())
+        IN, OUT = ref.full(x, miss)
+        sess.truth(IN, OUT)
+        plan = planner.conditional([t])
+        np.testing.assert_allclose(sess.run(plan, x, miss, [t]), ref.conditional([t], OUT), rtol = 1e-9, atol = 1e-12)
+        planner.commit(plan)
+        recomputed.append(plan.recompute.size)
+        visited.append(plan.visited.size)
+        miss[:, t] = False
+    assert max(recomputed[2:]) <= 2 and max(visited[2:]) <= 4, (recomputed, visited)
 
 
 def test_left_to_right_on_an_hmm_reuses():

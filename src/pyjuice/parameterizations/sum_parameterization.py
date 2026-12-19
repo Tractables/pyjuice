@@ -141,6 +141,11 @@ class SumParameterization():
     #: gradient is unavailable, rather than returning the zeroed buffer as though it were an answer.
     computes_external_grads: bool = True
 
+    #: Whether external tensors of zeros leave a node its shared parameters alone. A decoder session (`juice.decoder`),
+    #: whose calls may bring the parameters of some node groups at a time, then reads zeros for a layer's groups that were
+    #: given none yet beside some that were. `False` -- the default -- and it asks for all of a layer's groups at once.
+    zeros_are_neutral: bool = False
+
     #: Whether this parameterization's M-step needs the DENOMINATOR flow buffer -- a second
     #: accumulator, alongside the ordinary observed flow `F+` in `param_flows`, holding whatever
     #: per-mini-batch statistic the conditional M-step divides by. `False` -- the default -- trains
@@ -313,7 +318,8 @@ class SumParameterization():
         What the copy guaranteed is kept: the views hold the caller's tensors alive until the next forward
         (a differentiable call's: until its autograd backward has run, `_release_external_params`), and
         the backward refuses to run if one of them was modified in place in between
-        (`Tensor._version`). Other stagings -- sampling, the decoder -- copy as before. Not where the
+        (`Tensor._version`; a tensor made under `torch.inference_mode` has none: not told). So do the other stagings: a
+        draw's, and a decoder session's, which holds them until a call gives others. Not where the
         parameterization is :attr:`cuda_graph_safe`: a graph replays the addresses its capture read, which
         only the staging buffer keeps (such a node is copied whatever this returns).
         """

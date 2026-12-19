@@ -14,10 +14,28 @@ plan of :mod:`.plan`)::
 Values live in the circuit's own buffers (``node_mars``, ``element_mars``, ``node_flows``, ``element_flows``);
 the session adds one, ``node_out``, the log-outsides its conditionals computed. Any other forward or backward of the
 circuit during the session overwrites those buffers: the session notices (the circuit's ``_num_runs``) and starts
-over, as it does when the batch size changes. The per-sample inputs -- ``sum_external_params`` and the keywords the
-input distributions read (``categorical_evidence_logp``, ...) -- are given when the session is made and hold for all
-of it; external parameters are staged once, into a buffer of the session's own. The session opens a
-:func:`pyjuice.fast_inference` scope (its options pass through): the circuit's parameters must not change within it.
+over, as it does when the batch size changes. The session opens a :func:`pyjuice.fast_inference` scope (its options
+pass through): the circuit's own parameters must not change within it.
+
+The per-sample inputs are given when the session is made: the keywords the input distributions read
+(``categorical_evidence_logp``, ...), which hold for all of it, and the external parameters
+(``sum_external_params``), which any call may change -- a circuit decoded token by token, each step's parameters made
+from the tokens before it::
+
+    with juice.decoder(pc) as decoder:
+        for t in range(n):
+            probs = decoder.conditional(x, missing_mask = miss, target_vars = [t], sum_external_params = step(t, x))
+            x[:, t], miss[:, t] = draw(probs), False
+
+A call names the node groups whose parameters are new, all of them or some; they hold from that call on, and only the
+values made with them are computed again (:meth:`.plan.Planner.observe_params`). Tensors given again, the same ones and
+not written to since, are no change: giving every group's at every call costs no more. A node group given none has the
+circuit's own parameters alone, in a layer where others were given some too (zeros: where they say just that,
+`SumParameterization.zeros_are_neutral`). So what is below the variables decoded so far sums to 1 in a normalized
+circuit, whatever parameters it will be given. Tensors a parameterization reads in place (`LowRank`) are the caller's
+own: to write new values into them, give them again in the next call (the session refuses to go on otherwise). A sum
+layer with external parameters is computed whole: where it holds the groups of every step (one emission a step, say),
+each step computes all of them.
 
 A call runs its plan by the rows of its groups: an input layer by the runs of its nodes the call recomputes (where its
 distribution allows it), an inner layer by the runs of its partitions' rows (`partition_runs`) that its plan's groups
@@ -38,6 +56,7 @@ go up to the root otherwise.
 
 from __future__ import annotations
 
+import weakref
 from contextlib import ExitStack, contextmanager
 from typing import Optional, Sequence
 
@@ -46,7 +65,7 @@ import torch
 
 from pyjuice.layer import ParameterizedSumLayer
 from pyjuice.layer.fused_children import element_children
-from pyjuice.layer.parameterized_sum_layer import EXTERNAL_PARAMS_BUFFER_KWARG, EXTERNAL_PARAMS_KWARG
+from pyjuice.layer.parameterized_sum_layer import EXTERNAL_PARAMS_BUFFER_KWARG, EXTERNAL_PARAMS_KWARG, tensor_version
 from pyjuice.utils.fast_inference import fast_inference
 
 from .. import distributions
@@ -65,14 +84,15 @@ def decoder(pc, early_stop: bool = True, **options) -> "Decoder":
 
     :param early_stop: let marginals sum over cuts and conditionals start from stored outsides (results agree with the
         queries' to float rounding); False: results are the queries', to the bit
-    :param options: the per-sample inputs (``sum_external_params``, the input distributions' keywords), held for the
-        whole session, and :func:`pyjuice.fast_inference`'s options
+    :param options: the per-sample inputs -- ``sum_external_params`` (or ``external_params``), which a call may change,
+        and the input distributions' keywords, held for the whole session --, and :func:`pyjuice.fast_inference`'s
+        options
     """
     return Decoder(pc, early_stop = early_stop, **options)
 
 
 def _input_keywords(pc) -> set:
-    names = {EXTERNAL_PARAMS_KWARG}
+    names = {EXTERNAL_PARAMS_KWARG, "external_params"}
     for layer in pc.input_layer_group:
         names.update(k for k in layer.dist.call_kwargs if not k.endswith("_grad"))
     return names
@@ -444,6 +464,37 @@ def _put(t: torch.Tensor, rows, value) -> None:
         t.index_fill_(0, rows, value)
 
 
+class _Given:
+    """What a call gave under one key of the external parameters: its tensors with their versions then -- themselves
+    where the layers read them in place, weak references where they were copied --, and the nodes that have them still
+    (``whole``: all it was given for)."""
+    __slots__ = ("tensors", "in_place", "nodes", "whole")
+
+    def __init__(self, tensors, in_place: bool, nodes: frozenset):
+        self.tensors = [(t if in_place else weakref.ref(t), tensor_version(t)) for t in tensors]
+        self.in_place, self.nodes, self.whole = in_place, nodes, True
+
+    def replaced(self, nodes: frozenset) -> None:
+        """``nodes`` were given others."""
+        self.nodes, self.whole = self.nodes - nodes, self.whole and not self.nodes & nodes
+
+    def unchanged(self, tensors) -> bool:
+        """Whether giving ``tensors`` again changes nothing: every node has them still, and they are those very tensors,
+        not written to since (one without a version: not known to be)."""
+        return self.whole and len(tensors) == len(self.tensors) and all(
+            version is not None and (kept if self.in_place else kept()) is t and tensor_version(t) == version
+            for (kept, version), t in zip(self.tensors, tensors))
+
+    def written(self) -> bool:
+        """Whether a tensor the layers read in place was written to since it was given."""
+        return self.in_place and any(tensor_version(t) != version for t, version in self.tensors)
+
+
+def _tensors(value) -> tuple:
+    """An external-parameter entry's tensors (one alone may come without its tuple)."""
+    return (value,) if torch.is_tensor(value) else tuple(value)
+
+
 class Decoder:
     """A decoder session; see :func:`decoder`."""
 
@@ -458,6 +509,11 @@ class Decoder:
             raise TypeError(f"{', '.join(f'`{k}`' for k in unknown)}: not a per-sample input of this circuit (those "
                             f"are {', '.join(f'`{k}`' for k in sorted(allowed))}) nor an option of the session.")
         self._inputs = {k: v for k, v in options.items() if v is not None}
+        pc._check_external_params_kwargs(self._inputs)
+        self._kwargs = None                      # the per-sample inputs as the layers take them, for `_inputs_for`
+        self._inputs_for = None                  # ... samples; None: not made yet
+        self._given = {}                         # the external parameters' key -> `_Given`
+        self._sharing = None                     # the nodes that read one set of external parameters, by its owner
         self._scope = None
         self._used = False
         self._planner = None
@@ -497,29 +553,52 @@ class Decoder:
         if self._scope is None:
             raise RuntimeError("Use the decoder inside its `with` block: `with juice.decoder(pc) as decoder: ...`.")
 
-    def _sync(self, batch_size: int) -> None:
+    def _sync(self, batch_size: int, given: Optional[dict] = None) -> None:
         """Make the session's state that of ``batch_size``, starting over if it is not -- or if another pass of the
-        circuit ran since the session's last call."""
+        circuit ran since the session's last call --, with the external parameters ``given`` by this call."""
         pc = self.pc
         if self._planner is None:
             self._planner = Planner(pc.root_ns)
             self._layout = _Layout(pc, self._planner)
-        if self._batch == batch_size and getattr(pc, "_num_runs", 0) == self._runs:
-            return
+            self._group_of = {id(ns): g for g, ns in enumerate(self._planner.structure.groups)}
+        if not (self._batch == batch_size and getattr(pc, "_num_runs", 0) == self._runs):
+            self._start(batch_size, given)
+        if given:
+            self._take_params(given)
+        self._refuse_written()
 
+    def _start(self, batch_size: int, given: Optional[dict]) -> None:
+        """Start (over) at ``batch_size``: nothing kept but the per-sample inputs -- which are of one batch size: the
+        external parameters of another are all this call's."""
+        pc, params = self.pc, None
+        if self._inputs_for != batch_size:
+            params = self._inputs.get(EXTERNAL_PARAMS_KWARG)
+            if self._given:                                      # (they were made for `_inputs_for` samples)
+                missing = set().union(*(entry.nodes for entry in self._given.values())) - \
+                    set().union(*(self._nodes_of(key) for key in given or ()))
+                if missing:
+                    raise ValueError(
+                        f"The session's external parameters are of {self._inputs_for} samples, the call is of "
+                        f"{batch_size}: at another batch size a session starts over, and the call has to give those of "
+                        f"every node group that has some ({len(missing)} were not given).")
+                params = None
+            self._kwargs = {k: v for k, v in self._inputs.items() if k != EXTERNAL_PARAMS_KWARG}
+            self._inputs_for, self._given = batch_size, {}
         pc._init_buffer(name = "node_mars", shape = (pc.num_nodes, batch_size), set_value = 0.0)
         pc._init_buffer(name = "element_mars", shape = (pc.num_elements, batch_size), set_value = -float("inf"))
         self._node_out = torch.full([pc.num_nodes, batch_size], -float("inf"), device = pc.node_mars.device)
         self._node_out[pc._root_node_range[0]:pc._root_node_range[1], :] = 0.0
-        kwargs = dict(self._inputs)
-        pc._check_external_params_kwargs(kwargs)
-        pc._stage_external_params(kwargs, batch_size, name = _STAGING)
-        self._kwargs = kwargs
         self._planner.reset()
         self._previous = None
         self._log_p = None                       # [B]: log p of the last call's evidence, the next seeds' scale
         self._batch = batch_size
         self._runs = getattr(pc, "_num_runs", 0)
+        if params:
+            try:
+                self._take_params(params)
+            except BaseException:                                # (not staged: the next call tries, and says so, again)
+                self._batch = self._inputs_for = None
+                raise
 
         # Group runs at this batch size: per kind of inner pass, the layers that compute only the rows a call needs
         # (`_GROUP_RUNS_MIN_WORK`; their row index made only then), and which partitions of a sum layer's forward can
@@ -557,14 +636,92 @@ class Decoder:
         self._any_fused = bool(self._fw_fused.any() or self._bk_fused.any())
 
     # ---------------------------------------------------------------------------------------------
+    # External parameters
+    # ---------------------------------------------------------------------------------------------
+
+    def _params_of_call(self, sum_external_params, external_params) -> Optional[dict]:
+        """A call's external parameters, by node or group name (either keyword's, as a forward takes them), or None."""
+        kwargs = {k: v for k, v in ((EXTERNAL_PARAMS_KWARG, sum_external_params), ("external_params", external_params))
+                  if v is not None}
+        self.pc._check_external_params_kwargs(kwargs)
+        return kwargs.get(EXTERNAL_PARAMS_KWARG) or None
+
+    def _nodes_of(self, key) -> frozenset:
+        """The nodes an entry under ``key`` goes to: the node, or the group's, and those sharing their storage."""
+        pc = self.pc
+        named = pc.external_params_groups[key][0] if isinstance(key, str) else [key]
+        if self._sharing is None:                                # the nodes of every storage
+            self._sharing = {}
+            for ns in pc.external_params_nodes:
+                self._sharing.setdefault(pc._ext_ns_static(ns)[1], []).append(ns)
+        return frozenset(other for ns in named for other in self._sharing[pc._ext_ns_static(ns)[1]])
+
+    def _take_params(self, given: dict) -> None:
+        """The external parameters ``given`` are the session's from here on, in place of what their nodes had: the
+        planner told of the groups whose changed, the others' values kept. All of them or, where one is refused, none."""
+        pc = self.pc
+        pc._check_external_entries(given, self._batch)
+        given = {key: _tensors(value) for key, value in given.items()}
+        given = {key: ts for key, ts in given.items() if not (key in self._given and self._given[key].unchanged(ts))}
+        if not given:
+            return
+        nodes = {key: self._nodes_of(key) for key in given}
+        if sum(len(ns) for ns in nodes.values()) != len(frozenset().union(*nodes.values())):
+            raise ValueError("A node group was given external parameters twice in one call (through two entries).")
+        taken = frozenset().union(*nodes.values())
+        self._planner.observe_params([self._group_of[id(ns)] for ns in taken])
+        for entry in self._given.values():
+            entry.replaced(taken)
+        self._given = {key: entry for key, entry in self._given.items() if entry.nodes}
+        pc._restage_external_params(self._kwargs, given, self._batch, _STAGING)
+        in_place = self._kwargs[EXTERNAL_PARAMS_KWARG].in_place_owners
+        for key, ts in given.items():
+            self._given[key] = _Given(ts, all(pc._ext_ns_static(ns)[1] in in_place for ns in nodes[key]), nodes[key])
+        self._fill()
+
+    def _refuse_written(self) -> None:
+        """Raise where external parameters the layers read in place were written to since the session was given them."""
+        for key, entry in self._given.items():
+            if entry.written():
+                raise RuntimeError(
+                    f"The external parameters of {key!r} were written to in place since the session was given them: it "
+                    f"reads them where they are, and the values it keeps were made with what they held. Give them again "
+                    f"(`{EXTERNAL_PARAMS_KWARG}` of a call), or give the session a copy.")
+
+    def _fill(self) -> None:
+        """Zeros for the groups given no external parameters in a layer where others were given some: its kernels read
+        every group's."""
+        pc, staged, fill = self.pc, self._kwargs[EXTERNAL_PARAMS_KWARG], {}
+        for l in self._layout.gated_layers:
+            layer = self._layout.modules[l]
+            missing = [ns for ns in layer.nodes if ns not in staged]
+            if len(missing) in (0, len(layer.nodes)):
+                continue
+            if not layer.parameterization.zeros_are_neutral:
+                raise NotImplementedError(
+                    f"{len(missing)} of the {len(layer.nodes)} node groups of a sum layer were given no external "
+                    f"parameters, and `{type(layer.parameterization).__name__}` has none that change nothing "
+                    f"(`SumParameterization.zeros_are_neutral`): give them all.")
+            for ns in missing:                                   # (each its own: one set for several is a case of its own
+                fill[ns] = tuple(torch.zeros(shape, device = pc.params.device)        # to LowRank's kernels)
+                                 for shape in ns.parameterization.tensor_shapes(ns, self._batch))
+        if fill:
+            self._planner.observe_params([self._group_of[id(ns)] for ns in fill])
+            pc._restage_external_params(self._kwargs, fill, self._batch, _STAGING)
+
+    # ---------------------------------------------------------------------------------------------
     # Queries
     # ---------------------------------------------------------------------------------------------
 
-    def marginal(self, data: torch.Tensor, missing_mask: Optional[torch.Tensor] = None) -> torch.Tensor:
-        """``log p(e)`` of every sample, as :func:`pyjuice.queries.marginal`: ``[B, root nodes]``."""
+    def marginal(self, data: torch.Tensor, missing_mask: Optional[torch.Tensor] = None,
+                 sum_external_params: Optional[dict] = None, external_params: Optional[dict] = None) -> torch.Tensor:
+        """``log p(e)`` of every sample, as :func:`pyjuice.queries.marginal`: ``[B, root nodes]``.
+
+        ``sum_external_params`` (``external_params`` alike), this query's and the others': new external parameters, by
+        node or group name, of all or some of the nodes -- the session's from this call on (:mod:`.session`)."""
         self._check_open()
         pc = self.pc
-        miss = self._prepare(data, missing_mask)
+        miss = self._prepare(data, missing_mask, self._params_of_call(sum_external_params, external_params))
         # Cuts read stored outsides in absolute terms: only where a backward computes them exactly (see the module)
         cuts = self.early_stop and pc.precision == "fp32" and not self._layout.has_external
         plan = self._planner.marginal(cuts = cuts)
@@ -585,11 +742,13 @@ class Decoder:
         return lls
 
     def conditional(self, data: torch.Tensor, missing_mask: Optional[torch.Tensor] = None,
-                    target_vars: Optional[Sequence[int]] = None) -> torch.Tensor:
-        """``P(x_t = v | e)`` of every target, as :func:`pyjuice.queries.conditional`."""
+                    target_vars: Optional[Sequence[int]] = None, sum_external_params: Optional[dict] = None,
+                    external_params: Optional[dict] = None) -> torch.Tensor:
+        """``P(x_t = v | e)`` of every target, as :func:`pyjuice.queries.conditional`; ``sum_external_params``: new
+        external parameters, as :meth:`marginal`'s."""
         self._check_open()
         pc = self.pc
-        miss = self._prepare(data, missing_mask)
+        miss = self._prepare(data, missing_mask, self._params_of_call(sum_external_params, external_params))
         targets = list(range(pc.num_vars)) if target_vars is None else list(target_vars)
         # Stored outsides seed the pass once the scale of its flows is known (`_backward`); before, the pass starts at
         # the root from its inside, as a full backward does
@@ -626,7 +785,8 @@ class Decoder:
         return out
 
     def sample(self, data: Optional[torch.Tensor] = None, missing_mask: Optional[torch.Tensor] = None, *,
-               num_samples: Optional[int] = None, **options) -> torch.Tensor:
+               num_samples: Optional[int] = None, sum_external_params: Optional[dict] = None,
+               external_params: Optional[dict] = None, **options) -> torch.Tensor:
         """Samples of the circuit, as :func:`pyjuice.queries.sample`.
 
         With ``data``: one sample per row of the evidence, ``[B, V]`` in the input dtype, drawn from ``p(x | e)`` --
@@ -639,11 +799,15 @@ class Decoder:
         when it has them -- one gate per drawn sample, as :func:`pyjuice.queries.sample` takes them. No forward: the
         draw reads the parameters, and the session's state is untouched.
 
-        ``options``: the sampler's own (``fuse_top_down``; its CUDA graphs the session's scope's)."""
+        ``sum_external_params``: with ``data``, new external parameters, as :meth:`marginal`'s. ``options``: the sampler's
+        own (``fuse_top_down``; its CUDA graphs the session's scope's)."""
         self._check_open()
         from ..sample import sample as sample_query          # (the package imports this module)
-        pc = self.pc
+        pc, given = self.pc, self._params_of_call(sum_external_params, external_params)
         if data is None:
+            if given:
+                raise TypeError(f"`{EXTERNAL_PARAMS_KWARG}` without `data`: a draw without evidence reads the session's "
+                                f"external parameters; `juice.queries.sample` takes a draw's own.")
             if missing_mask is not None:
                 raise TypeError("`missing_mask` without `data`: give the evidence to sample conditionally, or neither.")
             if num_samples is None:
@@ -651,10 +815,11 @@ class Decoder:
                 if num_samples is None:
                     raise TypeError("`num_samples`: how many unconditional samples to draw (the session has no "
                                     "per-sample inputs to take it from).")
-            return sample_query(pc, num_samples = num_samples, conditional = False, **options, **self._inputs)
+            self._refuse_written()
+            return sample_query(pc, num_samples = num_samples, conditional = False, **options, **self._draw_inputs())
         if num_samples is not None:
             raise TypeError("`num_samples` is for sampling without evidence; with `data`, one sample per row is drawn.")
-        miss = self._prepare(data, missing_mask)
+        miss = self._prepare(data, missing_mask, given)
         plan = self._planner.marginal(cuts = False)
         self._forward(plan.recompute, data, dict(self._kwargs, missing_mask = missing_mask))
         if self.early_stop:                                  # the root's inside: the next conditional's scale
@@ -662,7 +827,7 @@ class Decoder:
         self._planner.commit(plan)
         self._remember(data, miss)
         with self._as_forward():
-            out = sample_query(pc, conditional = True, **options, **self._inputs)
+            out = sample_query(pc, conditional = True, **options, **self._draw_inputs())
         if data.dim() == 2:
             out = torch.where(miss, out, data.to(out.dtype))
         return out
@@ -683,8 +848,17 @@ class Decoder:
         finally:
             pc.__dict__.update(kept)
 
+    def _draw_inputs(self) -> dict:
+        """The per-sample inputs as the sampler takes them: the external parameters as the session staged them, or before
+        its first call as they were given."""
+        if self._kwargs is None:
+            return self._inputs
+        return {k: v for k, v in self._kwargs.items() if v is not None}
+
     def _inputs_batch(self) -> Optional[int]:
         """The batch size of the session's per-sample inputs, None without any."""
+        if self._given:
+            return self._inputs_for
         for v in self._inputs.values():
             for t in (v.values() if isinstance(v, dict) else [v]):
                 if torch.is_tensor(t) and t.dim() > 0:
@@ -695,11 +869,11 @@ class Decoder:
     # Evidence
     # ---------------------------------------------------------------------------------------------
 
-    def _prepare(self, data: torch.Tensor, missing_mask: Optional[torch.Tensor]) -> torch.Tensor:
-        """Sync the session to the call's batch and tell the planner which variables the call changed. Returns the
-        call's missing mask, [B, V]."""
+    def _prepare(self, data: torch.Tensor, missing_mask: Optional[torch.Tensor], given: Optional[dict]) -> torch.Tensor:
+        """Sync the session to the call's batch and its external parameters, and tell the planner which variables the
+        call changed. Returns the call's missing mask, [B, V]."""
         B, V = data.size(0), data.size(1)
-        self._sync(B)
+        self._sync(B, given)
         if missing_mask is None:
             miss = torch.zeros([B, V], dtype = torch.bool, device = data.device)
         elif missing_mask.dim() == 1:
