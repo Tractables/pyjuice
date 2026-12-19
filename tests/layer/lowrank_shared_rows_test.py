@@ -372,6 +372,8 @@ def test_value_sources_leave_the_input_layer_unrun(precision, monkeypatch):
         n = runs[0]
         a = call(None, True)
         assert runs[0] == n, "a differentiable forward: the input layer left unrun"
+        with pytest.raises(RuntimeError, match = "keep_input_values"):      # (a draw would read the rows left unwritten)
+            juice.queries.sample(pc, conditional = True)
         b = call(True, False)
         assert runs[0] == n + 1
         assert torch.equal(a["ll"], b["ll"]) and torch.equal(a["nm"][other], b["nm"][other])

@@ -56,7 +56,7 @@ import torch
 import pyjuice as juice
 import pyjuice.nodes.distributions as dists
 from pyjuice.nodes import inputs, multiply, summate
-from pyjuice.parameterizations import BlockScale, LowRank
+from pyjuice.parameterizations import BlockScale, LowRank, SumParameterization
 from pyjuice.layer.parameterized_sum_layer import ParameterizedSumLayer
 
 
@@ -617,9 +617,13 @@ def test_partial_supply_is_refused():
 
 @cuda_only
 def test_a_parameterization_without_a_sampler_refuses_rather_than_ignoring_its_parameters():
-    """`LowRank` has no `sample_layer`. Drawing with the shared-parameter kernel would
-    ignore the per-sample parameters and quietly return samples from a different distribution, so
-    the base class raises instead."""
+    """A parameterization that leaves the sampling hooks as the base class has them. Drawing with the
+    shared-parameter kernel would ignore the per-sample parameters and quietly return samples from a
+    different distribution, so the base class raises instead."""
+    class NoSampler(LowRank):
+        sample_layer = SumParameterization.sample_layer
+        sample_layer_pairs = SumParameterization.sample_layer_pairs
+
     dev = torch.device("cuda:0")
     torch.manual_seed(0)
     K = 16
@@ -627,7 +631,7 @@ def test_a_parameterization_without_a_sampler_refuses_rather_than_ignoring_its_p
         i0 = inputs(0, num_node_blocks = 2, dist = dists.Categorical(num_cats = 4))
         i1 = inputs(1, num_node_blocks = 2, dist = dists.Categorical(num_cats = 4))
         ns = summate(multiply(i0, i1), num_node_blocks = 1,
-                     parameterization = LowRank(rank = 2))
+                     parameterization = NoSampler(rank = 2))
         root = summate(multiply(ns), num_node_blocks = 1, block_size = 1)
     root.init_parameters(perturbation = 2.0)
     pc = juice.compile(root, verbose = False).to(dev)

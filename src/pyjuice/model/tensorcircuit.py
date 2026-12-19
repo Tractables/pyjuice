@@ -1060,6 +1060,8 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
                 for idx in sorted(skipped):
                     self.input_layer_group[idx](inputs, self.node_mars, **kwargs)
                 sources, skipped = {}, frozenset()
+            # (the input layers whose rows of `node_mars` this pass did not write: what reads them after it must know)
+            self.__dict__["_inputs_unrun"] = skipped
             self._run_inner_pass(_run_inner_layers, 0, (self.node_mars, self.element_mars, self.params),
                                  self._graph_key_options(sum_opts, propagation_alg = propagation_alg,
                                                          param_operands = op_groups, stream_fusion = fused,
