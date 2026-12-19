@@ -38,7 +38,7 @@ go up to the root otherwise.
 
 from __future__ import annotations
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from typing import Optional, Sequence
 
 import numpy as np
@@ -46,7 +46,7 @@ import torch
 
 from pyjuice.layer import ParameterizedSumLayer
 from pyjuice.layer.fused_children import element_children
-from pyjuice.layer.parameterized_sum_layer import EXTERNAL_PARAMS_KWARG
+from pyjuice.layer.parameterized_sum_layer import EXTERNAL_PARAMS_BUFFER_KWARG, EXTERNAL_PARAMS_KWARG
 from pyjuice.utils.fast_inference import fast_inference
 
 from .. import distributions
@@ -661,10 +661,27 @@ class Decoder:
             self._log_p = pc.node_mars[pc._root_node_range[0]:pc._root_node_range[1]].logsumexp(dim = 0)
         self._planner.commit(plan)
         self._remember(data, miss)
-        out = sample_query(pc, conditional = True, **options, **self._inputs)
+        with self._as_forward():
+            out = sample_query(pc, conditional = True, **options, **self._inputs)
         if data.dim() == 2:
             out = torch.where(miss, out, data.to(out.dtype))
         return out
+
+    @contextmanager
+    def _as_forward(self):
+        """What a conditional draw takes from the circuit's last forward, the session's while it runs: the external
+        parameters staged (`TensorCircuit._resolve_backward_external_params`) and every input layer's values made (a plain
+        forward may have left some unrun: `_inputs_unrun`). What another forward left there is put back after."""
+        pc, staged = self.pc, self._kwargs.get(EXTERNAL_PARAMS_KWARG)
+        mine = dict(_staged_external_params = staged, _staged_external_rows = None, _staged_external_batch = None,
+                    _staged_external_released = False, external_params = self._kwargs.get(EXTERNAL_PARAMS_BUFFER_KWARG),
+                    _inputs_unrun = None)
+        kept = {name: pc.__dict__.get(name) for name in mine}
+        pc.__dict__.update(mine)
+        try:
+            yield
+        finally:
+            pc.__dict__.update(kept)
 
     def _inputs_batch(self) -> Optional[int]:
         """The batch size of the session's per-sample inputs, None without any."""

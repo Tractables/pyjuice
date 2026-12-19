@@ -507,6 +507,35 @@ def test_a_session_samples_from_its_forward(kind, early_stop, restrict):
 
 
 @cuda_only
+@pytest.mark.parametrize("kind", list(EXTERNAL))
+@pytest.mark.parametrize("before", ["nothing", "other_parameters", "inputs_unrun"])
+def test_a_session_draws_under_its_own_external_parameters(kind, before):
+    """A conditional draw of a session reads the external parameters the session was given, whatever forward of the
+    circuit ran before it -- none at all, one under other parameters, or one that left its input layer unrun --: the
+    draws are, under the same seed, those after a plain forward with the session's parameters. That forward's own state
+    is as it was after."""
+    pc, V, B, inputs, _ = _model(kind)
+    x = torch.randint(0, C, (B, V), device = DEV, generator = torch.Generator(device = DEV).manual_seed(3))
+    miss = torch.ones(B, V, dtype = torch.bool, device = DEV)
+    miss[:, 1] = False
+    ext = inputs["sum_external_params"]
+    if before == "other_parameters":
+        other = {ns: tuple(-3.0 * t for t in ((ts,) if torch.is_tensor(ts) else ts)) for ns, ts in ext.items()}
+        juice.queries.marginal(pc, data = x, missing_mask = miss, sum_external_params = other)
+    if before == "inputs_unrun":
+        pc.__dict__["_inputs_unrun"] = frozenset([0])
+    state = pc.__dict__.get("_staged_external_params"), pc.__dict__.get("external_params")
+    with juice.decoder(pc, **inputs) as decoder:
+        got = [_seeded(lambda: decoder.sample(x, missing_mask = miss), 10 + i) for i in range(3)]
+        assert (pc.__dict__.get("_staged_external_params"), pc.__dict__.get("external_params"))[0] is state[0]
+        assert pc.__dict__.get("external_params") is state[1]
+    juice.queries.marginal(pc, data = x, missing_mask = miss, **inputs)
+    for i, g in enumerate(got):
+        want = _seeded(lambda: juice.queries.sample(pc, conditional = True, **inputs), 10 + i)
+        assert torch.equal(g, torch.where(miss, want, x.to(want.dtype))), i
+
+
+@cuda_only
 def test_unconditional_samples_and_the_refusals():
     """Without evidence a session draws as `juice.queries.sample` does, under the same seed, its per-sample inputs as
     one gate per drawn sample and giving the count; the forms that mean nothing are refused."""
