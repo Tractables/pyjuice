@@ -1120,7 +1120,9 @@ class _ExternalParamsMixin:
             named = set()
             for k in ns2tensors:
                 named.update(self.external_params_groups[k][0] if isinstance(k, str) else [k])
-            assert named == set(staged.keys()), \
+            # (by the storage they read: nodes that share one set of tensors are named by one of them, staged all)
+            owners = lambda nodes: {self._ext_ns_static(ns)[1] for ns in nodes}
+            assert owners(named) == owners(staged.keys()), \
                 f"`{EXTERNAL_PARAMS_KWARG}` names a different set of nodes than the forward pass did."
 
         if staged is not None:
