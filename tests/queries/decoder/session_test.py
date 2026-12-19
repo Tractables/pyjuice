@@ -6,8 +6,9 @@ within 1e-6: the backward kernels accumulate with atomics (the input layers' con
 backwards), so a conditional varies from run to run by a few 1e-8, the queries' own included. With early stop, both
 to float rounding. Circuits: an HMM, an HCLT and a PD over Categorical inputs (hard data, and soft data for the HMM); a chain
 over SoftEvidenceCategorical with its evidence held by the session (dense, and top-k); chains whose transitions carry
-BlockScale and LowRank external parameters. Sequences: left to right, diffusion-like (several positions per step,
-different per sample), and random (values changed, observed, marginalized again), marginals and conditionals mixed.
+BlockScale and LowRank external parameters (every form of it a session serves). Sequences: left to right, diffusion-like
+(several positions per step, different per sample), and random (values changed, observed, marginalized again), marginals
+and conditionals mixed.
 Besides: other passes of the circuit between a session's calls, a batch size that changes, repeated conditionals
 through external-parameter layers (whose backward shifts `node_mars` in place), the layers a left-to-right step
 launches, and the refusals.
@@ -25,7 +26,7 @@ import pyjuice.queries.decoder.session as session
 from pyjuice.layer import InputLayer, SumLayer
 from pyjuice.layer.kernels import autotune
 from pyjuice.nodes import inputs, multiply, summate
-from pyjuice.parameterizations import BlockScale, LowRank
+from pyjuice.parameterizations import BlockScale, LowRank, LowRankTerm
 
 
 cuda_only = pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a GPU")
@@ -34,17 +35,26 @@ DEV = torch.device("cuda:0")
 C = 5
 
 
+# The external parameterizations of `_chain`'s transitions over 32 states in blocks of 16: LowRank's one pair (its fused
+# kernels), a prior over the children and two terms (its shared-rows kernels, whose backward reads what their forward
+# kept of the children's values), the mixture (the plain kernels on a virtual batch)
+EXTERNAL = {
+    "blockscale": lambda: BlockScale(ch_block_size = 16),
+    "lowrank": lambda: LowRank(rank = 4),
+    "lowrank_prior": lambda: LowRank(rank = 4, child_log_prior = True),
+    "lowrank_terms": lambda: LowRank(terms = (LowRankTerm(4, child_columns = [min(j, 8) for j in range(32)]),
+                                              LowRankTerm(4)), child_log_prior = True),
+    "lowrank_mixture": lambda: LowRank(rank = 4, form = "sum_exp"),
+}
+
+
 def _chain(dist_fn, V, num_latents, block_size, external = None):
     with juice.set_block_size(block_size):
         chain = inputs(0, num_node_blocks = num_latents // block_size, dist = dist_fn())
         transitions = []
         for t in range(1, V):
             emit = inputs(t, num_node_blocks = num_latents // block_size, dist = dist_fn())
-            ext = dict()
-            if external == "blockscale":
-                ext = dict(parameterization = BlockScale(ch_block_size = block_size))
-            elif external == "lowrank":
-                ext = dict(parameterization = LowRank(rank = 4))
+            ext = dict() if external is None else dict(parameterization = EXTERNAL[external]())
             chain = summate(multiply(chain, emit), num_node_blocks = num_latents // block_size, **ext)
             transitions.append(chain)
         root = summate(multiply(chain), num_node_blocks = 1, block_size = 1)
@@ -198,7 +208,7 @@ def _session(pc, steps, inputs, early_stop, monkeypatch):
 
 
 MODELS = ["hmm", "hmm_fp32", "hmm_soft", "hclt", "hclt_fp32", "pd", "pd_fp32", "hclt_wide", "pd_wide", "softevi",
-          "softevi_topk", "blockscale", "lowrank"]
+          "softevi_topk"] + list(EXTERNAL)
 
 
 def _restrict_always(monkeypatch):
@@ -494,6 +504,56 @@ def test_a_session_samples_from_its_forward(kind, early_stop, restrict):
         got = decoder.marginal(x, missing_mask = miss)
         want = juice.queries.marginal(pc, data = x.clone(), missing_mask = miss, **inputs)
         assert torch.allclose(got, want, atol = 1e-4, rtol = 1e-5)
+
+
+@cuda_only
+@pytest.mark.parametrize("kind", list(EXTERNAL))
+@pytest.mark.parametrize("before", ["nothing", "other_parameters", "inputs_unrun"])
+def test_a_session_draws_under_its_own_external_parameters(kind, before):
+    """A conditional draw of a session reads the external parameters the session was given, whatever forward of the
+    circuit ran before it -- none at all, one under other parameters, or one that left its input layer unrun --: the
+    draws are, under the same seed, those after a plain forward with the session's parameters. That forward's own state
+    is as it was after."""
+    pc, V, B, inputs, _ = _model(kind)
+    x = torch.randint(0, C, (B, V), device = DEV, generator = torch.Generator(device = DEV).manual_seed(3))
+    miss = torch.ones(B, V, dtype = torch.bool, device = DEV)
+    miss[:, 1] = False
+    ext = inputs["sum_external_params"]
+    if before == "other_parameters":
+        other = {ns: tuple(-3.0 * t for t in ((ts,) if torch.is_tensor(ts) else ts)) for ns, ts in ext.items()}
+        juice.queries.marginal(pc, data = x, missing_mask = miss, sum_external_params = other)
+    if before == "inputs_unrun":
+        pc.__dict__["_inputs_unrun"] = frozenset([0])
+    state = pc.__dict__.get("_staged_external_params"), pc.__dict__.get("external_params")
+    with juice.decoder(pc, **inputs) as decoder:
+        got = [_seeded(lambda: decoder.sample(x, missing_mask = miss), 10 + i) for i in range(3)]
+        assert (pc.__dict__.get("_staged_external_params"), pc.__dict__.get("external_params"))[0] is state[0]
+        assert pc.__dict__.get("external_params") is state[1]
+    juice.queries.marginal(pc, data = x, missing_mask = miss, **inputs)
+    for i, g in enumerate(got):
+        want = _seeded(lambda: juice.queries.sample(pc, conditional = True, **inputs), 10 + i)
+        assert torch.equal(g, torch.where(miss, want, x.to(want.dtype))), i
+
+
+@cuda_only
+@pytest.mark.parametrize("kind", list(EXTERNAL))
+def test_external_parameters_made_under_inference_mode(kind):
+    """A decoding loop's: the parameters, the evidence and the queries under `torch.inference_mode`, whose tensors have no
+    version counter to tell an in-place write by."""
+    pc, V, B, inputs, _ = _model(kind)
+    steps = _steps("left_to_right", B, V, False, inputs, np.random.default_rng(3))
+    want = _queries(pc, steps, inputs)
+    with torch.inference_mode():
+        ext = {ns: tuple(t.clone() for t in ((ts,) if torch.is_tensor(ts) else ts))
+               for ns, ts in inputs["sum_external_params"].items()}
+        steps = [(x.clone(), miss.clone(), query, targets) for x, miss, query, targets in steps]
+        once = _queries(pc, steps[:2], dict(sum_external_params = ext))
+        with juice.decoder(pc, sum_external_params = ext) as decoder:
+            got = [decoder.marginal(x, missing_mask = miss) if query == "marginal" else
+                   decoder.conditional(x, missing_mask = miss, target_vars = targets) for x, miss, query, targets in steps]
+            assert decoder.sample(steps[0][0], missing_mask = steps[0][1]).shape == (B, V)
+    for g, w in zip(once + got, want[:2] + want):
+        assert torch.allclose(g, w, atol = 1e-4 if w.dim() == 2 else 1e-5, rtol = 1e-5)
 
 
 @cuda_only

@@ -132,7 +132,8 @@ def exp_sum_h_theta(geo, params, kwargs) -> list:
     if not isinstance(holder, StagedExternalParams):
         return make()
     cache = holder.__dict__.setdefault("_lr_h_theta", {})
-    key = (params.data_ptr(), params._version, params.dtype, geo["p0"], geo["M"], geo["N"], Nb, cbs, bs, EXP_SUM_H_TN)
+    key = (params.data_ptr(), None if params.is_inference() else params._version, params.dtype, geo["p0"], geo["M"],
+           geo["N"], Nb, cbs, bs, EXP_SUM_H_TN)
     frags = cache.get(key)
     if frags is None:
         frags = cache[key] = make()

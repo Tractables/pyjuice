@@ -571,6 +571,11 @@ def _sample(pc, num_samples, conditional, fuse_top_down, _use_scope_plan,
         assert num_samples is not None, "`num_samples` should be specified when doing unconditioned sampling."
     else:
         num_samples = pc.node_mars.size(1) # Reuse the batch size
+        if pc.__dict__.get("_inputs_unrun"):
+            raise RuntimeError(
+                "A conditional draw reads the input nodes' values from the forward pass it conditions on, and the last "
+                "forward pass kept none of them (a differentiable call's default: `keep_input_values`). Run the forward "
+                "pass with `keep_input_values = True`, or one that is not differentiable, before the draw.")
 
     root_ns = pc.root_ns
     assert root_ns._output_ind_range[1] - root_ns._output_ind_range[0] == 1, "It is ambiguous to sample from multi-head PCs."

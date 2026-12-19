@@ -11,6 +11,7 @@ from .lowrank import virtual as lowrank_virtual
 from .lowrank.backward import _BackwardMixin
 from .lowrank.denominators import _DenominatorsMixin
 from .lowrank.forward import _ForwardMixin
+from .lowrank.sample import _SampleMixin
 
 
 #: The forms of :class:`LowRank`: how the two factors make a parameter's per-sample scale
@@ -84,7 +85,7 @@ class LowRankTerm:
         return (LowRankTerm, (self.rank, self.child_columns))
 
 
-class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameterization):
+class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, _SampleMixin, SumParameterization):
     """
     A per-sample **multiplicative low-rank scale** on the sum node's parameters, supplied externally at call time.
 
@@ -170,6 +171,10 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameteriza
     low-rank scale built to equal a BlockScale gate, Anemone with momentum 0.9, parameters against BlockScale's
     after 16 steps 3e-2 apart that way, and the same to rounding this way and without momentum either way.
 
+    **Sampling.** :func:`pyjuice.queries.sample` draws from the effective parameters in every form (`lowrank/sample.py`;
+    with `top_k`, `lowrank/top_k_queries.py`): unconditionally with the draw's own external parameters, conditionally with
+    those of the forward pass it conditions on.
+
     :note: the passes: `"exp_sum"` through its fused kernels (`lowrank/kernels/c/lowrank_exp_sum.cu`: the scale
            made tile by tile on tensor cores and used where it is made, never stored) where a node vector's parameters
            lie block-major in one run and the rank is at most 64 (`lowrank.forward.exp_sum_fused`) -- under the default
@@ -230,6 +235,8 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameteriza
     #: ... and so are both flows
     replaces_shared_backward = True
     computes_external_grads = True
+    #: Factors (and a prior) of zeros: every pair's scale the same, gone in the normalizer
+    zeros_are_neutral = True
 
     @property
     def honors_param_flows_mask(self) -> bool:
@@ -248,6 +255,12 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameteriza
         shared-rows kernels read it in place of the children's rows; every other pass has the products' values formed
         from it first."""
         return True
+
+    def backward_reads_child_values(self, layer) -> bool:
+        """The shared-rows kernels' backward reads the tables their forward made of the children's values
+        (`shared_rows.forward`'s `U`, `MX`: `_lr_shared`), and the `top_k` form's the passes its forward kept; every other
+        pass keeps `log Z` (the mixture's: and each rank's shares, the factors' gradients' alone)."""
+        return self.top_k is not None or layer.__dict__.get("_lr_shared") is not None
 
     @property
     def skips_child_flows(self) -> bool:
@@ -414,7 +427,8 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, SumParameteriza
 
     def sample_layer(self, layer, ns_tensors, node_mars, element_mars, params, node_samples, element_samples, rows,
                      erows, seed_ptr, conditional: bool = False, **kwargs) -> None:
-        """With `top_k`: each selected node's slot and child drawn together (`lowrank/top_k_queries.py`)."""
+        """Each selected node's child, drawn under its effective parameters (`lowrank/sample.py`); with `top_k`, its slot and
+        child together (`lowrank/top_k_queries.py`)."""
         if self.top_k is None:
             return super().sample_layer(layer, ns_tensors, node_mars, element_mars, params, node_samples,
                                         element_samples, rows, erows, seed_ptr, conditional = conditional, **kwargs)

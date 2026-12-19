@@ -1,17 +1,23 @@
 """
-The decoder's planner: from which variables a call changed (in any sample: one change set for the whole batch) and
-what it asks, which node groups (:class:`~pyjuice.nodes.CircuitNodes`) the call recomputes, which cached values it
-reads, and where a conditional's top-down pass starts.
+The decoder's planner: from which variables and which node groups' parameters a call changed (in any sample: one change
+set for the whole batch) and what it asks, which node groups (:class:`~pyjuice.nodes.CircuitNodes`) the call recomputes,
+which cached values it reads, and where a conditional's top-down pass starts.
 
 Validity, per group, for the whole batch (smooth and decomposable circuits):
 
-* ``in_ok``: its node values (insides) are those of the current evidence on its scope. Tracked for sum and input
-  groups; a product's values are recomputed from its children whenever they are needed.
-* ``out_ok``: its stored log-outsides are those of the current evidence outside its scope. Sum and input groups; the
-  root's outside is 0, always.
+* ``in_ok``: its node values (insides) are those of the current evidence on its scope, and of the current parameters.
+  Tracked for sum and input groups; a product's values are recomputed from its children whenever they are needed.
+* ``out_ok``: its stored log-outsides are those of the current evidence outside its scope, and of the current
+  parameters. Sum and input groups; the root's outside is 0, always.
+* ``kept_ok``: its layer's last forward -- whose backward may read what that forward kept, its nodes' normalizers for one
+  -- ran under the group's current parameters.
 
 A call that changes the variables ``S`` keeps ``in_ok`` only where the scope misses ``S``, and ``out_ok`` only where
-the scope contains ``S``.
+the scope contains ``S``. One that changes the parameters of a group ``g`` -- a sum's external parameters, an input
+group's -- keeps ``in_ok`` everywhere but at ``g`` and the groups above it, whose values alone are made with them; and
+``out_ok`` only there: an outside sums the trees through a group without the part at and below it, and where ``g`` is in
+a tree through ``g`` itself or a group above it, it is in that part (its scope is within the group's: elsewhere in the
+tree it could only be above the group too).
 
 Plans:
 
@@ -25,7 +31,10 @@ Plans:
   whose outsides are valid (the seeds; the root's always is). Every group the walk passes through (visited) gets its
   outside computed; the pass reads the insides of the visited groups, of every child of a visited product, and of the
   targets' input groups, so the stale ones among those are recomputed first. A seed's inside is not read: the top-down
-  pass starts it from its stored outside.
+  pass starts it from its stored outside -- but at a seed whose layer's backward reads its children's values from what
+  the layer's last forward kept (``keeps_values``: `SumParameterization.backward_reads_child_values`), that forward has
+  to be one of the current evidence: its inside is recomputed where stale. So at a seed whose parameters changed since
+  that forward (``kept_ok``).
 
 The structure is flattened once into int64 arrays (:class:`Structure`); the passes are numba functions.
 """
@@ -33,6 +42,7 @@ The structure is flattened once into int64 arrays (:class:`Structure`); the pass
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Optional
 
 import numpy as np
 from numba import njit
@@ -168,8 +178,9 @@ class ConditionalPlan:
 class Planner:
     """
     Validity of a circuit's cached values across a decoder session's calls, and the plan of every call. Per call:
-    :meth:`observe` the variables whose evidence changed in any sample, plan with :meth:`marginal` or
-    :meth:`conditional`, run the plan, then :meth:`commit` it. Nothing is valid before the first call.
+    :meth:`observe` the variables whose evidence changed in any sample and :meth:`observe_params` the groups whose
+    parameters did, plan with :meth:`marginal` or :meth:`conditional`, run the plan, then :meth:`commit` it. Nothing is
+    valid before the first call.
     """
 
     def __init__(self, root_ns: CircuitNodes):
@@ -178,6 +189,7 @@ class Planner:
         self.in_ok = np.zeros([G], dtype = np.uint8)
         self.out_ok = np.zeros([G], dtype = np.uint8)
         self.out_ok[s.root] = 1
+        self.kept_ok = np.zeros([G], dtype = np.uint8)
         self.pending = np.zeros([s.num_vars], dtype = np.uint8)     # changed since the root's inside was last valid
 
     def reset(self) -> None:
@@ -185,6 +197,7 @@ class Planner:
         self.in_ok[:] = 0
         self.out_ok[:] = 0
         self.out_ok[self.structure.root] = 1
+        self.kept_ok[:] = 0
         self.pending[:] = 0
 
     def observe(self, changed) -> None:
@@ -194,6 +207,15 @@ class Planner:
         _invalidate(changed, s.var_ptr, s.var_idx, s.scope, self.in_ok, self.out_ok, s.root)
         self.pending[changed] = 1
 
+    def observe_params(self, groups) -> None:
+        """The groups (indices into the structure's) whose own parameters changed since the last call."""
+        s = self.structure
+        groups = np.unique(np.asarray(groups, dtype = np.int64))
+        if groups.size == 0:
+            return
+        _invalidate_params(groups, s.par_ptr, s.par_idx, self.in_ok, self.out_ok, s.root)
+        self.kept_ok[groups] = 0
+
     def marginal(self, cuts: bool = True) -> MarginalPlan:
         """The plan of a marginal; ``cuts`` False: always up to the root."""
         s = self.structure
@@ -202,20 +224,27 @@ class Planner:
                                          self.out_ok, s.cost, s.num_nodes.astype(np.float64), s.root, cuts)
         return MarginalPlan(recompute, cut, cost)
 
-    def conditional(self, target_vars, reuse: bool = True) -> ConditionalPlan:
+    def conditional(self, target_vars, reuse: bool = True, keeps_values: Optional[np.ndarray] = None) -> ConditionalPlan:
         """The plan of a conditional of ``target_vars``; ``reuse`` False: no stored outside is read -- the pass
-        starts at the root, from its inside (recomputed if stale), as a full backward does."""
+        starts at the root, from its inside (recomputed if stale), as a full backward does. ``keeps_values`` [G] bool: the
+        sum groups whose backward reads their children's values from what their layer's last forward kept."""
         s = self.structure
         targets = s.input_groups(target_vars)
         out_ok = self.out_ok if reuse else np.zeros_like(self.out_ok)
+        seed_inside = 1 - self.kept_ok
+        if keeps_values is not None:
+            seed_inside[keeps_values] = 1
+        if not reuse:
+            seed_inside[:] = 1
         recompute, seeds, visited = _conditional(targets, s.kind, s.ch_ptr, s.ch_idx, s.par_ptr, s.par_idx,
-                                                 self.in_ok, out_ok, s.root, not reuse)
+                                                 self.in_ok, out_ok, s.root, seed_inside)
         return ConditionalPlan(recompute, seeds, visited, targets)
 
     def commit(self, plan, outsides: bool = True) -> None:
         """``plan`` ran: its recomputed insides, and a conditional's visited outsides (unless ``outsides`` is
         False: they were not stored), are valid."""
         self.in_ok[plan.recompute] = 1
+        self.kept_ok[plan.recompute] = 1
         if isinstance(plan, ConditionalPlan) and outsides:
             visited = plan.visited[self.structure.kind[plan.visited] != PROD]
             self.out_ok[visited] = 1
@@ -247,6 +276,41 @@ def _invalidate(changed, var_ptr, var_idx, scope, in_ok, out_ok, root):
                 if words[w] & ~scope[g, w]:
                     out_ok[g] = 0
                     break
+
+
+@njit(cache = True)
+def _invalidate_params(changed, par_ptr, par_idx, in_ok, out_ok, root):
+    """``changed``: the groups (ascending) whose parameters changed. The insides of those and of every group above one
+    are stale; an outside stays valid only where every changed group is the group itself or below it."""
+    G = in_ok.size
+    above = np.zeros(G, dtype = np.uint8)
+    for g in changed:
+        above[g] = 1
+    left = 0                                             # the groups below the root whose outsides are still valid
+    for g in range(changed[0], G):                       # children before parents
+        if above[g]:
+            in_ok[g] = 0
+            for j in range(par_ptr[g], par_ptr[g + 1]):
+                above[par_idx[j]] = 1
+    for g in range(G):
+        if out_ok[g] and g != root:
+            if above[g]:
+                left += 1
+            else:
+                out_ok[g] = 0
+    for first in changed:                                # above some changed group: above every one?
+        if left == 0:
+            break
+        above[:] = 0
+        above[first] = 1
+        for g in range(first, G):
+            if above[g]:
+                for j in range(par_ptr[g], par_ptr[g + 1]):
+                    above[par_idx[j]] = 1
+        for g in range(G):
+            if out_ok[g] and g != root and not above[g]:
+                out_ok[g] = 0
+                left -= 1
 
 
 @njit(cache = True)
@@ -383,7 +447,7 @@ def _pending_cut(pending, kind, scope, ch_ptr, ch_idx, par_ptr, par_idx, out_ok)
 
 
 @njit(cache = True)
-def _conditional(targets, kind, ch_ptr, ch_idx, par_ptr, par_idx, in_ok, out_ok, root, seed_insides):
+def _conditional(targets, kind, ch_ptr, ch_idx, par_ptr, par_idx, in_ok, out_ok, root, seed_inside):
     G = kind.size
     need = np.zeros(G, dtype = np.uint8)                 # needs an outside
     for g in targets:
@@ -406,10 +470,9 @@ def _conditional(targets, kind, ch_ptr, ch_idx, par_ptr, par_idx, in_ok, out_ok,
     required = np.zeros(G, dtype = np.uint8)
     for g in targets:
         required[g] = 1
-    if seed_insides:                                     # the pass reads the seeds' insides too
-        for g in range(G):
-            if seed[g]:
-                required[g] = 1
+    for g in range(G):                                   # the seeds whose insides the pass needs too
+        if seed[g] and seed_inside[g]:
+            required[g] = 1
     for g in range(G):
         if visited[g]:
             if kind[g] == PROD:

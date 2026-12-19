@@ -372,6 +372,8 @@ def test_value_sources_leave_the_input_layer_unrun(precision, monkeypatch):
         n = runs[0]
         a = call(None, True)
         assert runs[0] == n, "a differentiable forward: the input layer left unrun"
+        with pytest.raises(RuntimeError, match = "keep_input_values"):      # (a draw would read the rows left unwritten)
+            juice.queries.sample(pc, conditional = True)
         b = call(True, False)
         assert runs[0] == n + 1
         assert torch.equal(a["ll"], b["ll"]) and torch.equal(a["nm"][other], b["nm"][other])
@@ -383,3 +385,55 @@ def test_value_sources_leave_the_input_layer_unrun(precision, monkeypatch):
         pc(x, external_params = {"em": tuple(ts[:3]), "tr": tuple(ts[3:])}, external_params_rows = rows,
            latent_evidence_logp = ev)
     assert runs[0] == n + 1, "a plain forward runs it"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a GPU")
+@pytest.mark.parametrize("precision", ["auto", "fp32"])
+@pytest.mark.parametrize("child_log_prior", [False, True])
+def test_node_vectors_given_the_same_tensors_change_no_other_call(precision, child_log_prior, monkeypatch):
+    """Node vectors of a layer given the same tensors are one family of the kernels', its members together: the order the
+    layer's children's rows are read in is the call's. Calls where the first and the last emission share theirs, between
+    calls where none do or two neighbours do: each call's values and conditionals are the torch passes'."""
+    V, B, C = 5, 8, 6
+    if shared_rows._module() is None:
+        pytest.skip("the CUDA module did not build")
+    from pyjuice.nodes.distributions import Categorical
+    from pyjuice.parameterizations import LowRankTerm
+    kw = dict(terms = (LowRankTerm(4), LowRankTerm(4)), child_log_prior = child_log_prior)      # (the shared-rows kernels')
+    torch.manual_seed(0)
+    with set_block_size(block_size = BS):
+        emit, below = {}, None
+        for t in range(V - 1, -1, -1):
+            leaf = multiply(inputs(t, num_node_blocks = N // BS, dist = Categorical(num_cats = C)))
+            emit[t] = emit[V - 1].duplicate(leaf, tie_params = True) if emit else \
+                summate(leaf, num_node_blocks = N // BS, parameterization = LowRank(**kw))
+            here = multiply(emit[t]) if below is None else multiply(emit[t], below)
+            below = summate(here, num_node_blocks = N // BS) if t > 0 else None
+        root = summate(here, num_node_blocks = 1, block_size = 1)
+    root.init_parameters(perturbation = 2.0)
+    pc = juice.compile(root, verbose = False, precision = precision).to("cuda:0")
+    g = torch.Generator(device = "cuda:0").manual_seed(1)
+    # (factors rounded to fp16, the prior's as the kernels round it: at the default precision both evaluate one model)
+    own = {t: tuple(torch.randn(sh, device = "cuda:0", generator = g).mul(0.5).half().float()
+                    for sh in emit[t].parameterization.tensor_shapes(emit[t], B)) for t in emit}
+    x = torch.randint(0, C, (B, V), device = "cuda:0", generator = g)
+    miss = torch.rand(B, V, device = "cuda:0", generator = g) < 0.4
+    families = []
+    grouped = shared_rows._families
+    monkeypatch.setattr(shared_rows, "_families",
+                        lambda *a: families.append([len(f) for f in grouped(*a)]) or grouped(*a))
+
+    def answers(shared):
+        given = {emit[t]: own[min(shared) if t in shared else t] for t in emit}
+        return [juice.queries.marginal(pc, data = x, missing_mask = miss, sum_external_params = given).detach(),
+                juice.queries.conditional(pc, data = x, missing_mask = miss, target_vars = [0, 2, 4],
+                                          sum_external_params = given)]
+
+    calls = [(), (0, 4), (), (1, 2), (0, 4), (0, 3), ()]
+    got = [answers(shared) for shared in calls]
+    assert any(2 in f for f in families) and any(max(f) == 1 for f in families)
+    monkeypatch.setattr(shared_rows, "ENABLED", False)
+    for shared, (m, c) in zip(calls, got):
+        wm, wc = answers(shared)
+        assert torch.allclose(m, wm, atol = 2e-2 if precision == "auto" else 1e-4), (shared, float((m - wm).abs().max()))
+        assert torch.allclose(c, wc, atol = 5e-3 if precision == "auto" else 1e-5), (shared, float((c - wc).abs().max()))

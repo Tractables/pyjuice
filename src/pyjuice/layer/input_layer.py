@@ -185,7 +185,7 @@ class InputLayer(Layer, nn.Module):
         node_id2source_id = torch.empty([self.num_nodes], dtype = torch.long)
 
         # Parameters of this layer
-        params = torch.empty([max(self.num_parameters, 1)], dtype = torch.float32)
+        params = torch.zeros([max(self.num_parameters, 1)], dtype = torch.float32)     # (a layer without any: one 0)
         
         n_start = 0
         source_n_start = 0
