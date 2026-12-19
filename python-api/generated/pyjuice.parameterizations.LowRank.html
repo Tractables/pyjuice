@@ -173,6 +173,9 @@ statistics. Kept as <cite>F-</cite> itself, the average would carry the paramete
 in <cite>theta * F+ / F-</cite> – a parameter that grew is pushed further – and the training is another: MEASURED, a
 low-rank scale built to equal a BlockScale gate, Anemone with momentum 0.9, parameters against BlockScale’s
 after 16 steps 3e-2 apart that way, and the same to rounding this way and without momentum either way.</p>
+<p><strong>Sampling.</strong> <a class="reference internal" href="pyjuice.queries.sample.html#pyjuice.queries.sample" title="pyjuice.queries.sample"><code class="xref py py-func docutils literal notranslate"><span class="pre">pyjuice.queries.sample()</span></code></a> draws from the effective parameters in every form (<cite>lowrank/sample.py</cite>;
+with <cite>top_k</cite>, <cite>lowrank/top_k_queries.py</cite>): unconditionally with the draw’s own external parameters, conditionally with
+those of the forward pass it conditions on.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Note<span class="colon">:</span></dt>
 <dd class="field-odd"><p>the passes: <cite>“exp_sum”</cite> through its fused kernels (<cite>lowrank/kernels/c/lowrank_exp_sum.cu</cite>: the scale
