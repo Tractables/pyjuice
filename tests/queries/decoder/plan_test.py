@@ -146,8 +146,14 @@ class Session:
             acc = np.logaddexp(acc, np.logaddexp.reduce(self.get_in(k, x, miss) + self.get_out(k, x, miss), axis = 0))
         return acc
 
-    def conditional(self, plan, target_vars, x, miss):
+    def conditional(self, plan, target_vars, x, miss, keeps_values = None):
         self.recompute(plan, x, miss)
+        # A sum group whose backward reads its children's values from what its last forward kept: that forward -- its
+        # inside's -- was one of this evidence
+        if keeps_values is not None:
+            for g in itertools.chain(plan.seeds, plan.visited):
+                if self.s.kind[g] == SUM and keeps_values[g]:
+                    self.get_in(g, x, miss)
         # What the flow executor reads besides: it divides by every visited group's inside, and a visited product's
         # value is the sum of all its children's
         for g in plan.visited:
@@ -179,10 +185,13 @@ def _changed(prev, x, miss):
     return np.flatnonzero(differ.any(axis = 0))
 
 
-def _run(root, steps):
+def _run(root, steps, keeps_values = None):
     """Run ``steps`` -- (x, miss, query, targets) -- through a planner and a session, each answer against full
-    evaluation. Returns how many marginals took a cut."""
+    evaluation. Returns how many marginals took a cut. ``keeps_values``: the share of the sum groups, drawn, whose
+    backward reads what their last forward kept of their children's values."""
     planner = Planner(root)
+    if keeps_values is not None:
+        keeps_values = np.random.default_rng(7).random(planner.structure.kind.size) < keeps_values
     ref = Reference(planner.structure)
     sess = Session(planner, ref)
     prev, cuts = None, 0
@@ -196,8 +205,8 @@ def _run(root, steps):
             np.testing.assert_allclose(got, IN[planner.structure.root][0], rtol = 1e-9, atol = 1e-9)
             cuts += plan.cut.size > 0
         else:
-            plan = planner.conditional(targets)
-            got = sess.conditional(plan, targets, x, miss)
+            plan = planner.conditional(targets, keeps_values = keeps_values)
+            got = sess.conditional(plan, targets, x, miss, keeps_values)
             np.testing.assert_allclose(got, ref.conditional(targets, OUT), rtol = 1e-9, atol = 1e-12)
         planner.commit(plan)
     return cuts
@@ -291,6 +300,16 @@ def test_plans_against_full_evaluation(kind, sequence):
     cuts = _run(root, steps)
     if sequence == "left_to_right" and kind == "hmm":
         assert cuts > 0, "no marginal took a cut"
+
+
+@pytest.mark.parametrize("kind", ["hmm", "hclt", "pd", "hand"])
+@pytest.mark.parametrize("sequence", ["left_to_right", "diffusion", "random"])
+@pytest.mark.parametrize("share", [0.5, 1.0])
+def test_plans_where_a_backward_reads_what_the_forward_kept(kind, sequence, share):
+    root = _circuit(kind)
+    rng = np.random.default_rng(0)
+    steps = dict(left_to_right = _left_to_right, diffusion = _diffusion, random = _random)[sequence](_num_vars(root), rng)
+    _run(root, steps, keeps_values = share)
 
 
 def test_left_to_right_on_an_hmm_reuses():

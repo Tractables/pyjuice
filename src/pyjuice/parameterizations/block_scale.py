@@ -372,6 +372,10 @@ class BlockScale(_ForwardMixin, _BackwardMixin, _SampleMixin, _DenominatorsMixin
     def restore_cuda_graph_state(self, layer, state) -> None:
         layer._bs_bw_state = state
 
+    def backward_reads_child_values(self, layer) -> bool:
+        """Its forward keeps `log Z` alone: the gates' and the parameters'."""
+        return False
+
     # What BlockScale keeps on a layer -- every one built when missing
     _LAYER_CACHES = ("_bs_nstride_cache", "_bs_bw_state", "_bs_fw_plans", "_bs_sample_nstride", "_bs_denom_geom",
                      "_bs_denom_td_gids", "_bs_sigma_cache", "_bs_sigma_slot", "_bs_bw_gate_cache", "_bs_grad_ext",

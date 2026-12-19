@@ -118,6 +118,7 @@ class _Layout:
 
         self.gated = np.array([isinstance(layer, ParameterizedSumLayer) for layer in layers])
         self.has_external = bool(self.gated.any())
+        self.gated_layers = np.flatnonzero(self.gated).tolist()
         self.nid_range = [layer.nid_range if kind[l] == SUM else None for l, layer in enumerate(layers)]
         self.child_prods = [[] for _ in layers]
         for g in np.flatnonzero(s.kind == SUM):
@@ -593,7 +594,7 @@ class Decoder:
         # Stored outsides seed the pass once the scale of its flows is known (`_backward`); before, the pass starts at
         # the root from its inside, as a full backward does
         reuse = self.early_stop and self._log_p is not None
-        plan = self._planner.conditional(targets, reuse = reuse)
+        plan = self._planner.conditional(targets, reuse = reuse, keeps_values = self._keeps_values())
         kwargs = dict(self._kwargs, missing_mask = missing_mask, target_vars = target_vars)
         rows = self._conditional_rows(plan, targets, reuse)
         self._forward(plan.recompute, data, kwargs)
@@ -707,6 +708,18 @@ class Decoder:
             prev[1].copy_(miss)
         else:
             self._previous = (data.clone(), miss.clone())
+
+    def _keeps_values(self) -> Optional[np.ndarray]:
+        """[G] bool: the groups of the external-parameter layers whose backward reads their children's values from what
+        their last forward kept (`SumParameterization.backward_reads_child_values`: asked every call, the answer being
+        that forward's); None where there are none."""
+        if self._kwargs.get(EXTERNAL_PARAMS_KWARG) is None:
+            return None
+        L = self._layout
+        keeps = np.zeros([L.kind.size], dtype = bool)
+        for l in L.gated_layers:
+            keeps[l] = L.modules[l].parameterization.backward_reads_child_values(L.modules[l])
+        return keeps[L.layer_of] if keeps.any() else None
 
     def _conditional_rows(self, plan, targets: Sequence[int], reuse: bool) -> _Rows:
         """The row sets a conditional reads and writes, uploaded at once: per layer group, the sum seeds whose outsides

@@ -222,6 +222,16 @@ class SumParameterization():
         """Put back what :func:`cuda_graph_state` returned after a graph of the pass was recorded."""
         pass
 
+    def backward_reads_child_values(self, layer) -> bool:
+        """
+        Whether the backward of `layer` reads its children's values from what the layer's last FORWARD kept, rather than
+        from `element_mars`. A decoder session (`juice.decoder`) starts a conditional's top-down pass at node groups whose
+        outsides it holds, without their own forward since the evidence below them changed: where this says so it runs
+        that forward first. True by default -- right for any parameterization, at the cost of that forward --; False where
+        what the forward keeps is made of the parameters alone (`log Z`).
+        """
+        return True
+
     def drop_device_caches(self, layer) -> None:
         """
         Forget what this parameterization keeps for `layer` on a device -- plans, scratch buffers, per-pass

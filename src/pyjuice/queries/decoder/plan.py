@@ -25,7 +25,9 @@ Plans:
   whose outsides are valid (the seeds; the root's always is). Every group the walk passes through (visited) gets its
   outside computed; the pass reads the insides of the visited groups, of every child of a visited product, and of the
   targets' input groups, so the stale ones among those are recomputed first. A seed's inside is not read: the top-down
-  pass starts it from its stored outside.
+  pass starts it from its stored outside -- but at a seed whose layer's backward reads its children's values from what
+  the layer's last forward kept (``keeps_values``: `SumParameterization.backward_reads_child_values`), that forward has
+  to be one of the current evidence: its inside is recomputed where stale.
 
 The structure is flattened once into int64 arrays (:class:`Structure`); the passes are numba functions.
 """
@@ -33,6 +35,7 @@ The structure is flattened once into int64 arrays (:class:`Structure`); the pass
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Optional
 
 import numpy as np
 from numba import njit
@@ -202,14 +205,18 @@ class Planner:
                                          self.out_ok, s.cost, s.num_nodes.astype(np.float64), s.root, cuts)
         return MarginalPlan(recompute, cut, cost)
 
-    def conditional(self, target_vars, reuse: bool = True) -> ConditionalPlan:
+    def conditional(self, target_vars, reuse: bool = True, keeps_values: Optional[np.ndarray] = None) -> ConditionalPlan:
         """The plan of a conditional of ``target_vars``; ``reuse`` False: no stored outside is read -- the pass
-        starts at the root, from its inside (recomputed if stale), as a full backward does."""
+        starts at the root, from its inside (recomputed if stale), as a full backward does. ``keeps_values`` [G] bool: the
+        sum groups whose backward reads their children's values from what their layer's last forward kept."""
         s = self.structure
         targets = s.input_groups(target_vars)
         out_ok = self.out_ok if reuse else np.zeros_like(self.out_ok)
+        seed_inside = np.zeros_like(self.in_ok) if keeps_values is None else keeps_values.astype(np.uint8)
+        if not reuse:
+            seed_inside[:] = 1
         recompute, seeds, visited = _conditional(targets, s.kind, s.ch_ptr, s.ch_idx, s.par_ptr, s.par_idx,
-                                                 self.in_ok, out_ok, s.root, not reuse)
+                                                 self.in_ok, out_ok, s.root, seed_inside)
         return ConditionalPlan(recompute, seeds, visited, targets)
 
     def commit(self, plan, outsides: bool = True) -> None:
@@ -383,7 +390,7 @@ def _pending_cut(pending, kind, scope, ch_ptr, ch_idx, par_ptr, par_idx, out_ok)
 
 
 @njit(cache = True)
-def _conditional(targets, kind, ch_ptr, ch_idx, par_ptr, par_idx, in_ok, out_ok, root, seed_insides):
+def _conditional(targets, kind, ch_ptr, ch_idx, par_ptr, par_idx, in_ok, out_ok, root, seed_inside):
     G = kind.size
     need = np.zeros(G, dtype = np.uint8)                 # needs an outside
     for g in targets:
@@ -406,10 +413,9 @@ def _conditional(targets, kind, ch_ptr, ch_idx, par_ptr, par_idx, in_ok, out_ok,
     required = np.zeros(G, dtype = np.uint8)
     for g in targets:
         required[g] = 1
-    if seed_insides:                                     # the pass reads the seeds' insides too
-        for g in range(G):
-            if seed[g]:
-                required[g] = 1
+    for g in range(G):                                   # the seeds whose insides the pass needs too
+        if seed[g] and seed_inside[g]:
+            required[g] = 1
     for g in range(G):
         if visited[g]:
             if kind[g] == PROD:

@@ -6,8 +6,9 @@ within 1e-6: the backward kernels accumulate with atomics (the input layers' con
 backwards), so a conditional varies from run to run by a few 1e-8, the queries' own included. With early stop, both
 to float rounding. Circuits: an HMM, an HCLT and a PD over Categorical inputs (hard data, and soft data for the HMM); a chain
 over SoftEvidenceCategorical with its evidence held by the session (dense, and top-k); chains whose transitions carry
-BlockScale and LowRank external parameters. Sequences: left to right, diffusion-like (several positions per step,
-different per sample), and random (values changed, observed, marginalized again), marginals and conditionals mixed.
+BlockScale and LowRank external parameters (every form of it a session serves). Sequences: left to right, diffusion-like
+(several positions per step, different per sample), and random (values changed, observed, marginalized again), marginals
+and conditionals mixed.
 Besides: other passes of the circuit between a session's calls, a batch size that changes, repeated conditionals
 through external-parameter layers (whose backward shifts `node_mars` in place), the layers a left-to-right step
 launches, and the refusals.
@@ -25,7 +26,7 @@ import pyjuice.queries.decoder.session as session
 from pyjuice.layer import InputLayer, SumLayer
 from pyjuice.layer.kernels import autotune
 from pyjuice.nodes import inputs, multiply, summate
-from pyjuice.parameterizations import BlockScale, LowRank
+from pyjuice.parameterizations import BlockScale, LowRank, LowRankTerm
 
 
 cuda_only = pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a GPU")
@@ -34,17 +35,26 @@ DEV = torch.device("cuda:0")
 C = 5
 
 
+# The external parameterizations of `_chain`'s transitions over 32 states in blocks of 16: LowRank's one pair (its fused
+# kernels), a prior over the children and two terms (its shared-rows kernels, whose backward reads what their forward
+# kept of the children's values), the mixture (the plain kernels on a virtual batch)
+EXTERNAL = {
+    "blockscale": lambda: BlockScale(ch_block_size = 16),
+    "lowrank": lambda: LowRank(rank = 4),
+    "lowrank_prior": lambda: LowRank(rank = 4, child_log_prior = True),
+    "lowrank_terms": lambda: LowRank(terms = (LowRankTerm(4, child_columns = [min(j, 8) for j in range(32)]),
+                                              LowRankTerm(4)), child_log_prior = True),
+    "lowrank_mixture": lambda: LowRank(rank = 4, form = "sum_exp"),
+}
+
+
 def _chain(dist_fn, V, num_latents, block_size, external = None):
     with juice.set_block_size(block_size):
         chain = inputs(0, num_node_blocks = num_latents // block_size, dist = dist_fn())
         transitions = []
         for t in range(1, V):
             emit = inputs(t, num_node_blocks = num_latents // block_size, dist = dist_fn())
-            ext = dict()
-            if external == "blockscale":
-                ext = dict(parameterization = BlockScale(ch_block_size = block_size))
-            elif external == "lowrank":
-                ext = dict(parameterization = LowRank(rank = 4))
+            ext = dict() if external is None else dict(parameterization = EXTERNAL[external]())
             chain = summate(multiply(chain, emit), num_node_blocks = num_latents // block_size, **ext)
             transitions.append(chain)
         root = summate(multiply(chain), num_node_blocks = 1, block_size = 1)
@@ -198,7 +208,7 @@ def _session(pc, steps, inputs, early_stop, monkeypatch):
 
 
 MODELS = ["hmm", "hmm_fp32", "hmm_soft", "hclt", "hclt_fp32", "pd", "pd_fp32", "hclt_wide", "pd_wide", "softevi",
-          "softevi_topk", "blockscale", "lowrank"]
+          "softevi_topk"] + list(EXTERNAL)
 
 
 def _restrict_always(monkeypatch):

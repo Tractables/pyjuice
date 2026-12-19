@@ -254,6 +254,12 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, _SampleMixin, S
         from it first."""
         return True
 
+    def backward_reads_child_values(self, layer) -> bool:
+        """The shared-rows kernels' backward reads the tables their forward made of the children's values
+        (`shared_rows.forward`'s `U`, `MX`: `_lr_shared`), and the `top_k` form's the passes its forward kept; every other
+        pass keeps `log Z` (the mixture's: and each rank's shares, the factors' gradients' alone)."""
+        return self.top_k is not None or layer.__dict__.get("_lr_shared") is not None
+
     @property
     def skips_child_flows(self) -> bool:
         """Its children's flows left out where no one reads them (`SumParameterization.skips_child_flows`): the
