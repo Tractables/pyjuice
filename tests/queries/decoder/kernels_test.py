@@ -15,11 +15,17 @@ import torch
 
 import pyjuice as juice
 import pyjuice.nodes.distributions as dists
-from pyjuice.queries.decoder import kernels
+from pyjuice.queries.decoder import kernels, paths
 from pyjuice.queries.distributions import categorical
 
 DEV = torch.device("cuda:0")
 cuda_only = pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a GPU")
+
+
+@pytest.fixture(autouse = True)
+def _by_the_layers(monkeypatch):
+    """These tests are of the layers' passes: the path kernels, which would answer many of the calls (`paths_test.py`), off."""
+    monkeypatch.setattr(paths, "ENABLED", False)
 
 
 def _torch_normalize(nf, rows, num_targets):

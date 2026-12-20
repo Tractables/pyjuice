@@ -11,11 +11,19 @@ plan of :mod:`.plan`)::
             ...
         x_full = decoder.sample(x, missing_mask = x_missing)      # the missing variables drawn given the evidence
 
-Values live in the circuit's own buffers (``node_mars``, ``element_mars``, ``node_flows``, ``element_flows``);
+A call is answered one of two ways, each with its own values, kept between the calls it answers; the session tells both
+what every call changed. A CONDITIONAL of a variable missing in every sample, and a draw of it, goes to the path kernels
+(:mod:`.paths`) wherever the sums between the target and the nearest valid values are small (64 nodes; the one above the
+target up to 1,024 children), plain or `LowRank`'s "exp_sum": three chained launches. MEASURED (an RTX PRO 6000, a chain of
+64 states and 1,024 input nodes a variable, 15 variables, left to right, each call's parameters new): 34 us a call against
+1,550 by the layers at batch 1; at 120 samples 96 against 1,840, and 37 where they share the factors (a tree's). Everything
+else goes to the LAYERS' PASSES, the rest of this module.
+
+Their values live in the circuit's own buffers (``node_mars``, ``element_mars``, ``node_flows``, ``element_flows``);
 the session adds one, ``node_out``, the log-outsides its conditionals computed. Any other forward or backward of the
-circuit during the session overwrites those buffers: the session notices (the circuit's ``_num_runs``) and starts
-over, as it does when the batch size changes. The session opens a :func:`pyjuice.fast_inference` scope (its options
-pass through): the circuit's own parameters must not change within it.
+circuit during the session overwrites those buffers: the session notices (the circuit's ``_num_runs``) and starts them
+over, as it does everything when the batch size changes. The session opens a :func:`pyjuice.fast_inference` scope (its
+options pass through): the circuit's own parameters must not change within it.
 
 The per-sample inputs are given when the session is made: the keywords the input distributions read
 (``categorical_evidence_logp``, ...), which hold for all of it, and the external parameters
@@ -33,11 +41,18 @@ not written to since, are no change: giving every group's at every call costs no
 circuit's own parameters alone, in a layer where others were given some too (zeros: where they say just that,
 `SumParameterization.zeros_are_neutral`). So what is below the variables decoded so far sums to 1 in a normalized
 circuit, whatever parameters it will be given. Tensors a parameterization reads in place (`LowRank`) are the caller's
-own: to write new values into them, give them again in the next call (the session refuses to go on otherwise). A sum
+own: to write new values into them, give them again in the next call (one that would read them otherwise is refused). A sum
 layer with external parameters is computed whole: where it holds the groups of every step (one emission a step, say),
 each step computes all of them.
 
-A call runs its plan by the rows of its groups: an input layer by the runs of its nodes the call recomputes (where its
+Samples may continue one another's rows (:meth:`Decoder.select`): a tree of continuations, its batch growing and shrinking, is
+a session whose calls are the tree's depths. There a step's factors are often the same for many samples: an external tensor
+of one row is every sample's, and ``external_params_rows`` gives each sample the row it reads. A loop whose calls say what they
+changed (``changed_vars``) never waits for the GPU. Where the path kernels answer all of it, it can be recorded as one CUDA graph
+(after it ran once: a call's first run prepares tables); a replay's values land in the same buffers, unknown to the session
+(`reset` before going on), which has to stay open as long as the graph is used.
+
+The layers' passes run a plan by the rows of its groups: an input layer by the runs of its nodes the call recomputes (where its
 distribution allows it), an inner layer by the runs of its partitions' rows (`partition_runs`) that its plan's groups
 hold -- and the products those read -- from a size on (`_GROUP_RUNS_MIN_WORK`), by whole layers below; a layer whose
 groups the plan does not touch launches nothing. Its backward fills (-inf) only the flows its pass adds to. With
@@ -56,6 +71,7 @@ go up to the root otherwise.
 
 from __future__ import annotations
 
+import random
 import weakref
 from contextlib import ExitStack, contextmanager
 from typing import Optional, Sequence
@@ -65,15 +81,35 @@ import torch
 
 from pyjuice.layer import ParameterizedSumLayer
 from pyjuice.layer.fused_children import element_children
-from pyjuice.layer.parameterized_sum_layer import EXTERNAL_PARAMS_BUFFER_KWARG, EXTERNAL_PARAMS_KWARG, tensor_version
+from pyjuice.layer.parameterized_sum_layer import EXTERNAL_PARAMS_BUFFER_KWARG, EXTERNAL_PARAMS_KWARG, \
+                                                 EXTERNAL_PARAMS_ROWS_KWARG, tensor_version
 from pyjuice.utils.fast_inference import fast_inference
 
 from .. import distributions
 from . import kernels
-from .plan import INPUT, PROD, SUM, Planner
+from .paths import Paths
+from .plan import INPUT, PROD, SUM, Planner, Structure
 
 
 FAST_INFERENCE_OPTIONS = ("allow_param_copy", "allow_bf16_params", "allow_cudagraph")
+
+# The input distributions whose conditionals (`distributions.backward`) are of the variable's own values: one variable's draw
+# takes it from there
+_DISCRETE = ("Categorical", "DiscreteLogistic")
+
+# The most targets of a conditional the path kernels answer one after the other (beyond, the layers' passes, together)
+_PATHS_MOST = 32
+
+# A draw of all missing variables goes one by one through the path kernels (`Decoder._sample_in_turn`) up to this many
+# samples, and where the circuit has at least this many inner layer groups a variable: the sampler's walk costs by those
+_IN_TURN_SAMPLES = 128
+_IN_TURN_LAYERS = 1
+
+# The rows selected one after the other (`Decoder.select`) kept as they were given; more are composed
+_MAPS_MOST = 256
+
+# The calls in a row whose changes the layers' side keeps one by one before it has to know them; more are put together
+_BEHIND_MOST = 64
 
 # The session's own slab for staged external parameters (`TensorCircuit._stage_external_params`)
 _STAGING = "decoder_external_params"
@@ -465,29 +501,61 @@ def _put(t: torch.Tensor, rows, value) -> None:
 
 
 class _Given:
-    """What a call gave under one key of the external parameters: its tensors with their versions then -- themselves
-    where the layers read them in place, weak references where they were copied --, and the nodes that have them still
-    (``whole``: all it was given for)."""
-    __slots__ = ("tensors", "in_place", "nodes", "whole")
+    """What a call gave under one key of the external parameters: its ``tensors``, the ``nodes`` that have them still (``whole``:
+    all it was given for), and the row of them each sample reads -- of the tensors `SumParameterization.per_sample_slots`
+    names (``own``) its own, of the others ``rows``' (None: its own too), of a tensor of one row that row --, samples as they
+    were numbered at ``time`` (`Decoder._time`). ``watched``: those read where they lie, with their versions then: the caller
+    may not write to them. Tensors the layers copied (`copied`) are the caller's again, kept as weak references."""
+    __slots__ = ("key", "tensors", "nodes", "whole", "rows", "time", "own", "watched", "one_row")
 
-    def __init__(self, tensors, in_place: bool, nodes: frozenset):
-        self.tensors = [(t if in_place else weakref.ref(t), tensor_version(t)) for t in tensors]
-        self.in_place, self.nodes, self.whole = in_place, nodes, True
+    def __init__(self, key, tensors, nodes: frozenset, rows, time: int, own: tuple):
+        self.key, self.tensors, self.nodes, self.whole = key, tensors, nodes, True
+        self.rows, self.time, self.own = rows, time, own
+        self.one_row = all(t.size(0) == 1 for t in tensors)
+        self.watched = [(t, tensor_version(t)) for t in (*tensors, *(() if rows is None else (rows,)))]
+
+    def copied(self) -> None:
+        self.tensors = tuple(weakref.ref(t) for t in self.tensors)
+        self.watched = [(weakref.ref(t), version) for t, version in self.watched]         # (the rows' too)
 
     def replaced(self, nodes: frozenset) -> None:
         """``nodes`` were given others."""
         self.nodes, self.whole = self.nodes - nodes, self.whole and not self.nodes & nodes
 
-    def unchanged(self, tensors) -> bool:
-        """Whether giving ``tensors`` again changes nothing: every node has them still, and they are those very tensors,
-        not written to since (one without a version: not known to be)."""
-        return self.whole and len(tensors) == len(self.tensors) and all(
-            version is not None and (kept if self.in_place else kept()) is t and tensor_version(t) == version
-            for (kept, version), t in zip(self.tensors, tensors))
+    def unchanged(self, tensors, rows, time: int) -> bool:
+        """Whether giving ``tensors`` (and ``rows``) again at ``time`` changes nothing: every node has them still, they are
+        those very tensors, not written to since (one without a version: not known to be), and each sample reads the row it did."""
+        if not self.whole or len(tensors) != len(self.tensors):
+            return False
+        given = (*tensors, *(() if rows is None else (rows,)))
+        if len(given) != len(self.watched):
+            return False
+        same = all(version is not None and (kept() if isinstance(kept, weakref.ref) else kept) is t and
+                   tensor_version(t) == version for (kept, version), t in zip(self.watched, given))
+        return same and (time == self.time or self.one_row)
 
-    def written(self) -> bool:
-        """Whether a tensor the layers read in place was written to since it was given."""
-        return self.in_place and any(tensor_version(t) != version for t, version in self.tensors)
+    def refuse_written(self) -> None:
+        """Raise where a tensor read in place was written to since it was given."""
+        for t, version in self.watched:
+            if version is not None and not isinstance(t, weakref.ref) and t._version != version:
+                raise RuntimeError(
+                    f"The external parameters of {self.key!r} were written to in place since the session was given them: it "
+                    f"reads them where they are, and the values it keeps were made with what they held. Give them again "
+                    f"(`{EXTERNAL_PARAMS_KWARG}` of a call), or give the session a copy.")
+
+
+def _select_rows(value, rows: torch.Tensor):
+    """A per-sample input's ``rows``: a tensor's, or every one's of a dict of them."""
+    if isinstance(value, dict):
+        return {k: _select_rows(v, rows) for k, v in value.items()}
+    return value.index_select(0, rows) if torch.is_tensor(value) and value.dim() > 0 else value
+
+
+def _row_a_sample(t: torch.Tensor, rows: Optional[torch.Tensor], batch_size: int) -> torch.Tensor:
+    """``t`` with a row a sample: its ``rows`` (None: as it is), or the one row it has for all of them."""
+    if t.size(0) == 1:
+        return t if batch_size == 1 else t.expand(batch_size, *t.shape[1:]).contiguous()
+    return t if rows is None else t.index_select(0, rows)
 
 
 def _tensors(value) -> tuple:
@@ -510,16 +578,38 @@ class Decoder:
                             f"are {', '.join(f'`{k}`' for k in sorted(allowed))}) nor an option of the session.")
         self._inputs = {k: v for k, v in options.items() if v is not None}
         pc._check_external_params_kwargs(self._inputs)
-        self._kwargs = None                      # the per-sample inputs as the layers take them, for `_inputs_for`
-        self._inputs_for = None                  # ... samples; None: not made yet
-        self._given = {}                         # the external parameters' key -> `_Given`
-        self._sharing = None                     # the nodes that read one set of external parameters, by its owner
         self._scope = None
         self._used = False
+
+        # The session's state: what its calls said, whichever way each was answered
+        self._structure = None                   # (`_prepare`, and with it:)
+        self._group_of = None                    # ... a node group's index there, by `id`
+        self._external_layers = None             # ... the sum layers with external parameters
+        self._all_or_none = None                 # ... the nodes of those that are given them all or none
+        self._paths = None                       # ... the path kernels' side (`paths.Paths`), None: no call of this session's
+        self._batch = None                       # the samples of a call: what the state is for (None: no state)
+        self._given = {}                         # the external parameters' key -> `_Given`
+        self._entry_of = {}                      # ... and a node's: the key it was given under last
+        self._inputs_for = None                  # the batch size the per-sample inputs are of (None: not taken yet)
+        self._sharing = None                     # the nodes that read one set of external parameters, by its owner
+        self._nodes = {}                         # ... and an entry's, by its key (`_nodes_of`)
+        self._previous = None                    # the last call's evidence and the `_time` of its rows (None: not kept)
+        self._blank = True                       # no call yet: every variable missing
+        self._time = 0                           # how many times rows were selected (`select`) ...
+        self._maps = {}                          # ... each time's, with its version: time -> the row each sample continues
+        self._since = {}                         # ... and composed: time -> (until when, the row of then each sample continues)
+        self._chosen = (0, {})                   # ... and of entries' own rows: when, {(their `rows`, their time): composed}
+
+        # The layers' passes': of their last call, brought up to the session's by the next (`_catch_up`)
         self._planner = None
         self._layout = None
         self._cat_targets = None                 # `kernels.CategoricalTargets` of the input layer (made by the first call)
-        self._batch = None                       # the batch size the session's state is for (None: no state)
+        self._layers_at = None                   # the `_time` of the rows their buffers hold (None: nothing in them)
+        self._caught_up = False                  # ... and all but the evidence is the call's
+        self._kwargs = None                      # the per-sample inputs as the layers take them, the rows of ...
+        self._inputs_at = 0                      # ... this `_time`
+        self._unstaged = {}                      # the keys given since, in order
+        self._behind = []                        # the variables whose evidence changed since, an array a call
 
     # ---------------------------------------------------------------------------------------------
     # The session
@@ -540,66 +630,369 @@ class Decoder:
         try:
             self._scope.close()
         finally:
-            self._scope, self._batch, self._node_out, self._previous = None, None, None, None
+            self._scope, self._batch, self._node_out, self._previous, self._paths = None, None, None, None, None
             self.pc.__dict__["_open_decoder"] = None
         return False
 
-    def reset(self) -> None:
-        """Forget what the session kept: the next call computes its whole answer."""
+    def reset(self, keep_external_params: bool = True) -> None:
+        """Forget what the session kept: the next call computes its whole answer. The external parameters stay, unless
+        ``keep_external_params`` is False: every node group then has the circuit's own alone until it is given some, as in a
+        session opened without any (and the next call may be of any batch size)."""
         self._check_open()
         self._batch = None
+        if not keep_external_params:                             # (the path kernels' side forgets its own as the next call starts)
+            self._given, self._unstaged, self._inputs_for, self._kwargs = {}, {}, None, None
+            self._inputs.pop(EXTERNAL_PARAMS_KWARG, None)
+
+    def select(self, rows: torch.Tensor) -> None:
+        """Each sample continues a row of the batch as the last call left it: sample ``b`` row ``rows[b]`` -- its evidence, its
+        external parameters, its other per-sample inputs and everything computed from them. ``rows``: a 1-D tensor of
+        integers, as many as the batch has samples from here on (more or fewer than before, a row in it as often as it is
+        continued), not to be written to afterwards; one outside the batch is an error -- on the device, reported at a later
+        CUDA call. A tree of continuations grown depth by depth::
+
+            probs = decoder.conditional(x, missing_mask = miss, target_vars = [t], changed_vars = [t - 1], ...)
+            rows, tokens = likeliest(probs)                  # the continuations kept: of which row, and by which token
+            decoder.select(rows)
+            x, miss = x[rows], miss[rows]
+            x[:, t], miss[:, t] = tokens, False
+
+        No value is copied where the path kernels answer (:mod:`.paths`): they read what was made before through the rows
+        selected since."""
+        self._check_open()
+        if self._batch is None:
+            raise RuntimeError("`select` chooses among the rows of the last call: none was made since the session was "
+                               "opened or reset.")
+        if not (torch.is_tensor(rows) and rows.dim() == 1 and rows.numel() > 0 and not rows.is_floating_point() and
+                not rows.is_complex() and rows.dtype != torch.bool):
+            raise TypeError("`select`: `rows` is a 1-D tensor of integers, the row each sample continues.")
+        device = self.pc.params.device
+        if not rows.is_cuda and not (int(rows.min()) >= 0 and int(rows.max()) < self._batch):
+            raise IndexError(f"`select`: rows {int(rows.min())} .. {int(rows.max())} of a batch of {self._batch}.")
+        there = rows.is_cuda
+        rows = rows.to(device = device, dtype = torch.long).contiguous()
+        if there and self._paths is not None:
+            self._paths.check_rows(rows, self._batch)
+        self._maps[self._time] = (rows, tensor_version(rows))
+        self._time += 1
+        if len(self._maps) > _MAPS_MOST:
+            times = self._times_given()
+            if self._layers_at is not None:
+                times.add(self._layers_at)
+            if self._previous is not None:
+                times.add(self._previous[2])
+            if self._paths is not None:
+                times |= self._paths.times()
+            self._compose_maps(times)
+        self._batch = self._inputs_for = rows.numel()
+        if self._paths is not None:
+            self._paths._room(self._batch)
+
+    def _rows_since(self, time: int) -> Optional[torch.Tensor]:
+        """The row, as rows were numbered at ``time``, that each sample continues: `[B]`, or None (no rows selected since)."""
+        now = self._time
+        if time == now:
+            return None
+        at, rows = self._since.get(time, (time, None))
+        if at == now:
+            return rows
+        while at < now:
+            chosen, version = self._maps[at]
+            if version is not None and chosen._version != version:
+                raise RuntimeError("The rows given to `select` were written to in place since: the session reads them where "
+                                   "they are. Give it a copy.")
+            rows = chosen if rows is None else rows.index_select(0, chosen)
+            at += 1
+        self._since[time] = (now, rows)
+        return rows
+
+    def _times_given(self) -> set:
+        """When the per-sample inputs the session has were given, or taken by the layers."""
+        return {entry.time for entry in self._given.values() if not entry.one_row} | {self._inputs_at}
+
+    def _compose_maps(self, times: set) -> None:
+        """The rows selected so far composed for each of ``times`` -- all that something kept is of --, and the rest let go: a
+        session that goes on selecting without a reset keeps as many maps as it has values of different times."""
+        for time in times:
+            self._rows_since(time)
+        self._since = {time: self._since[time] for time in times if time in self._since}
+        self._maps = {}
+
+    def _rows_of(self, entry: _Given):
+        """``(of the tensors read by row, of those read by sample)``: the row of an entry's tensors each sample reads now; None:
+        its own, or the one row there is."""
+        if entry.one_row:
+            return None, None
+        own, rows = self._rows_since(entry.time), entry.rows
+        if rows is None or own is None:
+            return (own if rows is None else rows), own
+        if self._chosen[0] != self._time:                        # (entries given together read the same rows: composed once)
+            self._chosen = (self._time, {})
+        got = self._chosen[1].get((id(rows), entry.time))
+        if got is None:
+            got = self._chosen[1][(id(rows), entry.time)] = rows.index_select(0, own)
+        return got, own
 
     def _check_open(self):
         if self._scope is None:
             raise RuntimeError("Use the decoder inside its `with` block: `with juice.decoder(pc) as decoder: ...`.")
 
-    def _sync(self, batch_size: int, given: Optional[dict] = None) -> None:
-        """Make the session's state that of ``batch_size``, starting over if it is not -- or if another pass of the
-        circuit ran since the session's last call --, with the external parameters ``given`` by this call."""
-        pc = self.pc
-        if self._planner is None:
-            self._planner = Planner(pc.root_ns)
-            self._layout = _Layout(pc, self._planner)
-            self._group_of = {id(ns): g for g, ns in enumerate(self._planner.structure.groups)}
-        if not (self._batch == batch_size and getattr(pc, "_num_runs", 0) == self._runs):
-            self._start(batch_size, given)
-        if given:
-            self._take_params(given)
-        self._refuse_written()
+    def _other_inputs(self) -> dict:
+        """The per-sample inputs that are no external parameters."""
+        return {k: v for k, v in self._inputs.items() if k != EXTERNAL_PARAMS_KWARG}
 
-    def _start(self, batch_size: int, given: Optional[dict]) -> None:
+    def _prepare(self) -> None:
+        """What the session has of the circuit, made once, when first needed."""
+        if self._structure is not None:
+            return
+        pc = self.pc
+        self._structure = Structure.of(pc)
+        self._group_of = {id(ns): g for g, ns in enumerate(self._structure.groups)}
+        self._external_layers = [layer for lg in pc.inner_layer_groups for layer in lg if isinstance(layer, ParameterizedSumLayer)]
+        self._all_or_none = [frozenset(layer.nodes) for layer in self._external_layers if not layer.parameterization.zeros_are_neutral]
+        self._paths = Paths.of(self)
+
+    def _begin(self, data: torch.Tensor, missing_mask: Optional[torch.Tensor], given: Optional[dict],
+               rows: Optional[torch.Tensor], changed_vars: Optional[Sequence[int]]) -> torch.Tensor:
+        """The session's state that of a call -- started (over) where it has none of as many samples --, with the external
+        parameters ``given`` by it (``rows``: the row of them each sample reads) and its evidence. A call refused changes nothing:
+        what it says is checked first. Returns the call's missing mask, [B, V]."""
+        batch_size = data.size(0)
+        self._prepare()
+        if data.size(1) < self._structure.num_vars or not (missing_mask is None or missing_mask.shape == data.shape[:2] or
+                                                           missing_mask.shape == data.shape[1:2]):
+            raise ValueError(f"Evidence `[B, {self._structure.num_vars}, ..]` and its missing mask, `[B, variables]` or "
+                             f"`[variables]`, of shapes {tuple(data.shape)} and "
+                             f"{None if missing_mask is None else tuple(missing_mask.shape)}.")
+        if changed_vars is not None:
+            changed_vars = sorted({int(v) for v in changed_vars})
+            if changed_vars and not (0 <= changed_vars[0] and changed_vars[-1] < self._structure.num_vars):
+                raise ValueError(f"`changed_vars`: variables are 0 .. {self._structure.num_vars - 1}, got {changed_vars}.")
+            changed_vars = np.array(changed_vars, dtype = np.int64)
+        if given:
+            given, nodes, rows = self._checked(given, rows, batch_size)
+        if self._batch != batch_size:
+            self._start(batch_size, nodes if given else {})
+        if given:
+            self._take_params(given, nodes, rows)
+        self._caught_up = False
+        if self._paths is None:                                  # (every call is the layers': what they need of this one made ready
+            self._catch_up()                                     # while the GPU ends the last one's work, which the comparison of
+        return self._observe(data, missing_mask, changed_vars)   # the evidence waits for)
+
+    def _start(self, batch_size: int, nodes: dict) -> None:
         """Start (over) at ``batch_size``: nothing kept but the per-sample inputs -- which are of one batch size: the
-        external parameters of another are all this call's."""
-        pc, params = self.pc, None
+        external parameters of another are all this call's (``nodes``: those it gives some, by key)."""
+        params = None
         if self._inputs_for != batch_size:
             params = self._inputs.get(EXTERNAL_PARAMS_KWARG)
             if self._given:                                      # (they were made for `_inputs_for` samples)
-                missing = set().union(*(entry.nodes for entry in self._given.values())) - \
-                    set().union(*(self._nodes_of(key) for key in given or ()))
+                missing = set().union(*(entry.nodes for entry in self._given.values())) - set().union(*nodes.values())
                 if missing:
                     raise ValueError(
                         f"The session's external parameters are of {self._inputs_for} samples, the call is of "
                         f"{batch_size}: at another batch size a session starts over, and the call has to give those of "
-                        f"every node group that has some ({len(missing)} were not given).")
+                        f"every node group that has some ({len(missing)} were not given), or the session to be told to "
+                        f"forget them (`reset(keep_external_params = False)`).")
                 params = None
-            self._kwargs = {k: v for k, v in self._inputs.items() if k != EXTERNAL_PARAMS_KWARG}
-            self._inputs_for, self._given = batch_size, {}
+            self._kwargs, self._inputs_at = self._other_inputs(), self._time
+            self._inputs_for, self._given, self._unstaged = batch_size, {}, {}
+            if self._paths is not None:
+                self._paths.forget_params()
+        # (of the rows selected so far, what the inputs kept are read through)
+        times = self._times_given()
+        self._since = {time: got for time, got in self._since.items() if time in times}
+        kept = min(self._since[time][0] if time in self._since else time for time in times)
+        self._maps = {time: rows for time, rows in self._maps.items() if time >= kept}
+        self._batch, self._layers_at = batch_size, None
+        self._previous, self._blank = None, True
+        self._behind = [np.arange(self._structure.num_vars)]
+        if self._paths is not None:
+            self._paths.start(batch_size)
+        if params:
+            try:
+                self._take_params(*self._checked(params, None, batch_size))
+            except BaseException:                                # (not taken: the next call tries, and says so, again)
+                self._batch = self._inputs_for = self._kwargs = None
+                raise
+
+    # ---------------------------------------------------------------------------------------------
+    # External parameters
+    # ---------------------------------------------------------------------------------------------
+
+    def _params_of_call(self, sum_external_params, external_params, rows) -> Optional[dict]:
+        """A call's external parameters, by node or group name (either keyword's, as a forward takes them), or None."""
+        kwargs = {k: v for k, v in ((EXTERNAL_PARAMS_KWARG, sum_external_params), ("external_params", external_params))
+                  if v is not None}
+        self.pc._check_external_params_kwargs(kwargs)
+        given = kwargs.get(EXTERNAL_PARAMS_KWARG) or None
+        if given is None and rows is not None:
+            raise TypeError(f"`{EXTERNAL_PARAMS_ROWS_KWARG}` is the row of a call's external parameters each sample reads: it "
+                            f"gives none.")
+        return given
+
+    def _nodes_of(self, key) -> frozenset:
+        """The nodes an entry under ``key`` goes to: the node, or the group's, and those sharing their storage."""
+        pc = self.pc
+        group = pc.external_params_groups[key] if isinstance(key, str) else key
+        kept = self._nodes.get(key)
+        if kept is not None and kept[0] is group:
+            return kept[1]
+        named = group[0] if isinstance(key, str) else [key]
+        if self._sharing is None:                                # the nodes of every storage
+            self._sharing = {}
+            for ns in pc.external_params_nodes:
+                self._sharing.setdefault(pc._ext_ns_static(ns)[1], []).append(ns)
+        nodes = frozenset(other for ns in named for other in self._sharing[pc._ext_ns_static(ns)[1]])
+        self._nodes[key] = (group, nodes)
+        return nodes
+
+    def _checked(self, given: dict, rows: Optional[torch.Tensor], batch_size: int):
+        """``(given, each key's nodes, rows)`` of a call's external parameters, each entry its tensors, or why they are refused:
+        ``rows`` -- `[B]` integers, the row of them each sample reads -- or a row a sample, each tensor; or one for all."""
+        pc = self.pc
+        given = {key: _tensors(value) for key, value in given.items()}
+        num_rows = None
+        if rows is not None:
+            if not (torch.is_tensor(rows) and rows.dim() == 1 and rows.numel() == batch_size and
+                    not rows.is_floating_point() and not rows.is_complex() and rows.dtype != torch.bool):
+                raise TypeError(f"`{EXTERNAL_PARAMS_ROWS_KWARG}`: a 1-D tensor of integers, one a sample ({batch_size}), the "
+                                f"row of the external parameters each reads.")
+            num_rows = 1                                         # (as many as any of them has that is read by row)
+            for key, ts in given.items():
+                ns = pc.external_params_groups[key][0][0] if isinstance(key, str) else key
+                own = ns.parameterization.per_sample_slots(ns)
+                num_rows = max([num_rows] + [t.size(0) for slot, t in enumerate(ts) if slot not in own and
+                                             torch.is_tensor(t) and t.dim() > 0])
+            if not rows.is_cuda and not (int(rows.min()) >= 0 and int(rows.max()) < num_rows):
+                raise IndexError(f"`{EXTERNAL_PARAMS_ROWS_KWARG}` reads rows {int(rows.min())} .. {int(rows.max())} of "
+                                 f"external parameters with {num_rows}.")
+            there = rows.is_cuda
+            rows = rows.to(device = pc.params.device, dtype = torch.long).contiguous()
+        num = batch_size if num_rows is None else num_rows
+        ask = given if self._paths is None else {key: ts for key, ts in given.items() if not self._paths.fits(key, ts, num, batch_size)}
+        if ask:
+            pc._check_external_entries(ask, num, call_batch = batch_size, shared = True)
+        nodes = {key: self._nodes_of(key) for key in given}
+        if sum(len(ns) for ns in nodes.values()) != len(frozenset().union(*nodes.values())):
+            raise ValueError("A node group was given external parameters twice in one call (through two entries).")
+        if self._all_or_none:
+            have = frozenset().union(*nodes.values(), *(entry.nodes for entry in self._given.values()))
+            for layer in self._all_or_none:
+                if 0 < len(layer & have) < len(layer):
+                    raise NotImplementedError(
+                        f"{len(layer - have)} of the {len(layer)} node groups of a sum layer were given no external parameters, and "
+                        f"`{type(next(iter(layer)).parameterization).__name__}` has none that change nothing "
+                        f"(`SumParameterization.zeros_are_neutral`): give them all.")
+        if rows is not None and there and self._paths is not None:
+            self._paths.check_rows(rows, num_rows)
+        return given, nodes, rows
+
+    def _take_params(self, given: dict, nodes: dict, rows: Optional[torch.Tensor]) -> None:
+        """The external parameters ``given`` (`_checked`) are the session's from here on, in place of what their ``nodes`` had."""
+        new = [key for key, ts in given.items()
+               if not (key in self._given and self._given[key].unchanged(ts, rows, self._time))]
+        if not new:
+            return
+        for key in new:
+            for ns in nodes[key]:                                # (the entry a node had: under another name than this one's?)
+                had = self._entry_of.get(ns)
+                if had is not None and had != key and had in self._given:
+                    self._given[had].replaced(nodes[key])
+                    if not self._given[had].nodes:
+                        del self._given[had]
+                        self._unstaged.pop(had, None)
+                self._entry_of[ns] = key
+            one = next(iter(nodes[key]))
+            self._given[key] = _Given(key, given[key], nodes[key], rows, self._time, one.parameterization.per_sample_slots(one))
+            self._unstaged.pop(key, None)                        # (the last one given the last staged)
+            self._unstaged[key] = True
+        if self._paths is not None:
+            self._paths.observe_params({ns: (tensors, self._given[key]) for key in new
+                                        for ns, tensors in self._by_node(key).items()})
+
+    def _by_node(self, key) -> dict:
+        """``{node: its tensors}`` of an entry: the given ones, or the slices of a registered group's."""
+        pc, entry = self.pc, self._given[key]
+        if not isinstance(key, str):
+            return {ns: entry.tensors for ns in entry.nodes}
+        members, dim = pc.external_params_groups[key]
+        of = pc._group_slices(key) or range(len(members))
+        firsts = {}                                              # (nodes that share a slice: one of them)
+        for ns, sl in zip(members, of):
+            firsts.setdefault(sl, ns)
+        shapes = [firsts[sl].parameterization.tensor_shapes(firsts[sl], 1) for sl in sorted(firsts)]
+        slices = list(zip(*(torch.split(t, [sh[slot][dim] for sh in shapes], dim = dim)
+                            for slot, t in enumerate(entry.tensors))))
+        by_owner = {pc._ext_ns_static(ns)[1]: slices[sl] for ns, sl in zip(members, of)}
+        return {ns: by_owner[pc._ext_ns_static(ns)[1]] for ns in entry.nodes}
+
+    def _refuse_written(self) -> None:
+        """Raise where external parameters read in place were written to since the session was given them: any of them, the
+        layers' passes reading whole layers' (the path kernels' calls ask for the entries they read)."""
+        for entry in self._given.values():
+            entry.refuse_written()
+
+    # ---------------------------------------------------------------------------------------------
+    # The layers' passes brought up to the session
+    # ---------------------------------------------------------------------------------------------
+
+    def _catch_up(self) -> None:
+        """What the calls since the layers' last one changed, made known to them: their buffers started (over) where another
+        pass of the circuit ran -- or no call yet --, else holding the rows selected since; the external parameters given
+        since staged; and their planner told."""
+        pc = self.pc
+        if not self._caught_up:
+            self._refuse_written()
+            self._plan_layers()
+            if self._layers_at is None or getattr(pc, "_num_runs", 0) != self._runs:
+                self._start_layers()
+            elif self._layers_at != self._time:
+                self._select_layers(self._rows_since(self._layers_at))
+            self._layers_at = self._time
+            self._catch_up_inputs()
+            self._caught_up = True
+        for changed in self._behind:
+            self._planner.observe(changed)
+        self._behind = []
+
+    def _plan_layers(self) -> None:
+        """The layers' planner and layout, made once."""
+        if self._planner is None:
+            self._planner = Planner(None, self._structure)
+            self._layout = _Layout(self.pc, self._planner)
+
+    def _start_layers(self) -> None:
+        """The layers' buffers at the session's batch size, nothing valid in them."""
+        pc, batch_size = self.pc, self._batch
         pc._init_buffer(name = "node_mars", shape = (pc.num_nodes, batch_size), set_value = 0.0)
         pc._init_buffer(name = "element_mars", shape = (pc.num_elements, batch_size), set_value = -float("inf"))
         self._node_out = torch.full([pc.num_nodes, batch_size], -float("inf"), device = pc.node_mars.device)
         self._node_out[pc._root_node_range[0]:pc._root_node_range[1], :] = 0.0
         self._planner.reset()
-        self._previous = None
         self._log_p = None                       # [B]: log p of the last call's evidence, the next seeds' scale
-        self._batch = batch_size
         self._runs = getattr(pc, "_num_runs", 0)
-        if params:
-            try:
-                self._take_params(params)
-            except BaseException:                                # (not staged: the next call tries, and says so, again)
-                self._batch = self._inputs_for = None
-                raise
+        self._fit_layers(batch_size)
 
+    def _select_layers(self, rows: torch.Tensor) -> None:
+        """The layers' buffers with the rows ``rows`` of theirs in place of their own: the values as valid as they were -- but
+        not what the layers of external parameters kept of their last forwards (`Planner.forget_kept`)."""
+        pc, batch_size, L = self.pc, rows.numel(), self._layout
+        values = pc.node_mars.index_select(1, rows)
+        same = pc.node_mars.size(1) == batch_size
+        pc._init_buffer(name = "node_mars", shape = (pc.num_nodes, batch_size))
+        pc.node_mars.copy_(values)
+        self._node_out = self._node_out.index_select(1, rows)
+        if self._log_p is not None:
+            self._log_p = self._log_p.index_select(0, rows)
+        self._planner.forget_kept(L.gated[L.layer_of])
+        if not same:
+            pc._init_buffer(name = "element_mars", shape = (pc.num_elements, batch_size), set_value = -float("inf"))
+            self._fit_layers(batch_size)
+
+    def _fit_layers(self, batch_size: int) -> None:
+        """What the passes launch at ``batch_size``."""
+        pc = self.pc
         # Group runs at this batch size: per kind of inner pass, the layers that compute only the rows a call needs
         # (`_GROUP_RUNS_MIN_WORK`; their row index made only then), and which partitions of a sum layer's forward can
         # (`SumLayer.forward_runs_ok`)
@@ -635,93 +1028,151 @@ class Decoder:
                     self._bk_fused[l] = all(layer.fuses_children_backward(batch_size, "LL", False, pc.params.dim()))
         self._any_fused = bool(self._fw_fused.any() or self._bk_fused.any())
 
-    # ---------------------------------------------------------------------------------------------
-    # External parameters
-    # ---------------------------------------------------------------------------------------------
-
-    def _params_of_call(self, sum_external_params, external_params) -> Optional[dict]:
-        """A call's external parameters, by node or group name (either keyword's, as a forward takes them), or None."""
-        kwargs = {k: v for k, v in ((EXTERNAL_PARAMS_KWARG, sum_external_params), ("external_params", external_params))
-                  if v is not None}
-        self.pc._check_external_params_kwargs(kwargs)
-        return kwargs.get(EXTERNAL_PARAMS_KWARG) or None
-
-    def _nodes_of(self, key) -> frozenset:
-        """The nodes an entry under ``key`` goes to: the node, or the group's, and those sharing their storage."""
-        pc = self.pc
-        named = pc.external_params_groups[key][0] if isinstance(key, str) else [key]
-        if self._sharing is None:                                # the nodes of every storage
-            self._sharing = {}
-            for ns in pc.external_params_nodes:
-                self._sharing.setdefault(pc._ext_ns_static(ns)[1], []).append(ns)
-        return frozenset(other for ns in named for other in self._sharing[pc._ext_ns_static(ns)[1]])
-
-    def _take_params(self, given: dict) -> None:
-        """The external parameters ``given`` are the session's from here on, in place of what their nodes had: the
-        planner told of the groups whose changed, the others' values kept. All of them or, where one is refused, none."""
-        pc = self.pc
-        pc._check_external_entries(given, self._batch)
-        given = {key: _tensors(value) for key, value in given.items()}
-        given = {key: ts for key, ts in given.items() if not (key in self._given and self._given[key].unchanged(ts))}
-        if not given:
+    def _catch_up_inputs(self) -> None:
+        """The per-sample inputs as the layers take them (``_kwargs``) the session's: the rows selected since of what is there,
+        and the external parameters given since staged, a row a sample."""
+        pc, batch_size = self.pc, self._inputs_for               # (theirs: a draw without evidence asks after a reset, too)
+        if self._inputs_at != self._time:
+            rows, staged = self._rows_since(self._inputs_at), self._kwargs.pop(EXTERNAL_PARAMS_KWARG, None)
+            self._kwargs.pop(EXTERNAL_PARAMS_BUFFER_KWARG, None)
+            self._kwargs = {name: _select_rows(value, rows) for name, value in self._kwargs.items()}
+            if staged is not None:
+                mine = {}                                        # (one node a storage; copies, before the buffer is cut anew)
+                for ns, views in staged.items():
+                    owner = pc._ext_ns_static(ns)[1]
+                    if owner not in mine:
+                        mine[owner] = (ns, tuple(t.index_select(0, rows) for t in ns.parameterization.from_storage(ns, views)))
+                pc._restage_external_params(self._kwargs, dict(mine.values()), batch_size, _STAGING)
+            self._inputs_at = self._time
+        if not self._unstaged:
             return
-        nodes = {key: self._nodes_of(key) for key in given}
-        if sum(len(ns) for ns in nodes.values()) != len(frozenset().union(*nodes.values())):
-            raise ValueError("A node group was given external parameters twice in one call (through two entries).")
-        taken = frozenset().union(*nodes.values())
-        self._planner.observe_params([self._group_of[id(ns)] for ns in taken])
-        for entry in self._given.values():
-            entry.replaced(taken)
-        self._given = {key: entry for key, entry in self._given.items() if entry.nodes}
-        pc._restage_external_params(self._kwargs, given, self._batch, _STAGING)
-        in_place = self._kwargs[EXTERNAL_PARAMS_KWARG].in_place_owners
-        for key, ts in given.items():
-            self._given[key] = _Given(ts, all(pc._ext_ns_static(ns)[1] in in_place for ns in nodes[key]), nodes[key])
+        keys, given, nodes = list(self._unstaged), {}, set()
+        self._planner.observe_params([self._group_of[id(ns)] for key in keys for ns in self._given[key].nodes])
+        for key in keys:                                         # in the order given: the later one's where two name a node
+            entry, mine = self._given[key], self._nodes_of(key)
+            if nodes & mine:
+                pc._restage_external_params(self._kwargs, given, batch_size, _STAGING)
+                given, nodes = {}, set()
+            by_row, own = self._rows_of(entry)
+            given[key] = tuple(_row_a_sample(t, own if slot in entry.own else by_row, batch_size)
+                               for slot, t in enumerate(entry.tensors))
+            nodes |= mine
+        pc._restage_external_params(self._kwargs, given, batch_size, _STAGING)
+        if self._paths is None:                                  # (else the path kernels read them where they are too)
+            in_place = self._kwargs[EXTERNAL_PARAMS_KWARG].in_place_owners
+            for key in keys:
+                if not all(pc._ext_ns_static(ns)[1] in in_place for ns in self._nodes_of(key)):
+                    self._given[key].copied()
+        self._unstaged = {}
         self._fill()
-
-    def _refuse_written(self) -> None:
-        """Raise where external parameters the layers read in place were written to since the session was given them."""
-        for key, entry in self._given.items():
-            if entry.written():
-                raise RuntimeError(
-                    f"The external parameters of {key!r} were written to in place since the session was given them: it "
-                    f"reads them where they are, and the values it keeps were made with what they held. Give them again "
-                    f"(`{EXTERNAL_PARAMS_KWARG}` of a call), or give the session a copy.")
 
     def _fill(self) -> None:
         """Zeros for the groups given no external parameters in a layer where others were given some: its kernels read
-        every group's."""
-        pc, staged, fill = self.pc, self._kwargs[EXTERNAL_PARAMS_KWARG], {}
-        for l in self._layout.gated_layers:
-            layer = self._layout.modules[l]
-            missing = [ns for ns in layer.nodes if ns not in staged]
-            if len(missing) in (0, len(layer.nodes)):
-                continue
-            if not layer.parameterization.zeros_are_neutral:
-                raise NotImplementedError(
-                    f"{len(missing)} of the {len(layer.nodes)} node groups of a sum layer were given no external "
-                    f"parameters, and `{type(layer.parameterization).__name__}` has none that change nothing "
-                    f"(`SumParameterization.zeros_are_neutral`): give them all.")
-            for ns in missing:                                   # (each its own: one set for several is a case of its own
-                fill[ns] = tuple(torch.zeros(shape, device = pc.params.device)        # to LowRank's kernels)
-                                 for shape in ns.parameterization.tensor_shapes(ns, self._batch))
+        every group's (where zeros change nothing: `_checked` refuses the call otherwise)."""
+        fill = self._zeros_beside(self._kwargs[EXTERNAL_PARAMS_KWARG], self._inputs_for)
         if fill:
             self._planner.observe_params([self._group_of[id(ns)] for ns in fill])
-            pc._restage_external_params(self._kwargs, fill, self._batch, _STAGING)
+            self.pc._restage_external_params(self._kwargs, fill, self._inputs_for, _STAGING)
+
+    def _zeros_beside(self, have, batch_size: int) -> dict:
+        """``{node: zeros}`` of the nodes without external parameters in a layer where others, those in ``have``, have some."""
+        fill = {}
+        for layer in self._external_layers:
+            missing = [ns for ns in layer.nodes if ns not in have]
+            if len(missing) == len(layer.nodes):
+                continue
+            for ns in missing:                                   # (each its own: one set for several is a case of its own
+                fill[ns] = tuple(torch.zeros(shape, device = self.pc.params.device)   # to LowRank's kernels)
+                                 for shape in ns.parameterization.tensor_shapes(ns, batch_size))
+        return fill
+
+    # ---------------------------------------------------------------------------------------------
+    # Evidence
+    # ---------------------------------------------------------------------------------------------
+
+    def _observe(self, data: torch.Tensor, missing_mask: Optional[torch.Tensor],
+                 changed_vars: Optional[np.ndarray]) -> torch.Tensor:
+        """Tell both sides which variables' evidence the call changed -- the caller's word (``changed_vars``), or by comparing it
+        with the last call's (read back: the host waits) -- and keep a copy of it for the next. Returns the call's missing
+        mask, [B, V]."""
+        B, V = data.size(0), data.size(1)
+        if missing_mask is None:
+            miss = torch.zeros([1, V], dtype = torch.bool, device = data.device).expand(B, V)
+        elif missing_mask.dim() == 1:
+            miss = missing_mask[None, :].expand(B, V)
+        else:
+            miss = missing_mask
+        num_vars = self._structure.num_vars
+        if changed_vars is not None:
+            changed, seen = changed_vars, None                   # (seen: those before, and what changed)
+            self._previous = None                                # (not kept: a call that does not say so compares with none)
+        else:
+            facts, known = [], False
+            if self._previous is not None and self._previous[0].shape[1:] == data.shape[1:]:
+                x0, m0, at = self._previous
+                rows = self._rows_since(at)
+                if rows is not None:
+                    x0, m0 = x0.index_select(0, rows), m0.index_select(0, rows)
+                differ = data != x0
+                if differ.dim() == 3:                                    # soft evidence: a variable's whole slice
+                    differ = differ.any(dim = 2)
+                facts.append(((miss != m0) | (~miss & differ)).any(dim = 0))
+                known = True
+            if self._paths is not None:
+                facts.append((~miss).any(dim = 0))
+            if facts:
+                facts = torch.stack(facts).cpu().numpy()[:, :num_vars] if len(facts) > 1 else [facts[0].cpu().numpy()[:num_vars]]
+            seen = facts[-1] if self._paths is not None else None
+            if known:
+                changed = np.flatnonzero(facts[0])
+            elif self._blank and self._paths is not None:        # (every variable was missing)
+                changed = np.flatnonzero(seen)
+            else:
+                changed = np.arange(num_vars)
+            self._remember(data, miss)
+        if self._paths is not None:
+            self._paths.observe(changed, seen)
+        self._blank = False
+        if changed.size > 0:
+            self._behind.append(changed)
+            if len(self._behind) > _BEHIND_MOST:                 # (many calls of the path kernels' in a row)
+                self._behind = [np.unique(np.concatenate(self._behind))]
+        return miss
+
+    def _remember(self, data: torch.Tensor, miss: torch.Tensor) -> None:
+        """Keep a copy of the call's evidence (never the caller's tensors), in the session's own buffers."""
+        prev = self._previous
+        if prev is not None and prev[0].shape == data.shape and prev[0].dtype == data.dtype:
+            prev[0].copy_(data)
+            prev[1].copy_(miss)
+            self._previous = (prev[0], prev[1], self._time)
+        else:
+            self._previous = (data.clone(), miss.clone(), self._time)
 
     # ---------------------------------------------------------------------------------------------
     # Queries
     # ---------------------------------------------------------------------------------------------
 
     def marginal(self, data: torch.Tensor, missing_mask: Optional[torch.Tensor] = None,
-                 sum_external_params: Optional[dict] = None, external_params: Optional[dict] = None) -> torch.Tensor:
+                 sum_external_params: Optional[dict] = None, external_params: Optional[dict] = None,
+                 external_params_rows: Optional[torch.Tensor] = None,
+                 changed_vars: Optional[Sequence[int]] = None) -> torch.Tensor:
         """``log p(e)`` of every sample, as :func:`pyjuice.queries.marginal`: ``[B, root nodes]``.
 
         ``sum_external_params`` (``external_params`` alike), this query's and the others': new external parameters, by
-        node or group name, of all or some of the nodes -- the session's from this call on (:mod:`.session`)."""
+        node or group name, of all or some of the nodes -- the session's from this call on (:mod:`.session`) --, each tensor
+        a row a sample, one row for all of them, or, with ``external_params_rows`` (`[B]` integers), read by sample ``b`` at
+        row ``external_params_rows[b]`` (but a per-sample prior, `SumParameterization.per_sample_slots`: a row a sample).
+
+        ``changed_vars``, this query's and the others': the variables whose evidence -- value, or missing or not -- is not, in
+        some sample, what the last call's was (before the first, every variable missing; after `select`, of the row the sample
+        continues). The caller's word: nothing is compared, so the host does not wait for the GPU, and a variable left out
+        that did change makes wrong answers, silently."""
         self._check_open()
         pc = self.pc
-        miss = self._prepare(data, missing_mask, self._params_of_call(sum_external_params, external_params))
+        self._begin(data, missing_mask, self._params_of_call(sum_external_params, external_params, external_params_rows),
+                    external_params_rows, changed_vars)
+        self._catch_up()
         # Cuts read stored outsides in absolute terms: only where a backward computes them exactly (see the module)
         cuts = self.early_stop and pc.precision == "fp32" and not self._layout.has_external
         plan = self._planner.marginal(cuts = cuts)
@@ -738,18 +1189,39 @@ class Decoder:
         if self.early_stop:
             self._log_p = lls[:, 0].clone()
         self._planner.commit(plan)
-        self._remember(data, miss)
         return lls
 
     def conditional(self, data: torch.Tensor, missing_mask: Optional[torch.Tensor] = None,
                     target_vars: Optional[Sequence[int]] = None, sum_external_params: Optional[dict] = None,
-                    external_params: Optional[dict] = None) -> torch.Tensor:
-        """``P(x_t = v | e)`` of every target, as :func:`pyjuice.queries.conditional`; ``sum_external_params``: new
-        external parameters, as :meth:`marginal`'s."""
+                    external_params: Optional[dict] = None, external_params_rows: Optional[torch.Tensor] = None,
+                    changed_vars: Optional[Sequence[int]] = None) -> torch.Tensor:
+        """``P(x_t = v | e)`` of every target, as :func:`pyjuice.queries.conditional`: ``[B, targets, categories]``;
+        ``sum_external_params``, ``external_params_rows``, ``changed_vars``: as :meth:`marginal`'s."""
         self._check_open()
+        miss = self._begin(data, missing_mask, self._params_of_call(sum_external_params, external_params, external_params_rows),
+                           external_params_rows, changed_vars)
+        targets = None if target_vars is None else [int(t) for t in target_vars]
+        out = self._conditional_by_paths(data, miss, targets)
+        return self._conditional_by_layers(data, missing_mask, targets) if out is None else out
+
+    def _conditional_by_paths(self, data, miss, targets) -> Optional[torch.Tensor]:
+        """The conditional by the path kernels, a target at a time, or None where they do not serve one of them."""
+        if self._paths is None or targets is None or not 0 < len(targets) <= _PATHS_MOST or data.dim() != 2 or \
+                data.dtype != torch.long or len(set(targets)) < len(targets):   # (a variable listed twice answers once)
+            return None
+        out = []
+        for t in targets:
+            probs = self._paths.conditional(t, data, miss)
+            if probs is None:
+                return None
+            out.append(probs)
+        return out[0][:, None, :] if len(out) == 1 else torch.stack(out, dim = 1)
+
+    def _conditional_by_layers(self, data, missing_mask, target_vars) -> torch.Tensor:
+        """... by the layers' passes."""
+        self._catch_up()
         pc = self.pc
-        miss = self._prepare(data, missing_mask, self._params_of_call(sum_external_params, external_params))
-        targets = list(range(pc.num_vars)) if target_vars is None else list(target_vars)
+        targets = list(range(pc.num_vars)) if target_vars is None else target_vars
         # Stored outsides seed the pass once the scale of its flows is known (`_backward`); before, the pass starts at
         # the root from its inside, as a full backward does
         reuse = self.early_stop and self._log_p is not None
@@ -781,56 +1253,125 @@ class Decoder:
             out = distributions.backward(pc.input_layer_group[0], data, pc.node_flows, pc.node_mars,
                                          **dict(kwargs, logspace_flows = True))
         self._planner.commit(plan, outsides = self.early_stop)
-        self._remember(data, miss)
         return out
 
     def sample(self, data: Optional[torch.Tensor] = None, missing_mask: Optional[torch.Tensor] = None, *,
-               num_samples: Optional[int] = None, sum_external_params: Optional[dict] = None,
-               external_params: Optional[dict] = None, **options) -> torch.Tensor:
+               num_samples: Optional[int] = None, target_vars: Optional[Sequence[int]] = None,
+               return_conditional: bool = False, sum_external_params: Optional[dict] = None,
+               external_params: Optional[dict] = None, external_params_rows: Optional[torch.Tensor] = None,
+               changed_vars: Optional[Sequence[int]] = None, **options):
         """Samples of the circuit, as :func:`pyjuice.queries.sample`.
 
         With ``data``: one sample per row of the evidence, ``[B, V]`` in the input dtype, drawn from ``p(x | e)`` --
         the missing variables sampled, the observed ones equal to the evidence (under soft evidence, a variable's
-        slice, every variable is drawn). The forward the draw needs is the session's: the rows of the variables whose
-        evidence changed since the last call, up to the root (every node must be current -- the walk may reach any --
-        so no marginal's cut), and it is kept for the calls after, as any call's.
+        slice, every variable is drawn). The session's evidence stays the call's: a drawn value is evidence where a later
+        call says so.
+
+        ``target_vars``: these variables alone drawn (where missing), the others as ``data`` has them. ``return_conditional``,
+        for one target: ``(samples, the conditional it was drawn from)``, the latter as :meth:`conditional` returns it.
+
+        How: one target, by its conditional. All missing variables, where the path kernels take them, one after the other,
+        each from its conditional given those before -- which is a draw of them together --; else by the sampler's walk from
+        the root, after the forward it needs: the rows of the variables whose evidence changed since the last call, up to
+        the root (every node must be current -- the walk may reach any -- so no marginal's cut).
 
         Without ``data``: ``num_samples`` unconditional samples (``p(x)``), as many as the session's per-sample inputs
         when it has them -- one gate per drawn sample, as :func:`pyjuice.queries.sample` takes them. No forward: the
         draw reads the parameters, and the session's state is untouched.
 
-        ``sum_external_params``: with ``data``, new external parameters, as :meth:`marginal`'s. ``options``: the sampler's
-        own (``fuse_top_down``; its CUDA graphs the session's scope's)."""
+        ``sum_external_params``, ``external_params_rows``, ``changed_vars``: with ``data``, as :meth:`marginal`'s. ``options``:
+        the sampler's own (``fuse_top_down``; its CUDA graphs the session's scope's)."""
         self._check_open()
         from ..sample import sample as sample_query          # (the package imports this module)
-        pc, given = self.pc, self._params_of_call(sum_external_params, external_params)
+        pc = self.pc
+        given = self._params_of_call(sum_external_params, external_params, None if data is None else external_params_rows)
         if data is None:
             if given:
                 raise TypeError(f"`{EXTERNAL_PARAMS_KWARG}` without `data`: a draw without evidence reads the session's "
                                 f"external parameters; `juice.queries.sample` takes a draw's own.")
             if missing_mask is not None:
                 raise TypeError("`missing_mask` without `data`: give the evidence to sample conditionally, or neither.")
+            if target_vars is not None or return_conditional or changed_vars is not None or external_params_rows is not None:
+                raise TypeError("`target_vars`, `return_conditional`, `changed_vars` and `external_params_rows` are of a draw "
+                                "given evidence (`data`).")
             if num_samples is None:
                 num_samples = self._inputs_batch()
                 if num_samples is None:
                     raise TypeError("`num_samples`: how many unconditional samples to draw (the session has no "
                                     "per-sample inputs to take it from).")
             self._refuse_written()
-            return sample_query(pc, num_samples = num_samples, conditional = False, **options, **self._draw_inputs())
+            return sample_query(pc, num_samples = num_samples, conditional = False, **options, **self._draw_inputs(num_samples))
         if num_samples is not None:
             raise TypeError("`num_samples` is for sampling without evidence; with `data`, one sample per row is drawn.")
-        miss = self._prepare(data, missing_mask, given)
+        targets = None if target_vars is None else [int(t) for t in target_vars]
+        if return_conditional and (targets is None or len(targets) != 1):
+            raise TypeError("`return_conditional`: the conditional of the one variable drawn (`target_vars = [t]`).")
+        miss = self._begin(data, missing_mask, given, external_params_rows, changed_vars)
+        if return_conditional or (targets is not None and len(targets) == 1 and data.dim() == 2 and
+                                  all(layer.dist_signature in _DISCRETE for layer in pc.input_layer_group)):
+            return self._sample_one(data, missing_mask, miss, targets[0], return_conditional)
+        if targets is None and not options:
+            out = self._sample_in_turn(data, miss)
+            if out is not None:
+                return out
+        self._catch_up()
         plan = self._planner.marginal(cuts = False)
         self._forward(plan.recompute, data, dict(self._kwargs, missing_mask = missing_mask))
         if self.early_stop:                                  # the root's inside: the next conditional's scale
             self._log_p = pc.node_mars[pc._root_node_range[0]:pc._root_node_range[1]].logsumexp(dim = 0)
         self._planner.commit(plan)
-        self._remember(data, miss)
         with self._as_forward():
             out = sample_query(pc, conditional = True, **options, **self._draw_inputs())
         if data.dim() == 2:
+            if targets is not None:
+                mine = torch.zeros([data.size(1)], dtype = torch.bool)
+                mine[targets] = True
+                miss = miss & mine.to(miss.device)
             out = torch.where(miss, out, data.to(out.dtype))
         return out
+
+    def _sample_one(self, data, missing_mask, miss, t: int, return_conditional: bool):
+        """Variable ``t`` drawn from its conditional, where missing."""
+        got = None
+        if self._paths is not None and data.dtype == torch.long:
+            got = self._paths.conditional(t, data, miss, rng = random.getrandbits(62))
+        if got is None:
+            probs = self._conditional_by_layers(data, missing_mask, [t])[:, 0]
+            # (the largest p / E, E exponential: category v with probability p_v)
+            got = (probs, (probs / torch.empty_like(probs).exponential_()).argmax(dim = 1))
+        probs, drawn = got
+        out = data.clone()
+        if self._paths is not None and not self._paths.seen[t]:      # (missing in every sample)
+            out[:, t] = drawn
+        else:
+            out[:, t] = torch.where(miss[:, t], drawn.to(out.dtype), data[:, t])
+        return (out, probs[:, None, :]) if return_conditional else out
+
+    def _sample_in_turn(self, data, miss) -> Optional[torch.Tensor]:
+        """The missing variables drawn one after the other by the path kernels, each given those before -- nearest the root
+        first: the order in which a chain's steps are short --, or None where they do not serve it, or the sampler's walk
+        costs less (`_IN_TURN_LAYERS`): then nothing has been drawn."""
+        paths, pc = self._paths, self.pc
+        if paths is None or data.dim() != 2 or data.dtype != torch.long or data.size(0) > _IN_TURN_SAMPLES:
+            return None
+        missing, seen = torch.stack([miss.any(dim = 0), (~miss).any(dim = 0)]).cpu().numpy()[:, :self._structure.num_vars]
+        order = paths.shapes.order(missing)
+        if order is None or (missing & seen).any() or len(order) * _IN_TURN_LAYERS > len(pc.inner_layer_groups):
+            return None
+        x, none = data.clone(), torch.zeros([1, data.size(1)], dtype = torch.bool, device = data.device).expand(data.size())
+        was = paths.seen.copy()
+        paths.observe(np.zeros([0], dtype = np.int64), seen)         # (exactly the variables observed)
+        drawn = []
+        for t in order:
+            got = paths.conditional(t, x, none, rng = random.getrandbits(62))
+            if got is None:
+                break
+            x[:, t] = got[1]
+            drawn.append(t)
+            paths.observe(np.array([t], dtype = np.int64), None)
+        # (what was computed with the drawn values is not the evidence's)
+        paths.observe(np.array(sorted(drawn), dtype = np.int64), was)
+        return x if len(drawn) == len(order) else None
 
     @contextmanager
     def _as_forward(self):
@@ -848,57 +1389,28 @@ class Decoder:
         finally:
             pc.__dict__.update(kept)
 
-    def _draw_inputs(self) -> dict:
+    def _draw_inputs(self, num_samples: Optional[int] = None) -> dict:
         """The per-sample inputs as the sampler takes them: the external parameters as the session staged them, or before
-        its first call as they were given."""
+        its first call those it was opened with, as a call of ``num_samples`` would take them."""
         if self._kwargs is None:
-            return self._inputs
+            if not self._inputs.get(EXTERNAL_PARAMS_KWARG):
+                return self._inputs
+            self._prepare()
+            given, nodes, _ = self._checked(self._inputs[EXTERNAL_PARAMS_KWARG], None, num_samples)
+            given = {key: tuple(_row_a_sample(t, None, num_samples) for t in ts) for key, ts in given.items()}
+            given.update(self._zeros_beside(frozenset().union(*nodes.values()), num_samples))
+            return dict(self._inputs, **{EXTERNAL_PARAMS_KWARG: given})
+        self._plan_layers()                                      # (no call was the layers' yet)
+        self._catch_up_inputs()
         return {k: v for k, v in self._kwargs.items() if v is not None}
 
     def _inputs_batch(self) -> Optional[int]:
         """The batch size of the session's per-sample inputs, None without any."""
-        if self._given:
-            return self._inputs_for
-        for v in self._inputs.values():
-            for t in (v.values() if isinstance(v, dict) else [v]):
-                if torch.is_tensor(t) and t.dim() > 0:
-                    return int(t.size(0))
-        return None
-
-    # ---------------------------------------------------------------------------------------------
-    # Evidence
-    # ---------------------------------------------------------------------------------------------
-
-    def _prepare(self, data: torch.Tensor, missing_mask: Optional[torch.Tensor], given: Optional[dict]) -> torch.Tensor:
-        """Sync the session to the call's batch and its external parameters, and tell the planner which variables the
-        call changed. Returns the call's missing mask, [B, V]."""
-        B, V = data.size(0), data.size(1)
-        self._sync(B, given)
-        if missing_mask is None:
-            miss = torch.zeros([B, V], dtype = torch.bool, device = data.device)
-        elif missing_mask.dim() == 1:
-            miss = missing_mask[None, :].expand(B, V)
-        else:
-            miss = missing_mask
-        if self._previous is None or self._previous[0].shape != data.shape:
-            changed = np.arange(V)
-        else:
-            x0, m0 = self._previous
-            differ = data != x0
-            if differ.dim() == 3:                                    # soft evidence: a variable's whole slice
-                differ = differ.any(dim = 2)
-            changed = np.flatnonzero(((miss != m0) | (~miss & differ)).any(dim = 0).cpu().numpy())
-        self._planner.observe(changed)
-        return miss
-
-    def _remember(self, data: torch.Tensor, miss: torch.Tensor) -> None:
-        """Keep a copy of the call's evidence (never the caller's tensors), in the session's own buffers."""
-        prev = self._previous
-        if prev is not None and prev[0].shape == data.shape and prev[0].dtype == data.dtype:
-            prev[0].copy_(data)
-            prev[1].copy_(miss)
-        else:
-            self._previous = (data.clone(), miss.clone())
+        if self._inputs_for is not None:                         # (those taken by a call, of the rows selected since)
+            return self._inputs_for if self._given or self._other_inputs() else None
+        sizes = [int(t.size(0)) for v in self._inputs.values() for entry in (v.values() if isinstance(v, dict) else [v])
+                 for t in (entry if isinstance(entry, (tuple, list)) else [entry]) if torch.is_tensor(t) and t.dim() > 0]
+        return max(sizes, default = None)                        # (a tensor of one row is every sample's)
 
     def _keeps_values(self) -> Optional[np.ndarray]:
         """[G] bool: the groups of the external-parameter layers whose backward reads their children's values from what

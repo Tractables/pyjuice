@@ -34,13 +34,15 @@ Plans:
   pass starts it from its stored outside -- but at a seed whose layer's backward reads its children's values from what
   the layer's last forward kept (``keeps_values``: `SumParameterization.backward_reads_child_values`), that forward has
   to be one of the current evidence: its inside is recomputed where stale. So at a seed whose parameters changed since
-  that forward (``kept_ok``).
+  that forward (``kept_ok``). And where what the forward kept is not the group's any more though its values are
+  (:meth:`Planner.forget_kept`: the session's rows selected anew), every group the pass goes through is computed again.
 
 The structure is flattened once into int64 arrays (:class:`Structure`); the passes are numba functions.
 """
 
 from __future__ import annotations
 
+import weakref
 from dataclasses import dataclass
 from typing import Optional
 
@@ -105,6 +107,14 @@ class Structure:
         self.inp_ptr, self.inp_idx = _csr_from_sorted(pair_v[order][is_input[order]], pair_g[order][is_input[order]],
                                                       self.num_vars)
 
+    @staticmethod
+    def of(pc) -> "Structure":
+        """A compiled circuit's, made once and kept as long as the circuit."""
+        got = _KEPT.get(pc)
+        if got is None:
+            got = _KEPT[pc] = Structure(pc.root_ns)
+        return got
+
     def input_groups(self, variables) -> np.ndarray:
         """The input groups of ``variables``, ascending."""
         variables = np.asarray(variables, dtype = np.int64).reshape(-1)
@@ -113,6 +123,9 @@ class Structure:
             return self.inp_idx[self.inp_ptr[v]:self.inp_ptr[v + 1]]
         out = [self.inp_idx[self.inp_ptr[v]:self.inp_ptr[v + 1]] for v in variables]
         return np.unique(np.concatenate(out)) if len(out) > 0 else np.zeros([0], dtype = np.int64)
+
+
+_KEPT = weakref.WeakKeyDictionary()                  # `Structure.of`'s, by circuit
 
 
 def _post_order(root_ns: CircuitNodes) -> list:
@@ -183,8 +196,8 @@ class Planner:
     valid before the first call.
     """
 
-    def __init__(self, root_ns: CircuitNodes):
-        self.structure = s = Structure(root_ns)
+    def __init__(self, root_ns: Optional[CircuitNodes], structure: Optional[Structure] = None):
+        self.structure = s = Structure(root_ns) if structure is None else structure
         G = s.kind.size
         self.in_ok = np.zeros([G], dtype = np.uint8)
         self.out_ok = np.zeros([G], dtype = np.uint8)
@@ -216,6 +229,10 @@ class Planner:
         _invalidate_params(groups, s.par_ptr, s.par_idx, self.in_ok, self.out_ok, s.root)
         self.kept_ok[groups] = 0
 
+    def forget_kept(self, groups) -> None:
+        """What the layers' last forwards kept is not the ``groups``' any more; the stored values still are."""
+        self.kept_ok[groups] = 0
+
     def marginal(self, cuts: bool = True) -> MarginalPlan:
         """The plan of a marginal; ``cuts`` False: always up to the root."""
         s = self.structure
@@ -237,7 +254,7 @@ class Planner:
         if not reuse:
             seed_inside[:] = 1
         recompute, seeds, visited = _conditional(targets, s.kind, s.ch_ptr, s.ch_idx, s.par_ptr, s.par_idx,
-                                                 self.in_ok, out_ok, s.root, seed_inside)
+                                                 self.in_ok, out_ok, s.root, seed_inside, self.kept_ok)
         return ConditionalPlan(recompute, seeds, visited, targets)
 
     def commit(self, plan, outsides: bool = True) -> None:
@@ -447,7 +464,7 @@ def _pending_cut(pending, kind, scope, ch_ptr, ch_idx, par_ptr, par_idx, out_ok)
 
 
 @njit(cache = True)
-def _conditional(targets, kind, ch_ptr, ch_idx, par_ptr, par_idx, in_ok, out_ok, root, seed_inside):
+def _conditional(targets, kind, ch_ptr, ch_idx, par_ptr, par_idx, in_ok, out_ok, root, seed_inside, kept_ok):
     G = kind.size
     need = np.zeros(G, dtype = np.uint8)                 # needs an outside
     for g in targets:
@@ -480,7 +497,12 @@ def _conditional(targets, kind, ch_ptr, ch_idx, par_ptr, par_idx, in_ok, out_ok,
                     required[ch_idx[j]] = 1
             else:
                 required[g] = 1
-    recompute = _closure(required, kind, ch_ptr, ch_idx, in_ok)
+    # (a sum the pass goes through or starts at whose values are valid but not what its layer's forward kept: run again)
+    fresh = in_ok.copy()
+    for g in range(G):
+        if kind[g] == SUM and not kept_ok[g] and (visited[g] or (seed[g] and seed_inside[g])):
+            fresh[g] = 0
+    recompute = _closure(required, kind, ch_ptr, ch_idx, fresh)
 
     order = np.nonzero(visited)[0][::-1].astype(np.int64)  # parents first
     return np.nonzero(recompute)[0].astype(np.int64), np.nonzero(seed)[0].astype(np.int64), order

@@ -943,12 +943,15 @@ class _ExternalParamsMixin:
         if owns_forward_state:
             self._staged_external_params = views
 
-    def _check_external_entries(self, given: dict, batch_size: int) -> None:
+    def _check_external_entries(self, given: dict, batch_size: int, call_batch: Optional[int] = None,
+                                shared: bool = False) -> None:
         """Check the tensors of every entry of `given` -- a node's, or a registered group's concatenated ones -- before any
-        is staged: how many, their shapes, dtypes and device. (The names: :func:`_check_external_params_kwargs`.)"""
+        is staged: how many, their shapes, dtypes and device. (The names: :func:`_check_external_params_kwargs`.)
+        `batch_size`: the rows of the tensors; `call_batch`: of those read by sample where a map of rows gives the others' a
+        batch of their own (`slot_shapes`); `shared`: a tensor may have one row, every sample's."""
         memo, device = self.__dict__.setdefault("_ext_entry_shapes", {}), self._external_params_device()
         for key, tensors in given.items():
-            hit = memo.get((key, batch_size))
+            hit = memo.get((key, batch_size, call_batch))
             if hit is None:
                 if isinstance(key, str):
                     nodes, dim = self.external_params_groups[key]
@@ -956,22 +959,26 @@ class _ExternalParamsMixin:
                     first = {}                                 # (nodes sharing a slice: one of them)
                     for ns, sl in zip(nodes, of):
                         first.setdefault(sl, ns)
-                    sizes = [ns.parameterization.tensor_shapes(ns, batch_size) for ns in first.values()]
+                    sizes = [slot_shapes(ns, ns.parameterization, batch_size, call_batch) for ns in first.values()]
                     shapes = []
                     for slot, shape in enumerate(sizes[0]):
                         axis = dim % len(shape)
                         shapes.append(tuple(sum(sz[slot][axis] for sz in sizes) if d == axis else n
                                             for d, n in enumerate(shape)))
                 else:
-                    nodes, shapes = [key], [tuple(sh) for sh in key.parameterization.tensor_shapes(key, batch_size)]
+                    nodes, shapes = [key], [tuple(sh) for sh in slot_shapes(key, key.parameterization, batch_size,
+                                                                            call_batch)]
                 dtypes = set.intersection(*({torch.float32, *ns.parameterization.external_dtypes(ns)} for ns in nodes))
-                hit = memo[(key, batch_size)] = (shapes, dtypes)
+                hit = memo[(key, batch_size, call_batch)] = (shapes, dtypes)
             shapes, dtypes = hit
             tensors = (tensors,) if torch.is_tensor(tensors) else tensors
             assert isinstance(tensors, (tuple, list)) and all(torch.is_tensor(t) for t in tensors), \
                 f"`{EXTERNAL_PARAMS_KWARG}`: the entry of {key!r} should be a tensor or a tuple of tensors."
             got = [tuple(t.shape) for t in tensors]
-            assert got == shapes, f"`{EXTERNAL_PARAMS_KWARG}`: {key!r} takes tensors of shapes {shapes}, got {got}."
+            assert got == shapes or (shared and len(got) == len(shapes) and
+                                     all(g == w or (len(g) == len(w) and g[0] == 1 and g[1:] == w[1:])
+                                         for g, w in zip(got, shapes))), \
+                f"`{EXTERNAL_PARAMS_KWARG}`: {key!r} takes tensors of shapes {shapes}, got {got}."
             for t in tensors:
                 assert t.dtype in dtypes, f"`{EXTERNAL_PARAMS_KWARG}`: {key!r} takes {sorted(map(str, dtypes))}, got {t.dtype}."
                 assert t.device == device, \

@@ -245,6 +245,14 @@ def _pass(kwargs) -> dict:
     return st
 
 
+def _forward_ran(st, ns) -> bool:
+    """Whether the pass `st` made what the one-launch backward reads of `ns` (`_normalizers`' `z`): its forward ran with the
+    pass's staged tensors. A decoder session's may have run before the session staged others' new ones, what else it kept of
+    `ns` still current."""
+    z = st.get("z", {}).get(_source(ns))
+    return z is not None and ns in z["row"]
+
+
 def _source(ns):
     """A node's source of tied copies (`CircuitNodes.get_source_ns`), itself where untied: one attribute read (asked a
     few times a layer's pass)."""
@@ -1541,12 +1549,15 @@ def _pass_end_if_done(st, mod, node_flows, node_mars, params, param_flows, denom
                       kwargs) -> None:
     """The pass's end where every node vector its forward ran has had its backward: every source's products, all of its
     copies at once (each source's own parameterization: its rank, whether it keeps a denominator), then the gradients
-    in the storage's layout."""
+    in the storage's layout. A query's backward (no parameter flows, no gradients) owes none of them, and a decoder session's
+    may go through node vectors whose forward ran under tensors staged earlier: nothing of those is in this pass's `z`."""
     if len(st["done"]) == len(st["ran"]):
         for src, copies in st.pop("norm").items():
             own = copies[0][0].parameterization
             denom = param_flows is not None and denom_param_flows is not None and own.apply_z_correction
             grads = any(c[4] is not None and not c[6] for c in copies)          # (dB's normalizer half still owed)
+            if param_flows is None and not grads:
+                continue
             _end_of_pass(mod, st["z"][src], copies, node_flows, node_mars, params, param_flows, denom_param_flows,
                          denom, grads, precision, batch, lambda t: _inner(kwargs, t))
         st["norm"] = dict()
@@ -1596,7 +1607,8 @@ def _layer_settled_backward(layer, node_flows, element_flows, node_mars, element
     forward through the virtual batch at this batch), the layer's settings for the call (its gated call, the product
     layer below, the copy of the parameters), the deferral's side stream joined --, then `backward`'s one-launch
     branch and the pass's end where it is its last layer; True. Else False, nothing done: another batch, device or
-    product layer, the copy given or not, the stream plan made again, the tensors not the staging's."""
+    product layer, the copy given or not, the stream plan made again, the tensors not the staging's or not those the
+    layer's forward ran with."""
     rec = layer.__dict__.get("_lrv_bw_fast")
     if rec is None or propagation_alg != "LL" or kwargs.get("partition_runs") is not None or \
             kwargs.get("allow_modify_flows", False) or kwargs.get("negate_pflows", False) or \
@@ -1620,7 +1632,8 @@ def _layer_settled_backward(layer, node_flows, element_flows, node_mars, element
             (op is None and params.dtype != torch.bfloat16):            # (no copy to read: the full path's other branch)
         return False
     dev = node_mars.device
-    if layer.__dict__.get("_lrv_stream_bk", _NO_PLANS).get((dev, sid, batch)) is not plan:
+    if layer.__dict__.get("_lrv_stream_bk", _NO_PLANS).get((dev, sid, batch)) is not plan or \
+            not _forward_ran(_pass(kwargs), info.ns):
         return False
     # (the layer's settings for the call, the side stream, a recording around it failed: `ParameterizedSumLayer.backward`'s)
     layer.__dict__.update(_bk_gated_call = True, _bk_stream_children = sc, _bk_op_params = op)
@@ -1684,7 +1697,7 @@ def backward(desc, layer, ns_tensors, ns_grad_tensors, node_flows, element_flows
     op = layer.__dict__.get("_bk_op_params")
     op = op if op is not None else (params if params.dtype == torch.bfloat16 else None)
     plan = _stream_plan_bk(desc, layer, twin, ns_tensors[0][0], node_mars, stream_children, dev) \
-        if FUSED_STREAM_BK and len(ns_tensors) == 1 and op is not None else None
+        if FUSED_STREAM_BK and len(ns_tensors) == 1 and op is not None and _forward_ran(st, ns_tensors[0][0].ns) else None
     # (gradient destinations the circuit did not zero -- `fresh`, `StagedExternalParams.claim`: each one's first
     # writer here stores into all of it, or zeroes it before adding)
     gviews = kwargs.get(_EXTERNAL_PARAMS_GRAD_KWARG)

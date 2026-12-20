@@ -23,6 +23,7 @@ import torch
 import pyjuice as juice
 import pyjuice.nodes.distributions as dists
 import pyjuice.queries.decoder.session as session
+from pyjuice.queries.decoder import paths
 from pyjuice.layer import InputLayer, SumLayer
 from pyjuice.layer.kernels import autotune
 from pyjuice.nodes import inputs, multiply, summate
@@ -30,6 +31,13 @@ from pyjuice.parameterizations import BlockScale, LowRank, LowRankTerm
 
 
 cuda_only = pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a GPU")
+
+
+@pytest.fixture(autouse = True)
+def _by_the_layers(monkeypatch):
+    """These tests are of the layers' passes: the path kernels, which would answer many of the calls (`paths_test.py`), off."""
+    monkeypatch.setattr(paths, "ENABLED", False)
+
 
 DEV = torch.device("cuda:0")
 C = 5

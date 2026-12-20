@@ -23,6 +23,7 @@ import pyjuice.nodes.distributions as dists
 from pyjuice.layer import ParameterizedSumLayer
 from pyjuice.nodes import inputs, multiply, summate
 from pyjuice.parameterizations import BlockScale, LowRank, LowRankTerm
+from pyjuice.queries.decoder import paths
 
 # (the session tests' circuits, sequences and modes: loaded by path -- the suite's importlib mode puts no test directory
 # on `sys.path` --, its tests not collected again here)
@@ -34,6 +35,13 @@ _spec.loader.exec_module(S)
 restrict = S.restrict
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a GPU")
+
+
+@pytest.fixture(autouse = True)
+def _by_the_layers(monkeypatch):
+    """These tests are of the layers' passes: the path kernels, which would answer many of the calls (`paths_test.py`), off."""
+    monkeypatch.setattr(paths, "ENABLED", False)
+
 
 DEV, C = S.DEV, S.C
 N, BS, B = 32, 16, 6                                                 # latents, their blocks, samples
@@ -509,6 +517,91 @@ def test_a_refused_call_changes_nothing(kind):
         for _ in range(2):
             with pytest.raises(AssertionError):
                 decoder.conditional(x, missing_mask = miss, target_vars = [1])
+
+
+@pytest.mark.parametrize("kind", ["chain_lowrank", "emissions_prior", "emissions_blockscale"])
+def test_a_refused_call_of_another_batch_size_changes_nothing(kind):
+    """Parameters given by a call, then a call of another batch size refused -- a tensor of the wrong shape; a node given
+    twice --: the session answers with what its calls gave it, not with what it was opened with."""
+    pc, V, half, nodes = _circuit(kind)
+    batch = 2 * half
+    gen = torch.Generator(device = DEV).manual_seed(5)
+    x = torch.randint(0, C, (batch, V), device = DEV, generator = gen)
+    miss = torch.zeros(batch, V, dtype = torch.bool, device = DEV)
+    miss[:, 1:] = True
+    first, then = ({ns: _draw(ns, batch, gen) for ns in nodes} for _ in range(2))
+    mine = {ns: tuple(t[:half].clone() for t in ts) for ns, ts in then.items()}
+    pc.register_external_params_group("one", nodes[:1])
+    with juice.decoder(pc, sum_external_params = first) as decoder:
+        got = [decoder.conditional(x, missing_mask = miss, target_vars = [2], sum_external_params = then)]
+        for bad, error in (({**mine, nodes[-1]: tuple(t[:, :-1] for t in mine[nodes[-1]])}, AssertionError),
+                           ({**mine, "one": mine[nodes[0]]}, ValueError)):
+            with pytest.raises(error):
+                decoder.conditional(x[:half], missing_mask = miss[:half], target_vars = [2], sum_external_params = bad)
+            got.append(decoder.conditional(x, missing_mask = miss, target_vars = [2]))
+    want = _ask(pc, "conditional", x, miss, [2], sum_external_params = then)
+    for k, g in enumerate(got):
+        _close("conditional", g, want, True, k)
+
+
+@pytest.mark.parametrize("kind", ["chain_lowrank", "emissions_prior", "emissions_blockscale"])
+def test_a_draw_after_a_refused_first_call(kind):
+    """A first call refused -- of other samples than the external parameters the session was opened with have rows --, then a
+    draw without evidence: from those parameters still, not from the circuit's own."""
+    pc, V, batch, nodes = _circuit(kind)
+    gen = torch.Generator(device = DEV).manual_seed(5)
+    given = {ns: _draw(ns, batch, gen) for ns in nodes}
+
+    def seeded(draw, *args, **kw):
+        random.seed(3)
+        torch.manual_seed(3)
+        return draw(*args, num_samples = batch, **kw)
+
+    with juice.decoder(pc, sum_external_params = given) as decoder:
+        first = seeded(decoder.sample)
+        with pytest.raises(AssertionError, match = "takes tensors of shapes"):
+            decoder.marginal(torch.zeros(batch + 1, V, dtype = torch.long, device = DEV))
+        then = seeded(decoder.sample)
+    want = seeded(juice.queries.sample, pc, sum_external_params = given)
+    assert torch.equal(first, want) and torch.equal(then, want)
+    assert not torch.equal(want, seeded(juice.queries.sample, pc))
+
+
+@pytest.mark.parametrize("H, rank, batch, dtype", [(32, 4, 8, torch.float32), (128, 16, 32, torch.bfloat16)])
+def test_untied_mixture_sums(H, rank, batch, dtype):
+    """Sums of LowRank's mixture form, none tied to another, in sessions whose calls change some of them: the backward goes
+    through sums whose last forward ran under tensors staged before these, and takes nothing of this pass's for granted --
+    neither at its end nor, at the larger size with the parameters stored in half precision, in its one-launch form."""
+    V, block = 6, min(H, 128) if H > 32 else 16
+    torch.manual_seed(0)
+    nodes, below = [], None
+    with juice.set_block_size(block):
+        for t in range(V - 1, -1, -1):
+            leaf = inputs(t, num_node_blocks = H // block, dist = dists.Categorical(num_cats = C))
+            here = multiply(leaf) if below is None else multiply(leaf, below)
+            if t > 0:
+                below = summate(here, num_node_blocks = H // block, parameterization = LowRank(rank = rank, form = "sum_exp"))
+                nodes.append(below)
+        root = summate(here, num_node_blocks = 1, block_size = 1)
+    root.init_parameters(perturbation = 2.0)
+    pc = juice.compile(root, verbose = False).to(DEV)
+    if dtype != torch.float32:
+        pc.set_param_dtype(dtype)
+    gen, rng = torch.Generator(device = DEV).manual_seed(0), np.random.default_rng(0)
+    draw = lambda ns: tuple(0.5 * t for t in _draw(ns, batch, gen))
+    for session in range(8):
+        now, calls = {ns: draw(ns) for ns in nodes}, []
+        x = torch.randint(0, C, (batch, V), device = DEV, generator = gen)
+        with juice.decoder(pc, sum_external_params = dict(now)) as decoder:
+            for _ in range(8):
+                new = {ns: draw(ns) for ns in nodes if rng.random() < 0.3}
+                now.update(new)
+                t = int(rng.integers(V))
+                miss = torch.from_numpy(np.broadcast_to(rng.random(V) < 0.5, (batch, V)).copy()).to(DEV)
+                miss[:, t] = True
+                calls.append((miss, t, dict(now), _ask(decoder, "conditional", x, miss, [t], sum_external_params = new or None)))
+        for k, (miss, t, params, got) in enumerate(calls):
+            _close("conditional", got, _ask(pc, "conditional", x, miss, [t], sum_external_params = params), True, (session, k))
 
 
 def test_names_and_refusals(monkeypatch):
