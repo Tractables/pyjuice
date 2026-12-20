@@ -536,6 +536,29 @@ def test_a_refused_call_of_another_batch_size_changes_nothing(kind):
         _close("conditional", g, want, True, k)
 
 
+@pytest.mark.parametrize("kind", ["chain_lowrank", "emissions_prior", "emissions_blockscale"])
+def test_a_draw_after_a_refused_first_call(kind):
+    """A first call refused -- of other samples than the external parameters the session was opened with have rows --, then a
+    draw without evidence: from those parameters still, not from the circuit's own."""
+    pc, V, batch, nodes = _circuit(kind)
+    gen = torch.Generator(device = DEV).manual_seed(5)
+    given = {ns: _draw(ns, batch, gen) for ns in nodes}
+
+    def seeded(draw, *args, **kw):
+        random.seed(3)
+        torch.manual_seed(3)
+        return draw(*args, num_samples = batch, **kw)
+
+    with juice.decoder(pc, sum_external_params = given) as decoder:
+        first = seeded(decoder.sample)
+        with pytest.raises(AssertionError, match = "takes tensors of shapes"):
+            decoder.marginal(torch.zeros(batch + 1, V, dtype = torch.long, device = DEV))
+        then = seeded(decoder.sample)
+    want = seeded(juice.queries.sample, pc, sum_external_params = given)
+    assert torch.equal(first, want) and torch.equal(then, want)
+    assert not torch.equal(want, seeded(juice.queries.sample, pc))
+
+
 @pytest.mark.parametrize("H, rank, batch, dtype", [(32, 4, 8, torch.float32), (128, 16, 32, torch.bfloat16)])
 def test_untied_mixture_sums(H, rank, batch, dtype):
     """Sums of LowRank's mixture form, none tied to another, in sessions whose calls change some of them: the backward goes

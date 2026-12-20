@@ -599,7 +599,7 @@ class Decoder:
             try:
                 self._take_params(params)
             except BaseException:                                # (not staged: the next call tries, and says so, again)
-                self._batch = self._inputs_for = None
+                self._batch = self._inputs_for = self._kwargs = None
                 raise
 
         # Group runs at this batch size: per kind of inner pass, the layers that compute only the rows a call needs
