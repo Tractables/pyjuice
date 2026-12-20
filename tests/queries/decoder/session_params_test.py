@@ -536,6 +536,43 @@ def test_a_refused_call_of_another_batch_size_changes_nothing(kind):
         _close("conditional", g, want, True, k)
 
 
+@pytest.mark.parametrize("H, rank, batch, dtype", [(32, 4, 8, torch.float32), (128, 16, 32, torch.bfloat16)])
+def test_untied_mixture_sums(H, rank, batch, dtype):
+    """Sums of LowRank's mixture form, none tied to another, in sessions whose calls change some of them: the backward goes
+    through sums whose last forward ran under tensors staged before these, and takes nothing of this pass's for granted --
+    neither at its end nor, at the larger size with the parameters stored in half precision, in its one-launch form."""
+    V, block = 6, min(H, 128) if H > 32 else 16
+    torch.manual_seed(0)
+    nodes, below = [], None
+    with juice.set_block_size(block):
+        for t in range(V - 1, -1, -1):
+            leaf = inputs(t, num_node_blocks = H // block, dist = dists.Categorical(num_cats = C))
+            here = multiply(leaf) if below is None else multiply(leaf, below)
+            if t > 0:
+                below = summate(here, num_node_blocks = H // block, parameterization = LowRank(rank = rank, form = "sum_exp"))
+                nodes.append(below)
+        root = summate(here, num_node_blocks = 1, block_size = 1)
+    root.init_parameters(perturbation = 2.0)
+    pc = juice.compile(root, verbose = False).to(DEV)
+    if dtype != torch.float32:
+        pc.set_param_dtype(dtype)
+    gen, rng = torch.Generator(device = DEV).manual_seed(0), np.random.default_rng(0)
+    draw = lambda ns: tuple(0.5 * t for t in _draw(ns, batch, gen))
+    for session in range(8):
+        now, calls = {ns: draw(ns) for ns in nodes}, []
+        x = torch.randint(0, C, (batch, V), device = DEV, generator = gen)
+        with juice.decoder(pc, sum_external_params = dict(now)) as decoder:
+            for _ in range(8):
+                new = {ns: draw(ns) for ns in nodes if rng.random() < 0.3}
+                now.update(new)
+                t = int(rng.integers(V))
+                miss = torch.from_numpy(np.broadcast_to(rng.random(V) < 0.5, (batch, V)).copy()).to(DEV)
+                miss[:, t] = True
+                calls.append((miss, t, dict(now), _ask(decoder, "conditional", x, miss, [t], sum_external_params = new or None)))
+        for k, (miss, t, params, got) in enumerate(calls):
+            _close("conditional", got, _ask(pc, "conditional", x, miss, [t], sum_external_params = params), True, (session, k))
+
+
 def test_names_and_refusals(monkeypatch):
     """`external_params` is the same keyword; a node of no external parameterization, both names at once, parameters for a
     draw without evidence, and some of a layer's groups under a parameterization that has no neutral value are refused."""
