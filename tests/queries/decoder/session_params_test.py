@@ -23,6 +23,7 @@ import pyjuice.nodes.distributions as dists
 from pyjuice.layer import ParameterizedSumLayer
 from pyjuice.nodes import inputs, multiply, summate
 from pyjuice.parameterizations import BlockScale, LowRank, LowRankTerm
+from pyjuice.queries.decoder import paths
 
 # (the session tests' circuits, sequences and modes: loaded by path -- the suite's importlib mode puts no test directory
 # on `sys.path` --, its tests not collected again here)
@@ -34,6 +35,13 @@ _spec.loader.exec_module(S)
 restrict = S.restrict
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a GPU")
+
+
+@pytest.fixture(autouse = True)
+def _by_the_layers(monkeypatch):
+    """These tests are of the layers' passes: the path kernels, which would answer many of the calls (`paths_test.py`), off."""
+    monkeypatch.setattr(paths, "ENABLED", False)
+
 
 DEV, C = S.DEV, S.C
 N, BS, B = 32, 16, 6                                                 # latents, their blocks, samples

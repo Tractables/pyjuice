@@ -237,6 +237,16 @@ class SumParameterization():
         """
         return True
 
+    def low_rank_terms(self, ns):
+        """
+        The per-sample scale of a sum node vector as a decoder session's path kernels take it
+        (`pyjuice/queries/decoder/paths.py`): `(terms, prior)` -- the low-rank terms of its exponent in the order their pairs
+        of tensors are given (each a :class:`~.low_rank.LowRankTerm`), and whether a prior over the children, its log `C [B,
+        N]`, follows them --, its effective parameters `theta exp(sum of the terms + C)` normalized over the children. None
+        (the default): not of that form, and such a session runs the layer's own passes.
+        """
+        return None
+
     def drop_device_caches(self, layer) -> None:
         """
         Forget what this parameterization keeps for `layer` on a device -- plans, scratch buffers, per-pass

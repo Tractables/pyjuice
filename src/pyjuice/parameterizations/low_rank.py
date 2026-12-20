@@ -262,6 +262,12 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, _SampleMixin, S
         pass keeps `log Z` (the mixture's: and each rank's shares, the factors' gradients' alone)."""
         return self.top_k is not None or layer.__dict__.get("_lr_shared") is not None
 
+    def low_rank_terms(self, ns):
+        """The `"exp_sum"` form's terms (without `terms`: the one pair's) and whether `child_log_prior` follows them."""
+        if self.form != "exp_sum" or self.top_k is not None or ns.is_input():
+            return None
+        return self.terms if self.terms is not None else (LowRankTerm(self.rank),), self.child_log_prior
+
     @property
     def skips_child_flows(self) -> bool:
         """Its children's flows left out where no one reads them (`SumParameterization.skips_child_flows`): the

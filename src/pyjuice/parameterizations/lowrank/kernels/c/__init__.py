@@ -165,6 +165,47 @@ def get_shared_rows_module():
     return _shared_rows_module
 
 
+_path_module = None
+_path_attempted = False
+
+
+def get_path_module():
+    """A decoder session's conditionals along paths of small sums (`lowrank_path.cu`: `queries/decoder/paths.py`), or None
+    if unavailable (warns once; silently below compute capability 9.0, whose dependent launches they chain by): the
+    session then runs the layers' passes. Plain CUDA, without `--use_fast_math`: its logs and exponentials are the
+    accurate ones, and infinite logs (a probability of 0) count."""
+    global _path_module, _path_attempted
+
+    if _path_attempted:
+        return _path_module
+
+    _path_attempted = True
+
+    if not ENABLE_CUDA_KERNELS:
+        return None
+
+    import torch
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() < (9, 0):
+        return None
+
+    flags = _compile_flags()
+    if flags is None:
+        return None
+
+    from pyjuice.utils.cuda_ext import jit_load
+    try:
+        _path_module = jit_load(
+            "pyjuice_lowrank_path_cuda",
+            sources = [os.path.join(_THIS_DIR, "lowrank_path.cu")],
+            extra_cuda_cflags = [f for f in flags if f != "--use_fast_math"], verbose = False)
+    except Exception as e:
+        warnings.warn(
+            f"pyjuice CUDA kernel 'pyjuice_lowrank_path_cuda' failed to compile ({type(e).__name__}: {e}). "
+            "Decoder sessions run the layers' passes.", RuntimeWarning)
+        _path_module = None
+    return _path_module
+
+
 _top_k_module = None
 _top_k_attempted = False
 

@@ -157,3 +157,21 @@ def normalize_parameters(params, par_update_kwargs, pseudocount: float = 0.0):
             params, cum_pflows, nchs, par_start_ids, blk_sizes, 
             blk_intervals, global_nids, pseudocount
         )
+
+
+def normalization_error(params, par_update_kwargs) -> float:
+    """How far the parameters of any sum node are from summing to 1, the largest over the circuit's sum nodes (their
+    shared parameters; on the GPU, read back: a synchronization)."""
+    par_start_ids, _, blk_sizes, blk_intervals, global_nids, _, _, metadata = par_update_kwargs
+    num_blocks, BLOCK_SIZE = par_start_ids.size(0), metadata["BLOCK_SIZE"]
+    if num_blocks == 0:
+        return 0.0
+    BLOCK_ID = max(2048 // BLOCK_SIZE, 1)
+    entry_sums = torch.empty([num_blocks], dtype = torch.float32, device = params.device)
+    entry_sums_kernel[(triton.cdiv(num_blocks, BLOCK_ID),)](
+        entry_sums, params, par_start_ids, blk_sizes, blk_intervals, device_scalars([0.0, num_blocks], params.device),
+        BLOCK_ID, BLOCK_SIZE
+    )
+    nids = global_nids.long()
+    sums = torch.zeros([metadata["tot_num_nodes"]], dtype = torch.float32, device = params.device)
+    return float((sums.index_add_(0, nids, entry_sums)[nids] - 1.0).abs().max())
