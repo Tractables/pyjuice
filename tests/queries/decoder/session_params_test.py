@@ -511,6 +511,31 @@ def test_a_refused_call_changes_nothing(kind):
                 decoder.conditional(x, missing_mask = miss, target_vars = [1])
 
 
+@pytest.mark.parametrize("kind", ["chain_lowrank", "emissions_prior", "emissions_blockscale"])
+def test_a_refused_call_of_another_batch_size_changes_nothing(kind):
+    """Parameters given by a call, then a call of another batch size refused -- a tensor of the wrong shape; a node given
+    twice --: the session answers with what its calls gave it, not with what it was opened with."""
+    pc, V, half, nodes = _circuit(kind)
+    batch = 2 * half
+    gen = torch.Generator(device = DEV).manual_seed(5)
+    x = torch.randint(0, C, (batch, V), device = DEV, generator = gen)
+    miss = torch.zeros(batch, V, dtype = torch.bool, device = DEV)
+    miss[:, 1:] = True
+    first, then = ({ns: _draw(ns, batch, gen) for ns in nodes} for _ in range(2))
+    mine = {ns: tuple(t[:half].clone() for t in ts) for ns, ts in then.items()}
+    pc.register_external_params_group("one", nodes[:1])
+    with juice.decoder(pc, sum_external_params = first) as decoder:
+        got = [decoder.conditional(x, missing_mask = miss, target_vars = [2], sum_external_params = then)]
+        for bad, error in (({**mine, nodes[-1]: tuple(t[:, :-1] for t in mine[nodes[-1]])}, AssertionError),
+                           ({**mine, "one": mine[nodes[0]]}, ValueError)):
+            with pytest.raises(error):
+                decoder.conditional(x[:half], missing_mask = miss[:half], target_vars = [2], sum_external_params = bad)
+            got.append(decoder.conditional(x, missing_mask = miss, target_vars = [2]))
+    want = _ask(pc, "conditional", x, miss, [2], sum_external_params = then)
+    for k, g in enumerate(got):
+        _close("conditional", g, want, True, k)
+
+
 def test_names_and_refusals(monkeypatch):
     """`external_params` is the same keyword; a node of no external parameterization, both names at once, parameters for a
     draw without evidence, and some of a layer's groups under a parameterization that has no neutral value are refused."""

@@ -561,6 +561,8 @@ class Decoder:
             self._planner = Planner(pc.root_ns)
             self._layout = _Layout(pc, self._planner)
             self._group_of = {id(ns): g for g, ns in enumerate(self._planner.structure.groups)}
+        if given:
+            self._check_params(given, batch_size)                # (before anything changes)
         if not (self._batch == batch_size and getattr(pc, "_num_runs", 0) == self._runs):
             self._start(batch_size, given)
         if given:
@@ -656,18 +658,24 @@ class Decoder:
                 self._sharing.setdefault(pc._ext_ns_static(ns)[1], []).append(ns)
         return frozenset(other for ns in named for other in self._sharing[pc._ext_ns_static(ns)[1]])
 
+    def _check_params(self, given: dict, batch_size: int) -> None:
+        """Raise where external parameters ``given`` by a call of ``batch_size`` samples cannot be taken. Asked before the
+        session starts over at that size: a call refused leaves it as it was, with the parameters its calls gave it."""
+        self.pc._check_external_entries(given, batch_size)
+        nodes = [self._nodes_of(key) for key in given]
+        if sum(map(len, nodes)) != len(frozenset().union(*nodes)):
+            raise ValueError("A node group was given external parameters twice in one call (through two entries).")
+
     def _take_params(self, given: dict) -> None:
         """The external parameters ``given`` are the session's from here on, in place of what their nodes had: the
         planner told of the groups whose changed, the others' values kept. All of them or, where one is refused, none."""
         pc = self.pc
-        pc._check_external_entries(given, self._batch)
+        self._check_params(given, self._batch)
         given = {key: _tensors(value) for key, value in given.items()}
         given = {key: ts for key, ts in given.items() if not (key in self._given and self._given[key].unchanged(ts))}
         if not given:
             return
         nodes = {key: self._nodes_of(key) for key in given}
-        if sum(len(ns) for ns in nodes.values()) != len(frozenset().union(*nodes.values())):
-            raise ValueError("A node group was given external parameters twice in one call (through two entries).")
         taken = frozenset().union(*nodes.values())
         self._planner.observe_params([self._group_of[id(ns)] for ns in taken])
         for entry in self._given.values():
