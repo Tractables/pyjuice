@@ -36,7 +36,7 @@ import torch
 #: Members of one family the kernels take (node vectors reading one slice)
 VMAX = 2
 #: Samples an item of the forward, of the backward; children a CTA of the backward (the kernels' constants)
-QF, QB, BTN = 4, 10, 64
+QF, QB, BTN = 5, 10, 64
 #: The backward's CTAs: about this many waves of the device's SMs (two CTAs an SM; each a run of rows: F+ and W added
 #: once a run)
 BW_WAVES = 16
