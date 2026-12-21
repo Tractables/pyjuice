@@ -13,11 +13,17 @@ factors split hi + lo (three MMAs a k16: ~2^-22 a factor). `dA`, `dB` from G spl
 B's, `LowRank(grad_precision = "fp32")`: dA at fp32's accuracy too); every probability-space sum fp32:
 
 * forward: a CTA an item (a row, up to `QF` of its samples) of a family -- the logits chunk by chunk of the children, each
-  row's terms times each sample's factors on the children, summed in fp32; A', B' kept (fp16) for the backward;
+  row's terms times each sample's factors on the children, summed in fp32; A', B' kept (fp16) for the backward. The
+  samples' terms `c' = log2 e C`, `U_v = log2 e x_v + c'` are made from C and the children's values read in place
+  (`DIRECT`) where those are a source's runs or the layer has one chunk of children, and their table `U` written for the
+  backward as they are; else the table is made first by a kernel of its own (the circuit's rows turned through shared
+  memory) -- the same numbers either way;
 * backward: a CTA a (chunk of `BTN` children, family, run of rows) -- each sample's edge flows `q` and `f theta_b` exactly
   (an exponential each), their signed difference G -> `dA` (the chunk's part added), `dB` (the chunk's own), the child
   term's gradient and the element flows; F+ and W (`f g / Z`, `F- / theta`) of the samples the call's
   `param_flows_mask` holds, a sample of negative sign (`LL_SIGNS_KWARG`) with its phases exchanged, summed over the run.
+  The samples' node terms and each row's gradient bound are made first by kernels of their own, or, for a layer of one
+  chunk of children (`ONE_LAUNCH`), by the backward kernel itself -- the same numbers either way.
 
 A FAMILY is the node vectors of a layer that read one slice (the same tensors) and one run of parameters; its members
 differ in their children's values (and their own flows). The kernels take up to `VMAX` members a family.
@@ -46,6 +52,13 @@ F_STRIDE = NTERM * TF_N + 13
 
 #: The kernels serve where they can (`serves`); off, the torch passes
 ENABLED = True
+#: The children's values read in place by the forward where they can be (a source's runs, one chunk of children: `_direct`);
+#: off, the table `U` made first always (the same numbers: an A / B switch)
+DIRECT = True
+#: The backward of a layer of one chunk of children without a term read through a map in ONE launch: its node terms and each
+#: row's gradient bound made by the backward kernel itself, each row's dA first written by it -- no `sr_bw_init_kernel`, no
+#: `sr_terms_kernel`; off, those first (the same numbers: an A / B switch)
+ONE_LAUNCH = True
 
 _MOD = []
 
@@ -278,6 +291,25 @@ def _source_offsets(layer, crow: torch.Tensor, children, source):
     return soff
 
 
+def _direct(layer, kids: torch.Tensor, rows_of: torch.Tensor, stride: int, N: int, NP: int) -> int:
+    """How the forward reads the children's values: 1 in place from a source (``stride`` > 0) whose every member's children
+    are a run of a sample's row, at an even offset of an 8-byte aligned row (the kernels' pairs: checked once a table of
+    offsets, one sync); 2 in place from the circuit's rows, for a layer of one chunk of children (64 a sample: a value a
+    row); 0 through the table `U` made first (`sr_em_kernel`: a wider layer's rows, turned through shared memory)."""
+    if not DIRECT:
+        return 0
+    if stride == 0:
+        return 2 if NP == BTN else 0
+    if stride % 2 or kids.data_ptr() % 8:
+        return 0
+    hit = layer.__dict__.get("_sr_runs")
+    if hit is None or hit[0] is not rows_of:
+        o = rows_of.view(-1, N)
+        runs = bool(((o - o[:, :1]) == torch.arange(N, device = o.device)).all()) and bool((o[:, 0] % 2 == 0).all())
+        hit = layer.__dict__["_sr_runs"] = (rows_of, runs)
+    return 1 if hit[1] else 0
+
+
 def forward(desc, layer, ns_tensors, node_mars, element_mars, params, kwargs, children = None, source = None) -> None:
     """The layer's node values and each node vector's `log Z` (`_lr_state`, `[B, M]`: one tensor for a family's members);
     what the backward reads kept on the layer (`_lr_shared`). ``children``: the product group below handed over
@@ -313,6 +345,7 @@ def forward(desc, layer, ns_tensors, node_mars, element_mars, params, kwargs, ch
     M, N, K, Nb, cbs, bs = _sizes(desc, fams)
     KP = 32 if K <= 32 else 64
     NP = -(-N // BTN) * BTN
+    vdir = _direct(layer, kids, rows_of, stride, N, NP)
     LT = torch.empty(F, 64, NP, dtype = torch.float32, device = dev)
     U = torch.empty(F, VMAX + 1, B, NP, dtype = torch.float32, device = dev)
     MX = torch.empty(F * 3 * B, dtype = torch.int32, device = dev)
@@ -322,7 +355,7 @@ def forward(desc, layer, ns_tensors, node_mars, element_mars, params, kwargs, ch
     AP = torch.empty(R, F, 2 if terms == 3 else 1, 64, KP, dtype = torch.float16, device = dev)
     BP = torch.empty(R, F, KP, NP, dtype = torch.float16, device = dev) if terms == 1 else None
     mod.sr_forward(tab, itf, order, pos, params, kids, rows_of, node_mars, LZ, LT, U, MX, AP, BP, B, M, N, NP, K, F,
-                   Nb, cbs, bs, KP, terms, _general(desc), src_stride = stride)
+                   Nb, cbs, bs, KP, terms, _general(desc), src_stride = stride, direct = vdir > 0)
     state = layer.__dict__["_lr_state"] = dict()
     layer.__dict__["_lr_h"] = dict()
     for f, fam in enumerate(fams):
@@ -385,9 +418,10 @@ def backward(desc, layer, ns_tensors, ns_grad_tensors, node_flows, element_flows
             flows, rows_of, scatter = node_flows, nodes, None
     # (the exact dA -- B's lo half too -- where the factors are split: `LowRank(grad_precision = "fp32")`)
     xa = want_grads and terms == 3 and getattr(desc, "grad_precision", "auto") == "fp32"
+    one = ONE_LAUNCH and NP == BTN and not any(t is not None and t.child_columns is not None for t in (desc.terms or ()))
     mod.sr_backward(tab, itb, run_len, order, pos, params, node_flows, node_mars, rows_of, LZ, LT, U, MX, AL, RH, SCE,
                     AP, BP, gsign, signs, pmask, rows, flows, param_flows, denom_param_flows if want_denom else None,
-                    want_grads, init, B, M, N, NP, K, F, R, Nb, cbs, bs, KP, terms, _general(desc), XA = xa)
+                    want_grads, init, B, M, N, NP, K, F, R, Nb, cbs, bs, KP, terms, _general(desc), XA = xa, one = one)
     if scatter is not None:
         from pyjuice.layer.fused_children import scatter_flows
         scatter_flows(node_flows, element_flows, scatter, crow)
