@@ -437,3 +437,145 @@ def test_node_vectors_given_the_same_tensors_change_no_other_call(precision, chi
         wm, wc = answers(shared)
         assert torch.allclose(m, wm, atol = 2e-2 if precision == "auto" else 1e-4), (shared, float((m - wm).abs().max()))
         assert torch.allclose(c, wc, atol = 5e-3 if precision == "auto" else 1e-5), (shared, float((c - wc).abs().max()))
+
+
+def _mixing_chain(kc, precision):
+    """The chain of `anemone.ChainSR` (Codpular's head), small: emissions over the products of one input each
+    (`LatentSoftEvidence`, ``kc`` children: one chunk of the kernels' at 64, three at 192), transitions over the products of
+    one child -- a branch sum of the position's soft emission and its hard emission times the transition below, fixed
+    weights -- tied, `child_log_prior` both; a position's hard and soft emission one slice"""
+    from pyjuice.nodes import structural_properties
+    with set_block_size(block_size = BS):
+        first = {}
+
+        def emission(var):
+            leaf = multiply(inputs(var, num_node_blocks = kc // BS, dist = LatentSoftEvidence()))
+            if "em" not in first:
+                first["em"] = summate(leaf, num_node_blocks = N // BS,
+                                      parameterization = LowRank(rank = RE, child_log_prior = True))
+                return first["em"]
+            return first["em"].duplicate(leaf, tie_params = True)
+        hard, soft, tr, br = {}, {}, {}, []
+        soft[S] = emission(2 * S - 2)
+        zs = multiply(soft[S])
+        nb = N // BS
+        eid = torch.stack([torch.arange(nb).repeat(2), torch.arange(2 * nb)])
+        for p in range(S - 1, -1, -1):
+            if "tr" not in first:
+                ns = first["tr"] = summate(zs, num_node_blocks = nb,
+                                           parameterization = LowRank(rank = RT, child_log_prior = True))
+            else:
+                ns = first["tr"].duplicate(zs, tie_params = True)
+            tr[p] = ns
+            if p >= 1:
+                hard[p], soft[p] = emission(p - 1), emission(S - 1 + p - 1)
+                with structural_properties(allow_nonsmooth = True):
+                    b_ = summate(multiply(soft[p]), multiply(hard[p], ns), num_node_blocks = nb, edge_ids = eid)
+                br.append((b_, p))
+                zs = multiply(b_)
+            else:
+                zs = multiply(ns)
+        root = summate(zs, num_node_blocks = 1, block_size = 1)
+    g = torch.Generator().manual_seed(1)
+    first["em"].set_params(torch.rand(N, kc, generator = g) + 0.05)
+    first["tr"].set_params(torch.rand(N, N, generator = g) + 0.05)
+    i_ = torch.arange(N)
+    for b_, p in br:
+        mix = torch.zeros(N, 2 * N)
+        mix[i_, i_] = 1.0 / (S - p + 1)
+        mix[i_, N + i_] = 1.0 - 1.0 / (S - p + 1)
+        b_.set_params(mix, normalize = False)
+    root.set_params(torch.rand(1, N, generator = g) + 0.05)
+    pc = juice.compile(root, precision = precision)
+    pc.to(torch.device("cuda:0"))
+    pc.register_external_params_group("em", [(hard[p], soft[p]) for p in range(1, S)] + [soft[S]])
+    pc.register_external_params_group("tr", [tr[p] for p in range(S)])
+    return pc
+
+
+@pytest.mark.parametrize("precision", ["auto", "fp32"])
+@pytest.mark.parametrize("kc", [64, 192])
+def test_children_read_in_place_compute_the_tables_bits(precision, kc, monkeypatch):
+    """The shared-rows forward reading its children's values in place and writing their table `U` as it goes
+    (`shared_rows.DIRECT`: the emissions' evidence through `Distribution.value_source`, a run of a sample's row -- one
+    chunk of children, or several: the largest values found first --, the transitions' children through their rows: one
+    chunk), and the backward of a layer of one chunk in one launch (`shared_rows.ONE_LAUNCH`: its node terms and rows'
+    bounds made by the backward kernel, dA first written by it), against both off (the table made first by
+    `sr_em_kernel`; `sr_bw_init_kernel` and `sr_terms_kernel` before the backward), on Codpular's chain over
+    differentiable calls with a map of rows, signed weights and a statistics mask: the log-likelihoods and every inner
+    node's value and flow to the bit, the gradients and the statistics to their summation order (the kernels' atomics).
+    Every way chosen where it should be."""
+    if not torch.cuda.is_available() or shared_rows._module() is None:
+        pytest.skip("the shared-rows CUDA kernels are not available here")
+    real_pick = autotune.pick
+
+    def pick(key, cands, bench, *a, **k):
+        if key[0] not in ("prod_stream_fusion", "prod_stream_fusion_bk"):
+            return real_pick(key, cands, bench, *a, **k)
+        for c in cands:
+            bench(c)
+        return "fused"
+    monkeypatch.setattr(autotune, "pick", pick)
+    real_direct, modes = shared_rows._direct, []
+    monkeypatch.setattr(shared_rows, "_direct", lambda *a: modes.append(real_direct(*a)) or modes[-1])
+    real_mod, ones = shared_rows._module(), []
+
+    class _Rec:                                                 # (the backward's launches: one or three)
+        def __getattr__(self, k):
+            return getattr(real_mod, k)
+
+        def sr_backward(self, *a, **k):
+            ones.append(bool(k.get("one", False)))
+            return real_mod.sr_backward(*a, **k)
+    monkeypatch.setattr(shared_rows, "_module", lambda: _Rec())
+    pc = _mixing_chain(kc, precision)
+    dev = torch.device("cuda:0")
+    g = torch.Generator(device = dev).manual_seed(0)
+    nblk, B = len(COUNTS), sum(COUNTS)
+    randn = lambda *shape: torch.randn(*shape, device = dev, generator = g)
+    ts = (randn(nblk, S * N, RE) * 0.5, randn(nblk, S * RE, kc) * 0.5, randn(B, S * kc) - 1.0,
+          randn(nblk, S * N, RT) * 0.5, randn(nblk, S * RT, N) * 0.5, randn(B, S * N) * 0.5)
+    rows = torch.repeat_interleave(torch.arange(nblk, device = dev), torch.tensor(COUNTS, device = dev))
+    rows = rows[torch.randperm(B, device = dev, generator = g)]
+    ev = torch.full((B, 2 * S - 1, kc), -1.0e4, device = dev)
+    ev[torch.arange(B, device = dev)[:, None], torch.arange(S - 1, device = dev)[None, :],
+       torch.randint(0, kc, (B, S - 1), device = dev, generator = g)] = 0.0
+    ev[:, S - 1:, :] = randn(B, S, kc) * 2.0
+    w = torch.rand(B, device = dev, generator = g) + 0.5
+    w[1::2] *= -1.0
+    pmask = torch.ones(B, dtype = torch.bool, device = dev)
+    pmask[::5] = False
+    inner = torch.ones(pc.num_nodes, dtype = torch.bool, device = dev)
+    for layer in pc.input_layer_group:
+        inner[layer._output_ind_range[0]:layer._output_ind_range[1]] = False
+    x = torch.zeros(B, 2 * S - 1, dtype = torch.long, device = dev)
+
+    def call():
+        tg = [t.clone().requires_grad_(True) for t in ts]
+        pc.init_param_flows(flows_memory = 0.0)
+        ll = pc(x, external_params = {"em": tuple(tg[:3]), "tr": tuple(tg[3:])}, external_params_rows = rows,
+                latent_evidence_logp = ev, differentiable = True, param_flows_mask = pmask)
+        nm = pc.node_mars.clone()
+        (ll.view(-1) * w).sum().backward()
+        return dict(ll = ll.detach().clone(), nm = nm, nf = pc.node_flows.clone(), grads = [t.grad.clone() for t in tg],
+                    pf = pc.param_flows.clone(), dn = pc.denom_param_flows.clone())
+
+    for _ in range(3):                                          # (the fusions settled: the evidence read in place)
+        call()
+    for step in range(2):
+        modes.clear(); ones.clear()
+        monkeypatch.setattr(shared_rows, "DIRECT", True)
+        monkeypatch.setattr(shared_rows, "ONE_LAUNCH", True)
+        a = call()
+        taken, one_taken = set(modes), set(ones)
+        modes.clear(); ones.clear()
+        monkeypatch.setattr(shared_rows, "DIRECT", False)
+        monkeypatch.setattr(shared_rows, "ONE_LAUNCH", False)
+        b = call()
+        assert {1, 2} <= taken, taken                           # (the emissions: a source's runs; the transitions: rows)
+        assert True in one_taken and set(modes) == {0} and set(ones) == {False}, (one_taken, modes, ones)
+        assert torch.equal(a["ll"], b["ll"]) and torch.equal(a["nm"][inner], b["nm"][inner]), step
+        assert torch.equal(a["nf"][inner], b["nf"][inner]), step
+        for i, (u, v) in enumerate(zip(a["grads"], b["grads"])):
+            assert bool(torch.isfinite(u).all()) and _rel(u, v) < 1e-5, (step, i, _rel(u, v))
+        assert _rel(a["pf"], b["pf"]) < 1e-5 and _rel(a["dn"], b["dn"]) < 1e-5, step
