@@ -19,6 +19,7 @@ from ..base import Backend
 from .compiled.layout import BoundaryLayout, build_layout
 from .compiled.tables import build_pc_tables, buffer_layout
 from .queries import chain as chains
+from .queries import prefix as prefixes
 from .state import ExternalInputs, State
 
 
@@ -72,7 +73,7 @@ class DFAExactBackend(Backend):
                  tables: Dict[str, Any], token_classes: Optional[distributions.TokenClasses] = None, translation = None):
         self.pc = pc
         self.translation = translation
-        self._chain = None                          # (see `chain`)
+        self._chain = self._prefixes = None         # (see `chain`, `prefixes`)
         self.device = pc.params.device
         pc.free_activation_buffers()                # queries use buffers of their own
         self.constraint = constraint
@@ -168,7 +169,7 @@ class DFAExactBackend(Backend):
 
     def to(self, device) -> None:
         device = torch.device(device)
-        self._chain = None
+        self._chain = self._prefixes = None
         if self.translation is not None:
             self.translation.to(device)
         self.product_rows = [tuple(t.to(device) for t in rows) for rows in self.product_rows]
@@ -322,6 +323,21 @@ class DFAExactBackend(Backend):
         if self._chain is None:
             self._chain = (chains.Chain.of(self),)
         return self._chain[0]
+
+    @property
+    def prefixes(self) -> Optional[prefixes.Chain]:
+        """The circuit and the automaton as a plain chain, along whose prefixes a session decodes in a few launches
+        (:mod:`.queries.prefix`), or None where they are none (found out once, and again on another device)."""
+        if not prefixes.ENABLED:
+            return None
+        if self._prefixes is None:
+            self._prefixes = (prefixes.Chain.of(self),)
+        return self._prefixes[0]
+
+    @property
+    def no_prefixes(self) -> bool:
+        """Whether :attr:`prefixes` was found to be None."""
+        return self._prefixes is not None and self._prefixes[0] is None
 
     def query_inputs(self, external: Optional[ExternalInputs]) -> Optional[ExternalInputs]:
         """What a query under a session's ``external`` inputs (or None) reads: those -- and on a translated PC the

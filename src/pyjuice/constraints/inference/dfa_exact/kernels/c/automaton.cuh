@@ -1,4 +1,4 @@
-// An automaton as the host steps through it for a chain's queries (`..queries.chain.live_moves`; chain.cu): the states from which a
+// An automaton as the host steps through it for a chain's queries (`..queries.chain.live_moves`; chain.cu, prefix.cu): the states from which a
 // string can still be accepted, each one's moves by token class. A large automaton's states have thousands of classes, most of which lead
 // nowhere: the moves are kept, not the table.
 #pragma once

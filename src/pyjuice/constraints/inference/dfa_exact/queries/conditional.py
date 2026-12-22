@@ -219,7 +219,7 @@ def _scope_ivs(td, external) -> np.ndarray:
     return kept[1]
 
 
-def _check(backend, data: torch.Tensor, precision: str, storage: str = "dense"):
+def check(backend, data: torch.Tensor, precision: str, storage: str = "dense"):
     if precision not in F.PRECISIONS:
         raise ValueError(f"`precision` must be one of {sorted(F.PRECISIONS)}, got {precision!r}.")
     if storage not in STORAGES:
@@ -429,7 +429,7 @@ def conditional(backend, data: torch.Tensor, missing_mask: Optional[torch.Tensor
         a position its value mask leaves free: missing too, so a target may be there)
     :returns: [rows, V], or [rows, k] with ``candidates``
     """
-    _check(backend, data, precision, storage)
+    check(backend, data, precision, storage)
     n, dev = backend.n, backend.device
     B = data.size(0)
     external = backend.query_inputs(external)

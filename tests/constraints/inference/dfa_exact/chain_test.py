@@ -454,6 +454,23 @@ def test_a_wide_automaton(seed, monkeypatch):
         assert_conditionals(cc.conditional(x, one >= 1, targets = [1]), want, total)
 
 
+@pytest.mark.parametrize("states, dead", [(20, 0.4), (150, 0.95)])
+def test_hundreds_of_classes(states, dead):
+    """Most tokens a class of their own, under an automaton of few columns and of many."""
+    chain = Chain([8] * 3, [True] * 3, 600, ["prior"] * 3, ["rank"] * 3, seed = 4)
+    dfa = random_automaton(600, states, 600, 4, dead = dead)
+    cc = jc.compile(dfa, chain.pc)
+    assert cc.backend.automaton.num_classes > 256 and cc.backend.chain.wide == (states > 64)
+    given, (x, _) = chain.tensors(2, 4), evidence(chain, dfa, None, 2, 600, 4)
+    for p in range(3):
+        missing = (torch.arange(3, device = DEV) >= p).expand(2, 3)
+        targets = missing & (torch.arange(3, device = DEV) == p)
+        total, want = truth(chain, given, dfa, None, x, missing, targets, 600)
+        got, rows, _ = ask(cc, given, None, x, missing, targets)
+        assert_marginals(got, total, 3)
+        assert_conditionals(rows, want, total)
+
+
 def test_a_wide_automaton_and_the_memory(monkeypatch):
     """What stands under the latents, every column of a wide automaton for every sample, may take a share of the device's memory:
     a batch it is not enough for is the layers' passes'."""
@@ -497,6 +514,7 @@ def test_an_automaton_s_moves(monkeypatch):
             with monkeypatch.context() as m:
                 m.setattr(chains, "MOVES", most)
                 assert (chains.live_moves(layout, DEV) is None) == (most < classes.numel())
+                assert (jc.compile(dfa, pc).backend.prefixes is None) == (most < classes.numel())
         for most in ((n + 1) * (S + 1), (n + 1) * (S + 1) - 1):
             with monkeypatch.context() as m:
                 m.setattr(chains, "PLACES", most)

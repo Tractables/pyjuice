@@ -11,6 +11,8 @@ import pyjuice.constraints as jc
 from pyjuice.constraints.inference.dfa_exact.kernels.compact import compact_layout
 from pyjuice.constraints.inference.dfa_exact.kernels.live import liveness
 
+pytestmark = pytest.mark.usefixtures("by_the_passes")               # (what a session reuses, to the bit)
+
 V = 3
 KINDS = {"hmm": 6, "pd": 8, "hand_permuted": 5, "left_linear": 6}                     # see conftest.py
 

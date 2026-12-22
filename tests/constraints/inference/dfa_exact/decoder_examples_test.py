@@ -64,7 +64,8 @@ def test_the_loop(cc):
     scope = dict(cc = AtFp32(cc), data = data, n = N)
     exec(examples()[0], scope)
     with juice.fast_inference():
-        assert torch.equal(scope["logp"], cc.conditional(data[:, :N - 1], targets = [N - 1], precision = "fp32"))
+        want = cc.conditional(data[:, :N - 1], targets = [N - 1], precision = "fp32")
+    torch.testing.assert_close(scope["logp"], want, atol = 2e-5, rtol = 0.0)
 
 
 @pytest.mark.parametrize("candidates", [False, True])

@@ -854,6 +854,14 @@ def _build_pc(kind, n, V, seed, device, perturbation, input_dist, gates, **compi
     return juice.compile(ns, verbose = False, **compile_kwargs).to(device)
 
 
+@pytest.fixture
+def by_the_passes(monkeypatch):
+    """Every query by the passes over the layers, a plain chain's prefixes too (they have kernels of their own, whose answers
+    agree to float rounding: prefix_test.py)."""
+    from pyjuice.constraints.inference.dfa_exact.queries import prefix
+    monkeypatch.setattr(prefix, "ENABLED", False)
+
+
 @pytest.fixture(name = "build_pc")
 def build_pc_fixture():
     """:func:`build_pc`, for tests in this directory."""

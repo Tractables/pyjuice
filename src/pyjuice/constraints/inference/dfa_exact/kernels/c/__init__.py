@@ -169,3 +169,31 @@ def get_chain_module():
                       f"The dfa_exact backend runs a chain's queries as every other circuit's.", RuntimeWarning)
         _ch_module = None
     return _ch_module
+
+
+_px_module = None
+_px_attempted = False
+
+
+def get_prefix_module():
+    """Decoding along the prefixes of a plain chain (``prefix.cu``), its own extension, or None if it is unavailable (warns
+    once): those queries then run as every other."""
+    global _px_module, _px_attempted
+    if _px_attempted:
+        return _px_module
+    _px_attempted = True
+    if not ENABLE_CUDA_KERNELS or not torch.cuda.is_available():
+        return None
+    from torch.utils.cpp_extension import CUDA_HOME
+    cc = torch.cuda.get_device_capability()
+    if CUDA_HOME is None or cc < (8, 0):
+        return None
+    from pyjuice.utils.cuda_ext import jit_load
+    try:
+        _px_module = jit_load("pyjuice_dfa_exact_prefix_cuda", sources = [os.path.join(_THIS_DIR, "prefix.cu")],
+                              extra_cuda_cflags = ["-O3", f"-arch=sm_{cc[0]}{cc[1]}", "-DNDEBUG"], verbose = False)
+    except Exception as e:
+        warnings.warn(f"pyjuice CUDA kernel 'pyjuice_dfa_exact_prefix_cuda' failed to compile ({type(e).__name__}: {e}). "
+                      f"The dfa_exact backend decodes along prefixes as it answers every other query.", RuntimeWarning)
+        _px_module = None
+    return _px_module

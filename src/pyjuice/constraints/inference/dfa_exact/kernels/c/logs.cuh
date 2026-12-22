@@ -1,4 +1,4 @@
-// Sums of numbers kept as their log2, whatever their size: for the kernels of a chain's queries (chain.cu).
+// Sums of numbers kept as their log2, whatever their size: what the kernels of a chain's queries share (chain.cu, prefix.cu).
 //
 // A string's tokens may be improbable by hundreds of bits, and so may a constraint's: every sum is relative to its own largest term. A large
 // one adds exponentials in fp32, and is made again in logs where it is so small that what fp32 lost would count.
