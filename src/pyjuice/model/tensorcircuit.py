@@ -17,6 +17,7 @@ from pyjuice.nodes.methods import is_structured_decomposable
 from .backend import cum_par_flows_to_device, par_update_to_device
 
 from .build import _BuildMixin
+from .child_mass import _ChildMassMixin
 from .common import _pc_model_backward_hook, device_grad_controller, layer_iterator
 from .cuda_graphs import _CudaGraphsMixin
 from pyjuice.utils.deferred import deferred_scope
@@ -101,8 +102,8 @@ _STREAM_FUSION_BK_OPTS = frozenset(("param_flows", "denom_param_flows", "allow_m
 _STREAM_FUSION_BK_GRADS = ("sum_external_params_grad", "sum_external_params_grad_buffer")
 
 
-class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _LearningMixin, _InspectionMixin,
-                    nn.Module):
+class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _ChildMassMixin, _LearningMixin,
+                    _InspectionMixin, nn.Module):
     """
     A class for compiled PCs. It is a subclass of `torch.nn.Module`.
 
@@ -884,6 +885,11 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
             evidence each, read through the map -- by the leaves of a `LowRank(top_k)` parameterization only), and then
             so does its gradient, each sample's added into its row
         :type external_params_rows: torch.Tensor
+
+        :param child_mass: (keyword) `{target: log masses}` for the sum nodes registered to weigh their children by the
+            masses of the nodes below (:func:`register_child_mass`), where the caller has them already -- of the shape of the
+            target's log prior over its children --; a target it leaves out: made of the call's external parameters
+        :type child_mass: Dict[Union[str, CircuitNodes], torch.Tensor]
         """
 
         _pop_removed_precision_flags(kwargs)
@@ -925,7 +931,7 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _Learni
 
             self._check_external_params_kwargs(kwargs)
             given = dict(kwargs)                                # (the call's keywords as given: `_DifferentiableLLs`)
-            self._stage_external_params(kwargs, B)
+            self._stage_call_params(kwargs, B)
 
             ## Initialize buffers for forward pass ##
 

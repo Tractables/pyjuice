@@ -19,7 +19,7 @@ import torch
 import pyjuice as juice
 from pyjuice.nodes import inputs, multiply, summate, set_block_size
 from pyjuice.nodes.distributions import LatentSoftEvidence
-from pyjuice.parameterizations import LowRank
+from pyjuice.parameterizations import LowRank, LowRankTerm
 from pyjuice.parameterizations.lowrank import shared_rows
 from pyjuice.layer.fused_children import element_children
 import pyjuice.layer.kernels.autotune as autotune
@@ -439,11 +439,12 @@ def test_node_vectors_given_the_same_tensors_change_no_other_call(precision, chi
         assert torch.allclose(c, wc, atol = 5e-3 if precision == "auto" else 1e-5), (shared, float((c - wc).abs().max()))
 
 
-def _mixing_chain(kc, precision):
+def _mixing_chain(kc, precision, table = None, emissions = None):
     """The chain of `anemone.ChainSR` (Codpular's head), small: emissions over the products of one input each
     (`LatentSoftEvidence`, ``kc`` children: one chunk of the kernels' at 64, three at 192), transitions over the products of
     one child -- a branch sum of the position's soft emission and its hard emission times the transition below, fixed
-    weights -- tied, `child_log_prior` both; a position's hard and soft emission one slice"""
+    weights -- tied, `child_log_prior` both; a position's hard and soft emission one slice. `table`: the emissions' stored
+    weights `[N, kc]`; `emissions`: their parameterization (one pair of factors of rank RE)"""
     from pyjuice.nodes import structural_properties
     with set_block_size(block_size = BS):
         first = {}
@@ -452,7 +453,7 @@ def _mixing_chain(kc, precision):
             leaf = multiply(inputs(var, num_node_blocks = kc // BS, dist = LatentSoftEvidence()))
             if "em" not in first:
                 first["em"] = summate(leaf, num_node_blocks = N // BS,
-                                      parameterization = LowRank(rank = RE, child_log_prior = True))
+                                      parameterization = emissions or LowRank(rank = RE, child_log_prior = True))
                 return first["em"]
             return first["em"].duplicate(leaf, tie_params = True)
         hard, soft, tr, br = {}, {}, {}, []
@@ -477,7 +478,8 @@ def _mixing_chain(kc, precision):
                 zs = multiply(ns)
         root = summate(zs, num_node_blocks = 1, block_size = 1)
     g = torch.Generator().manual_seed(1)
-    first["em"].set_params(torch.rand(N, kc, generator = g) + 0.05)
+    drawn = torch.rand(N, kc, generator = g) + 0.05
+    first["em"].set_params(drawn if table is None else table)
     first["tr"].set_params(torch.rand(N, N, generator = g) + 0.05)
     i_ = torch.arange(N)
     for b_, p in br:
@@ -491,6 +493,35 @@ def _mixing_chain(kc, precision):
     pc.register_external_params_group("em", [(hard[p], soft[p]) for p in range(1, S)] + [soft[S]])
     pc.register_external_params_group("tr", [tr[p] for p in range(S)])
     return pc
+
+
+def _mixing_inputs(kc, rounded, mapped = True, counts = (2, 0, 11, 2)):
+    """`_inputs` for `_mixing_chain`: the blocks' factors, the samples' priors, the map of rows, the evidence (S - 1 hard, S soft),
+    signed weights and a mask of the statistics; `mapped` False: a row a sample, no map. `counts` as `COUNTS`: under 16 samples
+    in all, for the chain's plain sums -- its branches' -- to compute in fp32 at "auto" too. From 16 on their products are bf16,
+    a step of which (to 8e-3 of a value) a last digit's difference between two passes may flip."""
+    dev = torch.device("cuda:0")
+    g = torch.Generator(device = dev).manual_seed(0)
+    B = sum(counts)
+    n = len(counts) if mapped else B
+    randn = lambda *shape: torch.randn(*shape, device = dev, generator = g)
+    rA = (lambda t: (t * LOG2E).half().float() / LOG2E) if rounded else (lambda t: t)
+    rB = (lambda t: t.half().float()) if rounded else (lambda t: t)
+    ts = [rA(randn(n, S * N, RE) * 0.5), rB(randn(n, S * RE, kc) * 0.5), randn(B, S * kc) - 1.0,
+          rA(randn(n, S * N, RT) * 0.5), rB(randn(n, S * RT, N) * 0.5), randn(B, S * N) * 0.5]
+    rows = None
+    if mapped:
+        rows = torch.repeat_interleave(torch.arange(n, device = dev), torch.tensor(counts, device = dev))
+        rows = rows[torch.randperm(B, device = dev, generator = g)]
+    ev = torch.full((B, 2 * S - 1, kc), -1.0e4, device = dev)
+    ev[torch.arange(B, device = dev)[:, None], torch.arange(S - 1, device = dev)[None, :],
+       torch.randint(0, kc, (B, S - 1), device = dev, generator = g)] = 0.0
+    ev[:, S - 1:, :] = randn(B, S, kc) * 2.0
+    w = torch.rand(B, device = dev, generator = g) + 0.5
+    w[1::2] *= -1.0
+    pmask = torch.ones(B, dtype = torch.bool, device = dev)
+    pmask[::5] = False
+    return ts, rows, ev, w, pmask
 
 
 @pytest.mark.parametrize("precision", ["auto", "fp32"])
@@ -529,26 +560,11 @@ def test_children_read_in_place_compute_the_tables_bits(precision, kc, monkeypat
             return real_mod.sr_backward(*a, **k)
     monkeypatch.setattr(shared_rows, "_module", lambda: _Rec())
     pc = _mixing_chain(kc, precision)
-    dev = torch.device("cuda:0")
-    g = torch.Generator(device = dev).manual_seed(0)
-    nblk, B = len(COUNTS), sum(COUNTS)
-    randn = lambda *shape: torch.randn(*shape, device = dev, generator = g)
-    ts = (randn(nblk, S * N, RE) * 0.5, randn(nblk, S * RE, kc) * 0.5, randn(B, S * kc) - 1.0,
-          randn(nblk, S * N, RT) * 0.5, randn(nblk, S * RT, N) * 0.5, randn(B, S * N) * 0.5)
-    rows = torch.repeat_interleave(torch.arange(nblk, device = dev), torch.tensor(COUNTS, device = dev))
-    rows = rows[torch.randperm(B, device = dev, generator = g)]
-    ev = torch.full((B, 2 * S - 1, kc), -1.0e4, device = dev)
-    ev[torch.arange(B, device = dev)[:, None], torch.arange(S - 1, device = dev)[None, :],
-       torch.randint(0, kc, (B, S - 1), device = dev, generator = g)] = 0.0
-    ev[:, S - 1:, :] = randn(B, S, kc) * 2.0
-    w = torch.rand(B, device = dev, generator = g) + 0.5
-    w[1::2] *= -1.0
-    pmask = torch.ones(B, dtype = torch.bool, device = dev)
-    pmask[::5] = False
-    inner = torch.ones(pc.num_nodes, dtype = torch.bool, device = dev)
+    ts, rows, ev, w, pmask = _mixing_inputs(kc, False, counts = COUNTS)
+    inner = torch.ones(pc.num_nodes, dtype = torch.bool, device = ev.device)
     for layer in pc.input_layer_group:
         inner[layer._output_ind_range[0]:layer._output_ind_range[1]] = False
-    x = torch.zeros(B, 2 * S - 1, dtype = torch.long, device = dev)
+    x = torch.zeros(ev.size(0), 2 * S - 1, dtype = torch.long, device = ev.device)
 
     def call():
         tg = [t.clone().requires_grad_(True) for t in ts]
@@ -579,3 +595,272 @@ def test_children_read_in_place_compute_the_tables_bits(precision, kc, monkeypat
         for i, (u, v) in enumerate(zip(a["grads"], b["grads"])):
             assert bool(torch.isfinite(u).all()) and _rel(u, v) < 1e-5, (step, i, _rel(u, v))
         assert _rel(a["pf"], b["pf"]) < 1e-5 and _rel(a["dn"], b["dn"]) < 1e-5, step
+
+
+@pytest.mark.parametrize("precision", ["auto", "fp32"])
+@pytest.mark.parametrize("kc", [64, 192])
+def test_a_row_of_vanishing_flows(precision, kc, monkeypatch):
+    """A row whose samples all but rule the chain's lower positions out: its flows there under 2^-130, where the scale that puts
+    a row's largest at fp16's top is past fp32. Its gradients, like the others', are the torch passes' -- nothing, there -- and
+    finite."""
+    if not torch.cuda.is_available() or shared_rows._module() is None:
+        pytest.skip("the shared-rows CUDA kernels are not available here")
+    pc = _mixing_chain(kc, precision)
+    ts, rows, ev, w, pmask = _mixing_inputs(kc, precision == "auto")
+    ev[rows == 3, 0] -= 100.0                                   # (the token the top position observes)
+    x = torch.zeros(ev.size(0), 2 * S - 1, dtype = torch.long, device = ev.device)
+
+    def run(kernels, one = True):
+        monkeypatch.setattr(shared_rows, "ENABLED", kernels)
+        monkeypatch.setattr(shared_rows, "ONE_LAUNCH", one)
+        tg = [t.clone().requires_grad_(True) for t in ts]
+        pc.init_param_flows(flows_memory = 0.0)
+        ll = pc(x, external_params = {"em": tuple(tg[:3]), "tr": tuple(tg[3:])}, external_params_rows = rows,
+                latent_evidence_logp = ev, differentiable = True, param_flows_mask = pmask)
+        (ll.view(-1) * w).sum().backward()
+        return ll.detach().clone(), [t.grad for t in tg], pc.param_flows.clone(), pc.denom_param_flows.clone()
+
+    ref = run(False)
+    for p in (1, 2):                                            # (the transitions below that token)
+        lo, hi = pc.external_params_groups["tr"][0][p]._output_ind_range
+        assert float(pc.node_flows[lo:hi][:, rows == 3].max()) * LOG2E < -130.0
+    for one in (True, False):
+        got = run(True, one)
+        assert _rel(got[0], ref[0]) < 1e-5
+        for i, (a, b) in enumerate(zip(got[1], ref[1])):
+            assert bool(torch.isfinite(a).all()), i
+            assert _rel(a, b) < (1e-3 if precision == "fp32" and i % 3 == 0 else 1e-4), (i, _rel(a, b))
+        assert float(got[1][3][3, N:].abs().max()) < 1e-30 and float(got[1][4][3, RT:].abs().max()) < 1e-30
+        assert _rel(got[2], ref[2]) < 1e-4 and _rel(got[3], ref[3]) < 1e-4
+
+
+@pytest.mark.parametrize("precision", ["auto", "fp32"])
+@pytest.mark.parametrize("kc", [64, 192])
+@pytest.mark.parametrize("form", ["pair", "terms"])
+def test_children_far_under_a_rows_best(form, kc, precision, monkeypatch):
+    """Samples whose children all score far under the best of their row: further than fp32 holds of the two factors the forward
+    sums the products of (118 nats), and than the largest prior and evidence at which the backward still looks (300). Every node's
+    value, the gradients of every row and sample and the statistics as the torch passes', which sum in log space. The emissions'
+    scores one pair of factors, or two terms, the first's columns shared by all children from `cut` on (Codpular's). A fifth of
+    the emissions' table is zeros, so that a sum may have no term at all -- -inf then, in both -- beside one whose terms are small.
+
+    A row's hot children (every 7th; the transitions' states likewise) score 0, 140 or 450 nats over the others. Its samples:
+    0  the hot children ruled out by the prior;
+    1  by the evidence: the prior's own sum, the denominator, has them;
+    2  all but one of them by the prior, and that one's seven neighbours: it carries the sums, though the prior has it `gap - 50`
+       nats under the cold children;
+    3  the same by the evidence;
+    4  the one child observed is one that no node emits: the others, at -600, carry what there is.
+    The children a position does not observe are at -1e4 in half of the samples, at -inf in the others."""
+    if not torch.cuda.is_available() or shared_rows._module() is None:
+        pytest.skip("the shared-rows CUDA kernels are not available here")
+    unseen, inf, half, cut = 3, float("inf"), RE // 2, 13
+    g = torch.Generator().manual_seed(8)
+    table = (torch.rand(N, kc, generator = g) + 0.05) * (torch.rand(N, kc, generator = g) > 0.2)
+    table[:, unseen] = 0.0
+    pc = _mixing_chain(kc, precision, table, None if form == "pair" else LowRank(
+        terms = (LowRankTerm(half, child_columns = [min(j, cut - 1) for j in range(kc)]), LowRankTerm(half)), child_log_prior = True))
+    ts, rows, ev, w, pmask = _mixing_inputs(kc, precision == "auto", counts = (5, 0, 5, 5))
+    dev, B = ev.device, ev.size(0)
+    gaps = torch.tensor([0.0, 0.0, 140.0, 450.0], device = dev)
+    kind = torch.empty(B, dtype = torch.long, device = dev)
+    for r in (0, 2, 3):
+        kind[rows == r] = torch.arange(5, device = dev)
+    hot, near = torch.arange(kc, device = dev) % 7 == 0, torch.arange(kc, device = dev) // 8 == 3
+    hot_z = torch.arange(N, device = dev) % 7 == 0
+    for A, Bm, rank, far in ((ts[0], ts[1], RE, hot), (ts[3], ts[4], RT, hot_z)):
+        A[:, :, rank // 2] = gaps[:, None]                      # (fp16 numbers in bits too, or rounded so by the kernels)
+        Bm[:, rank // 2::rank] = far.float()
+    if precision == "auto":
+        ts[0], ts[3] = ((t * LOG2E).half().float() / LOG2E for t in (ts[0], ts[3]))
+    C, Cz = ts[2].view(B, S, kc), ts[5].view(B, S, N)
+    down = (gaps[rows] - 50.0).clamp_min(0.0)
+
+    def one_hot(t, b):                                          # t [..., kc]: the hot child of the eight, down; cold ones elsewhere
+        t[..., near & hot] -= down[b]
+        t[..., near ^ hot] = -inf
+    for b in range(B):
+        k, seen = int(kind[b]), ev[b, :S - 1].argmax(1)
+        seen = torch.where(hot[seen] | near[seen] | (seen == unseen), torch.full_like(seen, 5), seen)
+        ev[b, :S - 1] = -600.0 if k == 4 else -inf if b % 2 else -1.0e4
+        ev[b, torch.arange(S - 1, device = dev), torch.full_like(seen, unseen) if k == 4 else seen] = 0.0
+        if k == 0:
+            C[b, :, hot], Cz[b, :, hot_z] = -inf, -inf
+        elif k == 1:
+            ev[b, S - 1:, hot] = -inf
+        elif k == 2:
+            one_hot(C[b], b)
+        elif k == 3:
+            one_hot(ev[b, S - 1:], b)
+            ev[b, :S - 1, near & hot] = -down[b]
+    if form == "terms":
+        A, Bm = ts[0], ts[1].view(len(gaps), S, RE, kc)
+        ts[:2] = [A[:, :, :half].contiguous(), Bm[:, :, :half, :cut].flatten(1, 2).contiguous(),
+                  A[:, :, half:].contiguous(), Bm[:, :, half:].flatten(1, 2).contiguous()]
+    x = torch.zeros(B, 2 * S - 1, dtype = torch.long, device = dev)
+    inner = torch.ones(pc.num_nodes, dtype = torch.bool, device = dev)
+    for layer in pc.input_layer_group:
+        inner[layer._output_ind_range[0]:layer._output_ind_range[1]] = False
+
+    def run(kernels, one_pass = True):
+        monkeypatch.setattr(shared_rows, "ENABLED", kernels)
+        monkeypatch.setattr(shared_rows, "DIRECT", one_pass)
+        monkeypatch.setattr(shared_rows, "ONE_LAUNCH", one_pass)
+        tg = [t.clone().requires_grad_(True) for t in ts]
+        pc.init_param_flows(flows_memory = 0.0)
+        ll = pc(x, external_params = {"em": tuple(tg[:-3]), "tr": tuple(tg[-3:])}, external_params_rows = rows,
+                latent_evidence_logp = ev, differentiable = True, param_flows_mask = pmask)
+        values = pc.node_mars[inner].clone()
+        (ll.view(-1) * w).sum().backward()
+        return ll.detach().view(-1).clone(), values, [t.grad for t in tg], pc.param_flows.clone(), pc.denom_param_flows.clone()
+
+    ref = run(False)
+    assert bool(torch.isfinite(ref[0]).all()) and float(ref[0][(rows == 3) & (kind == 1)]) < -400.0
+    assert bool((ref[1] == -inf).any())                         # (nodes with no term, in samples that are possible)
+    # (at "auto" the chain's plain sums round their products to bf16: a step of it is up to 8e-3 of a value)
+    tol = 2e-2 if precision == "auto" else 5e-3
+    for one_pass in (True, True, False):                        # (twice: the evidence read in place from the second on)
+        got = run(True, one_pass)
+        assert float((got[0] - ref[0]).abs().max()) < tol, (got[0] - ref[0], rows, kind)
+        off = (got[1] - ref[1]).abs()
+        off[got[1] == ref[1]] = 0.0                             # (-inf in both)
+        assert float(off.max()) < tol, (off.max(0).values, rows, kind)
+        # a row or a sample at a time, against its own largest (a sample's prior's: 0 where it leaves one child to carry all)
+        for i, (a, b) in enumerate(zip(got[2], ref[2])):
+            a, b = a.view(a.size(0), -1), b.view(b.size(0), -1)
+            e = (a - b).abs().amax(1) / b.abs().amax(1).clamp_min(0.1 if a.size(0) == B else 1e-20)
+            assert bool(torch.isfinite(a).all()) and float(e.max()) < 5e-3, (i, e, rows, kind)
+        assert _rel(got[3], ref[3]) < 1e-3 and _rel(got[4], ref[4]) < 1e-3
+
+
+@pytest.mark.parametrize("kernels", [False, True])
+@pytest.mark.parametrize("wants", ["em", "tr", "one node"])
+def test_gradients_of_some_tensors_alone(kernels, wants):
+    """A differentiable call through a map of rows in which only some of the tensors require gradients: theirs, the
+    log-likelihoods and the statistics as where all of them do -- the others get none, and nothing is written for them
+    where the circuit's own gradient buffer, laid out at the rows' batch, has no room (`child_log_prior`'s slot, by
+    sample). "one node": the transitions given by node, one alone requiring its own (its layer beside others that do
+    not; the emissions likewise in one layer of a hard and a soft copy a position)."""
+    if kernels and (not torch.cuda.is_available() or shared_rows._module() is None):
+        pytest.skip("the shared-rows CUDA kernels are not available here")
+    pc, _ = _chain(True, True, "fp32")
+    ts, rows, ev, w, pmask = _inputs(False)
+    x = torch.zeros(ev.size(0), 2 * S, dtype = torch.long, device = ev.device)
+
+    def run(want):
+        """`want`: the tensors' indices that require gradients; the last position's emission, by node, those of its own."""
+        tg = [t.clone().requires_grad_(i in want) for i, t in enumerate(ts)]
+        pc.init_param_flows(flows_memory = 0.0)
+        ll = pc(x, external_params = {"em": tuple(tg[:3]), "tr": tuple(tg[3:])}, external_params_rows = rows,
+                latent_evidence_logp = ev, differentiable = True, param_flows_mask = pmask)
+        (ll.view(-1) * w).sum().backward()
+        return ll.detach().clone(), [t.grad for t in tg], pc.param_flows.clone(), pc.denom_param_flows.clone()
+
+    def by_node(want):
+        """Every node its own tensors (slices of the groups'), those of `want` alone requiring gradients."""
+        em, tr = pc.external_params_groups["em"][0], pc.external_params_groups["tr"][0]
+        hard, soft = em[0::2], em[1::2]                         # (the group's entries: a position's two copies)
+        ext, leaves = {}, {}
+        for p in range(S):
+            for ns in (hard[p], soft[p]):
+                own = (ts[0][:, p * N:(p + 1) * N], ts[1][:, p * RE:(p + 1) * RE], ts[2][:, p * K:(p + 1) * K])
+                ext[ns] = leaves[("em", p, ns is soft[p])] = tuple(
+                    t.contiguous().clone().requires_grad_(("em", p, ns is soft[p]) in want) for t in own)
+        for p in range(S - 1):
+            own = (ts[3][:, p * N:(p + 1) * N], ts[4][:, p * RT:(p + 1) * RT], ts[5][:, p * N:(p + 1) * N])
+            ext[tr[p]] = leaves[("tr", p, False)] = tuple(t.contiguous().clone().requires_grad_(("tr", p, False) in want)
+                                                          for t in own)
+        pc.init_param_flows(flows_memory = 0.0)
+        ll = pc(x, external_params = ext, external_params_rows = rows, latent_evidence_logp = ev, differentiable = True,
+                param_flows_mask = pmask)
+        (ll.view(-1) * w).sum().backward()
+        return ll.detach().clone(), {key: [t.grad for t in leaves[key]] for key in leaves}, pc.param_flows.clone(), \
+            pc.denom_param_flows.clone()
+
+    shared_rows_enabled = shared_rows.ENABLED
+    shared_rows.ENABLED = kernels
+    try:
+        if wants == "one node":
+            every = {("em", p, soft) for p in range(S) for soft in (False, True)} | {("tr", p, False) for p in range(S - 1)}
+            want = {("em", 1, True), ("tr", 0, False)}
+            full, some = by_node(every), by_node(want)
+            pairs = [(some[1][key], full[1][key], key in want) for key in every]
+        else:
+            want = {0, 1, 2} if wants == "em" else {3, 4, 5}
+            full, some = run(set(range(6))), run(want)
+            pairs = [([some[1][i]], [full[1][i]], i in want) for i in range(6)]
+            pc.external_params_grad.fill_(7.0)                  # (the circuit's gradient buffer: written by no pass)
+            run(want)
+            assert bool((pc.external_params_grad == 7.0).all())
+    finally:
+        shared_rows.ENABLED = shared_rows_enabled
+    assert _rel(some[0], full[0]) < 1e-6
+    for got, ref, wanted in pairs:
+        for a, b in zip(got, ref):
+            assert (_rel(a, b) < 1e-5) if wanted else (a is None)
+    assert _rel(some[2], full[2]) < 1e-5 and _rel(some[3], full[3]) < 1e-5
+
+
+@pytest.mark.parametrize("mapped", [True, False])
+@pytest.mark.parametrize("asks", ["hard", "soft", "both"])
+def test_the_same_memory_given_to_two_nodes(asks, mapped, monkeypatch):
+    """A position's two copies given the same memory (one family of the kernels', whose gradient they make whole), each by
+    tensors of its own, those of one or of both requiring gradients: each gets that of its own reading, as the torch passes
+    make it. Where the two are one entry of a group and the gradients the caller's -- one destination --, the kernels still
+    serve."""
+    if not torch.cuda.is_available() or shared_rows._module() is None:
+        pytest.skip("the shared-rows CUDA kernels are not available here")
+    pc, _ = _chain(True, True, "fp32")
+    ts, rows, ev, w, pmask = _inputs(False)
+    if not mapped:                                              # (every sample its own factors)
+        ts, rows = tuple(t if t.size(0) == rows.numel() else t[rows] for t in ts), None
+    em, tr = pc.external_params_groups["em"][0], pc.external_params_groups["tr"][0]
+    x = torch.zeros(ev.size(0), 2 * S, dtype = torch.long, device = ev.device)
+    piece = lambda t, p, n: t[:, p * n:(p + 1) * n].contiguous().clone()
+    served, kernels_backward = [], shared_rows.backward
+
+    def noted(desc, layer, ns_tensors, grads, *a, **k):         # (those that make gradients: a process' first call has the
+        if any(g is not None for g in grads):                   #  autotuner time the backward without)
+            served.append(layer)
+        return kernels_backward(desc, layer, ns_tensors, grads, *a, **k)
+    monkeypatch.setattr(shared_rows, "backward", noted)
+    layer = pc.external_params_nodes[em[0]]
+    kw = dict(external_params_rows = rows, latent_evidence_logp = ev)
+
+    def run(kernels):
+        monkeypatch.setattr(shared_rows, "ENABLED", kernels)
+        given = {tr[p]: tuple(piece(t, p, n) for t, n in zip(ts[3:], (N, RT, N))) for p in range(S - 1)}
+        leaves = {}
+        for p in range(S):                                      # (the group's entries: a position's hard copy, its soft)
+            own = tuple(piece(t, p, n) for t, n in zip(ts[:3], (N, RE, K)))
+            for ns, copy in zip(em[2 * p:2 * p + 2], ("hard", "soft")):
+                given[ns] = tuple(t.detach().requires_grad_(p == 1 and asks in (copy, "both")) for t in own)
+                if p == 1:
+                    leaves[copy] = given[ns]
+        pc.init_param_flows(flows_memory = 0.0)
+        ll = pc(x, external_params = given, differentiable = True, param_flows_mask = pmask, **kw)
+        assert (layer.__dict__.get("_lr_shared") is not None) == kernels
+        (ll.view(-1) * w).sum().backward()
+        return {copy: [t.grad for t in leaves[copy]] for copy in leaves}, pc.param_flows.clone(), pc.denom_param_flows.clone()
+
+    ref, got = run(False), run(True)
+    assert layer not in served
+    for copy in ("hard", "soft"):
+        for a, b in zip(got[0][copy], ref[0][copy]):
+            assert (_rel(a, b) < 1e-5) if asks in (copy, "both") else (a is None and b is None)
+    if asks == "both":
+        assert all(_rel(a, b) > 1e-2 for a, b in zip(ref[0]["hard"], ref[0]["soft"]))
+    assert _rel(got[1], ref[1]) < 1e-5 and _rel(got[2], ref[2]) < 1e-5
+
+    groups = {"em": tuple(ts[:3]), "tr": tuple(ts[3:])}
+    leaves = {name: tuple(t.clone().requires_grad_(True) for t in given) for name, given in groups.items()}
+    pc(x, external_params = leaves, differentiable = True, param_flows_mask = pmask, **kw).sum().backward()
+    assert layer in served
+    if rows is None:                                            # (left in the circuit's own buffer: a place a node)
+        by_node = []
+        for kernels in (False, True):
+            monkeypatch.setattr(shared_rows, "ENABLED", kernels)
+            pc(x, external_params = groups, **kw)
+            pc.backward(x, **kw)
+            by_node.append([t.clone() for ns in em for t in pc.get_external_params_grad(ns)])
+        assert all(_rel(a, b) < 1e-4 for a, b in zip(*by_node))

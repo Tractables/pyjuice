@@ -34,6 +34,11 @@ EXTERNAL_PARAMS_GRAD_KWARG = "sum_external_params_grad"
 #   `pc(x, external_params = {...}, external_params_rows = rows)`
 EXTERNAL_PARAMS_ROWS_KWARG = "external_params_rows"
 
+# Forward kwarg (a draw's and a decoder session's too): the log masses of the children of the sum nodes registered to be
+# weighed by them, where the caller has them already (`TensorCircuit.register_child_mass`):
+#   `pc(x, external_params = {...}, child_mass = {target: log_mass})`
+CHILD_MASS_KWARG = "child_mass"
+
 # Backward kwarg (private: `pc(..., differentiable = True)`'s, with `external_params_rows`) -- one sign a sample: the
 # gradient destinations then have the external tensors' batch, each sample's gradient added into the row it read times
 # its sign (the destinations' `fold`; `SumParameterization.takes_external_rows`)
@@ -171,6 +176,12 @@ class StagedExternalParams(dict):
     #: us of its host time, read by no kernel's launch); :func:`group_slice` reads an entry without making any (a
     #: parameterization whose launches read the groups).
     group_cats = None
+    #: Of a forward's mapping, the child masses its tensors were given with: `[(link, log masses [B, children])]`
+    #: (`TensorCircuit.register_child_mass`)
+    child_masses = ()
+    #: Of a backward's gradient destinations, what the gradient through those masses adds to a node's: `{node: [MassTerm]}`
+    #: (`SumParameterization.gives_node_mass`)
+    child_mass_terms = None
     #: A group's reads one by one before the rest of it is made at once
     GROUP_READS_ALONE = 3
 

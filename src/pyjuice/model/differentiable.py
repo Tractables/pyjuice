@@ -42,7 +42,7 @@ from __future__ import annotations
 import torch
 
 from pyjuice.layer.parameterized_sum_layer import EXTERNAL_PARAMS_KWARG, EXTERNAL_PARAMS_GRAD_KWARG, \
-    EXTERNAL_PARAMS_ROWS_KWARG, EXTERNAL_PARAMS_GRAD_SIGNS_KWARG, LL_SIGNS_KWARG
+    EXTERNAL_PARAMS_ROWS_KWARG, EXTERNAL_PARAMS_GRAD_SIGNS_KWARG, LL_SIGNS_KWARG, CHILD_MASS_KWARG
 
 
 def _evidence_names(pc) -> set:
@@ -76,10 +76,10 @@ def differentiable_entries(pc, given: dict) -> list:
 
 
 def _detached(given: dict) -> dict:
-    """The call's keywords with every tensor detached (the external parameters' too)."""
+    """The call's keywords with every tensor detached (the external parameters' and the child masses' too)."""
     out = {}
     for k, v in given.items():
-        if k == EXTERNAL_PARAMS_KWARG and isinstance(v, dict):
+        if k in (EXTERNAL_PARAMS_KWARG, CHILD_MASS_KWARG) and isinstance(v, dict):
             out[k] = {key: (t.detach() if torch.is_tensor(t) else tuple(x.detach() for x in t)) for key, t in v.items()}
         else:
             out[k] = v.detach() if torch.is_tensor(v) else v
@@ -105,7 +105,7 @@ class _DifferentiableLLs(torch.autograd.Function):
         rows = given.get(EXTERNAL_PARAMS_ROWS_KWARG)
         # (no early exit where every weight is zero: deciding it would synchronize with the device; the backward at zero
         # weights gives zero gradients and adds nothing to the EM statistics)
-        rest = {k: v for k, v in given.items() if k != EXTERNAL_PARAMS_KWARG}
+        rest = {k: v for k, v in given.items() if k not in (EXTERNAL_PARAMS_KWARG, CHILD_MASS_KWARG)}
         sign = torch.where(w < 0, -1.0, 1.0)
         v = ctx.sweights
         if v is None:                                                     # (the statistics at |w|: a sample's gradients

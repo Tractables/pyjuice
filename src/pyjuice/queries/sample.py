@@ -605,7 +605,7 @@ def _sample(pc, num_samples, conditional, fuse_top_down, _use_scope_plan,
         # loop compute its flows against the wrong gates: the draw either cleared the staging (an
         # ungated draw) or overwrote it (a gated one), and the backward then ran against a
         # `node_mars` built under gates that were no longer there.
-        pc._stage_external_params(kwargs, num_samples, name = "sample_external_params")
+        pc._stage_call_params(kwargs, num_samples, name = "sample_external_params")
 
     if hasattr(pc, "_num_nscopes") and hasattr(pc, "_num_escopes"):
         num_nscopes = pc._num_nscopes

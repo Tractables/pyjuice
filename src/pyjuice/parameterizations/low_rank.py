@@ -487,6 +487,15 @@ class LowRank(_ForwardMixin, _BackwardMixin, _DenominatorsMixin, _SampleMixin, S
         onto the factors' rows."""
         return (self.prior_slot,) if self.child_log_prior and not ns.is_input() else ()
 
+    def child_prior_slot(self, ns) -> Optional[int]:
+        """`child_log_prior`'s `C` (`prior_slot`)."""
+        return self.prior_slot if self.child_log_prior and not ns.is_input() else None
+
+    def gives_node_mass(self, ns) -> bool:
+        """The `"exp_sum"` form's sums: `sum_j exp(A B (+ C))[i, j]` (`lowrank/forward.py`'s `log_node_mass`); not with
+        `top_k`, whose scores depend on the token beside the node."""
+        return self.form == "exp_sum" and self.top_k is None and not ns.is_input()
+
     def storage_shapes(self, ns, batch_size: int):
         """Stored as the caller gives them, `A [B, M, K]`, `B [B, K, N]`, either form, and the gradients in the same
         layout. `"exp_sum"`: read IN PLACE at rank 16 (`reads_in_place`: its fp16-rounded factors' kernels take a

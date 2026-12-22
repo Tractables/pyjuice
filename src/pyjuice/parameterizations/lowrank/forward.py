@@ -387,6 +387,39 @@ class _ForwardMixin:
         return torch.cat(ln, dim = 0), torch.cat(lz, dim = 0)
 
     @staticmethod
+    def _unconnected(geo) -> Optional[torch.Tensor]:
+        """`[M, N]` bool: the (node, child) pairs no edge ties; None where every pair has one. Kept with the geometry."""
+        if "cut" not in geo:
+            cut = None
+            if geo["grid"] is None:                                          # (block-major in one run: every pair)
+                cut = torch.ones(geo["M"] * geo["N"], dtype = torch.bool, device = geo["eid"].device)
+                cut[geo["flat"]] = False
+                cut = cut.view(geo["M"], geo["N"]) if bool(cut.any()) else None
+            geo["cut"] = cut
+        return geo["cut"]
+
+    def _log_scores(self, geo, A, Bm, C, s: int, e: int, rows) -> tuple:
+        """`(scores [b, M, N], their A, their B)` of samples `s .. e`: `A @ B (+ C)`, -inf where no edge ties the pair --
+        what the external tensors give the exponent, without `log theta`."""
+        Ab, Bb = self._factors(A, Bm, s, e, rows)
+        lw = torch.bmm(Ab, Bb)
+        if C is not None:
+            lw += C[s:e, None, :]
+        cut = self._unconnected(geo)
+        if cut is not None:
+            lw.masked_fill_(cut[None], -float("inf"))
+        return lw, Ab, Bb
+
+    def log_node_mass(self, layer, ns, tensors, rows, batch_size: int) -> torch.Tensor:
+        """`[B, M]`: `log sum_j exp(A @ B (+ C))[i, j]` over node i's children (`"exp_sum"`): what its scores alone give
+        them, without `theta` (`TensorCircuit.register_child_mass`)."""
+        geo = self._geometry(layer, self._info(layer, ns), tensors[0].device)
+        A, Bm = (t.float() for t in self._as_given(tensors))
+        C = self._log_prior_of(tensors)
+        return torch.cat([torch.logsumexp(self._log_scores(geo, A, Bm, C, s, e, rows)[0], dim = 2)
+                          for s, e in self._chunks(batch_size, geo["M"] * geo["N"])], dim = 0)
+
+    @staticmethod
     def _mixture_terms(Bm, add: Optional[torch.Tensor], theta64):
         """
         For `sum_exp`: `x[b, r, j] = exp(B[b, r, j] (+ add[b, j]) - shift[b, r])`, float64, the shift each (sample,

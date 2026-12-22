@@ -88,6 +88,10 @@ class _BuildMixin:
         # `register_external_params_group`.
         self.external_params_groups = dict()
 
+        # target (a node or a group's name) -> `ChildMassLink`, whose children are weighed by the masses of the sum nodes
+        # below them, the lower links first. See `register_child_mass`.
+        self.child_mass_links = dict()
+
         # (buffer name, batch size) -> (buffer, {ns: views}); see `_external_params_views`
         self._external_params_views_cache = dict()
 

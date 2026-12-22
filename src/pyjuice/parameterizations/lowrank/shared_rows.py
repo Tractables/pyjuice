@@ -23,7 +23,10 @@ B's, `LowRank(grad_precision = "fp32")`: dA at fp32's accuracy too); every proba
   term's gradient and the element flows; F+ and W (`f g / Z`, `F- / theta`) of the samples the call's
   `param_flows_mask` holds, a sample of negative sign (`LL_SIGNS_KWARG`) with its phases exchanged, summed over the run.
   The samples' node terms and each row's gradient bound are made first by kernels of their own, or, for a layer of one
-  chunk of children (`ONE_LAUNCH`), by the backward kernel itself -- the same numbers either way.
+  chunk of children (`ONE_LAUNCH`), by the backward kernel itself -- the same numbers either way. The gradient through the
+  nodes' masses, where the weights above have them (`TensorCircuit.register_child_mass`), comes from the same logits: a
+  build of its own of that backward (`MASS_TERMS`), whose samples' shares of a mass are one matrix an item times two
+  vectors a sample -- two multiply-adds an edge and sample, no exponential.
 
 A FAMILY is the node vectors of a layer that read one slice (the same tensors) and one run of parameters; its members
 differ in their children's values (and their own flows). The kernels take up to `VMAX` members a family.
@@ -32,6 +35,7 @@ differ in their children's values (and their own flows). The kernels take up to 
 from __future__ import annotations
 
 import torch
+from typing import Optional
 
 #: Members of one family the kernels take (node vectors reading one slice)
 VMAX = 2
@@ -49,6 +53,11 @@ T_C, T_CS, T_P0, T_NV, T_NID0, T_NID1, T_CR0, T_CR1 = range(NTERM * TF_N, NTERM 
 T_GC, T_GCS = range(NTERM * TF_N + 8, NTERM * TF_N + 10)                                       # dC's destination
 T_PF, T_DN0, T_DN1 = range(NTERM * TF_N + 10, NTERM * TF_N + 13)                               # the statistics' runs
 F_STRIDE = NTERM * TF_N + 13
+#: ... and, in the table of the backward that takes them, its samples' log masses and the gradients with respect to those
+#: (`[B, M]`, each with its row stride)
+T_LM, T_LMS, T_DM, T_DMS = range(F_STRIDE, F_STRIDE + 4)
+#: ... its words a family and sample beside the node terms (their factors, 68; an item's scales, 64)
+MASS_WORDS = 132
 
 #: The kernels serve where they can (`serves`); off, the torch passes
 ENABLED = True
@@ -59,8 +68,11 @@ DIRECT = True
 #: row's gradient bound made by the backward kernel itself, each row's dA first written by it -- no `sr_bw_init_kernel`, no
 #: `sr_terms_kernel`; off, those first (the same numbers: an A / B switch)
 ONE_LAUNCH = True
+#: The gradient through the nodes' masses added by the backward kernel (a build of its own: `_mass_module`); off, by torch after
+#: it (`_BackwardMixin._add_mass_terms`): the same but for rounding
+MASS_TERMS = True
 
-_MOD = []
+_MOD, _MASS_MOD = [], []
 
 
 def _module():
@@ -69,6 +81,14 @@ def _module():
         from .kernels.c import get_shared_rows_module
         _MOD.append(get_shared_rows_module())
     return _MOD[0]
+
+
+def _mass_module():
+    """The build of the backward that takes the nodes' masses, or None where it cannot be made."""
+    if not _MASS_MOD:
+        from .kernels.c import get_shared_rows_mass_module
+        _MASS_MOD.append(get_shared_rows_mass_module())
+    return _MASS_MOD[0]
 
 
 def _inner_ok(t: torch.Tensor, align: int = 16) -> bool:
@@ -115,6 +135,11 @@ def _families(desc, layer, ns_tensors, device) -> list:
     return [fams[k] for k in order]
 
 
+def _one_place(a, b) -> bool:
+    """Whether two node vectors' gradient destinations (a tensor a slot; None: no one asked for it) are the same memory."""
+    return a is b or (a is not None and b is not None and all(s.data_ptr() == t.data_ptr() for s, t in zip(a, b)))
+
+
 def _general(desc) -> bool:
     """Whether the kernels take the factors' general form (`TT`): two terms, or a term read through its
     `child_columns`; else the code of one pair `(A, B)` alone."""
@@ -130,8 +155,9 @@ def serves(desc, layer, ns_tensors, node_mars, element_mars, params, kwargs, gra
     """Whether the shared-rows kernels take the layer's pass: float32 buffers and parameters on a GPU, every node
     vector's parameters block-major in one run (`grid`) reaching every child, its children reached by it alone, its
     tensors float32 (`_inner_ok`), at most `VMAX` node vectors a family, one shape across the families (M <= 64 nodes,
-    rank <= 64 -- a multiple of 4 at "fp32" --, children a multiple of 4); where the gradients are wanted under a map of
-    rows, folded into the rows (the backward's); the module built."""
+    rank <= 64 -- a multiple of 4 at "fp32" --, children a multiple of 4); a backward with gradients (``grads``: the node
+    vectors' destinations, None where no one asked) folds them into the rows of a map, and a family's members have one
+    destination (its gradient is made whole); the module built."""
     if not ENABLED or not node_mars.is_cuda or node_mars.dtype != torch.float32 or element_mars.dtype != torch.float32 \
             or params.dtype != torch.float32:
         return False
@@ -141,10 +167,15 @@ def serves(desc, layer, ns_tensors, node_mars, element_mars, params, kwargs, gra
     dev = node_mars.device
     if not desc._kids_own(layer, dev):
         return False
+    dsts = None if grads is None else {id(info.ns): g for (info, _), g in zip(ns_tensors, grads)}
     shape = None
     for fam in _families(desc, layer, ns_tensors, dev):
         if len(fam) > VMAX:
             return False
+        if dsts is not None and len(fam) > 1:                   # (the same tensors, given to nodes one by one)
+            first, *rest = (dsts[id(info.ns)] for info, _, _ in fam)
+            if not all(_one_place(first, g) for g in rest):
+                return False
         for ns_info, tensors, geo in fam:
             if geo["grid"] is None or not geo["full"]:
                 return False
@@ -161,9 +192,10 @@ def serves(desc, layer, ns_tensors, node_mars, element_mars, params, kwargs, gra
 
 
 def _plan(kwargs, rows, B: int, ext: int, device) -> tuple:
-    """The pass's samples' plan `(order [B], pos [B], R, items_fw, items_bw)`: the samples sorted by the row they read
-    (the map; none: each its own row), the order's inverse, and the kernels' work lists -- made once a pass (kept on the
-    pass's staged external tensors: every layer of the pass reads the same map), without a host sync."""
+    """The pass's samples' plan `(order [B], pos [B], R, items_fw, items_bw, rstart [R + 1])`: the samples sorted by the row
+    they read (the map; none: each its own row), the order's inverse, the kernels' work lists and each row's first place in
+    the order -- made once a pass (kept on the pass's staged external tensors: every layer of the pass reads the same map),
+    without a host sync."""
     from .forward import _staged
     holder = _staged(kwargs)
     key = (B, ext, None if rows is None or rows.is_inference() else rows._version)
@@ -185,16 +217,17 @@ def _plan(kwargs, rows, B: int, ext: int, device) -> tuple:
     itf = torch.empty(R + B // QF + 1, 4, dtype = torch.int32, device = device)
     itb = torch.empty(R + B // QB + 1, 4, dtype = torch.int32, device = device)
     _module().sr_items(rstart, R, itf, QF, itb, QB, order, pos)
-    plan = (order, pos, R, itf, itb)
+    plan = (order, pos, R, itf, itb, rstart)
     if holder is not None:
         holder.__dict__["_sr_plan"] = (rows, key, plan)
     return plan
 
 
-def _table(desc, layer, fams, device, grads = None, param_flows = None, denom = None):
+def _table(desc, layer, fams, device, grads = None, param_flows = None, denom = None, masses = None):
     """The family table (`F_STRIDE` int64 a family, built as Python lists: one copy to the GPU) and the members'
     children's rows `[sum N]`, in the members' order -- which is the call's: node vectors given the same tensors are one
-    family -- (kept on the layer an order)."""
+    family -- (kept on the layer an order). ``masses``: a family's `(log masses, the gradient with respect to them)` or None,
+    in four fields more."""
     rows_cat, rows_at = [], 0
     offs = desc._denom_offsets(layer) if denom is not None else None
     tab = []
@@ -229,6 +262,9 @@ def _table(desc, layer, fams, device, grads = None, param_flows = None, denom = 
         if offs is not None:
             for v, (info_v, _, geo_v) in enumerate(fam):
                 row[T_DN0 + v] = offs[id(info_v.ns)][0] + geo_v["grid"][0]
+        if masses is not None:
+            mass = masses[len(tab)]
+            row += [0] * 4 if mass is None else [mass[0].data_ptr(), mass[0].stride(0), mass[1].data_ptr(), mass[1].stride(0)]
         tab.append(row)
     kept, order = layer.__dict__.setdefault("_sr_crow", {}), (device, tuple(id(info.ns) for fam in fams for info, _, _ in fam))
     crow = kept.get(order)
@@ -324,7 +360,7 @@ def forward(desc, layer, ns_tensors, node_mars, element_mars, params, kwargs, ch
     fams = _families(desc, layer, ns_tensors, dev)
     F = len(fams)
     rows = kwargs.get(_rows_kwarg())
-    order, pos, R, itf, itb = _plan(kwargs, rows, B, fams[0][0][1][0].size(0), dev)
+    order, pos, R, itf, itb, rstart = _plan(kwargs, rows, B, fams[0][0][1][0].size(0), dev)
     tab, crow = _table(desc, layer, fams, dev)
     kids, rows_of = element_mars, crow                          # (the children's values: their buffer, its rows)
     stride = 0                                                  # (> 0: the values from a source, a sample's row)
@@ -361,7 +397,25 @@ def forward(desc, layer, ns_tensors, node_mars, element_mars, params, kwargs, ch
     for f, fam in enumerate(fams):
         for ns_info, _, _ in fam:
             state[id(ns_info.ns)] = LZ[f]
-    layer.__dict__["_lr_shared"] = (order, pos, R, itb, LZ, LT, U, MX, AP, BP, rows, NP, KP, terms)
+    layer.__dict__["_lr_shared"] = (order, pos, R, itb, LZ, LT, U, MX, AP, BP, rows, NP, KP, terms, rstart)
+
+
+def _mass_terms(fams, grads, gviews) -> Optional[list]:
+    """The gradients through the families' masses that the kernels add (`MassTerm`; `StagedExternalParams.child_mass_terms`),
+    marked so: a family's `(log masses, the gradient with respect to them)`, `[B, M]` each, or None; None where there is none
+    at all. One term a family -- the one source of several targets has more: the others stay for
+    `_BackwardMixin._add_mass_terms`."""
+    terms = getattr(gviews, "child_mass_terms", None)
+    if not (terms and MASS_TERMS) or _mass_module() is None:
+        return None
+    read = lambda t: t if t.dtype == torch.float32 and t.stride(1) == 1 else t.float().contiguous()
+    masses = []
+    for fam, g in zip(fams, grads):
+        term = None if g is None else next((t for info, _, _ in fam for t in terms.get(info.ns, ()) if not t.added), None)
+        masses.append(None if term is None else (read(term.log_mass), read(term.flows())))
+        if term is not None:
+            term.added = True
+    return masses if any(mass is not None for mass in masses) else None
 
 
 def backward(desc, layer, ns_tensors, ns_grad_tensors, node_flows, element_flows, node_mars, element_mars, params,
@@ -377,26 +431,29 @@ def backward(desc, layer, ns_tensors, ns_grad_tensors, node_flows, element_flows
     mod = _module()
     dev = node_flows.device
     B = node_flows.size(1)
-    order, pos, R, itb, LZ, LT, U, MX, AP, BP, rows, NP, KP, terms = layer.__dict__["_lr_shared"]
+    order, pos, R, itb, LZ, LT, U, MX, AP, BP, rows, NP, KP, terms, rstart = layer.__dict__["_lr_shared"]
     fams = _families(desc, layer, ns_tensors, dev)
     F = len(fams)
     by_ns = {id(info.ns): g for (info, _), g in zip(ns_tensors, ns_grad_tensors)}
     grads = [by_ns.get(id(fam[0][0].ns)) for fam in fams]
     want_grads = any(g is not None for g in grads)
-    init = False
+    init, masses = False, None
     if want_grads:                                              # (a family's destinations written whole by it where it
+        masses = _mass_terms(fams, grads, gviews)
         claims = [gviews.claim(g) for g in grads if g is not None]      # is their first writer: dB, dC stored, dA
         init = all(claims)                                      #  zeroed by the kernels and added into; else added
         if not init:                                            #  into, the freshly claimed ones zeroed first)
             for g, c in zip([g for g in grads if g is not None], claims):
                 if c:
                     torch._foreach_zero_(list(g))
+        # (the kernels write every family's: one whose gradients no one asked for, into memory no one reads)
+        grads = [tuple(torch.empty_like(t) for t in fam[0][1]) if g is None else g for g, fam in zip(grads, fams)]
     want_denom = param_flows is not None and denom_param_flows is not None and desc.apply_z_correction
     tab, crow = _table(desc, layer, fams, dev, grads if want_grads else None, param_flows,
-                       denom_param_flows if want_denom else None)
+                       denom_param_flows if want_denom else None, masses)
     M, N, K, Nb, cbs, bs = _sizes(desc, fams)
     AL = torch.empty(F, B, 65, 4, dtype = torch.float32, device = dev)
-    RH = torch.empty(F, B, 64, dtype = torch.float32, device = dev)
+    RH = torch.empty(F, B, 64 if masses is None else MASS_WORDS, dtype = torch.float32, device = dev)
     SCE = torch.empty(F * R, dtype = torch.int32, device = dev)
     n_items = itb.size(0)
     sms = _sms(dev)
@@ -418,10 +475,13 @@ def backward(desc, layer, ns_tensors, ns_grad_tensors, node_flows, element_flows
             flows, rows_of, scatter = node_flows, nodes, None
     # (the exact dA -- B's lo half too -- where the factors are split: `LowRank(grad_precision = "fp32")`)
     xa = want_grads and terms == 3 and getattr(desc, "grad_precision", "auto") == "fp32"
-    one = ONE_LAUNCH and NP == BTN and not any(t is not None and t.child_columns is not None for t in (desc.terms or ()))
+    one = ONE_LAUNCH and NP == BTN and masses is None and \
+        not any(t is not None and t.child_columns is not None for t in (desc.terms or ()))
+    mod = mod if masses is None else _mass_module()
     mod.sr_backward(tab, itb, run_len, order, pos, params, node_flows, node_mars, rows_of, LZ, LT, U, MX, AL, RH, SCE,
                     AP, BP, gsign, signs, pmask, rows, flows, param_flows, denom_param_flows if want_denom else None,
-                    want_grads, init, B, M, N, NP, K, F, R, Nb, cbs, bs, KP, terms, _general(desc), XA = xa, one = one)
+                    want_grads, init, B, M, N, NP, K, F, R, Nb, cbs, bs, KP, terms, _general(desc), XA = xa, one = one,
+                    rstart = rstart)
     if scatter is not None:
         from pyjuice.layer.fused_children import scatter_flows
         scatter_flows(node_flows, element_flows, scatter, crow)
