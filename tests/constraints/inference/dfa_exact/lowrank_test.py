@@ -111,6 +111,33 @@ def test_the_one_state_constraint_is_the_pcs_own_marginal(kind, form, shared, bu
         assert_close(decoder.marginal(data, missing), want, n)
 
 
+@pytest.mark.parametrize("form", list(FORMS))
+@pytest.mark.parametrize("kind", [k for k in KINDS if k != "hand_permuted"])
+def test_parameters_that_add_up_to_anything(kind, form, build_pc):
+    """Parameters no one normalized: a sum with tensors normalizes its weights, one without takes its parameters as they are
+    -- as pyjuice's own forward does. (A layer's sums have tensors all or none: refused by both.)"""
+    pc = low_rank_pc(build_pc, kind, form)
+    n, B = KINDS[kind], 4
+    g = torch.Generator(device = DEV).manual_seed(0)
+    for ns in {ns.get_source_ns() for ns in pc.external_params_nodes}:
+        first, end = ns._param_range
+        pc.params.data[first:end] *= torch.exp(torch.randn(end - first, device = DEV, generator = g))
+    given, cc = make_tensors(pc, B), jc.compile(jc.DFA.anything(V), pc)
+    data, missing = evidence(n, B)
+    owners, compared = list(given), 0
+    for on in (owners, owners[::2], owners[1::2], owners[:1], owners[-1:], []):
+        some = {ns: given[ns] for ns in on}
+        kw = dict(sum_external_params = some) if some else {}
+        try:
+            want = pc(data, missing_mask = missing, **kw)
+        except NotImplementedError:
+            continue
+        with cc.decoder(**kw) as decoder:
+            assert_close(decoder.marginal(data, missing), want, n)
+        compared += 1
+    assert compared >= 2
+
+
 @pytest.mark.parametrize("constraint", list(CONSTRAINTS))
 @pytest.mark.parametrize("form", list(FORMS))
 @pytest.mark.parametrize("kind", ["hmm_untied", "pd", "hand", "hmm_block_sparse"])

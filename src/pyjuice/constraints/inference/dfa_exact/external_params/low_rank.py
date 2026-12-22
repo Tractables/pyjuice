@@ -469,7 +469,8 @@ class TokenTables:
 
     def log_probs(self) -> torch.Tensor:
         """``log q_b[i, k]`` of every node ``i`` of the layer (in its order) and slot ``k``, fp32 [batch, nodes, K], from
-        the parameters as they are now."""
+        the parameters as they are now: normalized where a node has tensors, else whatever its parameters add up to, as
+        everywhere in a circuit."""
         tr, parts = self.translation, []                                     # [(tables, log q [tables, batch, nodes, K])]
         given = {ns for members, _ in self.scales for ns in members}
         rest = defaultdict(list)
@@ -478,7 +479,7 @@ class TokenTables:
                 rest[(ns.num_nodes, ns.num_ch_nodes)].append(ns)
         for members, scale in [*self.scales, *((tuple(ns), None) for ns in rest.values())]:
             logw = tr.log_theta(members)[:, None]                            # [tables, 1, nodes, children]
-            logw = torch.log_softmax(logw if scale is None else logw + scale, dim = 3)
+            logw = logw if scale is None else torch.log_softmax(logw + scale, dim = 3)
             logw = torch.where(logw == logw, logw, float("-inf"))            # (a node with no child left: no token)
             children = tr.child_values()
             of = [children[tr.place[ns]] for ns in members]

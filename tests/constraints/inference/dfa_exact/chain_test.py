@@ -238,6 +238,39 @@ def test_random_chains(seed):
         assert_marginals(logz, total[targets.nonzero()[:, 0]], chain.n)
 
 
+@pytest.mark.parametrize("normalized", [True, False])
+@torch.no_grad()
+def test_as_the_circuit_itself(normalized, monkeypatch):
+    """Against ``pc(x)`` of every string: whichever sums have tensors, and whatever the parameters of the others add up to."""
+    n, K, B = 3, 8, 2
+    chain = Chain([4, 8, 4], [True] * n, K, ["prior", "terms", "rank"], ["rank", "terms", "prior"], seed = 3, tied = False)
+    if not normalized:
+        g = torch.Generator(device = DEV).manual_seed(0)
+        for ns in {ns for level in chain.levels for ns in level[:2]}:
+            a, b = ns._param_range
+            chain.pc.params.data[a:b] *= torch.exp(torch.randn(b - a, device = DEV, generator = g))
+    dfa, full = random_automaton(K, 4, 3, 1, dead = 0.2), chain.tensors(B)
+    every = torch.cartesian_prod(*[torch.arange(K)] * n).to(DEV)                                       # [strings, n]
+    ok = torch.tensor([dfa.accepts(s) for s in every.tolist()], device = DEV)
+    x, missing = torch.tensor([[2, 5, 0], [0, 1, 6]], device = DEV), torch.tensor([[True, False, True], [True, True, True]], device = DEV)
+    for which in (lambda l, k: True, lambda l, k: k == 0, lambda l, k: k == 1, lambda l, k: (l + k) % 2, lambda l, k: False):
+        given = {level[k]: full[level[k]] for l, level in enumerate(chain.levels) for k in range(2) if which(l, k)}
+        lp = [chain.pc(every, **(dict(sum_external_params = {ns: tuple(t[b:b + 1].expand(len(every), *t.shape[1:]).contiguous() for t in ts)
+                                                             for ns, ts in given.items()}) if given else {})).view(-1).double() for b in range(B)]
+        lp = torch.where(ok & ((every == x[:, None]) | missing[:, None]).all(2), torch.stack(lp), -INF)                  # [B, strings]
+        want = torch.stack([torch.stack([torch.logsumexp(torch.where(every[:, t] == v, lp[b], -INF), 0) for v in range(K)])
+                            for b, t in missing.nonzero().tolist()])
+        want = want - torch.logsumexp(want, 1, keepdim = True)
+        for on in (True, False):
+            monkeypatch.setattr(chains, "ENABLED", on)
+            cc = jc.compile(dfa, chain.pc)
+            assert (cc.backend.chain is not None) == on
+            got, rows, _ = ask(cc, given, None, x, missing, None)
+            assert float((got.view(-1).double() - torch.logsumexp(lp, 1)).abs().max()) < 3e-5
+            assert torch.equal(torch.isneginf(rows), torch.isneginf(want))
+            assert float((rows.double() - want)[torch.isfinite(want)].abs().max()) < 3e-5
+
+
 @pytest.mark.parametrize("seed", range(6))
 def test_as_the_layers_passes(seed, monkeypatch):
     """The same questions to the passes over the circuit's layers."""

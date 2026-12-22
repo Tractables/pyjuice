@@ -10,7 +10,8 @@
 //            automaton there: a (column, next column) that some slot's class leads along, with those classes
 //   WEIGHTS  a CTA 64 x 64 weights, theta[i, j] e^(sum_t (A_t B_t)[i, j] + C[j]): of a level's sum of a sample, normalized (W; their
 //            exponentials by child, U, and by node, D), or of 64 slots of a variable of a sample (L), with their sum a node
-//   MASSES   a CTA some nodes of a variable of a sample: their sums over all slots (Z), and every live move's mass (T)
+//   MASSES   a CTA some nodes of a variable of a sample: their sums over all slots (Z), and every live move's mass (T), by them
+//   PLAIN    a CTA a sample, of a variable whose sum has no tensors: its parameters are its weights, whatever they add up to (Z: 0)
 //   SUFFIX   a CTA a sample, from a level up: below[l][q][z], what the variables under level l's node z weigh, of the columns q that the
 //            evidence above leads to -- with nothing observed there (F: kept for the session), or under a query's evidence
 //   PREFIX   a CTA a sample, from the root down: the outsides of a level's children under the evidence above it, of the columns that
@@ -553,6 +554,16 @@ __global__ void __launch_bounds__(NT) ch_masses_kernel(const MassArgs A) {      
         }
         *reinterpret_cast<float4*>(A.T + ((long)blockIdx.z * A.E + e0 + e) * 64 + z0 + 4 * i) = make_float4(y[0], y[1], y[2], y[3]);
     }
+}
+
+struct PlainArgs { float* Z; float* T; const int* eoff; int E, nv, t; };
+__global__ void __launch_bounds__(NT) ch_plain_kernel(const PlainArgs A) {
+    const int tid = threadIdx.x, lane = tid & 63;
+    float* const Z = A.Z + ((long)blockIdx.x * A.nv + A.t) * 64;
+    const float z = Z[lane];
+    for (int e = A.eoff[2 * A.t] + (tid >> 6); e < A.eoff[2 * A.t + 2]; e += NT / 64) A.T[((long)blockIdx.x * A.E + e) * 64 + lane] += z;      // (dead moves': whatever)
+    __syncthreads();
+    if (tid < 64) Z[tid] = 0.f;
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -1248,6 +1259,7 @@ struct Session {
         const int G = Chain::group(s, c->most, (int64_t)BT * s.nv <= c->sms / 2);
         const MassArgs m{s, L, part, Z, T, book, rd<int>(c->eoff), c->E, G, own};
         launch(ch_masses_kernel, mass_bytes(s, G), dim3(64 / G, s.nv, BT), NT, m);
+        for (const Sum& x : sums) if (x.id < 0 && !x.norm) launch(ch_plain_kernel, 0, dim3(BT), NT, PlainArgs{Z, T, rd<int>(c->eoff), c->E, s.nv, -1 - x.id});
         low = c->NL; begun = true;
     }
     void forget() { begun = false; base.clear(); made = Piece(); }
