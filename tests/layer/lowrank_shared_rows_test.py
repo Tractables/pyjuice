@@ -579,3 +579,71 @@ def test_children_read_in_place_compute_the_tables_bits(precision, kc, monkeypat
         for i, (u, v) in enumerate(zip(a["grads"], b["grads"])):
             assert bool(torch.isfinite(u).all()) and _rel(u, v) < 1e-5, (step, i, _rel(u, v))
         assert _rel(a["pf"], b["pf"]) < 1e-5 and _rel(a["dn"], b["dn"]) < 1e-5, step
+
+
+@pytest.mark.parametrize("kernels", [False, True])
+@pytest.mark.parametrize("wants", ["em", "tr", "one node"])
+def test_gradients_of_some_tensors_alone(kernels, wants):
+    """A differentiable call through a map of rows in which only some of the tensors require gradients: theirs, the
+    log-likelihoods and the statistics as where all of them do -- the others get none, and nothing is written for them
+    where the circuit's own gradient buffer, laid out at the rows' batch, has no room (`child_log_prior`'s slot, by
+    sample). "one node": the transitions given by node, one alone requiring its own (its layer beside others that do
+    not; the emissions likewise in one layer of a hard and a soft copy a position)."""
+    if kernels and (not torch.cuda.is_available() or shared_rows._module() is None):
+        pytest.skip("the shared-rows CUDA kernels are not available here")
+    pc, _ = _chain(True, True, "fp32")
+    ts, rows, ev, w, pmask = _inputs(False)
+    x = torch.zeros(ev.size(0), 2 * S, dtype = torch.long, device = ev.device)
+
+    def run(want):
+        """`want`: the tensors' indices that require gradients; the last position's emission, by node, those of its own."""
+        tg = [t.clone().requires_grad_(i in want) for i, t in enumerate(ts)]
+        pc.init_param_flows(flows_memory = 0.0)
+        ll = pc(x, external_params = {"em": tuple(tg[:3]), "tr": tuple(tg[3:])}, external_params_rows = rows,
+                latent_evidence_logp = ev, differentiable = True, param_flows_mask = pmask)
+        (ll.view(-1) * w).sum().backward()
+        return ll.detach().clone(), [t.grad for t in tg], pc.param_flows.clone(), pc.denom_param_flows.clone()
+
+    def by_node(want):
+        """Every node its own tensors (slices of the groups'), those of `want` alone requiring gradients."""
+        em, tr = pc.external_params_groups["em"][0], pc.external_params_groups["tr"][0]
+        hard, soft = em[0::2], em[1::2]                         # (the group's entries: a position's two copies)
+        ext, leaves = {}, {}
+        for p in range(S):
+            for ns in (hard[p], soft[p]):
+                own = (ts[0][:, p * N:(p + 1) * N], ts[1][:, p * RE:(p + 1) * RE], ts[2][:, p * K:(p + 1) * K])
+                ext[ns] = leaves[("em", p, ns is soft[p])] = tuple(
+                    t.contiguous().clone().requires_grad_(("em", p, ns is soft[p]) in want) for t in own)
+        for p in range(S - 1):
+            own = (ts[3][:, p * N:(p + 1) * N], ts[4][:, p * RT:(p + 1) * RT], ts[5][:, p * N:(p + 1) * N])
+            ext[tr[p]] = leaves[("tr", p, False)] = tuple(t.contiguous().clone().requires_grad_(("tr", p, False) in want)
+                                                          for t in own)
+        pc.init_param_flows(flows_memory = 0.0)
+        ll = pc(x, external_params = ext, external_params_rows = rows, latent_evidence_logp = ev, differentiable = True,
+                param_flows_mask = pmask)
+        (ll.view(-1) * w).sum().backward()
+        return ll.detach().clone(), {key: [t.grad for t in leaves[key]] for key in leaves}, pc.param_flows.clone(), \
+            pc.denom_param_flows.clone()
+
+    shared_rows_enabled = shared_rows.ENABLED
+    shared_rows.ENABLED = kernels
+    try:
+        if wants == "one node":
+            every = {("em", p, soft) for p in range(S) for soft in (False, True)} | {("tr", p, False) for p in range(S - 1)}
+            want = {("em", 1, True), ("tr", 0, False)}
+            full, some = by_node(every), by_node(want)
+            pairs = [(some[1][key], full[1][key], key in want) for key in every]
+        else:
+            want = {0, 1, 2} if wants == "em" else {3, 4, 5}
+            full, some = run(set(range(6))), run(want)
+            pairs = [([some[1][i]], [full[1][i]], i in want) for i in range(6)]
+            pc.external_params_grad.fill_(7.0)                  # (the circuit's gradient buffer: written by no pass)
+            run(want)
+            assert bool((pc.external_params_grad == 7.0).all())
+    finally:
+        shared_rows.ENABLED = shared_rows_enabled
+    assert _rel(some[0], full[0]) < 1e-6
+    for got, ref, wanted in pairs:
+        for a, b in zip(got, ref):
+            assert (_rel(a, b) < 1e-5) if wanted else (a is None)
+    assert _rel(some[2], full[2]) < 1e-5 and _rel(some[3], full[3]) < 1e-5

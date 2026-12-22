@@ -1418,14 +1418,17 @@ class _ExternalParamsMixin:
             self._staged_external_params_grad = grad_views
             return None
         owned = {self._ext_ns_static(ns)[1]: tensors for ns, tensors in in_place_grads.items()}
-        whole = bool(owned) and all(self._ext_ns_static(ns)[1] in owned for ns in self._staged_external_params)
+        # Only the nodes that actually got external parameters this pass -- and, where a map of rows folds the gradients,
+        # no node without a destination that has slots of the call's batch (`per_sample_slots`): the buffer is laid out at
+        # the tensors' own batch and has no room for them, and no one asked for that node's gradients (its layer makes none)
+        wanted = {ns for ns in dict.keys(self._staged_external_params)
+                  if call_batch is None or self._ext_ns_static(ns)[1] in owned or not ns.parameterization.per_sample_slots(ns)}
+        whole = bool(owned) and all(self._ext_ns_static(ns)[1] in owned for ns in wanted)
         grad_views = StagedExternalParams(self._external_params_views(
             name = "external_params_grad", batch_size = batch_size, set_value = None if whole else 0.0
         ))
-
-        # Only the nodes that actually got external parameters this pass
         for ns in list(grad_views.keys()):
-            if ns not in self._staged_external_params:
+            if ns not in wanted:
                 del grad_views[ns]
 
         if owned:

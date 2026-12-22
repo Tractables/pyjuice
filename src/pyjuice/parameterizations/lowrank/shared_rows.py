@@ -391,6 +391,8 @@ def backward(desc, layer, ns_tensors, ns_grad_tensors, node_flows, element_flows
             for g, c in zip([g for g in grads if g is not None], claims):
                 if c:
                     torch._foreach_zero_(list(g))
+        # (the kernels write every family's: one whose gradients no one asked for, into memory no one reads)
+        grads = [tuple(torch.empty_like(t) for t in fam[0][1]) if g is None else g for g, fam in zip(grads, fams)]
     want_denom = param_flows is not None and denom_param_flows is not None and desc.apply_z_correction
     tab, crow = _table(desc, layer, fams, dev, grads if want_grads else None, param_flows,
                        denom_param_flows if want_denom else None)
