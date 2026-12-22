@@ -359,7 +359,7 @@ def log_normalizers(pc, layout: Cells, gates: SessionGates) -> torch.Tensor:
                 at, n = low.nonzero(as_tuple = True)
                 lz[at, n] = torch.logsumexp(lphi[at, n // gate_bs].double() + lsig[n], dim = 1)
             rows = torch.tensor([ns._output_ind_range[0] for ns in chunk], device = dev)[:, None] + node[None, :]
-            out[:, rows.reshape(-1)] = lz.view(gates.batch, -1).float()
+            out[:, rows.reshape(-1)] = lz.reshape(gates.batch, -1).float()
     gates._logz = out
     return out
 

@@ -174,6 +174,8 @@ class DFAExactDecoder(Decoder):
 
     def _forget(self):
         self._kept, self._layouts = None, {}
+        if self._external is not None:
+            self._external.forget()
 
     def _marginal(self, data: torch.Tensor, missing: torch.Tensor, precision: str = "fp32",
                   storage: str = "auto", external = None) -> torch.Tensor:

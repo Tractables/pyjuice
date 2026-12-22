@@ -72,6 +72,11 @@ class ExternalInputs:
     evidence_batch: int = 1
     _observed_under: Optional[tuple] = None
 
+    def forget(self):
+        """Drop what was made of them with the parameters as they were (the gates' normalizers)."""
+        if self.gates is not None:
+            self.gates._logz = None
+
     def observed_under(self, prog, masses: "ClassMasses") -> np.ndarray:
         """
         bool [n] (host): the positions a query under ``masses`` (the session's :class:`ClassMasses`) plans as
