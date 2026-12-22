@@ -56,7 +56,7 @@ def test_rectangles_ranks_and_rows(kind, build_pc):
         assert torch.equal(off[k], want), (a, e)
         assert cl.total[k] == want[-1]
     lanes = cl.total[prog.reg_iv_all]
-    want_width = np.where(regions, (lanes + 15) // 16 * 16, 0)
+    want_width = np.where(regions, (stepped(lanes) + 15) // 16 * 16, 0)
     assert cl.width.tolist() == want_width.tolist()
     rows = prog.reg_rows
     assert cl.offset.tolist() == np.concatenate([[0], np.cumsum(rows * want_width)[:-1]]).tolist()
@@ -67,7 +67,7 @@ def test_rectangles_ranks_and_rows(kind, build_pc):
     assert cl.steps >= int(np.ceil(np.log2(B + 1)))
     # the inside values: the input rows first (a value per sample), then the regions given, as the top-down values'
     mars, inputs = cl.mars, (cc.backend.input_range[1] * B + 15) // 16 * 16
-    want_width = np.where(inside, (lanes + 15) // 16 * 16, 0)
+    want_width = np.where(inside, (stepped(lanes) + 15) // 16 * 16, 0)
     assert mars["sum_widths"].tolist() == want_width.tolist()
     assert mars["sum_offsets"].tolist() == (inputs + np.concatenate([[0], np.cumsum(rows * want_width)[:-1]])).tolist()
     assert mars["node_size"] == inputs + int((rows * want_width).sum())
@@ -76,19 +76,26 @@ def test_rectangles_ranks_and_rows(kind, build_pc):
     assert mars["lanes"] == int(lanes[inside].max(initial = 0))
 
 
+def stepped(x):
+    """Every number of ``x`` rounded up to a multiple of 4, past 63 of 1/8 of the power of 2 below it (``pyjuice.utils.launches.bounded``)."""
+    x = np.asarray(x, dtype = np.int64)
+    g = np.maximum(4, 2 ** np.maximum(np.floor(np.log2(np.maximum(x, 1))).astype(np.int64) - 3, 0))
+    return (x + g - 1) // g * g
+
+
 def _reference_layout(total, regions, inside, reg_iv, reg_rows, pad, slots, elem_rows, align, base):
-    """compact_layout's host arrays as numpy computes them (the layout's helpers before `_layout_host`)."""
+    """compact_layout's host arrays as numpy computes them (the layout's helpers before `_layout_host`): rows as wide as their lanes in steps (:func:`stepped`)."""
     aligned = lambda x: (np.asarray(x, dtype = np.int64) + align - 1) // align * align
     lanes = total[reg_iv]
 
     def of(keep):
-        width = np.where(keep, aligned(lanes), 0)
+        width = np.where(keep, aligned(stepped(lanes)), 0)
         offset = np.zeros(len(width), dtype = np.int64)
         np.cumsum((reg_rows * width)[:-1], out = offset[1:])
         ivs = np.zeros(len(total), dtype = bool)
         ivs[reg_iv[keep]] = True
         group = np.where(np.append(ivs, False)[pad], np.append(total, 0)[pad], 0).max(axis = 1)
-        widths = aligned(np.maximum(group, slots))
+        widths = aligned(np.maximum(stepped(group), slots))
         return (width, offset, ivs, widths, int((elem_rows * widths).max(initial = 0)), int((reg_rows * width).sum()),
                 int(lanes[keep].max(initial = 0)))
 

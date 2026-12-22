@@ -57,10 +57,14 @@ import torch
 from numba import njit
 
 from ...compiled.program import TRANS_COLS
+from .planners import flat
 from .planners.cuts import IndexLists, cut_parts, cut_sizes
 from .planners.forward import _forward_steps, forward_sizes
 from .planners.top_down import _mode_workspace, _top_down_modes, _top_down_steps, _top_down_tables, class_weight_writes
 
+
+#: whether queries are planned in one go where :mod:`.planners.flat` can (the same plans; their steps' objects made for whoever asks)
+FLAT_PLANS = True
 
 #: query plans a Program keeps (the most recently used): at least this many, and at least ``PLANS_PER_POSITION`` per
 #: position -- a decoding step is a plan of its own (a forward one and a top-down one), so decoding every position
@@ -90,6 +94,7 @@ class QueryPlan:
         launches read (:func:`input_reads`), the only ones a query computes, and ``input_positions`` those (bool,
         host)
     :ivar sizes, part_slots: what this program's automaton says of them (:func:`~.backend.planners.forward.forward_sizes`)
+    :ivar calls: the forward pass's launch sites' calls in order (:func:`~.native.forward_calls`), listed when it first runs
     """
 
     steps: list
@@ -105,6 +110,7 @@ class QueryPlan:
     input_positions: Optional[np.ndarray] = None
     sizes: list = field(default_factory = list)
     part_slots: list = field(default_factory = list)
+    calls: Optional["Calls"] = None
 
 
 @dataclass
@@ -136,6 +142,7 @@ class TopDownPlan:
     :ivar input_reads: bool [n] (host): the positions whose input values its launches read (:func:`input_reads`)
     :ivar fold_part, fold_ptr: int64 (host): what the sizes of its fold launches' cuts are the most of
         (:func:`~.backend.planners.cuts.cut_parts`), and ``fold_sizes`` those, of this program's automaton
+    :ivar calls: the pass's launch sites' calls in order (:func:`~.native.top_down_calls`), listed when it first runs
     """
 
     steps: list
@@ -154,6 +161,7 @@ class TopDownPlan:
     fold_part: Optional[np.ndarray] = None
     fold_ptr: Optional[np.ndarray] = None
     fold_sizes: list = field(default_factory = list)
+    calls: Optional["Calls"] = None
 
 
 def _stage_inputs(stages, out: np.ndarray):
@@ -288,12 +296,16 @@ def query_plan(prog, observed: np.ndarray, targets: Optional[np.ndarray], valid:
     """
     td, td_key = None, None
     tbytes = None if targets is None else targets.tobytes()
+    in_one = FLAT_PLANS and flat.applies(prog, None if top_down is None else top_down["program"])
     if top_down is not None:
         h, scoring = top_down["held"], top_down.get("scoring", False)
         td_key = ("top_down", tbytes, top_down["once"].tobytes(), top_down["valid"].tobytes(),
                   None if h is None else h.tobytes(), scoring)
         td = prog.plans.get(td_key)
-        if td is None:
+        if td is None and in_one:
+            td = flat.plan_down(prog, top_down["program"], targets, top_down["once"], top_down["valid"], h, scoring)
+            _keep(prog, td_key, td)
+        elif td is None:
             shared = prog.assembly.plans.get(td_key)
             if shared is None:
                 shared = top_down_plan(prog, top_down["program"], targets, top_down["once"], top_down["valid"], h, scoring)
@@ -307,6 +319,10 @@ def query_plan(prog, observed: np.ndarray, targets: Optional[np.ndarray], valid:
     plan = prog.plans.get(key)
     if plan is not None:
         prog.plans.move_to_end(key)
+        return plan
+    if in_one:
+        plan = flat.plan_up(prog, observed, targets, valid, prior, held, td)
+        _keep(prog, key, plan)
         return plan
     shared = prog.assembly.plans.get(key)
     if shared is None:

@@ -29,6 +29,7 @@ from pyjuice.constraints.inference.dfa_exact.queries import marginal as M
 from pyjuice.constraints.inference.dfa_exact.kernels.live import liveness
 from pyjuice.constraints.inference.dfa_exact.kernels.common import NODE_TILE, TEMP, IndexList, node_tiles, pack_aligned
 from pyjuice.constraints.inference.dfa_exact.kernels.prod import Launch
+from pyjuice.constraints.inference.dfa_exact.queries.backend.planners.flat import DownCalls, FlatPlan, FlatTopDown, UpCalls
 from pyjuice.constraints.inference.dfa_exact.queries.backend.plans import (TopDownPlan, free_regions,
                                                                          per_sample_intervals, prior_regions,
                                                                          query_plan, top_down_free, top_down_prior)
@@ -312,6 +313,15 @@ def device_tensors(obj):
     elif dataclasses.is_dataclass(obj) and not isinstance(obj, Launch):
         for f in dataclasses.fields(obj):
             yield from device_tensors(getattr(obj, f.name))
+    elif isinstance(obj, (FlatPlan, FlatTopDown)):                          # what a pass reads of it, and its steps
+        names = ("reg_prior", "input_reads", "top_down") if isinstance(obj, FlatPlan) else ("once_iv", "dead")
+        for x in [getattr(obj, name) for name in names] + [obj.calls, obj.steps]:
+            yield from device_tensors(x)
+    elif isinstance(obj, (UpCalls, DownCalls)):
+        for i in range(len(obj)):
+            lists = obj.lists(i)
+            assert [0 if t is None else t.data_ptr() for t in lists] == obj.own[i].tolist()     # (the addresses the launches get)
+            yield from device_tensors(lists)
 
 
 @pytest.mark.parametrize("kind", list(KINDS))
@@ -396,21 +406,23 @@ def test_walk_launches_run_node_tiles(kind, build_pc):
         cc.conditional(data, missing, missing & (torch.rand(missing.shape, generator = g) < 0.5))
     for plan in prog.plans.values():
         plan = getattr(plan, "top_down", plan)
-        if not isinstance(plan, TopDownPlan):
+        if not isinstance(plan, (TopDownPlan, FlatTopDown)):
             continue
-        for kind_, _, layers in plan.steps:
-            if kind_ != "prod":
-                continue
-            for _, stages, _, _ in layers:
-                for once, sample, cws in stages:
-                    seen = {}
-                    for la, item in list(once) + list(sample) + [(la, item) for la, item, _ in cws]:
-                        if la.form not in ("input_block", "block_input") or item is None:
-                            continue
-                        rows = check_tiles(la, item.tensor.cpu().numpy(), item.height)
-                        assert not rows & seen.get(id(la), set())
-                        seen[id(la)] = seen.get(id(la), set()) | rows
-                        lists += 1
+        stages = [list(once) + list(sample) + [(la, item) for la, item, _ in cws]
+                  for kind_, _, layers in plan.steps if kind_ == "prod"
+                  for _, stages, _, _ in layers for once, sample, cws in stages]
+        if isinstance(plan, FlatTopDown):                                   # (and the calls its pass launches)
+            calls = [plan.calls.call(i) for i in range(len(plan.calls))]
+            stages.append([call[3:5] for call in calls if call[0] in ("down", "weights")])
+        for launches in stages:
+            seen = {}
+            for la, item in launches:
+                if la.form not in ("input_block", "block_input") or item is None:
+                    continue
+                rows = check_tiles(la, item.tensor.cpu().numpy(), item.height)
+                assert not rows & seen.get(id(la), set())
+                seen[id(la)] = seen.get(id(la), set()) | rows
+                lists += 1
     if kind in ("pd", "hand"):
         assert lists > 0
 

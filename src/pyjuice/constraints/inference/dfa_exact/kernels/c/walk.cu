@@ -34,6 +34,7 @@
 #include <math_constants.h>
 
 #include "tri_math.cuh"
+#include "../../../../../utils/c/launch_note.cuh"
 
 #define WTILE 16           // a node tile's rows (`common.NODE_TILE`)
 #define WIPT 2             // items per thread at once when the sums run over several parents
@@ -71,11 +72,11 @@ struct TermArgs {
     int* done;             // [T, B]: CTAs done (0 between launches)
     int* codes;            // [T, B, mw]: where a sample's token is missing, the codes its terms read, ascending
     int* ncodes;           // [T, B]: ... their number
-    int B, n, W, C, Cs, xb, mw;   // xb: a term's mass-index bits; mw: the codes
+    int B, n, W, C, Cs, xb, mw, none;   // xb: a term's mass-index bits; mw: the codes (`none`: 0, where there would be padding)
     const int* pred_class;     // every entry's class (`classes`)
     const signed char* allowed;   // [Be, n, C]: the classes a sample allows where its token is missing (`classes`)
     long long a_stride;        // a sample's flags apart (0: one set for every sample)
-    int classes;
+    int classes, nothing;
 };
 
 __global__ void __launch_bounds__(TW) ibtd_terms_kernel(TermArgs a) {
@@ -680,15 +681,17 @@ void ibtd_cuda(torch::Tensor element_flows, torch::Tensor temp_flows, torch::Ten
                 i32(pred_x, "pred_x"), i32(code, "code"), widx(obs_class), i32(ccount, "ccount"), widx(cstart),
                 i32(ccolumns, "ccolumns"), i32(crank, "crank"), terms.data_ptr<int>(), cnt.data_ptr<int>(),
                 sort ? perm.data_ptr<int>() : nullptr, done.data_ptr<int>(), codes.data_ptr<int>(),
-                ncodes.data_ptr<int>(), (int)B, (int)n, (int)W, (int)C, (int)Cs, xb, (int)mw,
+                ncodes.data_ptr<int>(), (int)B, (int)n, (int)W, (int)C, (int)Cs, xb, (int)mw, 0,
                 classes ? i32(pred_class, "pred_class") : nullptr,
                 classes ? (const signed char*)allowed.data_ptr<int8_t>() : nullptr, (long long)a_stride,
-                classes ? 1 : 0};
+                classes ? 1 : 0, 0};
     const size_t tsmem = 4 * (2 * ((mw + 31) / 32) + 1);                 // (its last CTAs' marked codes)
     TORCH_CHECK((int64_t)tsmem <= ibtd_terms_allowed(), "ibtd_cuda: ", mw, " codes, more than the term lists' CTAs mark");
+    PJ_NOTE(ibtd_terms_kernel, dim3((unsigned)cq_max, (unsigned)B, (unsigned)T), dim3(TW), tsmem, false, ta);
     ibtd_terms_kernel<<<dim3((unsigned)cq_max, (unsigned)B, (unsigned)T), TW, tsmem, stream>>>(ta);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     IbArgs a;
+    std::memset(&a, 0, sizeof a);                       // (its padding too: a recording looks for addresses in it, `launch_note.cuh`)
     a.element_flows = element_flows.data_ptr<float>();
     a.temp_flows = temp_flows.data_ptr<float>();
     a.node_flows = node_flows.data_ptr<float>();
@@ -764,6 +767,7 @@ void ibtd_cuda(torch::Tensor element_flows, torch::Tensor temp_flows, torch::Ten
     do { \
         TORCH_CHECK(smem <= (ibtd_allowed<GG, WW>()), "ibtd_cuda: ", smem, \
                     " bytes of dynamic shared memory, more than the device takes"); \
+        pj_note::launch(ibtd_kernel<GG, WW>, grid, dim3((unsigned)threads), (size_t)smem, false, a); \
         ibtd_kernel<GG, WW><<<grid, (unsigned)threads, (size_t)smem, stream>>>(a); \
     } while (0)
 #define IBTD_DEFERRED(GG) \
@@ -775,6 +779,7 @@ void ibtd_cuda(torch::Tensor element_flows, torch::Tensor temp_flows, torch::Ten
                                                                      (size_t)smem_full)); \
         const int64_t most = defer_ctas > 0 ? defer_ctas : std::max(per_sm, 1) * (int64_t)num_sms(); \
         const int64_t ctas = std::min<int64_t>(units, most); \
+        pj_note::launch(ibtd_deferred_kernel<GG>, dim3((unsigned)ctas), dim3((unsigned)threads), (size_t)smem_full, false, a); \
         ibtd_deferred_kernel<GG><<<(unsigned)ctas, (unsigned)threads, (size_t)smem_full, stream>>>(a); \
     } while (0)
     if (warps) {

@@ -86,6 +86,11 @@ class Cut:
     at: int
     count: int
 
+    def counted(self, count: int) -> "Cut":
+        """This cut, of one chunk, with ``count`` for its number of steps (the same, as a launch site being recorded is to see it: :class:`pyjuice.utils.launches.Count`)."""
+        (first, end, job, sel, _), = self.chunks
+        return Cut([(first, end, job, sel, count)], self.groups, self.at, count)
+
 
 @triton.jit
 def _out_ptr(row, element_mars, temp, out_first, out_width, temp_width, OUT_TEMP: tl.constexpr):

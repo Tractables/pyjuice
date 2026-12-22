@@ -229,12 +229,14 @@ def _bf16_weights(copies: dict, blocks, params, E, BS, stacked):
 PER_SAMPLE_MIN_LANES = 256
 
 
-def sample_spans(compact, iv: int, ncols: int, shared: bool) -> Optional[list]:
-    """The ``(sample, first lane, lanes)`` by which a compact row of interval ``iv`` (``ncols`` lanes) multiplies
-    sample by sample -- one span of sample 0 over every lane when the gates are every sample's (``shared``) --, or None
-    when its rows are too narrow for it (:data:`PER_SAMPLE_MIN_LANES`)."""
-    if ncols < PER_SAMPLE_MIN_LANES * (1 if shared else compact.B):
-        return None
+def narrow(compact, iv: int, shared: bool) -> bool:
+    """Whether the compact rows of interval ``iv`` are too narrow to multiply sample by sample (:data:`PER_SAMPLE_MIN_LANES`; ``shared``: the gates are every sample's)."""
+    return compact.lanes([iv]) < PER_SAMPLE_MIN_LANES * (1 if shared else compact.B)
+
+
+def sample_spans(compact, iv: int, ncols: int, shared: bool) -> list:
+    """The ``(sample, first lane, lanes)`` by which a compact row of interval ``iv`` (``ncols`` lanes; not :func:`narrow`) multiplies
+    sample by sample -- one span of sample 0 over every lane when the gates are every sample's (``shared``)."""
     if shared:
         return [(0, 0, ncols)]
     off = compact.sample_offsets(iv)

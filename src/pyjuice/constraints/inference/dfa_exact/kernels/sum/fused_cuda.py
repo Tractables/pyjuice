@@ -146,15 +146,15 @@ def _cuda_plan(params, pids, num_blocks, gated, g, num_edges, max_cols, block_si
             precision not in ("tf32", "tf32x3") or \
             (gated is not None and (gated["node_gate"] < block_size or not gated["uniform"].get(32, False))):
         return None                                      # (external parameters: a cell per node block and chunk)
-    shape = _cuda_shape(num_blocks, max_cols)
-    if shape is None:
-        return None
-    tn, tiles = shape
     from ..c import get_module
     mod = get_module()
     tables = _cuda_tables(pids, g[0] if gated is not None else None) if mod is not None else None
     if tables is None:
         return None
+    shape = _cuda_shape(num_blocks, max_cols)            # (the count last: a launch that is not this kernel's does not go by it)
+    if shape is None:
+        return None
+    tn, tiles = shape
     ops = _cuda_operands(precision, frags, bf16)
     split = _cuda_shares(mod, dev, False, gated is not None, precision, ops, tn, tiles, tables[2], tables[3])
     if split is None:
@@ -275,9 +275,9 @@ def _cuda_td_tables(tables: dict, gt: Optional[dict], cbs: int):
     return hit[2]
 
 
-def _cuda_td_plan(tables, gt, idx, block_size, cbs, max_cols, TILE_I, precision, dev, params,
+def _cuda_td_plan(tables, gt, num_blocks, block_size, cbs, max_cols, TILE_I, precision, dev, params,
                   frags: Optional[dict] = None, bf16: bool = False) -> Optional[tuple]:
-    """``(module, tables, tn, split, wfrag)`` if a fused top-down launch is the CUDA kernel's: child blocks of 32
+    """``(module, tables, tn, split, wfrag)`` if a fused top-down launch of ``num_blocks`` child blocks is the CUDA kernel's: child blocks of 32
     children or a multiple (read in slices of 32, :func:`_cuda_td_tables`) under the same parent node blocks of 32,
     none log-added (with external parameters, every slice in one child gate and a parent block in one node gate), see
     :data:`CUDA_MIN_TILES` -- else None. ``wfrag``: the weights ``params`` in the kernel's fragment order
@@ -285,15 +285,15 @@ def _cuda_td_plan(tables, gt, idx, block_size, cbs, max_cols, TILE_I, precision,
     if block_size != 32 or cbs % 32 or TILE_I != 32 or precision not in ("tf32", "tf32x3") or \
             (gt is not None and (gt["node_gate"] < block_size or not gt["uniform"].get(32, False))):
         return None
-    shape = _cuda_shape((tables["cb_row"].numel() if idx is None else idx.numel()) * (cbs // 32), max_cols)
-    if shape is None:
-        return None
-    tn, tiles = shape
     from ..c import get_module
     mod = get_module()
     td = _cuda_td_tables(tables, gt, cbs) if mod is not None else None
     if td is None:
         return None
+    shape = _cuda_shape(num_blocks * (cbs // 32), max_cols)   # (the count last: a launch that is not this kernel's does not go by it)
+    if shape is None:
+        return None
+    tn, tiles = shape
     ops = _cuda_operands(precision, frags, bf16)
     split = _cuda_shares(mod, dev, True, gt is not None, precision, ops, tn, tiles, td[5], td[6])
     if split is None:
@@ -302,15 +302,24 @@ def _cuda_td_plan(tables, gt, idx, block_size, cbs, max_cols, TILE_I, precision,
                                                                        ops == "bf16")
 
 
+def slices(idx: torch.Tensor, cbs: int) -> torch.Tensor:
+    """The slices of 32 children of the child blocks (of ``cbs`` children) an index list names, int64 (the list itself where a block is one); kept with the list."""
+    sl = max(cbs // 32, 1)
+    if sl == 1:
+        return idx
+    kept = getattr(idx, "_slices", None)
+    if kept is None or kept[0] != sl:
+        kept = idx._slices = (sl, (idx.long()[:, None] * sl + torch.arange(sl, device = idx.device)[None, :]).reshape(-1))
+    return kept[1]
+
+
 def _cuda_top_down(plan, element_flows, node_flows, params, tables, regions, elem_first, elem_width, batch_size,
                    max_cols, precision, liveness, idx, gated, gl):
     """The fused top-down launch ``plan`` (:func:`_cuda_td_plan`) on the CUDA kernel: the parents' chunks once, by the
     pre-pass, then the products. ``gl``: the launch's :func:`gate_launch` arguments past the edges'."""
     mod, (rows, rreg, colreg, wbase, cells, npar, affine, wstride, sl), tn, split, wfrag = plan
     dev = element_flows.device
-    sel = None
-    if idx is not None:                                  # (the index list's child blocks' slices)
-        sel = (idx.long()[:, None] * sl + torch.arange(sl, device = dev)[None, :]).reshape(-1)
+    sel = None if idx is None else slices(idx, 32 * sl)     # (the index list's child blocks' slices)
     num_blocks = rows.numel() if sel is None else sel.numel()
     lanes = liveness.lanes if liveness is not None else None
     perm, reg_perm, reg_live = (lanes.perm, lanes.reg_first, lanes.reg_live) if lanes is not None else (rows,) * 3

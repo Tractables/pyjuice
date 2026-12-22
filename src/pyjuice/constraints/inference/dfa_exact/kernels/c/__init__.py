@@ -11,6 +11,8 @@ import warnings
 
 import torch
 
+from pyjuice.utils.launches import seen
+
 ENABLE_CUDA_KERNELS = os.environ.get("PYJUICE_DISABLE_CUDA_KERNELS", "0") != "1"
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -34,11 +36,11 @@ def get_module():
         return None
     from pyjuice.utils.cuda_ext import jit_load
     try:
-        _module = jit_load("pyjuice_dfa_exact_cuda", sources = [os.path.join(_THIS_DIR, "fused_sum.cu"),
-                                                                os.path.join(_THIS_DIR, "liveness.cu"),
-                                                                os.path.join(_THIS_DIR, "walk.cu")],
-                           extra_cuda_cflags = ["-O3", f"-arch=sm_{cc[0]}{cc[1]}", "--use_fast_math", "-DNDEBUG"],
-                           verbose = False)
+        _module = seen(jit_load("pyjuice_dfa_exact_cuda", sources = [os.path.join(_THIS_DIR, "fused_sum.cu"),
+                                                                     os.path.join(_THIS_DIR, "liveness.cu"),
+                                                                     os.path.join(_THIS_DIR, "walk.cu")],
+                                extra_cuda_cflags = ["-O3", f"-arch=sm_{cc[0]}{cc[1]}", "--use_fast_math", "-DNDEBUG"],
+                                verbose = False), "fused_sum_cuda", "liveness_cuda", "liveness_wide_cuda", "ibtd_cuda")
     except Exception as e:
         warnings.warn(f"pyjuice CUDA kernel 'pyjuice_dfa_exact_cuda' failed to compile ({type(e).__name__}: {e}). "
                       f"The dfa_exact backend runs its Triton sum kernels instead.", RuntimeWarning)
@@ -65,10 +67,10 @@ def get_class_weights_module():
         return None
     from pyjuice.utils.cuda_ext import jit_load
     try:
-        _cw_module = jit_load("pyjuice_dfa_exact_class_weights_cuda",
-                              sources = [os.path.join(_THIS_DIR, "class_weights.cu")],
-                              extra_cuda_cflags = ["-O3", f"-arch=sm_{cc[0]}{cc[1]}", "--use_fast_math", "-DNDEBUG"],
-                              verbose = False)
+        _cw_module = seen(jit_load("pyjuice_dfa_exact_class_weights_cuda",
+                                   sources = [os.path.join(_THIS_DIR, "class_weights.cu")],
+                                   extra_cuda_cflags = ["-O3", f"-arch=sm_{cc[0]}{cc[1]}", "--use_fast_math", "-DNDEBUG"],
+                                   verbose = False), "cw_class_cuda")
     except Exception as e:
         warnings.warn(f"pyjuice CUDA kernel 'pyjuice_dfa_exact_class_weights_cuda' failed to compile "
                       f"({type(e).__name__}: {e}). The class weights run their Triton kernel instead.", RuntimeWarning)

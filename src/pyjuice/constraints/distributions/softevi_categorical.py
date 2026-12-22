@@ -32,6 +32,7 @@ import torch
 import triton
 import triton.language as tl
 
+from pyjuice.utils import launches
 from pyjuice.utils.kernel_launcher import triton_jit
 from pyjuice.utils.util import host_cdiv, host_next_power_of_2
 
@@ -346,11 +347,16 @@ def input_values(layer, x: torch.Tensor, missing: torch.Tensor, out: torch.Tenso
         Be = Vl = R_s = 1
     table_t = _transposed_table(layer)
     TN, TB = INPUT_TILES["TN"], min(INPUT_TILES["TB"], host_next_power_of_2(B))
-    _input_values_kernel[(host_cdiv(nodes, TN), host_cdiv(B, TB))](
-        out, table if table_t is None else table_t, x, miss, layer.vids, prow, lvid, srow, w, logz,
-        prow if positions is None else positions, first, nodes, B, n, num_cats, table.size(0), Vl, R_s, HAS_EV = has_ev,
-        PER_SAMPLE = Be > 1, NORMALIZE = normalize, TRANSPOSED = table_t is not None, SOME = positions is not None,
-        TN = TN, TB = TB, num_warps = INPUT_TILES["warps"])
+    given = (out, table if table_t is None else table_t, x, miss, layer.vids, prow, lvid, srow, w, logz, prow if positions is None else positions)
+    numbers = (first, nodes, B, n, num_cats, table.size(0), Vl, R_s)
+    modes = (has_ev, Be > 1, normalize, table_t is not None, positions is not None, TN, TB, INPUT_TILES["warps"])
+    _INPUT_VALUES(numbers + modes, given, lambda: _input_values_kernel[(host_cdiv(nodes, TN), host_cdiv(B, TB))](
+        *given, *numbers, HAS_EV = has_ev, PER_SAMPLE = Be > 1, NORMALIZE = normalize, TRANSPOSED = table_t is not None, SOME = positions is not None, TN = TN, TB = TB,
+        num_warps = INPUT_TILES["warps"]))
+
+
+#: the site of :func:`input_values`
+_INPUT_VALUES = launches.Site(11)
 
 
 # -------------------------------------------------------------------------------------------------

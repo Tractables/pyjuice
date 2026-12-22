@@ -303,7 +303,7 @@ def _top_down_prepass_kernel(node_flows, pre_buf, pre_cm, pre_ld, cb_ivreg, cb_i
 def fused_sum_top_down(element_flows: torch.Tensor, node_flows: torch.Tensor, params: torch.Tensor, tables: dict,
                       regions: dict, elem_first: int, elem_width: int, batch_size: int, block_size: int, cbs: int,
                       max_cols: int, precision: str, liveness = None, idx: Optional[torch.Tensor] = None,
-                      gated: Optional[dict] = None, frags: Optional[dict] = None, bf16: bool = False):
+                      gated: Optional[dict] = None, frags: Optional[dict] = None, bf16: bool = False, count: Optional[int] = None):
     """
     The top-down values of the children of a sum layer's fused node blocks (:func:`_lifted_sum_top_down_kernel`) --
     or, child blocks of 32 children or a multiple under the same parent node blocks of 32, the CUDA kernel
@@ -320,8 +320,9 @@ def fused_sum_top_down(element_flows: torch.Tensor, node_flows: torch.Tensor, pa
         the layer's gates applied
     :param frags: None, or where the CUDA kernel's fragment-ordered weights are kept (:func:`_cuda_fragments`)
     :param bf16: a CUDA launch's products on bf16 operands (see :func:`fused_sum`)
+    :param count: None, or how many child blocks that is, as a launch site being recorded sees it (:class:`pyjuice.utils.launches.Count`)
     """
-    num_blocks = tables["cb_row"].numel() if idx is None else idx.numel()
+    num_blocks = count if count is not None else tables["cb_row"].numel() if idx is None else idx.numel()
     tm, te, tb, warps, stages = _TILES[precision]
     TILE_C = min(tm, max(16, host_next_power_of_2(cbs)))
     TILE_I = min(te, max(16, host_next_power_of_2(block_size)))
@@ -333,7 +334,7 @@ def fused_sum_top_down(element_flows: torch.Tensor, node_flows: torch.Tensor, pa
             TILE_I = min(TILE_I, max(16, gt["node_gate"]))                         # at once, when 16 or more
     num_ctiles = host_cdiv(cbs, TILE_C)
     num_col_tiles = host_cdiv(max_cols, TILE_B)
-    plan = _cuda_td_plan(tables, gt, idx, block_size, cbs, max_cols, TILE_I, precision, element_flows.device, params,
+    plan = _cuda_td_plan(tables, gt, num_blocks, block_size, cbs, max_cols, TILE_I, precision, element_flows.device, params,
                          frags, bf16)
     if plan is not None:
         _cuda_top_down(plan, element_flows, node_flows, params, tables, regions, elem_first, elem_width, batch_size,

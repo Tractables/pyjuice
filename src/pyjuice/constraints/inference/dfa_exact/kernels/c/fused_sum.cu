@@ -44,6 +44,7 @@
 #include <c10/cuda/CUDAException.h>
 #include <math_constants.h>
 #include <cuda_bf16.h>
+#include "../../../../../utils/c/launch_note.cuh"
 
 // Programmatic dependent launch (sm_90 on; elsewhere the launches are plain and these do nothing): the pre-pass, the
 // fused sum and its merge each launch while the launch before them runs. The pre-pass waits for it (`pdl_wait`) first
@@ -74,7 +75,7 @@ __device__ __forceinline__ void pdl_trigger() {
 // An index table of either width (the backend's tables are int32 or int64)
 struct Idx {
     const void* p;
-    int wide;
+    int wide, none;                                      // (`none`: 0, where there would be padding)
     __device__ __forceinline__ long long operator[](long long i) const {
         return wide ? reinterpret_cast<const long long*>(p)[i] : (long long)reinterpret_cast<const int*>(p)[i];
     }
@@ -82,7 +83,7 @@ struct Idx {
 
 static Idx idx_of(const torch::Tensor& t) {
     TORCH_CHECK(t.scalar_type() == torch::kInt64 || t.scalar_type() == torch::kInt32, "index tables: int32 or int64");
-    return Idx{t.data_ptr(), t.scalar_type() == torch::kInt64 ? 1 : 0};
+    return Idx{t.data_ptr(), t.scalar_type() == torch::kInt64 ? 1 : 0, 0};
 }
 
 
@@ -859,6 +860,7 @@ static void launch_dependent(void (*kernel)(Args), dim3 grid, size_t smem, cudaS
     at[0].id = cudaLaunchAttributeProgrammaticStreamSerialization;
     at[0].val.programmaticStreamSerializationAllowed = 1;
     lc.attrs = at; lc.numAttrs = pdl_supported() ? 1 : 0;
+    PJ_NOTE(kernel, grid, dim3(THREADS), smem, pdl_supported(), a);
     C10_CUDA_CHECK(cudaLaunchKernelEx(&lc, kernel, a));
 }
 
@@ -922,6 +924,7 @@ void fused_sum_cuda(bool td, torch::Tensor out0, torch::Tensor out1, torch::Tens
                           (bf || wfrag.scalar_type() == torch::kFloat32)),
                 "fragment-ordered weights: fp32 (TF32) or bf16, as many as the weights, not at fp32");
     Args a;
+    std::memset(&a, 0, sizeof a);                       // (its padding too: a recording looks for addresses in it, `launch_note.cuh`)
     a.out0 = out0.data_ptr<float>();
     a.out1 = out1.data_ptr<float>();
     a.weights = weights.data_ptr<float>();
@@ -1045,6 +1048,7 @@ void fragment_weights(torch::Tensor weights, torch::Tensor frag, torch::Tensor w
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
     const long long* wb = reinterpret_cast<const long long*>(wbase.data_ptr<int64_t>());
     const float* w = weights.data_ptr<float>();
+    PJ_NOTE_UNSEEN();                                    // (a copy made once, kept: not a launch site's)
     if (bf) {
         __nv_bfloat16* f = reinterpret_cast<__nv_bfloat16*>(frag.data_ptr());
         if (td)
@@ -1118,6 +1122,7 @@ void ibtd_cuda(torch::Tensor element_flows, torch::Tensor temp_flows, torch::Ten
 int64_t ibtd_smem_max();
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("set_note", &pj_note::set_note, "who sees the launches while a launch site is recorded (`pyjuice.utils.launches`)");
     m.def("fused_sum_cuda", &fused_sum_cuda,
           "a fused sum launch (forward, or top-down) of blocks of 32 over the same chunks, from the pre-pass's");
     m.def("ctas_per_sm", &ctas_per_sm, "how many CTAs of a direction's kernel an SM holds at once");

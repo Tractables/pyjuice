@@ -82,7 +82,8 @@ class PriorPool:
         self.iv_floats = None                         # an interval's regions' extents together
         self.iv_regions = None                        # an interval's regions
         self._version = 0                             # counts changes of the extents
-        self._table = None                            # (version, offsets host, offsets device)
+        self._table = None                            # (version, what `table` gives)
+        self._whole = False                           # whether every region has room: nothing is ever evicted
 
     def reset(self):
         """Every value dropped (their validity withdrawn by the caller); the buffer kept."""
@@ -117,7 +118,8 @@ class PriorPool:
         self.state._storage["prior_mars"] = self.buffer
         self.free = [(0, floats)]
         self.stride = 1
-        if floats < full:                              # segmented: the stride by what the pool holds
+        self._whole = floats >= full
+        if not self._whole:                            # segmented: the stride by what the pool holds
             self.stride = self._stride(prog.iv_depth, floats)
         self._version += 1
 
@@ -223,6 +225,8 @@ class PriorPool:
         """Whether the values of the intervals ``ivs`` (bool [sum intervals]) fit the pool -- beside the checkpoints
         it holds, unless ``checkpoints`` is False (then they may be evicted)."""
         self._open()
+        if self._whole:
+            return True
         keep = ivs | (self._held() & self._checkpoints()) if checkpoints else ivs
         return int(self.iv_floats[keep].sum()) <= self.buffer.numel()
 
@@ -253,6 +257,8 @@ class PriorPool:
         """Extents for the values ``plan`` computes (:attr:`~.queries.backend.plans.QueryPlan.todo`), the ones it
         reads (``prior_read``) kept meanwhile and the others evicted as needed; then :meth:`table`."""
         self._open()
+        if self._whole and not plan.todo.numpy().any():   # (nothing to place, nothing it could cost)
+            return self.table()
         prog, valid = self.state._backend.program(), self.state._prior_valid
         self.queries += 1
         pinned = plan.prior_read
@@ -291,11 +297,11 @@ class PriorPool:
         """Where the values kept once are: ``mars`` (the pool), every sum region's ``offset`` there (-1 for one
         without an extent) and ``width`` (Python ints), ``offset_t`` / ``width_t`` on the device."""
         self._open()
-        layout = self.state.batch_layout(1)
         if self._table is None or self._table[0] != self._version:
+            layout = self.state.batch_layout(1)
             offsets = np.full(len(layout["sum_widths"]), -1, dtype = np.int64)
             if self.extents:
                 offsets[list(self.extents)] = [extent[0] for extent in self.extents.values()]
-            self._table = (self._version, offsets.tolist(), torch.from_numpy(offsets).to(self.state._device))
-        return dict(mars = self.buffer, offset = self._table[1], width = layout["sum_widths"], offset_t = self._table[2],
-                    width_t = layout["sum_widths_t"])
+            self._table = (self._version, dict(mars = self.buffer, offset = offsets.tolist(), width = layout["sum_widths"],
+                                               offset_t = torch.from_numpy(offsets).to(self.state._device), width_t = layout["sum_widths_t"]))
+        return self._table[1]

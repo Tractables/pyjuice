@@ -27,7 +27,9 @@ import triton
 import triton.language as tl
 from numba import njit
 
+from pyjuice.utils import launches
 from pyjuice.utils.kernel_launcher import triton_jit
+from pyjuice.utils.launches import bounded
 from pyjuice.utils.util import host_next_power_of_2
 
 from ..compiled.tables import ALIGN
@@ -221,9 +223,18 @@ class CompactLayout:
     off_host: Optional[np.ndarray] = None
 
     def lanes(self, ivs) -> int:
-        """The most lanes per row of the intervals ``ivs`` (``prog.intervals``' numbers; 0 for none)."""
+        """A bound on the lanes per row of the intervals ``ivs`` (``prog.intervals``' numbers; 0 for none): the most any has, in steps
+        (:func:`~pyjuice.utils.launches.bounded`)."""
         ivs = np.asarray(ivs, dtype = np.int64)
-        return int(self.total[ivs].max()) if ivs.size else 0
+        return bounded(int(self.total[ivs].max())) if ivs.size else 0
+
+    def most(self, at) -> int:
+        """A bound on a sample's live columns at the boundaries ``at``: the most, in the same steps."""
+        return bounded(int(self.max_count[at].max()))
+
+    def most_lanes(self, a, e) -> int:
+        """A bound on a sample's lanes of an interval ``[a[k], e[k])``, any ``k``: the most, in the same steps."""
+        return bounded(int((self.max_count[a] * self.max_count[e]).max()))
 
     def row_width(self, ivs, slots: int) -> int:
         """The width of rows that hold the compact values of the intervals ``ivs``, or a batch of one's ``slots``."""
@@ -257,6 +268,19 @@ class CompactLayout:
         return ident[:size]
 
 
+def rectangles_size(prog, B: int) -> int:
+    """The int64 numbers :func:`rectangles` writes: every interval's ``off``, then (16 bytes into them, see :func:`~.common.pack_aligned`) the summary, last."""
+    K = prog.iv_ends.size(0)
+    return -(-K * (B + 1) // 2) * 2 + K + prog.n + 1
+
+
+def rectangles(prog, B: int, count: torch.Tensor, off: torch.Tensor, summary: torch.Tensor) -> None:
+    """The launch behind a :class:`CompactLayout` (:func:`_rectangles_kernel`), from a query's live columns' ``count``."""
+    K, n = prog.iv_ends.size(0), prog.n
+    _rectangles_kernel[(max(K, n + 1),)](off, count, prog.iv_ends, summary, K, B, n,
+                                         TILE = min(1024, max(32, host_next_power_of_2(B))), num_warps = 4)
+
+
 def compact_layout(backend, liveness, regions: np.ndarray, inside: Optional[np.ndarray] = None) -> CompactLayout:
     """
     The :class:`CompactLayout` of a query: every interval's rectangles from its liveness (one launch, and the lists
@@ -266,16 +290,17 @@ def compact_layout(backend, liveness, regions: np.ndarray, inside: Optional[np.n
     live columns, for the grids -- with every sample's first lanes (:meth:`CompactLayout.sample_offsets`).
     """
     prog = backend.program()
-    B, n = liveness.B, prog.n
+    B = liveness.B
     count, start, columns = liveness.lists(rank = True)
     K = prog.iv_ends.size(0)
-    at = -(-K * (B + 1) // 2) * 2                       # (the summary 16 bytes into the buffer, see pack_aligned)
-    both = torch.empty(at + K + n + 1, dtype = torch.int64, device = prog.dev)
-    off, summary = both[:K * (B + 1)].view(K, B + 1), both[at:]
-    _rectangles_kernel[(max(K, n + 1),)](off, count, prog.iv_ends, summary, K, B, n,
-                                         TILE = min(1024, max(32, host_next_power_of_2(B))), num_warps = 4)
-    host = both.cpu().numpy()
-    total, max_count = host[at:at + K], host[at + K:]
+    if liveness.rectangles is not None:                                     # launched with the sweeps
+        off, host = liveness.rectangles.off, liveness.rectangles.wait()
+    else:
+        both = torch.empty(rectangles_size(prog, B), dtype = torch.int64, device = prog.dev)
+        off = both[:K * (B + 1)].view(K, B + 1)
+        rectangles(prog, B, count, off, both[-(K + prog.n + 1):])
+        host = both.cpu().numpy()
+    total, max_count = host[-(K + prog.n + 1):-(prog.n + 1)], host[-(prog.n + 1):]
     mars = inside is not None
     regions = np.ascontiguousarray(regions, dtype = bool)
     keep_in = np.ascontiguousarray(inside, dtype = bool) if mars else regions
@@ -284,8 +309,7 @@ def compact_layout(backend, liveness, regions: np.ndarray, inside: Optional[np.n
                                                           prog.reg_iv_all, prog.reg_rows, prog.elem_iv_pad,
                                                           prog.elem_slots, prog.elem_rows, ALIGN,
                                                           int(_aligned(backend.input_range[1] * B)))
-    dev = torch.from_numpy(buf).to(prog.dev)                                # (the host arrays below, in one copy)
-    tables = [dev[i * R:i * R + len(regions)] for i in range(5 if mars else 3)]
+    tables = launches.on_device([buf[i * R:i * R + len(regions)] for i in range(5 if mars else 3)], prog.dev)
     if mars:
         mars = dict(input_offset = 0, sum_offsets = m_offsets, sum_widths = m_width, node_size = m_size,
                     element_widths = m_elem.tolist(), element_size = m_elem_size, lanes = m_lanes, ivs = m_ivs,
@@ -299,9 +323,18 @@ def compact_layout(backend, liveness, regions: np.ndarray, inside: Optional[np.n
 
 
 @njit(cache = True)
+def _bounded(x):
+    """:func:`~pyjuice.utils.launches.bounded`."""
+    g = 4
+    while g * 16 <= x:
+        g *= 2
+    return (x + g - 1) // g * g
+
+
+@njit(cache = True)
 def _region_layout(keep, lanes, total, reg_iv, reg_rows, elem_pad, elem_slots, elem_rows, align):
     """For the sum regions ``keep`` (bool) a query keeps per sample, of ``lanes`` lanes a row each (``total``: every
-    interval's): their rows' widths (the lanes aligned; 0 for the others), places (the regions' rows one after the
+    interval's): their rows' widths (the lanes in the steps of :meth:`CompactLayout.lanes`, aligned; 0 for the others), places (the regions' rows one after the
     other: ``offset``), the intervals they cover (bool [intervals]), every product layer group's row width (as wide as
     its products' compact values under those intervals -- ``elem_pad`` its intervals, padded past the last --, or its
     slots) and the widest group's floats, the regions' floats and their most lanes."""
@@ -312,7 +345,7 @@ def _region_layout(keep, lanes, total, reg_iv, reg_rows, elem_pad, elem_slots, e
     for r in range(R):
         offset[r] = size
         if keep[r]:
-            width[r] = (lanes[r] + align - 1) // align * align
+            width[r] = (_bounded(lanes[r]) + align - 1) // align * align
             ivs[reg_iv[r]] = True
             most = max(most, lanes[r])
         size += reg_rows[r] * width[r]
@@ -325,7 +358,7 @@ def _region_layout(keep, lanes, total, reg_iv, reg_rows, elem_pad, elem_slots, e
             k = elem_pad[g, p]
             if k < K and ivs[k]:
                 widest = max(widest, total[k])
-        groups[g] = (max(widest, elem_slots[g]) + align - 1) // align * align
+        groups[g] = (max(_bounded(widest), elem_slots[g]) + align - 1) // align * align
         group_size = max(group_size, elem_rows[g] * groups[g])
     return width, offset, ivs, groups, group_size, size, most
 
@@ -395,6 +428,10 @@ def _regather_kernel(src, dst, table, parents, old_off, old_count, old_rank, off
                              other = float("-inf")), mask = rm & m[None, :])
 
 
+#: the sites of :func:`regather` and of its copies
+_REGATHER, _COPY = launches.Site(11), launches.Site(3)
+
+
 def regather(prog, old: "CompactLayout", src: torch.Tensor, new: "CompactLayout", dst: torch.Tensor,
              regions: np.ndarray, parents: torch.Tensor, dst_offset: Optional[np.ndarray] = None, rows: str = "flows"):
     """
@@ -412,13 +449,13 @@ def regather(prog, old: "CompactLayout", src: torch.Tensor, new: "CompactLayout"
                                          prog.reg_iv_all, prog.iv_ends_np, new.total)
     if table.shape[0] == 0:
         return
-    table = torch.from_numpy(table).to(prog.dev)
-    lanes = max(int(lanes), 1)
+    table, = launches.on_device([table], prog.dev)
+    lanes = bounded(max(int(lanes), 1))
     tile = min(REGATHER_TILE, max(16, host_next_power_of_2(lanes)))
     grid = (-(-lanes // tile), table.size(0), -(-int(most) // REGATHER_ROWS))
-    _regather_kernel[grid](src, dst, table, parents, old.off, old.count, old.rank, new.off, new.count, new.start,
-                           new.columns, old.B, new.B, prog.n, prog.W, new.steps, ROWS = REGATHER_ROWS,
-                           STEP = max(1, REGATHER_FLOATS // tile), TILE = tile, num_warps = 4)
+    given = (src, dst, table, parents, old.off, old.count, old.rank, new.off, new.count, new.start, new.columns)
+    _REGATHER((*grid, tile, old.B, new.B, prog.n, prog.W), given,
+              lambda: _regather_kernel[grid](*given, old.B, new.B, prog.n, prog.W, new.steps, ROWS = REGATHER_ROWS, STEP = max(1, REGATHER_FLOATS // tile), TILE = tile, num_warps = 4))
 
 
 @njit(cache = True)
@@ -485,10 +522,10 @@ def regather_into(state, prog, old: "CompactLayout", new: "CompactLayout", regio
     regather(prog, old, src, new, scratch, regions, parents, dst_offset = starts, rows = rows)
     del src
     out = allocate()
-    table = np.stack([starts[regs], new_offset[regs], sizes], axis = 1)
-    table = torch.from_numpy(np.ascontiguousarray(table, dtype = np.int64)).to(prog.dev)
-    _copy_segments_kernel[(-(-max(int(sizes.max()), 1) // COPY_TILE), regs.size)](scratch, out[name], table,
-                                                                                TILE = COPY_TILE, num_warps = 4)
+    table, = launches.on_device([np.stack([starts[regs], new_offset[regs], sizes], axis = 1)], prog.dev)
+    grid = (-(-bounded(max(int(sizes.max()), 1)) // COPY_TILE), regs.size)
+    given = (scratch, out[name], table)
+    _COPY(grid, given, lambda: _copy_segments_kernel[grid](*given, TILE = COPY_TILE, num_warps = 4))
     return out
 
 

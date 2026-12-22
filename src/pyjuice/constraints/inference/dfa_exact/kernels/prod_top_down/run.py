@@ -15,8 +15,7 @@ from ..common import NODE_TILE, SUM, grid_chunks, tensor, pdl_launch
 from ..transitions import enumerated_args
 from ..prod import compact_tiles
 from ..prod.block_block import EXACT_BELOW
-from ..prod.run import (BLOCK_BLOCK_PROGRAMS_PER_SM, BLOCK_BLOCK_TILES, PRODUCT_PRECISION, SKIP_EMPTY_TILES,
-                        _flat_tile, _tile)
+from ..prod.run import BLOCK_BLOCK_TILES, PRODUCT_PRECISION, SKIP_EMPTY_TILES, _flat_tile, _tile, block_split
 from .block_block import _block_block_top_down_compact_kernel, _block_block_top_down_kernel
 from .input_block import _block_input_top_down_kernel, _input_block_top_down_kernel
 from .launches import _copy_top_down_kernel
@@ -31,10 +30,18 @@ TOP_DOWN_TILE_LANES = 128
 TOP_DOWN_WARPS = 4
 
 
+def items(la, item) -> int:
+    """How many children -- or, of the walks (``input @ block``, ``block @ input``), node tiles of them -- a top-down launch computes under its index list ``item``."""
+    idx = tensor(item)
+    if la.form in ("input_block", "block_input"):
+        return (la.tiles if idx is None else idx).numel() // NODE_TILE
+    return la.children.size(0) if idx is None else idx.numel()
+
+
 def run_top_down(launches, bufs, prog, regions, element_flows, temp_flows, node_flows, node_mars, masses, obs_class,
                 live, elem_first: int, elem_width: int, B: int, prior: dict, skip, exact: bool, once_iv: torch.Tensor,
                 lanes = None, compact = None, tflow_width = None, inside_regions = None, inside: bool = False,
-                allowed: Optional[torch.Tensor] = None):
+                allowed: Optional[torch.Tensor] = None, count: Optional[int] = None):
     """
     The top-down pass of one product layer's stage: every :class:`TopDownLaunch` in ``launches``, each with the plan's
     index list of the children it computes (int32 on the device) or None for every one.
@@ -62,6 +69,7 @@ def run_top_down(launches, bufs, prog, regions, element_flows, temp_flows, node_
     :param allowed: None, or the classes a session's per-sample inputs leave each sample
         (:attr:`~.live.Liveness.allowed`), by which the CUDA ``input @ block`` walk drops terms
         (:func:`_input_block_cuda`)
+    :param count: None, or for one launch the number :func:`items` gives, as a launch site being recorded sees it (:class:`pyjuice.utils.launches.Count`)
     """
     temp, temp_width = bufs
     tflow_width = temp_width if tflow_width is None else tflow_width
@@ -82,7 +90,7 @@ def run_top_down(launches, bufs, prog, regions, element_flows, temp_flows, node_
         lists = dict(coff = live, ccount = live, cstart = live, ccolumns = live, csteps = 0)
     for la, item in launches:
         idx = tensor(item)
-        Cn = la.children.size(0) if idx is None else idx.numel()
+        Cn = items(la, item) if count is None else count
         indexed = dict(children_idx = la.children if idx is None else idx, INDEXED = idx is not None)
         at = 3 * la.number
         lanes_max = compact.lanes(la.host["child_ivs"]) if compact is not None else B * prog.td_most[at + 2]   # a child's most
@@ -110,7 +118,7 @@ def run_top_down(launches, bufs, prog, regions, element_flows, temp_flows, node_
             tables = (*prog.pred_lists()[:2], prog.mass_x("pred_x")) if la.form == "input_block" else \
                 (tt.entry_ptr, tt.entry_succ, prog.mass_x("entry_x"))
             for first, size in grid_chunks(host_cdiv(lanes_max, tile), 1):
-                kernel[(tiles.numel() // NODE_TILE * (height // tn), size)](
+                kernel[(Cn * (height // tn), size)](
                     element_flows, temp_flows, node_flows, node_mars, obs_class, prog.next_col_arg, prog.delta,
                     prog.state_id, prog.col_of_state, masses.table,
                     masses.row, masses.stride if sample else masses.row, *mpos, *tables, prog.width_t,
@@ -126,14 +134,12 @@ def run_top_down(launches, bufs, prog, regions, element_flows, temp_flows, node_
         elif compact is not None:                    # block @ block on compact values, a sample's rectangle at a time
             c_kind, o_kind, out_temp = la.kinds
             ends = prog.iv_ends_np[la.host["child_ivs"]]
-            rmax, cmax = int(compact.max_count[ends[:, 0]].max()), int(compact.max_count[ends[:, 1]].max())
+            rmax, cmax = compact.most(ends[:, 0]), compact.most(ends[:, 1])
             TM, TN, TK, warps = compact_tiles(rmax, cmax)
             tiles = host_cdiv(rmax, TM) * host_cdiv(cmax, TN)
             if tiles == 0:
                 continue
-            split = min(tiles, host_cdiv(BLOCK_BLOCK_PROGRAMS_PER_SM * prog.num_sms, Cn * B))
-            group = host_cdiv(tiles, max(1, split))
-            split = host_cdiv(tiles, group)
+            split, group = block_split(tiles, Cn * B, prog.num_sms)
             for first, size in grid_chunks(Cn * B * split, 0):
                 _block_block_top_down_compact_kernel[(size,)](
                     element_flows, temp_flows, node_flows, node_mars, prior["mars"], temp, prog.width_t, ivs.of,
@@ -155,9 +161,7 @@ def run_top_down(launches, bufs, prog, regions, element_flows, temp_flows, node_
                             out_temp = out_temp, side_l = side_l, E_max = E_max, X_max = X_max):
                 TM, TN, TK, warps = cfg
                 tiles = host_cdiv(E_max, TM) * host_cdiv(X_max, TN)
-                split = min(tiles, host_cdiv(BLOCK_BLOCK_PROGRAMS_PER_SM * prog.num_sms, Cn * B))
-                group = host_cdiv(tiles, max(1, split))
-                split = host_cdiv(tiles, group)
+                split, group = block_split(tiles, Cn * B, prog.num_sms)
                 for first, size in grid_chunks(Cn * B * split, 0):
                     _block_block_top_down_kernel[(size,)](
                         element_flows, tf, nf, node_mars, prior["mars"], temp, prog.width_t, ivs.of, ivs.info,

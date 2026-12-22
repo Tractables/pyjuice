@@ -11,6 +11,7 @@ import triton
 import triton.language as tl
 
 from pyjuice.constraints.distributions import find_token
+from pyjuice.utils import launches
 from pyjuice.utils.kernel_launcher import triton_jit
 from pyjuice.utils.util import host_cdiv, host_next_power_of_2
 
@@ -472,9 +473,6 @@ def score_group(out: torch.Tensor, table: torch.Tensor, w: torch.Tensor, row: to
     B = N // positions.numel()
     dev = w.device
     Cs, E = classes.num_stored, classes.num_enumerated                        # (one token each)
-    shift = torch.empty(N, C, dtype = torch.float32, device = dev)
-    zc = torch.empty(N, max(Cs, 1), dtype = torch.float32, device = dev)      # the stored classes' parts of p(e, C)
-    logz = torch.empty(N, dtype = torch.float32, device = dev)
     per_column = sample is not None
     ids = sample["ids"] if per_column else None
     weights = dict(logw = sample["logw"] if per_column else w, logw_off = sample["offset"] if per_column else rows,
@@ -485,19 +483,13 @@ def score_group(out: torch.Tensor, table: torch.Tensor, w: torch.Tensor, row: to
     modes = dict(PER_COLUMN = per_column, STRIDE = stride)
 
     # the stored classes: the shifts, the weights exponentiated, their parts of p(e, C)
+    TC, TK = min(64, max(16, host_next_power_of_2(Cs))), 64
+    ctiles = host_cdiv(Cs, TC)
+    shares, KS = 1, K
     if Cs > 0:
-        TC, TK = min(64, max(16, host_next_power_of_2(Cs))), 64
-        ctiles = host_cdiv(Cs, TC)
         shares = max(1, min(host_cdiv(2 * _num_sms(dev), N * ctiles), host_cdiv(K, SCORE_SHARE_ROWS)))
         KS = host_cdiv(host_cdiv(K, shares), TK) * TK
         shares = host_cdiv(K, KS)
-        part = torch.empty(N * ctiles * shares * 3 * TC if shares > 1 else 1, dtype = torch.float32, device = dev)
-        args = (w, row, row if rep is None else rep, class_mars, rows, columns["nodes"], positions, columns["mrow"],
-                columns["mstride"], columns["lognorm"], shift, zc, part, classes.class_of_stored32, C, K, B, KS, Cs)
-        consts = dict(TC = TC, TK = TK, SHARES = shares, SPLIT = rep is not None, num_warps = SCORE_WEIGHT_WARPS, **modes)
-        _score_weights_kernel[(N, ctiles, shares)](*args, FINISH = False, **consts)
-        if shares > 1 or rep is not None:
-            _score_weights_kernel[(N, ctiles, shares)](*args, FINISH = True, **consts)
 
     # the scores: the candidates', or the enumerated tokens' (unnormalized), with the enumerated tokens' parts of p(e, C)
     run = ids is not None and candidates is None                           # the weights' run of tokens, every one
@@ -507,44 +499,66 @@ def score_group(out: torch.Tensor, table: torch.Tensor, w: torch.Tensor, row: to
     tokens_tile = SCORE_TOKEN_TILES[N * E > SCORE_CANDIDATE_PAIRS]
     cand_tile = SCORE_CANDIDATE_TILES[N * KC > SCORE_CANDIDATE_PAIRS]
     UT = host_cdiv(E, tokens_tile[0]) if by_tokens else host_cdiv(KC, cand_tile[0]) if run and E > 0 else 0
-    uz = torch.empty(N, max(UT, 1), dtype = torch.float32, device = dev)
-    if candidates is not None or ids is not None:                           # top-k weights: their tokens alone
-        mode = (2 if ids is not None else int(per_column)) if candidates is not None else 3
-        BV, BH, warps = cand_tile
-        _score_candidates_kernel[(N, host_cdiv(KC, BV))](
-            table, w, row, shift, classes.token_class, enum["code"], positions, columns["nodes"], columns["mrow"],
-            columns["mstride"], columns["lognorm"], candidates if candidates is not None else rows, out_row, out, uz,
-            ids = ids if ids is not None else rows, N = N, K = K, V = V, C = C, B = B, KC = KC, BV = BV, BH = BH,
-            EVEN_K = K % BH == 0, WEIGHTS = mode, STEPS = max(1, int(weights["KW"]).bit_length()),
-            UZ = run and E > 0, ENUM = E > 0, num_warps = warps, **weights, **modes)
-    if by_tokens:
-        BV, BH, warps = tokens_tile
-        _score_tokens_kernel[(N, UT)](table, w, row, classes.enumerated_tokens, classes.token_class, enum["code"],
-                                      enum["tok_ptr"], enum["enum_logw"], positions, columns["nodes"], columns["mrow"],
-                                      columns["mstride"], columns["lognorm"], out_row, out, uz, N = N, K = K, V = V,
-                                      C = C, B = B, E = E, logw_stride = enum["logw_stride"], BV = BV, BH = BH,
-                                      EVEN_K = K % BH == 0, LOGW = enum["LOGW"] and per_column,
-                                      WRITE = candidates is None and ids is None, num_warps = warps, **modes)
-    _logz_kernel[(N,)](zc, uz, logz, Cs, UT, TC = min(1024, max(16, host_next_power_of_2(max(Cs, UT, 1)))),
-                       num_warps = 1)
-    if candidates is not None or ids is not None:
-        BV = cand_tile[0]
-        _normalize_kernel[(N, host_cdiv(KC, BV))](out, out_row, logz, ids if run else rows, weights["logw_off"], KC,
-                                                  V, KC, BV = BV, MODE = 1 if run else 0, num_warps = 1)
-        return logz
-    if E > 0:                                                               # (the enumerated tokens: written already)
-        BV = tokens_tile[0]
-        _normalize_kernel[(N, UT)](out, out_row, logz, classes.enumerated_tokens, rows, E, V, V, BV = BV, MODE = 2,
-                                   num_warps = 1)
-    if Cs > 0:                                                              # the stored classes' tokens, in tiles
-        dtype = "bf16" if table.dtype == torch.bfloat16 else "fp32"
-        prec = "tf32" if dtype == "bf16" else precision
-        BB, BV, BH, warps, stages = SCORE_TILES[(dtype, prec)][0 if N <= 16 else 1 if N <= 64 else 2]
-        BV = min(BV, max(16, host_next_power_of_2(-(-V // Cs))))            # many small classes: narrower tiles
-        toks, tile_cls = classes.class_tiles(BV, stored = True)
-        _score_kernel[(host_cdiv(N, BB), tile_cls.numel())](table, w, row, shift, logz, toks, tile_cls, out_row, out,
-                                                            N = N, K = K, V = V, C = C, BB = BB, BV = BV, BH = BH,
-                                                            EVEN_K = K % BH == 0, PRECISION = prec,
-                                                            WEIGHTS = per_column, num_warps = warps,
-                                                            num_stages = stages, **weights)
+
+    # the stored classes' tokens, in tiles
+    whole = Cs > 0 and candidates is None and ids is None
+    dtype = "bf16" if table.dtype == torch.bfloat16 else "fp32"
+    prec = "tf32" if dtype == "bf16" else precision
+    BB, BV, BH, warps, stages = SCORE_TILES[(dtype, prec)][0 if N <= 16 else 1 if N <= 64 else 2]
+    BV = min(BV, max(16, host_next_power_of_2(-(-V // max(Cs, 1)))))        # many small classes: narrower tiles
+    toks, tile_cls = classes.class_tiles(BV, stored = True) if whole else (None, None)
+
+    # (zc: the stored classes' parts of p(e, C); uz: the enumerated tokens')
+    shift, zc, logz, part, uz = launches.empty([(torch.float32, (N, C)), (torch.float32, (N, max(Cs, 1))), (torch.float32, (N,)),
+                                                (torch.float32, (N * ctiles * shares * 3 * TC if shares > 1 else 1,)), (torch.float32, (N, max(UT, 1)))], dev)
+
+    def make():
+        if Cs > 0:
+            args = (w, row, row if rep is None else rep, class_mars, rows, columns["nodes"], positions, columns["mrow"],
+                    columns["mstride"], columns["lognorm"], shift, zc, part, classes.class_of_stored32, C, K, B, KS, Cs)
+            consts = dict(TC = TC, TK = TK, SHARES = shares, SPLIT = rep is not None, num_warps = SCORE_WEIGHT_WARPS, **modes)
+            _score_weights_kernel[(N, ctiles, shares)](*args, FINISH = False, **consts)
+            if shares > 1 or rep is not None:
+                _score_weights_kernel[(N, ctiles, shares)](*args, FINISH = True, **consts)
+        if candidates is not None or ids is not None:                       # top-k weights: their tokens alone
+            mode = (2 if ids is not None else int(per_column)) if candidates is not None else 3
+            cBV, cBH, cwarps = cand_tile
+            _score_candidates_kernel[(N, host_cdiv(KC, cBV))](
+                table, w, row, shift, classes.token_class, enum["code"], positions, columns["nodes"], columns["mrow"],
+                columns["mstride"], columns["lognorm"], candidates if candidates is not None else rows, out_row, out, uz,
+                ids = ids if ids is not None else rows, N = N, K = K, V = V, C = C, B = B, KC = KC, BV = cBV, BH = cBH,
+                EVEN_K = K % cBH == 0, WEIGHTS = mode, STEPS = max(1, int(weights["KW"]).bit_length()),
+                UZ = run and E > 0, ENUM = E > 0, num_warps = cwarps, **weights, **modes)
+        if by_tokens:
+            tBV, tBH, twarps = tokens_tile
+            _score_tokens_kernel[(N, UT)](table, w, row, classes.enumerated_tokens, classes.token_class, enum["code"],
+                                          enum["tok_ptr"], enum["enum_logw"], positions, columns["nodes"], columns["mrow"],
+                                          columns["mstride"], columns["lognorm"], out_row, out, uz, N = N, K = K, V = V,
+                                          C = C, B = B, E = E, logw_stride = enum["logw_stride"], BV = tBV, BH = tBH,
+                                          EVEN_K = K % tBH == 0, LOGW = enum["LOGW"] and per_column,
+                                          WRITE = candidates is None and ids is None, num_warps = twarps, **modes)
+        _logz_kernel[(N,)](zc, uz, logz, Cs, UT, TC = min(1024, max(16, host_next_power_of_2(max(Cs, UT, 1)))),
+                           num_warps = 1)
+        if candidates is not None or ids is not None:
+            _normalize_kernel[(N, host_cdiv(KC, cand_tile[0]))](out, out_row, logz, ids if run else rows, weights["logw_off"], KC,
+                                                                V, KC, BV = cand_tile[0], MODE = 1 if run else 0, num_warps = 1)
+            return
+        if E > 0:                                                           # (the enumerated tokens: written already)
+            _normalize_kernel[(N, UT)](out, out_row, logz, classes.enumerated_tokens, rows, E, V, V, BV = tokens_tile[0], MODE = 2,
+                                       num_warps = 1)
+        if Cs > 0:
+            _score_kernel[(host_cdiv(N, BB), tile_cls.numel())](table, w, row, shift, logz, toks, tile_cls, out_row, out,
+                                                                N = N, K = K, V = V, C = C, BB = BB, BV = BV, BH = BH,
+                                                                EVEN_K = K % BH == 0, PRECISION = prec,
+                                                                WEIGHTS = per_column, num_warps = warps,
+                                                                num_stages = stages, **weights)
+    _SCORES((N, C, K, V, B, Cs, E, KC, int(weights["KW"]), enum["logw_stride"], bool(enum["LOGW"]), candidates is None, sorted(SCORE_TILES).index((dtype, prec)),
+             0 if tile_cls is None else tile_cls.numel(), table.dtype == torch.bfloat16),
+            (out, table, w, row, rep, rows, class_mars, out_row, positions, candidates, ids, weights["logw"], weights["logw_off"], columns["nodes"], columns["mrow"], columns["mstride"],
+             columns["lognorm"], enum["code"], enum["tok_ptr"], enum["enum_logw"], classes.class_of_stored32, classes.token_class, classes.enumerated_tokens, toks, tile_cls,
+             shift, zc, logz, part, uz), make)
     return logz
+
+
+#: the site of :func:`score_group`: what it launches is a function of its sizes alone, every tensor it reads or writes being given
+_SCORES = launches.Site(30)
