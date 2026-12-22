@@ -51,17 +51,19 @@ def class_automaton(vocab = V, classes = 4, states = 5, seed = 0):
 def evidence(n, B, kind, K = 6, seed = 0):
     """``(data, missing, inputs)``: random tokens, half of them missing (row 0 all missing); the per-sample inputs of
     ``kind``: none, dense log-weights with some tokens weighing nothing (``dense_narrow``: over the first 5 tokens
-    only, the others weighing nothing, the observed tokens among the 5), top-k (``K`` candidates, the observed tokens
-    among them), or dense with a value mask leaving some positions free (not marked missing besides)."""
+    only, the others weighing nothing, the observed tokens among the 5; ``dense_full``: every token weighing
+    something), top-k (``K`` candidates, the observed tokens among them), or dense with a value mask leaving some
+    positions free (not marked missing besides)."""
     g = torch.Generator().manual_seed(seed)
     data = torch.randint(0, V, (B, n), generator = g)
     missing = torch.rand(B, n, generator = g) < 0.5
     missing[0] = True
     inputs = {}
-    if kind in ("dense", "value_mask", "dense_narrow"):
+    if kind in ("dense", "value_mask", "dense_narrow", "dense_full"):
         Kd = 5 if kind == "dense_narrow" else V
         E = torch.randn(B, n, Kd, generator = g) * 2
-        E[torch.rand(E.shape, generator = g) < 0.2] = -float("inf")
+        if kind != "dense_full":
+            E[torch.rand(E.shape, generator = g) < 0.2] = -float("inf")
         E[..., 0] = torch.where(torch.isinf(E).all(dim = -1), 0.0, E[..., 0])
         inputs["categorical_evidence_logp"] = E
         if kind == "dense_narrow":
@@ -317,30 +319,35 @@ def test_transition_masses_with_enumerated_classes_match_a_float64_brute_force(b
     """Grouped transitions kept whole: every (step, column, successor)'s mass is the log-sum over the tokens leading
     there of ``p(v)`` -- and under dense evidence of a session, per sample, of ``q(v) = p(v) w(v) / Z``, over the
     sample's entries alone (:class:`~pyjuice.constraints.inference.dfa_exact.kernels.transitions.SampleMasses`): an
-    entry no allowed class leads along has no mass (its log-sum would be -inf). One set of masses laid out by column
-    or by column signature (:mod:`~pyjuice.constraints.inference.dfa_exact.kernels.transitions.signatures`), read as the
-    kernels read them."""
+    entry no allowed class leads along has no mass (its log-sum would be -inf) -- or, where the weights rule nothing
+    out, over every entry, a set of masses a sample's. One set of masses laid out by column or by column signature
+    (:mod:`~pyjuice.constraints.inference.dfa_exact.kernels.transitions.signatures`), read as the kernels read them."""
     from pyjuice.constraints.inference.dfa_exact.kernels.transitions import signatures as transition_signatures
     monkeypatch.setattr(P, "GROUP_MIN_RATIO", 0)
     monkeypatch.setattr(transition_signatures, "SIGNATURE_MASSES", signatures)
     n, B = 6, 3
     dfa = singleton_automaton()
-    for ev in ("none", "dense"):
-        pc = build_pc("hmm", n, V, input_dist = dists.SoftEvidenceCategorical if ev == "dense" else None)
+    for ev in ("none", "dense", "dense_full"):
+        pc = build_pc("hmm", n, V, input_dist = dists.SoftEvidenceCategorical if ev != "none" else None)
         cc = jc.compile(dfa, pc)
         assert cc.backend.token_classes.num_enumerated == 7
         data, missing, inputs = evidence(n, B, ev)
         with cc.decoder(precision = "fp32", **inputs) as decoder:
             decoder.marginal(data, missing)
             prog = cc.backend.program()
-            masses = cc.backend.state._session[2] if ev == "dense" else cc.backend.state.masses()
+            masses = cc.backend.state._session[2] if ev != "none" else cc.backend.state.masses()
             T = prog.transition_buffer().double().cpu()
             layout = prog.trans_layout
             margs, ex = prog.mass_args(), prog.mass_x("entry_x").long().cpu()   # (one set: as the kernels read it)
         assert prog.trans.grouped and prog.trans_persistent and (layout is not None) == (ev == "dense")
         tt, width, nc = prog.trans, prog.width, cc.backend.layout.next_col_table()
         ptr, succ = tt.entry_ptr.long().cpu(), tt.entry_succ.long().cpu()
-        pair_off, pairs, bbase = margs["mbase"].cpu(), margs["mcount"].cpu(), tt.boundary_base.cpu()
+        sets = B if ev == "dense_full" else 1                                    # (a set of masses each, or one)
+        assert prog.trans_sets == sets and margs["mb_stride"] == (0 if ev == "none" else n) and T.numel() >= sets * (
+            prog.trans_size if prog.trans_sig is None and layout is None else 1)
+        bbase = tt.boundary_base.cpu()
+        if layout is None:
+            pair_off, pairs = margs["mbase"].cpu().view(sets, n), margs["mcount"].cpu().view(sets, n)
         if layout is not None:
             base, count, rank = layout.base.cpu(), layout.count.long().cpu(), layout.rank.long().cpu()
             assert layout.Be == B and T.numel() >= layout.size and layout.size < B * prog.trans_size
@@ -351,13 +358,13 @@ def test_transition_masses_with_enumerated_classes_match_a_float64_brute_force(b
         row_of = masses.row.long().cpu()
         stride = masses.stride.long().cpu() if masses.stride is not None else torch.zeros_like(row_of)
         lognorm = masses.lognorm.double().cpu() if masses.lognorm is not None else None
-        E = inputs["categorical_evidence_logp"].double().cpu() if ev == "dense" else None
+        E = inputs["categorical_evidence_logp"].double().cpu() if ev != "none" else None
         checked = 0
         for u, t, rk in prog.trans_job[0].long().cpu().tolist():                 # (input row, position, step rank)
             for b in range(masses.batch):
                 r = int(row_of[u - prog.input_start] + b * stride[u - prog.input_start])
                 q_tok = p[prow[r]].clone()
-                if ev == "dense":
+                if ev != "none":
                     q_tok = q_tok * E[b, t].exp() / (q_tok * E[b, t].exp()).sum()
                     assert abs(float(lognorm[r]) - float((p[prow[r]] * E[b, t].exp()).sum().log())) < 1e-4
                 for q in range(width[t]):
@@ -367,7 +374,7 @@ def test_transition_masses_with_enumerated_classes_match_a_float64_brute_force(b
                         want = q_tok[classes[tc]].sum().log()
                         x = g - int(ptr[t, 0])                              # the pair's number within the boundary
                         if layout is None:
-                            got = T[int(pair_off[t]) + rk * int(pairs[t]) + int(ex[g])]
+                            got = T[int(pair_off[b % sets, t]) + rk * int(pairs[b % sets, t]) + int(ex[g])]
                         else:
                             k = int(rank[b, int(bbase[t]) + x])             # the sample's entry, or none
                             if k < 0:
@@ -378,6 +385,27 @@ def test_transition_masses_with_enumerated_classes_match_a_float64_brute_force(b
                             (torch.isneginf(want) or abs(float(got - want)) < 1e-5), (u, t, b, q, g)
                         checked += 1
         assert checked > 50
+
+
+@pytest.mark.parametrize("storage", ["dense", "compact"])
+@pytest.mark.parametrize("kind", list(KINDS))
+def test_a_sample_reads_its_own_masses_where_no_class_is_ruled_out(kind, storage, build_pc, monkeypatch):
+    """Weights for every token, another set for every sample: the transitions grouped by successor, whose masses are
+    then a set a sample's, answer as the ungrouped ones, which read the class masses -- session after session on one
+    circuit, of as many samples, of fewer, of one, of more."""
+    n, out = KINDS[kind], {}
+    for ratio in (1 << 30, 0):                                                # ungrouped, grouped
+        monkeypatch.setattr(P, "GROUP_MIN_RATIO", ratio)
+        cc = jc.compile(class_automaton(), build_pc(kind, n, V, input_dist = dists.SoftEvidenceCategorical))
+        out[ratio] = []
+        for seed, B in enumerate((4, 4, 2, 1, 5)):
+            data, missing, inputs = evidence(n, B, "dense_full", seed = seed)
+            out[ratio].append(queries(cc, data, missing, inputs, storage))
+            prog = cc.backend.program()
+            assert prog.trans.grouped == (ratio == 0) and prog.trans_sets == (B if ratio == 0 else 1)
+    for got, want in zip(out[0], out[1 << 30]):
+        for a, b in zip(got, want):
+            assert_close(a, b, n)
 
 
 def test_a_sessions_support_follows_its_candidates(build_pc, monkeypatch):
