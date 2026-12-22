@@ -11,6 +11,8 @@ and added to the transitions' log prior by the caller -- whose autograd then car
   the torch passes and by the shared-rows kernels, the masses given or made;
 * the forms a source may have (factors of a rank over 32, of two terms, read through a map of columns, without a prior), one source
   of two targets, a direct backward's gradients, a source that is itself a target, node vectors with missing edges;
+* the kernels' own part of that gradient: made by them where they serve the source, the same as torch's; scores past what their
+  factors hold;
 * queries, draws and decoder sessions;
 * what a registration, or a call under one, refuses.
 """
@@ -61,32 +63,6 @@ def _log_mass(A, Bm, C, rows = None):
 
 # ------------------------------------------------------------------------------------- differentiable calls
 
-def _chain_inputs(kc, rounded, mapped):
-    """The blocks' factors, the samples' priors, the map of rows, the evidence, signed weights and a mask of the statistics,
-    as `lowrank_shared_rows_test` makes them; `mapped` False: a row a sample, no map."""
-    g = torch.Generator(device = DEV).manual_seed(0)
-    B = sum(R.COUNTS)
-    n = len(R.COUNTS) if mapped else B
-    randn = lambda *shape: torch.randn(*shape, device = DEV, generator = g)
-    rA = (lambda t: (t * R.LOG2E).half().float() / R.LOG2E) if rounded else (lambda t: t)
-    rB = (lambda t: t.half().float()) if rounded else (lambda t: t)
-    ts = [rA(randn(n, S * N, RE) * 0.5), rB(randn(n, S * RE, kc) * 0.5), randn(B, S * kc) - 1.0,
-          rA(randn(n, S * N, RT) * 0.5), rB(randn(n, S * RT, N) * 0.5), randn(B, S * N) * 0.5]
-    rows = None
-    if mapped:
-        rows = torch.repeat_interleave(torch.arange(n, device = DEV), torch.tensor(R.COUNTS, device = DEV))
-        rows = rows[torch.randperm(B, device = DEV, generator = g)]
-    ev = torch.full((B, 2 * S - 1, kc), -1.0e4, device = DEV)
-    ev[torch.arange(B, device = DEV)[:, None], torch.arange(S - 1, device = DEV)[None, :],
-       torch.randint(0, kc, (B, S - 1), device = DEV, generator = g)] = 0.0
-    ev[:, S - 1:, :] = randn(B, S, kc) * 2.0
-    w = torch.rand(B, device = DEV, generator = g) + 0.5
-    w[1::2] *= -1.0
-    pmask = torch.ones(B, dtype = torch.bool, device = DEV)
-    pmask[::5] = False
-    return ts, rows, ev, w, pmask
-
-
 def _train(pc, ts, rows, ev, w, pmask, want = range(6), by_hand = None, child_mass = None, between = None):
     """One differentiable call. `by_hand(tensors) -> log masses`, for a circuit that has none registered: added to the
     transitions' prior here, in the graph."""
@@ -123,8 +99,10 @@ def passes(request, monkeypatch):
     return request.param
 
 
-# (dA -- from B's fp16 hi part --, dB, dC)
-TOL = {"torch": (2e-5, 2e-5, 2e-5), "kernels": (2e-4, 5e-5, 5e-5)}
+def _tol(passes, sharp = False):
+    """What (dA, dB, dC) may differ by. The kernels make dA of B's fp16 part alone, at its rounding's level -- `sharp`: of B itself
+    (fp16 numbers, as the inputs are at "auto"; or the exact dA asked for)."""
+    return (2e-5, 2e-5, 2e-5) if passes == "torch" else (1e-4 if sharp else 1e-3, 5e-5, 5e-5)
 
 
 @pytest.mark.parametrize("precision", ["auto", "fp32"])
@@ -135,15 +113,15 @@ def test_a_training_call_is_autograds(precision, kc, made, passes):
     caller adds the log masses to the prior in autograd."""
     pc, ref = R._mixing_chain(kc, precision), R._mixing_chain(kc, precision)
     pc.register_child_mass("tr", "em")
-    ts, rows, ev, w, pmask = _chain_inputs(kc, precision == "auto", True)
-    by_hand = lambda t: _log_mass(t[0], t[1], t[2], rows)
+    ts, rows, ev, w, pmask = R._mixing_inputs(kc, precision == "auto", True)
+    by_hand, tol = lambda t: _log_mass(t[0], t[1], t[2], rows), _tol(passes, precision == "auto")
     for step in range(3):                                       # (the later ones: the fusions settled)
         new = _train(pc, ts, rows, ev, w, pmask, child_mass = None if made else by_hand(ts).float())
         old = _train(ref, ts, rows, ev, w, pmask, by_hand = by_hand)
-        _check(new, old, TOL[passes])
+        _check(new, old, tol)
     # (the gradient through the masses is far over what the check lets pass: it would see it missing)
     alone = _train(ref, ts, rows, ev, w, pmask, by_hand = lambda t: by_hand(t).detach())
-    assert all(_rel(alone["grads"][i], old["grads"][i]) > 100 * TOL[passes][i] for i in range(3))
+    assert all(_rel(alone["grads"][i], old["grads"][i]) > 100 * tol[i] for i in range(3))
     if passes == "kernels":
         assert all(layer.__dict__.get("_lr_shared") is not None for ns in pc.external_params_nodes
                    for layer in [pc.external_params_nodes[ns]])
@@ -155,7 +133,7 @@ def test_what_a_training_call_may_be(case, passes, monkeypatch):
     kc = 64
     pc, ref = R._mixing_chain(kc, "fp32"), R._mixing_chain(kc, "fp32")
     pc.register_child_mass("tr", "em")
-    ts, rows, ev, w, pmask = _chain_inputs(kc, False, case != "no map")
+    ts, rows, ev, w, pmask = R._mixing_inputs(kc, False, case != "no map")
     mass = lambda t: _log_mass(t[0], t[1], t[2], rows)
     want, given, between, by_hand = range(6), None, None, mass
     if case == "in chunks":                                     # (the torch passes and terms: a few samples at a time)
@@ -184,7 +162,7 @@ def test_what_a_training_call_may_be(case, passes, monkeypatch):
         pmask = None
     new = _train(pc, ts, rows, ev, w, pmask, want = want, child_mass = given, between = between)
     old = _train(ref, ts, rows, ev, w, pmask, want = want, by_hand = by_hand)
-    _check(new, old, TOL[passes])
+    _check(new, old, _tol(passes))
 
 
 FORMS = ["rank 48", "rank 48 exact dA", "two terms", "two terms exact dA", "a map alone", "no prior"]
@@ -313,11 +291,17 @@ def _form_inputs(par, kc, H, rounded, targets = ("tr",)):
     return ts, rows, ev, w, pmask
 
 
-def _form_check(new, old, passes):
+def _form_tol(passes, sharp, i, n):
+    """`_tol` of the i-th of n gradients: its terms' factors, two and two, then -- n odd -- the prior's."""
+    return _tol(passes, sharp)[2 if n % 2 and i == n - 1 else i % 2]
+
+
+def _form_check(new, old, passes, sharp = ()):
+    """`sharp`: the groups whose dA is held to its closer limit (`_tol`)."""
     assert _rel(new["ll"], old["ll"]) < 1e-5
     for key, grads in old["grads"].items():
         for i, b in enumerate(grads):
-            a, tol = new["grads"][key][i], TOL[passes][min(i % 2 if i < len(grads) - 1 or len(grads) % 2 == 0 else 2, 2)]
+            a, tol = new["grads"][key][i], _form_tol(passes, key in sharp, i, len(grads))
             assert bool(torch.isfinite(a).all()) and _rel(a, b) < tol, (key, i, _rel(a, b))
     assert _rel(new["pf"], old["pf"]) < 1e-4 and _rel(new["dn"], old["dn"]) < 1e-4
 
@@ -336,9 +320,11 @@ def test_the_forms_of_a_source(form, kc, H, precision, passes):
     for step in range(2):
         new = _form_call(pc, ts, rows, ev, w, pmask, None)
     old = _form_call(ref, ts, rows, ev, w, pmask, lambda em: _form_mass(par, em, H, rows))
-    _form_check(new, old, passes)
+    sharp = tuple(ts) if precision == "auto" else ("first", "em") if "exact" in form else ()
+    _form_check(new, old, passes, sharp)
     alone = _form_call(ref, ts, rows, ev, w, pmask, lambda em: _form_mass(par, em, H, rows).detach())
-    assert all(_rel(a, b) > 100 * max(TOL[passes]) for a, b in zip(alone["grads"]["em"], old["grads"]["em"]))
+    got, want = alone["grads"]["em"], old["grads"]["em"]
+    assert all(_rel(a, b) > 100 * _form_tol(passes, "em" in sharp, i, len(want)) for i, (a, b) in enumerate(zip(got, want)))
 
 
 def test_one_source_of_two_targets(passes):
@@ -355,13 +341,82 @@ def test_one_source_of_two_targets(passes):
     assert all(_rel(a, b) > 0.05 for a, b in zip(one["grads"]["em"][:4], old["grads"]["em"][:4]))
 
 
+@pytest.fixture
+def mass_build(monkeypatch):
+    """The build of the kernels' backward that takes the masses, each of its calls noted: `(families with a mass, families)`."""
+    if shared_rows._module() is None or shared_rows._mass_module() is None:
+        pytest.skip("the shared-rows CUDA kernels are not available here")
+    real, calls = shared_rows._mass_module(), []
+
+    class _Rec:
+        def sr_backward(self, tab, *a, **k):
+            fams = tab.view(-1, shared_rows.F_STRIDE + 4)
+            calls.append((int((fams[:, shared_rows.T_LM] != 0).sum()), fams.size(0)))
+            return real.sr_backward(tab, *a, **k)
+    monkeypatch.setattr(shared_rows, "_mass_module", lambda: _Rec())
+    return calls
+
+
+@pytest.mark.parametrize("precision", ["auto", "fp32"])
+@pytest.mark.parametrize("kc", [64, 192])
+def test_the_kernels_make_the_masses_gradient(precision, kc, mass_build, monkeypatch):
+    """A layer the kernels serve: the gradient through its masses made by their backward with the others (`MASS_TERMS`) -- of the
+    families that have masses alone --, or added by torch after it: the same but for rounding."""
+    pc = R._mixing_chain(kc, precision)
+    pc.register_child_mass("tr", "em")
+    args, out = R._mixing_inputs(kc, precision == "auto", True), {}
+    for on in (True, False):
+        monkeypatch.setattr(shared_rows, "MASS_TERMS", on)
+        for step in range(2):
+            mass_build.clear()
+            out[on] = _train(pc, *args)
+        assert mass_build == ([(S, S)] if on else [])           # (the emissions one layer, each slice a family)
+    _check(out[True], out[False], _tol("kernels", precision == "auto"))
+    monkeypatch.setattr(shared_rows, "MASS_TERMS", True)
+    pc, par = _emitting_chain("rank 48", kc, 32, precision)     # (the top position's emission: no transition's source)
+    pc.register_child_mass("tr", "em")
+    mass_build.clear()
+    _form_call(pc, *_form_inputs(par, kc, 32, precision == "auto"), None)
+    assert mass_build == [(2, 3)]
+
+
+@pytest.mark.parametrize("precision", ["auto", "fp32"])
+@pytest.mark.parametrize("kc", [64, 192])
+def test_scores_past_the_reach_of_the_kernels_factors(precision, kc, passes):
+    """The kernels make a mass's shares of one matrix an item -- the scores against its first sample's mass -- and two vectors a
+    sample. Scores tens of bits apart, and few children a sample, each its own: past what fp32 holds of those factors -- the
+    shares' own exponentials then, here in every item."""
+    pc, ref = R._mixing_chain(kc, precision), R._mixing_chain(kc, precision)
+    pc.register_child_mass("tr", "em")
+    ts, rows, ev, w, pmask = R._mixing_inputs(kc, precision == "auto")
+    ts[0], ts[1] = ts[0] * 8.0, ts[1] * 2.0                     # (powers of two: numbers fp16 holds still)
+    few = torch.rand(ev.size(0), S, kc, device = DEV, generator = torch.Generator(device = DEV).manual_seed(6)) < 4 / kc
+    few[:, :, 0] = True
+    few[:, :S - 1] |= ev[:, :S - 1] == 0.0                      # (the candidate each position observes)
+    ts[2] = ts[2].masked_fill(~few.view(ts[2].shape), -float("inf"))
+    # the exponents of an item's matrix, P <= 2^64, and of its samples' vectors, within +-32
+    n = ts[0].size(0)
+    bits = (ts[0].double().view(n, S, N, RE) @ ts[1].double().view(n, S, RE, kc)) * R.LOG2E
+    top = ts[2].double().view(-1, S, kc).amax(dim = 2, keepdim = True) * R.LOG2E
+    scale = _log_mass(*ts[:3], rows).view(-1, S, N) * R.LOG2E - top
+    items = [(r, i) for r in range(n) for i in (rows == r).nonzero().view(-1).split(shared_rows.QB) if i.numel()]
+    over = [bool((bits[r] - scale[i[0]][..., None] > 64.0).any()) for r, i in items]
+    apart = [bool(((scale[i] - scale[i[0]]).abs() > 32.0).any()) for _, i in items]
+    assert all(over) and sum(apart) > len(items) // 2
+    by_hand = lambda t: _log_mass(t[0], t[1], t[2], rows)
+    for step in range(2):
+        new = _train(pc, ts, rows, ev, w, pmask)
+    old = _train(ref, ts, rows, ev, w, pmask, by_hand = by_hand)
+    _check(new, old, _tol(passes, precision == "auto"))
+
+
 @pytest.mark.parametrize("passes", ["torch", "kernels"], indirect = True)
 def test_a_tensor_given_is_a_constant(passes):
     """A log mass that carries a graph: no gradient goes back through it, and written to before the backward it is refused, as
     the tensors a forward reads in place are."""
     pc = R._mixing_chain(64, "fp32")
     pc.register_child_mass("tr", "em")
-    ts, rows, ev, w, pmask = _chain_inputs(64, False, True)
+    ts, rows, ev, w, pmask = R._mixing_inputs(64, False, True)
     mass = _log_mass(*ts[:3], rows).float()
     a = _train(pc, ts, rows, ev, w, pmask, child_mass = mass)
     leaf = mass.clone().requires_grad_(True)
@@ -377,7 +432,7 @@ def test_a_direct_backwards_gradients(passes):
     the masses' in the first's -- are the reference's per sample, and so is what `external_params_grad` is given."""
     pc, ref = R._mixing_chain(64, "fp32"), R._mixing_chain(64, "fp32")
     pc.register_child_mass("tr", "em")
-    ts, _, ev, _, _ = _chain_inputs(64, False, False)
+    ts, _, ev, _, _ = R._mixing_inputs(64, False, False)
     ones = torch.ones(ev.size(0), device = DEV)
     old = _train(ref, ts, None, ev, ones, None, by_hand = lambda t: _log_mass(*t[:3]))
     x = torch.zeros(ev.size(0), 2 * S - 1, dtype = torch.long, device = DEV)
@@ -387,7 +442,7 @@ def test_a_direct_backwards_gradients(passes):
         into = {key: tuple(torch.full_like(t, 3.0) for t in tt) for key, tt in given.items()}
         pc.backward(x, external_params_grad = into, latent_evidence_logp = ev)
         for i, g in enumerate((*into["em"], *into["tr"])):
-            assert _rel(g, old["grads"][i]) < TOL[passes][i % 3], i
+            assert _rel(g, old["grads"][i]) < _tol(passes)[i % 3], i
         pc(x, external_params = given, latent_evidence_logp = ev)
         pc.backward(x, latent_evidence_logp = ev)
         got = pc.get_external_params_grad("em")                 # (a gradient a node vector: hard, soft, hard, soft, soft)
@@ -395,9 +450,9 @@ def test_a_direct_backwards_gradients(passes):
         for i, g in enumerate(got):
             per = g.view(g.size(0), 5, -1)
             total = torch.zeros(g.size(0), 3, per.size(2), device = DEV).index_add_(1, of, per)
-            assert _rel(total.view(g.size(0), -1), old["grads"][i].reshape(g.size(0), -1)) < TOL[passes][i], i
+            assert _rel(total.view(g.size(0), -1), old["grads"][i].reshape(g.size(0), -1)) < _tol(passes)[i], i
         for i, g in enumerate(pc.get_external_params_grad("tr")):
-            assert _rel(g, old["grads"][3 + i]) < TOL[passes][i], i
+            assert _rel(g, old["grads"][3 + i]) < _tol(passes)[i], i
 
 
 # ------------------------------------------------------------------------------------- plain chains: node keys, queries
@@ -510,7 +565,8 @@ def test_queries_and_draws(given):
     x = torch.randint(0, C, (B, V), device = DEV)
     miss = torch.rand(B, V, device = DEV, generator = gen) < 0.5
     q = juice.queries
-    assert _rel(q.marginal(pc, data = x, missing_mask = miss, **call), q.marginal(ref, data = x, missing_mask = miss, **want)) < 2e-6
+    a, b = q.marginal(pc, data = x, missing_mask = miss, **call), q.marginal(ref, data = x, missing_mask = miss, **want)
+    assert _rel(a, b) < 2e-6
     a = q.conditional(pc, data = x, missing_mask = miss, target_vars = [0, 2], **call)
     b = q.conditional(ref, data = x, missing_mask = miss, target_vars = [0, 2], **want)
     assert float((a - b).abs().max()) < 2e-6
@@ -612,7 +668,7 @@ def test_a_sessions_draw_before_any_call():
 def test_a_registration_undone_leaves_the_circuit_as_it_was():
     """Unregistered, the circuit's calls are, to the bit, those of one that never had masses."""
     pc, ref = R._mixing_chain(64, "fp32"), R._mixing_chain(64, "fp32")
-    ts, rows, ev, w, pmask = _chain_inputs(64, False, True)
+    ts, rows, ev, w, pmask = R._mixing_inputs(64, False, True)
     pc.register_child_mass("tr", "em")
     a = _train(pc, ts, rows, ev, w, pmask)
     pc.unregister_child_mass("tr")
@@ -624,7 +680,7 @@ def test_a_registration_undone_leaves_the_circuit_as_it_was():
 def test_refusals():
     pc = R._mixing_chain(64, "fp32")
     em, tr = pc.external_params_groups["em"][0], pc.external_params_groups["tr"][0]
-    ts, rows, ev, w, pmask = _chain_inputs(64, False, True)
+    ts, rows, ev, w, pmask = R._mixing_inputs(64, False, True)
     x = torch.zeros(ev.size(0), 2 * S - 1, dtype = torch.long, device = DEV)
     given = {"em": tuple(ts[:3]), "tr": tuple(ts[3:])}
     kw = dict(external_params_rows = rows, latent_evidence_logp = ev)

@@ -126,6 +126,36 @@ def get_exp_sum_h_module():
 
 _shared_rows_module = None
 _shared_rows_attempted = False
+_shared_rows_mass_module = None
+_shared_rows_mass_attempted = False
+
+
+def get_shared_rows_mass_module():
+    """The shared-rows backward that also carries the gradient through the nodes' masses (`lowrank_shared_rows.cu` built with
+    -DSR_MASS, `sr_backward` alone: built when a circuit first needs it), or None if unavailable (as
+    :func:`get_shared_rows_module`): torch then adds that gradient after the layer's backward."""
+    global _shared_rows_mass_module, _shared_rows_mass_attempted
+
+    if _shared_rows_mass_attempted:
+        return _shared_rows_mass_module
+
+    _shared_rows_mass_attempted = True
+
+    if get_shared_rows_module() is None:
+        return None
+
+    from pyjuice.utils.cuda_ext import jit_load
+    try:
+        _shared_rows_mass_module = jit_load(
+            "pyjuice_lowrank_shared_rows_mass_cuda",
+            sources = [os.path.join(_THIS_DIR, "lowrank_shared_rows.cu")],
+            extra_cuda_cflags = [*_compile_flags(), "-DSR_MASS"], verbose = False)
+    except Exception as e:
+        warnings.warn(
+            f"pyjuice CUDA kernel 'pyjuice_lowrank_shared_rows_mass_cuda' failed to compile ({type(e).__name__}: {e}). "
+            "The gradient through the child masses keeps its torch pass.", RuntimeWarning)
+        _shared_rows_mass_module = None
+    return _shared_rows_mass_module
 
 
 def get_shared_rows_module():
