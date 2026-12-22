@@ -163,6 +163,8 @@ class DFAExactDecoder(Decoder):
 
     def __enter__(self) -> "DFAExactDecoder":
         super().__enter__()
+        if isinstance(self._external, chain.Session):
+            self._external.begin()
         self.cc.backend.state.bf16_tokens = self._bf16_tokens
         self.cc.backend.state.set_prior_budget(self._memory_budget)
         return self
@@ -179,6 +181,10 @@ class DFAExactDecoder(Decoder):
         self._kept, self._layouts = None, {}
         if self._external is not None:
             self._external.forget()
+
+    def _remember(self, data: torch.Tensor, missing: torch.Tensor):
+        if not isinstance(self._external, chain.Session):       # (its queries continue none)
+            super()._remember(data, missing)
 
     def _chain(self, external):
         """The session of a circuit and an automaton whose queries are a chain's (:mod:`.chain`, which keep what they need of

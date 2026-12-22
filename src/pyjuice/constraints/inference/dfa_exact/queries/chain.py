@@ -2,7 +2,8 @@
 The queries of a constrained CHAIN in a few launches (:class:`Chain`), in place of the layers' passes and the host's plans of
 them: a circuit of latents one after the other, as the Codpular HMM is -- a sum of at most 64 nodes and 64 children between
 two of them, plain or low-rank (:mod:`..external_params.low_rank`), and beside each latent a low-rank sum over the slots of
-one variable --, under an automaton at most :data:`COLUMNS` states wide at every boundary.
+one variable --, under an automaton at most :data:`COLUMNS` states wide at every boundary but the last (where the states
+that are left, accepted all, count for one).
 
 A value there is a (latent state, automaton column) pair. A session (:class:`Session`) makes the sums' weights and the slots'
 masses from its tensors at its first query, and keeps what stands under the latents with nothing observed, as far up the
@@ -33,8 +34,9 @@ ENABLED = True
 
 #: The most latent states, slots, ranks of a sum's terms together, and automaton columns at a boundary; the most entries of the
 #: automaton's table (every column's next one by class, at every position)
-SMALL, SLOTS, RANK, COLUMNS, ENTRIES = 64, 1024, 128, 80, 1 << 25
+SMALL, SLOTS, RANK, COLUMNS, ENTRIES = 64, 1024, 128, 64, 1 << 25
 LN2 = math.log(2.0)
+_READ = ("sum_external_params", "soft_evidence_cat_ids")            # (the inputs the kernels read)
 _NONE, _NOWHERE = torch.Tensor(), np.zeros((0, 0), dtype = bool)
 
 
@@ -102,7 +104,7 @@ class Chain:
         """The backend's, or None where its circuit or its automaton is not one for the kernels."""
         tr, layout, C = backend.translation, backend.layout, backend.automaton.num_classes
         if tr is None or not tr.tables or not backend.satisfiable or backend.device.type != "cuda" or \
-                tr.source.params.dtype != torch.float32 or layout.max_width > COLUMNS or layout.n * layout.max_width * C > ENTRIES:
+                tr.source.params.dtype != torch.float32 or (W := _most_columns(layout)) > COLUMNS or layout.n * W * C > ENTRIES:
             return None
         levels, leaves = levels_of(tr), _slots(tr)
         if levels is None or leaves is None:
@@ -113,8 +115,8 @@ class Chain:
             return None
         moves = _moves(layout, [level.table is not None for level in levels])
         most = np.diff(moves["eoff"], axis = 0).max(axis = 0).tolist()                    # a position's moves, their classes
-        with torch.cuda.device(backend.device):
-            fits = mod.fits(layout.max_width, C, -(-tr.num_values // 64) * 64, len(levels), layout.n, RANK, *most)
+        with torch.cuda.device(backend.device):                                           # (their shared memory holds it all?)
+            fits = mod.fits(-(-tr.num_values // 64) * 64, layout.token_class.numel(), C, W, layout.n, *most, len(levels), RANK)
         return Chain(backend, levels, leaves, moves, mod) if fits else None
 
     def __init__(self, backend, levels: list, leaves: tuple, moves: dict, mod):
@@ -154,14 +156,19 @@ class Chain:
         """The session of a decoder's ``inputs`` (keyword -> value), or None where the kernels cannot read them -- wrong ones
         among them, which the general passes' checks then name."""
         given, ids = inputs.get("sum_external_params"), inputs.get("soft_evidence_cat_ids")
-        if any(v is not None and k not in ("sum_external_params", "soft_evidence_cat_ids") for k, v in inputs.items()) or \
+        if len(inputs) > (given is not None) + (ids is not None) and any(v is not None for k, v in inputs.items() if k not in _READ) or \
                 given is not None and (not isinstance(given, dict) or not given) or \
                 ids is not None and (not torch.is_tensor(ids) or ids.numel() == 0):
             return None
+        place = self.place
         try:
-            if given is not None and any(isinstance(ns, str) for ns in given):
-                given = self._expanded(given)
-            found = [] if given is None else [(self.place[ns], [t] if torch.is_tensor(t) else t) for ns, t in given.items()]
+            if given is None:
+                found = []
+            else:
+                try:
+                    found = [(place[ns], t) for ns, t in given.items()]
+                except KeyError:                                    # (registered groups among them, or no sums of the chain's)
+                    found = [(place[ns], t) for ns, t in self._expanded(given).items()]
             made = self.kernels.open(found, _NONE if ids is None else ids, self.leaves.params)
         except (KeyError, TypeError, AttributeError, IndexError, AssertionError, NotImplementedError):   # (not such tensors, or nodes)
             return None
@@ -208,9 +215,15 @@ def _first_places(ns) -> np.ndarray:
     return out
 
 
+def _most_columns(layout) -> int:
+    """The most columns of a boundary before a variable: those at the end, all accepted, are one."""
+    return int(layout.width[:layout.n].max())
+
+
 def _moves(layout, reads: list) -> dict:
     """
-    The automaton between the levels of a chain (``reads``: whether a level reads a variable).
+    The automaton between the levels of a chain (``reads``: whether a level reads a variable), the columns after the last one's
+    as one.
 
     :returns: ``nxt`` int8 [n, W, C], the column every column leads to by class (-1: none); its MOVES, the (column, next column)
         pairs some class leads along, a variable's by column: ``fmove`` both (``column << 8 | next``), ``cptr``, ``clist`` the
@@ -218,15 +231,16 @@ def _moves(layout, reads: list) -> dict:
         classes; and ``levels`` [levels, 12]: the variable (-1: none), the columns before and after it, its nodes and children (0
         here), the first move, their number, the boundary before it, its children that have a parent (0 here), 0
     """
-    n, W, C, L = layout.n, layout.max_width, layout.num_classes, len(reads)
+    n, W, C, L = layout.n, _most_columns(layout), layout.num_classes, len(reads)
     out = {k: [] for k in ("fmove", "count", "clist")}
-    nxt, width = np.full((n, W, C), -1, dtype = np.int8), layout.width.numpy()
+    nxt, width = np.full((n, W, C), -1, dtype = np.int8), np.append(layout.width[:n].numpy(), 1)
     eoff, fcol, lv, t = np.zeros(n + 1, dtype = np.int64), np.zeros((n, W + 1), dtype = np.int64), np.zeros((L, 12), dtype = np.int32), 0
     for l in range(L):
         lv[l, :3], lv[l, 7] = (-1, width[t], width[t]), t
         if not reads[l]:
             continue
         nx = layout.next_col_at(t).numpy()
+        nx = np.where(nx >= 0, 0, -1) if t + 1 == n else nx
         nxt[t, :nx.shape[0]] = nx
         q, c = np.nonzero(nx >= 0)
         s = nx[q, c]
@@ -254,6 +268,11 @@ class Session:
 
     def __init__(self, chain: Chain, made):
         self.chain, self.made, self.batch = chain, made, made.batch
+
+    def begin(self):
+        """Make the weights and the tables from the parameters as they are (else the first query does): while the device is at
+        it the host prepares that query."""
+        self.made.begin(self.chain.translation.source.params)
 
     def forget(self):
         """Drop what was made with the parameters as they were: the next query makes it again."""

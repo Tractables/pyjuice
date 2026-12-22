@@ -65,6 +65,7 @@ class SampleTables:
     :ivar var_row: int64 [nodes], every node's row of ``tokens``; ``variables``: int64, the variables by row
     :ivar first: the layer's first node
     :ivar direct: the slots are the tokens
+    :ivar vocab: how many tokens there are
     """
 
     logq: torch.Tensor
@@ -73,6 +74,7 @@ class SampleTables:
     variables: torch.Tensor
     first: int
     direct: bool
+    vocab: int
 
     def columns(self, nodes) -> Optional[np.ndarray]:
         """Which of a position's input nodes (host int64: their rows of ``node_mars``) are the layer's; None: none."""
@@ -128,7 +130,7 @@ def sample_inputs(layer, classes, inputs: dict, out: torch.Tensor) -> SampleInpu
     _class_mass_kernel[(host_cdiv(R, MASS_ROWS), C, Be)](
         logq, order.to(torch.int32), bounds.to(torch.int32), st["var_row32"], out, R, C, K, per * cls.size(1) * K,
         per * cls.size(1) * (C + 1), TR = MASS_ROWS, TK = MASS_SLOTS, num_warps = 1)
-    data = SampleTables(logq, tokens.contiguous(), st["var_row"], st["variables"], layer._output_ind_range[0], direct)
+    data = SampleTables(logq, tokens.contiguous(), st["var_row"], st["variables"], layer._output_ind_range[0], direct, V)
     return SampleInputs(masses = out, rows = torch.arange(R, device = dev), logz = torch.zeros(Be, R, device = dev),
                         token_logw = None, token_rows = None, batch = Be, variables = st["variables"],
                         pair_rows = st["place"], data = data)
@@ -168,7 +170,9 @@ def _class_mass_kernel(logq, order, bounds, var_row, out, R, C, K, order_stride,
 
 
 def slot_of(data: SampleTables, x: torch.Tensor) -> torch.Tensor:
-    """The slot of every (sample, variable)'s token ``x`` [B, variables] (int64; -1: none stands for it)."""
+    """The slot of every (sample, variable)'s token ``x`` [B, variables] (int64; -1: none stands for it). A negative token
+    counts from the vocabulary's end, as an index does."""
+    x = torch.where(x < 0, x + data.vocab, x)
     if data.direct:
         return torch.where((x >= 0) & (x < data.tokens.size(2)), x, -1)
     hit = data.tokens == x[:, :, None]

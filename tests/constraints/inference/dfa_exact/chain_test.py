@@ -38,9 +38,10 @@ def form(kind, children, g):
 
 class Chain:
     """``sizes[l]`` the latent under level ``l`` (its children); level ``l`` reads a variable through ``K`` slots where
-    ``reads[l]``. ``levels``: every level's ``(sum, the sum over its slots or None, its variable)``, from the root."""
+    ``reads[l]``; ``edges(level, node blocks, child blocks)``: the blocks its sum connects, int64 [2, edges] (all of them).
+    ``levels``: every level's ``(sum, the sum over its slots or None, its variable)``, from the root."""
 
-    def __init__(self, sizes, reads, K, ups, emits, seed = 0, block = 4, tied = True, certain = True):
+    def __init__(self, sizes, reads, K, ups, emits, seed = 0, block = 4, tied = True, certain = True, edges = None):
         torch.manual_seed(seed)
         g = torch.Generator().manual_seed(seed)
         self.K, self.n, var = K, sum(reads), sum(reads)
@@ -61,8 +62,10 @@ class Chain:
                     parts.append(table)
                 parts += [] if below is None else [below]
                 M = sizes[l - 1] if l else 1
-                below = summate(multiply(*parts), **(dict(num_node_blocks = M // block, **self.how(ups[l], H, g)) if l else
-                                                     dict(num_node_blocks = 1, block_size = 1, **self.how(ups[0], H, g))))
+                blocks = M // block if l else 1
+                some = {} if edges is None else dict(edge_ids = edges(l, blocks, H // block))
+                below = summate(multiply(*parts), **(dict(num_node_blocks = blocks, **some, **self.how(ups[l], H, g)) if l else
+                                                     dict(num_node_blocks = 1, block_size = 1, **some, **self.how(ups[0], H, g))))
                 self.levels.append((below, table, var if reads[l] else None))
         self.levels.reverse()
         below.init_parameters(perturbation = 2.0)
@@ -284,6 +287,61 @@ def test_sums_that_lie_far_apart(gap, where):
         assert_conditionals(rows, want, total[missing.nonzero()[:, 0]])
 
 
+@pytest.mark.parametrize("gap", [40.0, 130.0, 400.0, "parameters"])
+def test_latents_hard_to_reach(gap):
+    """Every accepted string goes through latents that the sums above them all but rule out, at every level: along a decoded
+    prefix, past it, and from below. By the children's log prior, or by parameters under fp32's normal numbers."""
+    chain, B, V = Chain([8] * 5, [True] * 5, 8, ["prior"] * 5, ["terms"] * 5, seed = 7), 4, 8
+    dfa = jc.Not(jc.DFA.contains([[k] for k in range(3, V)], V)).automaton()                        # (tokens 0, 1, 2 alone)
+    given = chain.tensors(B, 4, scale = 0.8)
+    step, log_prior = torch.tensor([1.0, 0.31, 0.77, 1.3], device = DEV), gap != "parameters"
+    gap = gap if log_prior else 94.0
+    for up, table, _ in chain.levels:
+        if log_prior:
+            given[up][2][:, 1::2] = -gap * step[:, None]                                            # (the odd latents')
+        else:
+            a, b = up._param_range
+            chain.pc.params.data[a:b].view(-1, up.ch_block_size, up.block_size)[:, 1::2] = 1e-41
+        A, D = given[table][2], given[table][3]
+        A[:, :, 0], D[:, 0, :] = 0.0, 0.0
+        A[:, ::2, 0], D[:, 0, :3] = 1.0, -4 * gap * step[:, None]                                   # (the tokens, under the others)
+    cc = jc.compile(dfa, chain.pc)
+    x, some = evidence(chain, dfa, None, B, V, 0)
+    for missing in (torch.arange(chain.n, device = DEV)[None] >= torch.tensor([[0], [2], [3], [4]], device = DEV), some):
+        total, want = truth(chain, given, dfa, None, x, missing, missing, V)
+        got, rows, _ = ask(cc, given, None, x, missing, None)
+        assert_marginals(got, total, chain.n)
+        assert_conditionals(rows, want, total[missing.nonzero()[:, 0]])
+
+
+def test_as_many_slots_as_the_kernels_take():
+    """1,024 slots, a token each: every token found among a list's -- as a candidate, in any order, and observed --, and its
+    answer the exact one. One list's tokens crowd at the end of the table the kernels look them up in, and go on at its start."""
+    chain, B, V = Chain([8] * 2, [True] * 2, 1024, ["prior"] * 2, ["terms"] * 2, seed = 3), 8, 151_936
+    dfa, ids = random_automaton(V, 5, 60, 3), some_slots(chain, B, V, 3, none = 0.0)
+    cc, given, g = jc.compile(dfa, chain.pc), chain.tensors(B), torch.Generator().manual_seed(0)
+    end = ((torch.arange(V) * 2654435761 % (1 << 32)) >> 21) >= 2040                                    # (`hashed` in chain.cu, of 2,048)
+    crowd, others = end.nonzero()[:, 0], (~end).nonzero()[:, 0]
+    ids[0, 0] = torch.cat([crowd[:64], others[torch.randperm(len(others), generator = g)[:960]]])[torch.randperm(1024, generator = g)].to(DEV)
+    x, missing = torch.zeros(B, 2, dtype = torch.long, device = DEV), torch.ones(B, 2, dtype = torch.bool, device = DEV)
+    assert isinstance(cc.backend.external_inputs(dict(sum_external_params = given, soft_evidence_cat_ids = ids)), chains.Session)
+    got, rows, _ = ask(cc, given, ids, x, missing, missing)
+    total = joint(chain, given, dfa, ids, x, missing, torch.arange(B, device = DEV))
+    assert_marginals(got, total, 2)
+    mixed = ids.gather(2, torch.stack([torch.randperm(1024, generator = g) for _ in range(2 * B)]).view(B, 2, 1024).to(DEV))
+    mixed = torch.cat([mixed, torch.randint(0, V, (B, 2, 99), generator = g).to(DEV)], 2)
+    _, some, _ = ask(cc, given, ids, x, missing, missing, candidates = mixed)
+    assert torch.equal(some, rows.gather(1, mixed.flatten(0, 1)))
+    at = torch.arange(B, device = DEV).repeat_interleave(1024)                                                  # every first token observed
+    xs = torch.stack([ids[:, 0].flatten(), torch.zeros_like(at)], 1)
+    ms = torch.tensor([[False, True]], device = DEV).expand(B * 1024, -1)
+    each = joint(chain, given, dfa, ids, xs, ms, at).view(B, 1024)
+    assert_conditionals(rows[0::2].gather(1, ids[:, 0]), each - total[:, None], total)
+    for k in range(0, 1024, 97):
+        one, _, _ = ask(cc, given, ids, torch.stack([ids[:, 0, k], x[:, 1]], 1), ms[:B], None)
+        assert_marginals(one, each[:, k], 2)
+
+
 def test_many_columns():
     """An automaton as wide as the kernels take, every column with many next ones, and one state wider: the layers' passes."""
     chain, B = Chain([8] * 5, [True] * 5, 20, ["prior"] * 5, ["terms"] * 5), 2
@@ -300,6 +358,55 @@ def test_many_columns():
                 assert_marginals(got, total, chain.n)
                 assert_conditionals(rows, want, total[missing.nonzero()[:, 0]])
         assert cc.backend.max_width == S
+
+
+def test_an_open_end():
+    """More states at the end than the kernels take columns, few before it: accepted all, they are one."""
+    chain, B, V = Chain([8] * 4, [True, True, False, True], 40, ["prior"] * 4, ["terms"] * 4, seed = 2), 3, 40
+    q, v = torch.arange(50)[:, None], torch.arange(V)[None]
+    delta = torch.full((357, V), 356)                                                                   # (356: nothing is accepted from it)
+    delta[0], delta[1:6], delta[6:56] = 1 + v % 5, 6 + (9 * q[:5] + v) % 50, 56 + (7 * q + v) % 300     # 5 states after a token, 50 after two, 300
+    c = jc.DFA(V, torch.arange(V), delta, 0, [s for s in range(56, 356) if s % 6])
+    cc, given = jc.compile(c, chain.pc), chain.tensors(B)
+    widths = cc.backend.width_per_boundary.tolist()
+    assert max(widths[:-1]) <= chains.COLUMNS < widths[-1] and cc.backend.chain is not None
+    for share in (0.0, 0.4, 1.0):
+        x, missing = evidence(chain, c, None, B, V, 3, share)
+        total, want = truth(chain, given, c, None, x, missing, missing, V)
+        got, rows, _ = ask(cc, given, None, x, missing, None)
+        assert_marginals(got, total, chain.n)
+        assert_conditionals(rows, want, total[missing.nonzero()[:, 0]])
+
+
+def test_ranks_and_blocks():
+    """Terms of up to 128 ranks together, ranks no four divide, sums that connect some blocks alone -- latents with no parent
+    among them --, and plain sums whose weights are not normalized."""
+    form_ = {"terms": lambda k: LowRank(terms = (LowRankTerm(37, child_columns = [j % 3 for j in range(k)]), LowRankTerm(91)), child_log_prior = True),
+             "rank": lambda k: LowRank(rank = 100), "prior": lambda k: LowRank(rank = 64, child_log_prior = True), "plain": lambda k: None}
+
+    class Ranks(Chain):
+        @staticmethod
+        def how(kind, children, g, otherwise = None):
+            par = form_[otherwise if kind == "plain" and otherwise else kind](children)
+            return {} if par is None else dict(parameterization = par)
+
+    def edges(l, nodes, children):
+        return torch.tensor([[0, 0], [1, 2]]) if l == 0 else torch.tensor([[0, 0, 1, 2, 2, 3], [0, 2, 2, 1, 3 if l == 2 else 0, 1]])
+    for how in (None, edges):
+        chain, B, V = Ranks([16] * 5, [True, True, False, True, True], 40, ["prior", "plain", "rank", "terms", "plain"],
+                            ["terms", "rank", "rank", "prior", "terms"], seed = 11, edges = how), 3, 45
+        for l, factor in ((1, 3.0), (4, 0.25)):
+            a, b = chain.levels[l][0]._param_range
+            chain.pc.params.data[a:b] *= factor
+        dfa, ids, given = random_automaton(V, 4, 6, 2, dead = 0.2), some_slots(chain, B, V, 5), chain.tensors(B, 6, scale = 0.15)
+        cc = jc.compile(dfa, chain.pc)
+        assert cc.backend.chain is not None
+        for share in (0.0, 0.5, 0.8):
+            x, missing = evidence(chain, dfa, ids, B, V, 7, share)
+            total, want = truth(chain, given, dfa, ids, x, missing, missing, V)
+            got, rows, _ = ask(cc, given, ids, x, missing, None)
+            assert_marginals(got, total, chain.n)
+            assert_conditionals(rows, want, total[missing.nonzero()[:, 0]])
 
 
 def test_every_sample_its_own_questions():
@@ -350,6 +457,36 @@ def test_many_samples():
     for v in range(V):                                                                                  # (every sample of a kind: the same rows)
         same = (~missing[:, 0] & (x[:, 0] == v))[order[:, 0]] & (order[:, 1] == 1)
         assert bool((rows[same] == rows[same][:1]).all())
+
+
+def test_a_vocabulary_of_over_a_million_tokens():
+    """The slots' tokens are looked through half a million of the vocabulary at a time: one that two slots have, in whatever
+    stretch, is named, and one past the last; and tokens of every stretch are scored."""
+    chain, B, V = Chain([8] * 2, [True] * 2, 100, ["rank"] * 2, ["terms"] * 2), 2, 1_200_000
+    dfa = random_automaton(V, 3, 4, 0, dead = 0.1)
+    cc, given, ids = jc.compile(dfa, chain.pc), chain.tensors(B), some_slots(chain, B, V, 0)
+    for token, slots in ((0, [7, 60]), (524_287, [7, 60]), (524_288, [0, 99]), (1_048_576, [7, 8]), (V - 1, [98, 99]), (V, [7])):
+        wrong = torch.where(ids == token, -1, ids)
+        wrong[1, 1, slots] = token
+        busy = torch.ones(6000, 6000, device = DEV)                                                     # (the check waits for it)
+        for _ in range(20):
+            busy = busy @ busy
+        with pytest.raises(ValueError, match = "distinct"):
+            cc.decoder(sum_external_params = given, soft_evidence_cat_ids = wrong)
+    assert isinstance(cc.backend.external_inputs(dict(sum_external_params = given, soft_evidence_cat_ids = ids)), chains.Session)
+    x, _ = evidence(chain, dfa, ids, B, V, 0)
+    missing = torch.tensor([[True, True], [False, True]], device = DEV)
+    got, rows, _ = ask(cc, given, ids, x, missing, missing)
+    total = joint(chain, given, dfa, ids, x, missing, torch.arange(B, device = DEV))
+    assert_marginals(got, total, 2)
+    for row, (b, t) in zip(rows, missing.nonzero().tolist()):
+        tokens = ids[b, t][ids[b, t] >= 0]
+        assert int(tokens.min()) < 524_288 and int(tokens.max()) >= 1_048_576
+        xs, ms = x[b].repeat(tokens.numel(), 1), missing[b].repeat(tokens.numel(), 1)
+        xs[:, t], ms[:, t] = tokens, False
+        want = joint(chain, given, dfa, ids, xs, ms, torch.full((tokens.numel(),), b, device = DEV)) - total[b]
+        assert_conditionals(row[tokens][None], want[None], total[b:b + 1])
+        assert int(torch.isfinite(row).sum()) == int(torch.isfinite(want).sum()) > 20
 
 
 # -------------------------------------------------------------------------------------------------
@@ -495,6 +632,44 @@ def test_a_session_decodes_token_by_token():
             assert torch.equal(d.conditional(xs, miss, targets = [t]), row)
 
 
+def test_a_session_whose_evidence_changes():
+    """One session asked about other strings, not longer ones: nothing of the last question is left in an answer. What it did
+    not make, it finds full of NaN."""
+    chain, B, V = Chain([8] * 6, [True] * 6, 12, ["prior"] * 6, ["terms"] * 6, seed = 1), 1, 12
+    dfa = jc.DFA(V, torch.arange(V), (torch.arange(24)[:, None] * 5 + torch.arange(V)[None]) % 24, 0, list(range(0, 24, 3)))   # (every token to a state of its own)
+    cc, given = jc.compile(dfa, chain.pc), chain.tensors(B)
+    for own in (1, 3):                                                                                  # (tensors of every sample's, or its own)
+        given, g = chain.tensors(own), torch.Generator().manual_seed(0)
+        torch.cuda.empty_cache()
+        full = torch.full((1 << 25,), float("nan"), device = DEV)
+        del full
+        with cc.decoder(sum_external_params = given) as d:
+            for observed in ([0], [0], [0, 1, 2], [0, 1, 3], [1], [], [4, 5], [2, 0], []):
+                x = torch.randint(0, V, (3, chain.n), generator = g).to(DEV)
+                missing = torch.ones(3, chain.n, dtype = torch.bool, device = DEV)
+                missing[:, observed] = False
+                t = int(missing[0].nonzero()[0])
+                total, want = truth(chain, given, dfa, None, x, missing, missing & (torch.arange(chain.n, device = DEV) == t), V)
+                rows, logz = d.conditional(x, missing, targets = [t], return_log_marginal = True)
+                assert_marginals(logz, total, chain.n)
+                assert_conditionals(rows, want, total)
+
+
+def test_a_token_from_the_end(monkeypatch):
+    """An observed token under 0 counts from the vocabulary's end, as an index does, here and in the layers' passes: among a
+    sample's slots, some of them empty, or the tokens themselves."""
+    chain = Chain([8] * 3, [True] * 3, 8, ["rank"] * 3, ["terms"] * 3)
+    given, missing = chain.tensors(2), torch.tensor([[False, True, True], [False, False, True]], device = DEV)
+    for V, on in ((8, True), (8, False), (11, True), (11, False)):
+        monkeypatch.setattr(chains, "ENABLED", on)
+        ids = None if V == 8 else some_slots(chain, 2, V, 1, none = 0.3)
+        dfa = random_automaton(V, 4, 5, 3, dead = 0.1)
+        x, cc = evidence(chain, dfa, ids, 2, V, 0)[0], jc.compile(dfa, chain.pc)
+        assert (cc.backend.chain is not None) == on
+        for a, b in zip(ask(cc, given, ids, x, missing, None), ask(cc, given, ids, x - V, missing, None)):
+            assert torch.equal(a, b) and bool(torch.isfinite(a).any())
+
+
 def test_what_is_wrong_is_named():
     chain, B, V = Chain([8] * 3, [True] * 3, 8, ["rank"] * 3, ["terms"] * 3), 3, 8
     cc, given = jc.compile(jc.DFA.anything(V), chain.pc), chain.tensors(B)
@@ -502,8 +677,10 @@ def test_what_is_wrong_is_named():
     with cc.decoder(sum_external_params = given) as d:
         with pytest.raises(ValueError, match = "missing position"):
             d.conditional(x, torch.zeros_like(missing), targets = [1])
-        with pytest.raises(IndexError, match = "vocabulary"):
-            d.marginal(torch.full_like(x, V), ~missing)
+        for token in (V, -V - 1):
+            with pytest.raises(IndexError, match = "vocabulary"):
+                d.marginal(torch.full_like(x, token), ~missing)
+            assert torch.isfinite(d.marginal(torch.full_like(x, token), missing)).all()                 # (where it is missing: whatever)
         with pytest.raises(ValueError, match = "batch"):
             d.conditional(x[:2], missing[:2])
         with pytest.raises(ValueError, match = "precision"):
