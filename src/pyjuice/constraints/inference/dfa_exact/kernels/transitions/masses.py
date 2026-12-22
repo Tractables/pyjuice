@@ -67,13 +67,13 @@ def job_tiles(pos: torch.Tensor, counts: torch.Tensor, TS: int) -> torch.Tensor:
 def _transition_kernel(class_mars, mass_row, mass_stride, trans, rows, tiles, delta, state_id, col_of_state,
                        entry_succ, entry_ptr, class_of_stored, enum_ptr, enum_e, enum_pair, tok_ptr, eidx, eprobs,
                        prow, lognorm, enum_logw, width, W, C, K, n, Cs, num_enum, logw_stride, input_start,
-                       num_qtiles, pair_off, pairs, pid0, TS: tl.constexpr,
+                       num_qtiles, pair_off, pairs, set_size, pid0, TS: tl.constexpr,
                        QT: tl.constexpr, TP: tl.constexpr, TC: tl.constexpr, TE: tl.constexpr, SAMPLE: tl.constexpr,
                        ENUM: tl.constexpr, LOGW: tl.constexpr):
     """
     One program per (tile of rows at one position, ``QT`` columns) -- ``SAMPLE``: and sample, for class masses of each
-    sample's own (rows ``mass_row + b * mass_stride``; a row the same for every sample, stride 0, is built for sample
-    0 alone; one set of masses is written either way): per column, its pairs ``TP`` at a time, as the product
+    sample's own (rows ``mass_row + b * mass_stride``), a sample's set of masses ``set_size`` floats after the one
+    before: per column, its pairs ``TP`` at a time, as the product
     of the rows' class masses -- linear, scaled by 2^64, in column order over the ``Cs`` stored classes
     (``class_of_stored``: every column's class) -- with the 0/1 table of which of the pairs every class leads to: the
     class's successor column (the automaton's transitions ``delta`` through the boundaries' column maps ``state_id``
@@ -96,9 +96,8 @@ def _transition_kernel(class_mars, mass_row, mass_stride, trans, rows, tiles, de
     row = tl.load(mass_row + (u - input_start), mask = rmask, other = 0).to(tl.int64)
     b = tl.program_id(1).to(tl.int64)
     if SAMPLE:
-        st = tl.load(mass_stride + (u - input_start), mask = rmask, other = 0).to(tl.int64)
-        rmask = rmask & ((b == 0) | (st > 0))
-        row = row + b * st
+        row = row + b * tl.load(mass_stride + (u - input_start), mask = rmask, other = 0).to(tl.int64)
+        off = off + b * set_size
     masses = class_mars + row * Cs
     if ENUM:
         pr = tl.load(prow + row, mask = rmask, other = 0).to(tl.int64)
@@ -169,9 +168,10 @@ def transition_masses(trans, job, masses, prog):
     Write the transition masses of every step of ``job`` (from :func:`transition_job`): for each column ``q`` at the
     input's position ``t`` and each successor ``s``, ``log sum_{c: next_col[t, q, c] = s} exp(mass_r(c))`` (``r``:
     input ``u``'s row of the class masses ``masses``, a :class:`~..state.ClassMasses`, a stored class's mass from
-    its table and an enumerated class's from its token; one set of masses for every sample -- a sample's own are
-    :func:`sample_transition_masses`'), at ``trans[offset + p]`` for the pair's number ``p`` within the boundary,
-    ``offset`` the step's block (``prog.pair_off[t] + rank * pairs[t]``).
+    its table and an enumerated class's from its token), at ``trans[offset + p]`` for the pair's number ``p`` within
+    the boundary, ``offset`` the step's block (``prog.pair_off[t] + rank * pairs[t]``) -- one set of masses for every
+    sample, or under class masses of each sample's own a set of each, ``prog.trans_size`` floats apart (a sample's
+    over the entries its inputs leave alone are :func:`sample_transition_masses`').
     """
     rows, tiles, TS = job
     tt, cfg, en = prog.trans, TRANSITION_TILES, prog.enum
@@ -197,7 +197,7 @@ def transition_masses(trans, job, masses, prog):
             tt.entry_succ, tt.entry_ptr, prog.token_classes.class_of_stored32, enum_ptr, enum_e, enum_pair, en.ptr, en.index, eprobs, masses.prow,
             masses.lognorm if logw else masses.table, masses.enum_logw if logw else masses.table, prog.width_t, W, C,
             prog.K, prog.n, masses.table.size(1), eprobs.size(1), enum_logw_stride(masses), prog.input_start, num_qtiles,
-            prog.pair_off, prog.pairs_t, first,
+            prog.pair_off, prog.pairs_t, prog.trans_size, first,
             TS = TS, QT = QT, TP = TP, TC = cfg["TC"], TE = min(64, max(16, host_next_power_of_2(max(tt.max_enum, 1)))),
             SAMPLE = sample, ENUM = enum, LOGW = logw, num_warps = cfg["warps"])
 

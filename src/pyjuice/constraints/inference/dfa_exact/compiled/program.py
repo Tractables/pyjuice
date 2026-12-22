@@ -210,12 +210,14 @@ class Program:
         self._trans, self._trans_version, self._sample_layout = None, None, None
         self.trans_layout: Optional[SampleMasses] = None                    # the query's masses: one set, or a sample's
         self.trans_sig = None                                               # ... one set by column signature, or not
+        self.trans_sets = 1                                                 # ... or so many sets, a sample's each
+        self._set_places = None                                             # (where each of them starts, see mass_args)
         self._sig = None                                                    # (the signature layout and its row map)
         self.trans_grouped = self.grouped_for(self.trans_size)      # (the ungrouped tables: when first read, see `trans`)
         self.trans_persistent = self.trans_grouped                  # (grouped transitions are always kept whole)
 
     def transition_buffer(self) -> torch.Tensor:
-        """Where the query's transition masses go (``trans_size`` floats for one set of masses, a per-sample layout's
+        """Where the query's transition masses go (``trans_size`` floats for each set of masses, a per-sample layout's
         ``size``, see :meth:`transitions`; allocated on first use, and again for more) -- under the ungrouped tables,
         whose kernels read no masses, a float."""
         if not self.trans_grouped:
@@ -223,7 +225,7 @@ class Program:
         elif self.trans_layout is not None:
             size = self.trans_layout.size
         else:
-            size = self.trans_size if self.trans_sig is None else self.trans_sig.size
+            size = self.trans_sets * self.trans_size if self.trans_sig is None else self.trans_sig.size
         if self._trans is None or self._trans.numel() < size:
             self._trans = None
             self._trans = torch.empty(max(1, size), dtype = torch.float32, device = self.dev)
@@ -259,14 +261,21 @@ class Program:
         """The grouped kernels' arguments for the query's transition masses (see :meth:`transitions`): ``trans`` the
         buffer; a step's masses at ``mbase[b mb_stride + t] + rank * mcount[b mb_stride + t]`` for the lane's sample
         ``b``, its boundary ``t`` and its rank among the position's steps -- the position's first pair's and the
-        boundary's pairs for one set of masses (``mb_stride`` 0), the sample's first and its entries' count under
-        per-sample ones --, the entry's place there its pair's number ``x`` (``entry_x``), or ``SAMPLE_MASSES``: the
-        sample's ``mrank[b mrank_stride + bbase[t] + x]`` (-1: no mass, see :class:`~..kernels.transitions.SampleMasses`)."""
-        lay, sig = self.trans_layout, self.trans_sig
+        boundary's pairs for one set of masses (``mb_stride`` 0) or a set of every sample's (``trans_sets``), the
+        sample's first and its entries' count under a per-sample layout --, the entry's place there its pair's number
+        ``x`` (``entry_x``), or ``SAMPLE_MASSES``: the sample's ``mrank[b mrank_stride + bbase[t] + x]`` (-1: no mass,
+        see :class:`~..kernels.transitions.SampleMasses`)."""
+        lay, sig, sets = self.trans_layout, self.trans_sig, self.trans_sets
         if lay is None:
             mbase, mcount = (self.pair_off, self.pairs_t) if sig is None else (sig.pair_off, sig.pairs)
+            if sets > 1:
+                if self._set_places is None or self._set_places[0].size(0) != sets:
+                    first = torch.arange(sets, dtype = torch.int64, device = self.dev) * self.trans_size
+                    self._set_places = (first[:, None] + mbase[None, :], mcount[None, :].repeat(sets, 1))
+                mbase, mcount = self._set_places
             return dict(trans = self.transition_buffer(), mbase = mbase, mcount = mcount, mrank = mcount,
-                        bbase = self.succ.boundary_base, mb_stride = 0, mrank_stride = 0, SAMPLE_MASSES = False)
+                        bbase = self.succ.boundary_base, mb_stride = self.n if sets > 1 else 0, mrank_stride = 0,
+                        SAMPLE_MASSES = False)
         own = lay.Be > 1
         return dict(trans = self.transition_buffer(), mbase = lay.base, mcount = lay.count, mrank = lay.rank,
                     bbase = self.succ.boundary_base, mb_stride = self.n if own else 0,
@@ -344,20 +353,24 @@ class Program:
     def transitions(self, masses):
         """The transitions of a query under ``masses`` (its class masses, a :class:`~..state.ClassMasses`): grouped
         when :meth:`grouped_for` says so of the masses' size -- one set for every sample, ``trans_size`` floats, or
-        under per-sample inputs that rule classes out (their :func:`~..kernels.live.live_successors`, built here when
-        not yet) each sample's own over its entries (:meth:`sample_layout`) -- ``trans`` the grouped tables, the
-        masses built from the class masses unless they already are -- else the ungrouped tables. A query's drivers
-        call this before its liveness (whose successor lists follow ``trans``) and its passes."""
+        under per-sample inputs a set of each sample's (``trans_sets``), over its entries alone (:meth:`sample_layout`)
+        when the inputs rule classes out (their :func:`~..kernels.live.live_successors`, built here when not yet) --
+        ``trans`` the grouped tables, the masses built from the class masses unless they already are -- else the
+        ungrouped tables. A query's drivers call this before its liveness (whose successor lists follow ``trans``) and
+        its passes."""
         succ = live_successors(self, masses)
         layout = None if succ is None else self.sample_layout(masses, succ)
         sig = self.signature_layout(masses) if layout is None else None    # one set: by column signature, if it saves
-        size = layout.size if layout is not None else (self.trans_size if sig is None else sig.size)
+        sets = masses.batch if layout is None else 1
+        size = layout.size if layout is not None else (sets * self.trans_size if sig is None else sig.size)
         grouped = self.grouped_for(size)
-        if grouped != self.trans_grouped or (grouped and (layout is not self.trans_layout or sig is not self.trans_sig)):
+        if grouped != self.trans_grouped or (grouped and (layout is not self.trans_layout or sig is not self.trans_sig
+                                                          or sets != self.trans_sets)):
             self.trans_grouped = grouped
             self.trans_persistent = grouped
             self.trans_layout = layout if grouped else None
             self.trans_sig = sig if grouped else None
+            self.trans_sets = sets if grouped else 1
             self._trans, self._trans_version = None, None               # (the masses go with the grouped tables)
         if grouped and self.trans_job is not None and self._trans_version != masses.version:
             if layout is None and self.trans_sig is not None:
