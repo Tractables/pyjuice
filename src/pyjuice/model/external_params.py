@@ -15,7 +15,7 @@ from typing import Optional, Sequence
 from pyjuice.nodes import CircuitNodes
 from pyjuice.layer import StagedExternalParams, EXTERNAL_PARAMS_KWARG, EXTERNAL_PARAMS_GRAD_KWARG, \
                           EXTERNAL_PARAMS_BUFFER_KWARG, EXTERNAL_PARAMS_GRAD_BUFFER_KWARG, EXTERNAL_PARAMS_ROWS_KWARG, \
-                          EXTERNAL_PARAMS_GRAD_SIGNS_KWARG
+                          EXTERNAL_PARAMS_GRAD_SIGNS_KWARG, CHILD_MASS_KWARG
 from pyjuice.layer.parameterized_sum_layer import GroupSlice, validate_external_tensors, slot_shapes, tensor_version
 from pyjuice.parameterizations.sum_parameterization import SumParameterization
 
@@ -173,6 +173,7 @@ class _ExternalParamsMixin:
         first: what a node whose layers wrote nothing has for its gradient.
         """
         fresh = self.__dict__.get("_staged_external_params_grad")
+        self._check_child_mass_added(fresh)
         if fresh is not None and fresh.fresh:
             claimed = fresh.__dict__.get("claimed", ())
             left = {id(ts): ts for ts in fresh.values() if ts is not None and id(ts) not in claimed}
@@ -452,6 +453,10 @@ class _ExternalParamsMixin:
         """Remove a group registered by :func:`register_external_params_group`."""
         assert name in self.external_params_groups, \
             f"No external-parameter group named '{name}'."
+        for link in self.child_mass_links.values():
+            assert name not in (link.target, link.source), \
+                f"External-parameter group '{name}' is named by `register_child_mass({link.target!r}, {link.source!r})`: " \
+                f"`unregister_child_mass({link.target!r})` first."
         del self.external_params_groups[name]
         self.__dict__.get("_ext_group_slices", {}).pop(name, None)
         self._forget_group_plans()
@@ -462,6 +467,8 @@ class _ExternalParamsMixin:
         for memo in ("_ext_group_rows", "_ext_group_in_place", "_ext_owner_sets", "_ext_in_place_plans",
                      "_ext_entry_shapes"):
             self.__dict__.pop(memo, None)
+        for link in self.child_mass_links.values():
+            link.overlaps.clear()
 
     def _group_fast_stage(self, name: str, tensors, views: dict, batch_size: int,
                           buffer: Optional[torch.Tensor] = None):
@@ -1181,6 +1188,7 @@ class _ExternalParamsMixin:
                 "(`pc(..., differentiable = True)`: its tensors are autograd's from there) -- run the forward pass "
                 "again before `pc.backward()` or a conditional `queries.sample()` on it.")
         staged = self._staged_external_params
+        kwargs.pop(CHILD_MASS_KWARG, None)                      # (the forward's: in what it staged)
 
         ns2tensors = kwargs.get(EXTERNAL_PARAMS_KWARG, None)
         if ns2tensors is not None and not isinstance(ns2tensors, StagedExternalParams):
@@ -1413,6 +1421,7 @@ class _ExternalParamsMixin:
                     seen.setdefault((t.data_ptr(), tuple(t.shape), tuple(t.stride())), t)
                 torch._foreach_zero_(list(seen.values()))
             grad_views.fold = fold
+            self._hand_over_child_mass(grad_views)
             kwargs[EXTERNAL_PARAMS_GRAD_KWARG] = grad_views
             kwargs[EXTERNAL_PARAMS_GRAD_BUFFER_KWARG] = None
             self._staged_external_params_grad = grad_views
@@ -1442,6 +1451,7 @@ class _ExternalParamsMixin:
             torch._foreach_zero_(list(seen.values()))
 
         grad_views.fold = fold
+        self._hand_over_child_mass(grad_views)
         kwargs[EXTERNAL_PARAMS_GRAD_KWARG] = grad_views
         # The flat buffer too: a kernel that writes gradients addresses it with the same compiled
         # offsets as the forward uses for the tensors themselves (the two buffers share a layout).

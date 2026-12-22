@@ -89,10 +89,11 @@ class _BackwardMixin:
                                   gviews, kwargs)
         if sr is not None:                                      # (the forward took the shared-rows kernels, which serve
             from . import shared_rows                           #  this backward: the product group below to them too)
-            return shared_rows.backward(self, layer, ns_tensors, ns_grad_tensors, node_flows, element_flows,
-                                        node_mars, element_mars, params, param_flows, denom_param_flows, kwargs,
-                                        gviews, fresh, *sr, stream_children = sc,
-                                        child_flows = not layer.__dict__.get("_bk_skip_child_flows", False))
+            shared_rows.backward(self, layer, ns_tensors, ns_grad_tensors, node_flows, element_flows,
+                                 node_mars, element_mars, params, param_flows, denom_param_flows, kwargs,
+                                 gviews, fresh, *sr, stream_children = sc,
+                                 child_flows = not layer.__dict__.get("_bk_skip_child_flows", False))
+            return self._add_mass_terms(layer, ns_tensors, ns_grad_tensors, gviews, kwargs)
         geos = [self._geometry(layer, ns_info, dev) for ns_info, _ in ns_tensors]
         # (the product group below handed over: its children's values read and their flows written by the fp16
         #  kernels -- products of two children --, else formed / scattered here)
@@ -104,9 +105,49 @@ class _BackwardMixin:
             self._post_backward(layer, ns_tensors, ns_grad_tensors, geos, None, node_flows, element_flows, node_mars,
                                 element_mars, params, param_flows, denom_param_flows, gviews, fresh, kwargs)
             scatter_flows(node_flows, element_flows, sc, layer._element_rows())
-            return None
-        return self._post_backward(layer, ns_tensors, ns_grad_tensors, geos, sc, node_flows, element_flows, node_mars,
-                                   element_mars, params, param_flows, denom_param_flows, gviews, fresh, kwargs)
+        else:
+            self._post_backward(layer, ns_tensors, ns_grad_tensors, geos, sc, node_flows, element_flows, node_mars,
+                                element_mars, params, param_flows, denom_param_flows, gviews, fresh, kwargs)
+        return self._add_mass_terms(layer, ns_tensors, ns_grad_tensors, gviews, kwargs)
+
+    def _add_mass_terms(self, layer, ns_tensors, ns_grad_tensors, gviews, kwargs) -> None:
+        """
+        The gradient through the node vectors' masses (`TensorCircuit.register_child_mass`), added to that of their tensors,
+        which the layer's pass has written: with `d_b[i]` the gradient with respect to node i's log mass (`MassTerm.flows`),
+
+        .. code-block:: text
+
+            w_b[i, j] = d_b[i] * exp(score_b[i, j] - log mass_b[i])           dA += w B^T,  dB += A^T w,  dC += sum_i w
+
+        once for the node vectors that read one slice. Where the gradients fold into the rows of a map, `d` is times its
+        sample's multiplier already.
+        """
+        terms = getattr(gviews, "child_mass_terms", None)
+        if not terms:
+            return
+        rows, fold = kwargs.get(lowrank_forward._rows_kwarg()), getattr(gviews, "fold", None)
+        for (ns_info, tensors), grads in zip(ns_tensors, ns_grad_tensors):
+            for term in terms.get(ns_info.ns, ()):
+                if grads is None or term.added:
+                    continue
+                term.added = True
+                geo = self._geometry(layer, ns_info, term.log_mass.device)
+                A, Bm = (t.float() for t in self._as_given(tensors))
+                C, d = self._log_prior_of(tensors), term.flows()
+                lm = term.log_mass.masked_fill(term.log_mass == -float("inf"), 0.0)       # (no mass, no score: w = 0)
+                for s, e in self._chunks(d.size(0), geo["M"] * geo["N"]):
+                    lw, Ab, Bb = self._log_scores(geo, A, Bm, C, s, e, rows)
+                    lw -= lm[s:e, :, None]
+                    w = lw.exp_()
+                    w *= d[s:e, :, None]
+                    fac = self._to_stored(torch.bmm(w, Bb.transpose(1, 2)), torch.bmm(Ab.transpose(1, 2), w))
+                    for g, v in zip(grads, fac):                             # (the factors' slots first, `C` last)
+                        if fold is None:
+                            g[s:e].add_(v)
+                        else:
+                            g.index_add_(0, fold[0][s:e], v)
+                    if C is not None:
+                        grads[self.prior_slot][s:e].add_(w.sum(dim = 1))
 
     def _post_backward(self, layer, ns_tensors, ns_grad_tensors, geos, sc, node_flows, element_flows, node_mars,
                        element_mars, params, param_flows, denom_param_flows, gviews, fresh, kwargs) -> None:

@@ -81,8 +81,9 @@ import torch
 
 from pyjuice.layer import ParameterizedSumLayer
 from pyjuice.layer.fused_children import element_children
-from pyjuice.layer.parameterized_sum_layer import EXTERNAL_PARAMS_BUFFER_KWARG, EXTERNAL_PARAMS_KWARG, \
+from pyjuice.layer.parameterized_sum_layer import CHILD_MASS_KWARG, EXTERNAL_PARAMS_BUFFER_KWARG, EXTERNAL_PARAMS_KWARG, \
                                                  EXTERNAL_PARAMS_ROWS_KWARG, tensor_version
+from pyjuice.model.child_mass import MassedExternalParams
 from pyjuice.utils.fast_inference import fast_inference
 
 from .. import distributions
@@ -128,7 +129,7 @@ def decoder(pc, early_stop: bool = True, **options) -> "Decoder":
 
 
 def _input_keywords(pc) -> set:
-    names = {EXTERNAL_PARAMS_KWARG, "external_params"}
+    names = {EXTERNAL_PARAMS_KWARG, "external_params", CHILD_MASS_KWARG}
     for layer in pc.input_layer_group:
         names.update(k for k in layer.dist.call_kwargs if not k.endswith("_grad"))
     return names
@@ -578,6 +579,8 @@ class Decoder:
                             f"are {', '.join(f'`{k}`' for k in sorted(allowed))}) nor an option of the session.")
         self._inputs = {k: v for k, v in options.items() if v is not None}
         pc._check_external_params_kwargs(self._inputs)
+        if self._inputs.get(CHILD_MASS_KWARG) and not self._inputs.get(EXTERNAL_PARAMS_KWARG):
+            raise TypeError(f"`{CHILD_MASS_KWARG}` goes with external parameters: the session was opened with none.")
         self._scope = None
         self._used = False
 
@@ -593,6 +596,7 @@ class Decoder:
         self._inputs_for = None                  # the batch size the per-sample inputs are of (None: not taken yet)
         self._sharing = None                     # the nodes that read one set of external parameters, by its owner
         self._nodes = {}                         # ... and an entry's, by its key (`_nodes_of`)
+        self._masses = {}                        # the child masses put in the last ones given (`_ChildMassMixin._fold_child_mass`)
         self._previous = None                    # the last call's evidence and the `_time` of its rows (None: not kept)
         self._blank = True                       # no call yet: every variable missing
         self._time = 0                           # how many times rows were selected (`select`) ...
@@ -643,6 +647,7 @@ class Decoder:
         if not keep_external_params:                             # (the path kernels' side forgets its own as the next call starts)
             self._given, self._unstaged, self._inputs_for, self._kwargs = {}, {}, None, None
             self._inputs.pop(EXTERNAL_PARAMS_KWARG, None)
+            self._inputs.pop(CHILD_MASS_KWARG, None)
 
     def select(self, rows: torch.Tensor) -> None:
         """Each sample continues a row of the batch as the last call left it: sample ``b`` row ``rows[b]`` -- its evidence, its
@@ -739,7 +744,7 @@ class Decoder:
 
     def _other_inputs(self) -> dict:
         """The per-sample inputs that are no external parameters."""
-        return {k: v for k, v in self._inputs.items() if k != EXTERNAL_PARAMS_KWARG}
+        return {k: v for k, v in self._inputs.items() if k not in (EXTERNAL_PARAMS_KWARG, CHILD_MASS_KWARG)}
 
     def _prepare(self) -> None:
         """What the session has of the circuit, made once, when first needed."""
@@ -753,10 +758,12 @@ class Decoder:
         self._paths = Paths.of(self)
 
     def _begin(self, data: torch.Tensor, missing_mask: Optional[torch.Tensor], given: Optional[dict],
-               rows: Optional[torch.Tensor], changed_vars: Optional[Sequence[int]]) -> torch.Tensor:
+               rows: Optional[torch.Tensor], changed_vars: Optional[Sequence[int]],
+               child_mass: Optional[dict] = None) -> torch.Tensor:
         """The session's state that of a call -- started (over) where it has none of as many samples --, with the external
-        parameters ``given`` by it (``rows``: the row of them each sample reads) and its evidence. A call refused changes nothing:
-        what it says is checked first. Returns the call's missing mask, [B, V]."""
+        parameters ``given`` by it (``rows``: the row of them each sample reads; ``child_mass``: the log masses given with
+        them) and its evidence. A call refused changes nothing: what it says is checked first. Returns the call's missing
+        mask, [B, V]."""
         batch_size = data.size(0)
         self._prepare()
         if data.size(1) < self._structure.num_vars or not (missing_mask is None or missing_mask.shape == data.shape[:2] or
@@ -770,7 +777,7 @@ class Decoder:
                 raise ValueError(f"`changed_vars`: variables are 0 .. {self._structure.num_vars - 1}, got {changed_vars}.")
             changed_vars = np.array(changed_vars, dtype = np.int64)
         if given:
-            given, nodes, rows = self._checked(given, rows, batch_size)
+            given, nodes, rows = self._checked(given, rows, batch_size, child_mass)
         if self._batch != batch_size:
             self._start(batch_size, nodes if given else {})
         if given:
@@ -811,7 +818,7 @@ class Decoder:
             self._paths.start(batch_size)
         if params:
             try:
-                self._take_params(*self._checked(params, None, batch_size))
+                self._take_params(*self._checked(params, None, batch_size, self._inputs.get(CHILD_MASS_KWARG)))
             except BaseException:                                # (not taken: the next call tries, and says so, again)
                 self._batch = self._inputs_for = self._kwargs = None
                 raise
@@ -820,7 +827,7 @@ class Decoder:
     # External parameters
     # ---------------------------------------------------------------------------------------------
 
-    def _params_of_call(self, sum_external_params, external_params, rows) -> Optional[dict]:
+    def _params_of_call(self, sum_external_params, external_params, rows, child_mass) -> Optional[dict]:
         """A call's external parameters, by node or group name (either keyword's, as a forward takes them), or None."""
         kwargs = {k: v for k, v in ((EXTERNAL_PARAMS_KWARG, sum_external_params), ("external_params", external_params))
                   if v is not None}
@@ -829,6 +836,8 @@ class Decoder:
         if given is None and rows is not None:
             raise TypeError(f"`{EXTERNAL_PARAMS_ROWS_KWARG}` is the row of a call's external parameters each sample reads: it "
                             f"gives none.")
+        if given is None and child_mass:
+            raise TypeError(f"`{CHILD_MASS_KWARG}` goes with the external parameters of a call: it gives none.")
         return given
 
     def _nodes_of(self, key) -> frozenset:
@@ -847,9 +856,10 @@ class Decoder:
         self._nodes[key] = (group, nodes)
         return nodes
 
-    def _checked(self, given: dict, rows: Optional[torch.Tensor], batch_size: int):
+    def _checked(self, given: dict, rows: Optional[torch.Tensor], batch_size: int, child_mass: Optional[dict] = None):
         """``(given, each key's nodes, rows)`` of a call's external parameters, each entry its tensors, or why they are refused:
-        ``rows`` -- `[B]` integers, the row of them each sample reads -- or a row a sample, each tensor; or one for all."""
+        ``rows`` -- `[B]` integers, the row of them each sample reads -- or a row a sample, each tensor; or one for all. The
+        child masses the circuit has registered are in them (`TensorCircuit.register_child_mass`; ``child_mass``: those given)."""
         pc = self.pc
         given = {key: _tensors(value) for key, value in given.items()}
         num_rows = None
@@ -886,6 +896,9 @@ class Decoder:
                         f"(`SumParameterization.zeros_are_neutral`): give them all.")
         if rows is not None and there and self._paths is not None:
             self._paths.check_rows(rows, num_rows)
+        if pc.child_mass_links or child_mass:
+            given, _ = pc._fold_child_mass(given, child_mass, {EXTERNAL_PARAMS_ROWS_KWARG: rows}, batch_size, shared = True,
+                                           made = self._masses)
         return given, nodes, rows
 
     def _take_params(self, given: dict, nodes: dict, rows: Optional[torch.Tensor]) -> None:
@@ -1156,13 +1169,15 @@ class Decoder:
     def marginal(self, data: torch.Tensor, missing_mask: Optional[torch.Tensor] = None,
                  sum_external_params: Optional[dict] = None, external_params: Optional[dict] = None,
                  external_params_rows: Optional[torch.Tensor] = None,
-                 changed_vars: Optional[Sequence[int]] = None) -> torch.Tensor:
+                 changed_vars: Optional[Sequence[int]] = None, child_mass: Optional[dict] = None) -> torch.Tensor:
         """``log p(e)`` of every sample, as :func:`pyjuice.queries.marginal`: ``[B, root nodes]``.
 
         ``sum_external_params`` (``external_params`` alike), this query's and the others': new external parameters, by
         node or group name, of all or some of the nodes -- the session's from this call on (:mod:`.session`) --, each tensor
         a row a sample, one row for all of them, or, with ``external_params_rows`` (`[B]` integers), read by sample ``b`` at
         row ``external_params_rows[b]`` (but a per-sample prior, `SumParameterization.per_sample_slots`: a row a sample).
+        ``child_mass``: with them, the log masses the caller has already of children weighed by them
+        (`TensorCircuit.register_child_mass`): a row a sample, or one row for all.
 
         ``changed_vars``, this query's and the others': the variables whose evidence -- value, or missing or not -- is not, in
         some sample, what the last call's was (before the first, every variable missing; after `select`, of the row the sample
@@ -1170,8 +1185,9 @@ class Decoder:
         that did change makes wrong answers, silently."""
         self._check_open()
         pc = self.pc
-        self._begin(data, missing_mask, self._params_of_call(sum_external_params, external_params, external_params_rows),
-                    external_params_rows, changed_vars)
+        self._begin(data, missing_mask,
+                    self._params_of_call(sum_external_params, external_params, external_params_rows, child_mass),
+                    external_params_rows, changed_vars, child_mass)
         self._catch_up()
         # Cuts read stored outsides in absolute terms: only where a backward computes them exactly (see the module)
         cuts = self.early_stop and pc.precision == "fp32" and not self._layout.has_external
@@ -1194,12 +1210,13 @@ class Decoder:
     def conditional(self, data: torch.Tensor, missing_mask: Optional[torch.Tensor] = None,
                     target_vars: Optional[Sequence[int]] = None, sum_external_params: Optional[dict] = None,
                     external_params: Optional[dict] = None, external_params_rows: Optional[torch.Tensor] = None,
-                    changed_vars: Optional[Sequence[int]] = None) -> torch.Tensor:
+                    changed_vars: Optional[Sequence[int]] = None, child_mass: Optional[dict] = None) -> torch.Tensor:
         """``P(x_t = v | e)`` of every target, as :func:`pyjuice.queries.conditional`: ``[B, targets, categories]``;
-        ``sum_external_params``, ``external_params_rows``, ``changed_vars``: as :meth:`marginal`'s."""
+        ``sum_external_params``, ``external_params_rows``, ``changed_vars``, ``child_mass``: as :meth:`marginal`'s."""
         self._check_open()
-        miss = self._begin(data, missing_mask, self._params_of_call(sum_external_params, external_params, external_params_rows),
-                           external_params_rows, changed_vars)
+        miss = self._begin(data, missing_mask,
+                           self._params_of_call(sum_external_params, external_params, external_params_rows, child_mass),
+                           external_params_rows, changed_vars, child_mass)
         targets = None if target_vars is None else [int(t) for t in target_vars]
         out = self._conditional_by_paths(data, miss, targets)
         return self._conditional_by_layers(data, missing_mask, targets) if out is None else out
@@ -1259,7 +1276,7 @@ class Decoder:
                num_samples: Optional[int] = None, target_vars: Optional[Sequence[int]] = None,
                return_conditional: bool = False, sum_external_params: Optional[dict] = None,
                external_params: Optional[dict] = None, external_params_rows: Optional[torch.Tensor] = None,
-               changed_vars: Optional[Sequence[int]] = None, **options):
+               changed_vars: Optional[Sequence[int]] = None, child_mass: Optional[dict] = None, **options):
         """Samples of the circuit, as :func:`pyjuice.queries.sample`.
 
         With ``data``: one sample per row of the evidence, ``[B, V]`` in the input dtype, drawn from ``p(x | e)`` --
@@ -1279,12 +1296,13 @@ class Decoder:
         when it has them -- one gate per drawn sample, as :func:`pyjuice.queries.sample` takes them. No forward: the
         draw reads the parameters, and the session's state is untouched.
 
-        ``sum_external_params``, ``external_params_rows``, ``changed_vars``: with ``data``, as :meth:`marginal`'s. ``options``:
-        the sampler's own (``fuse_top_down``; its CUDA graphs the session's scope's)."""
+        ``sum_external_params``, ``external_params_rows``, ``changed_vars``, ``child_mass``: with ``data``, as
+        :meth:`marginal`'s. ``options``: the sampler's own (``fuse_top_down``; its CUDA graphs the session's scope's)."""
         self._check_open()
         from ..sample import sample as sample_query          # (the package imports this module)
         pc = self.pc
-        given = self._params_of_call(sum_external_params, external_params, None if data is None else external_params_rows)
+        given = self._params_of_call(sum_external_params, external_params, None if data is None else external_params_rows,
+                                     child_mass)
         if data is None:
             if given:
                 raise TypeError(f"`{EXTERNAL_PARAMS_KWARG}` without `data`: a draw without evidence reads the session's "
@@ -1306,7 +1324,7 @@ class Decoder:
         targets = None if target_vars is None else [int(t) for t in target_vars]
         if return_conditional and (targets is None or len(targets) != 1):
             raise TypeError("`return_conditional`: the conditional of the one variable drawn (`target_vars = [t]`).")
-        miss = self._begin(data, missing_mask, given, external_params_rows, changed_vars)
+        miss = self._begin(data, missing_mask, given, external_params_rows, changed_vars, child_mass)
         if return_conditional or (targets is not None and len(targets) == 1 and data.dim() == 2 and
                                   all(layer.dist_signature in _DISCRETE for layer in pc.input_layer_group)):
             return self._sample_one(data, missing_mask, miss, targets[0], return_conditional)
@@ -1396,10 +1414,12 @@ class Decoder:
             if not self._inputs.get(EXTERNAL_PARAMS_KWARG):
                 return self._inputs
             self._prepare()
-            given, nodes, _ = self._checked(self._inputs[EXTERNAL_PARAMS_KWARG], None, num_samples)
-            given = {key: tuple(_row_a_sample(t, None, num_samples) for t in ts) for key, ts in given.items()}
+            given, nodes, _ = self._checked(self._inputs[EXTERNAL_PARAMS_KWARG], None, num_samples,
+                                            self._inputs.get(CHILD_MASS_KWARG))
+            given = MassedExternalParams({key: tuple(_row_a_sample(t, None, num_samples) for t in ts)
+                                          for key, ts in given.items()})
             given.update(self._zeros_beside(frozenset().union(*nodes.values()), num_samples))
-            return dict(self._inputs, **{EXTERNAL_PARAMS_KWARG: given})
+            return dict(self._other_inputs(), **{EXTERNAL_PARAMS_KWARG: given})
         self._plan_layers()                                      # (no call was the layers' yet)
         self._catch_up_inputs()
         return {k: v for k, v in self._kwargs.items() if v is not None}

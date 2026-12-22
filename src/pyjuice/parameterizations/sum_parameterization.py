@@ -317,6 +317,32 @@ class SumParameterization():
         """
         return ()
 
+    def child_prior_slot(self, ns) -> Optional[int]:
+        """
+        Which of `ns`'s tensors is a log prior over its children, `[B, num_ch_nodes]` by sample, added to the exponent of
+        every node's weights: what `TensorCircuit.register_child_mass` adds the children's log masses to. None (the
+        default): it takes none, and its children cannot be weighed so.
+        """
+        return None
+
+    def gives_node_mass(self, ns) -> bool:
+        """
+        Whether the nodes of `ns` have masses, `sum_c exp(score of the child c)` with the scores what its external tensors
+        give (:func:`log_node_mass`), for the sum nodes above to weigh them by (`TensorCircuit.register_child_mass`).
+        Its backward then adds the gradient through them to that of its tensors, for each node vector
+        `StagedExternalParams.child_mass_terms` has terms for, and marks them (`MassTerm.added`); the statistics of the EM
+        take none of it. False by default.
+        """
+        return False
+
+    def log_node_mass(self, layer, ns, tensors: Tuple, rows, batch_size: int) -> torch.Tensor:
+        """
+        `[batch_size, num_nodes]` float32: the log mass of each node of `ns`, a node vector of `layer`, under `tensors`
+        (:func:`gives_node_mass`) -- the stored parameters not in it. `rows`: the map of rows the samples read the tensors
+        through (long, on their device; :func:`per_sample_slots` by sample), or None.
+        """
+        raise NotImplementedError(f"{self.get_signature()} has no node masses.")
+
     def reads_in_place(self, ns) -> bool:
         """
         Whether the FORWARD pass hands `ns`'s tensors to the layers as the caller gave them -- views of the
