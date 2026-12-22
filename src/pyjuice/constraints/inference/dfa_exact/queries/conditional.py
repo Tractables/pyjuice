@@ -441,7 +441,9 @@ def conditional(backend, data: torch.Tensor, missing_mask: Optional[torch.Tensor
         missing_mask = torch.from_numpy(miss | external.free_host)
     miss, tgt = _masks(missing_mask, targets, B, n)                          # on the host: the query's one wait
     if isinstance(external, chain.Session):
-        return external.conditional(data, miss, tgt, return_log_marginal, candidates)
+        if external.serves(miss, tgt):
+            return external.conditional(data, miss, tgt, return_log_marginal, candidates)
+        external = external.general()
     V = backend.token_classes.token_class.numel()
     width = V if candidates is None else candidates.size(2)
     rank, M, positions = _target_rows(tgt)                                   # a target's row, the rows, positions

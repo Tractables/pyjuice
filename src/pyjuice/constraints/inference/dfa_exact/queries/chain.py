@@ -2,8 +2,7 @@
 The queries of a constrained CHAIN in a few launches (:class:`Chain`), in place of the layers' passes and the host's plans of
 them: a circuit of latents one after the other, as the Codpular HMM is -- a sum of at most 64 nodes and 64 children between
 two of them, plain or low-rank (:mod:`..external_params.low_rank`), and beside each latent a low-rank sum over the slots of
-one variable --, under an automaton at most :data:`COLUMNS` states wide at every boundary but the last (where the states
-that are left, accepted all, count for one).
+one variable.
 
 A value there is a (latent state, automaton column) pair. A session (:class:`Session`) makes the sums' weights and the slots'
 masses from its tensors at its first query, and keeps what stands under the latents with nothing observed, as far up the
@@ -12,8 +11,13 @@ chain as its queries have asked; a query then goes from the root to its last tar
 is kept for the next, so their evidence may differ in any way. The kernels (``kernels/c/chain.cu``) say how; the values are
 fp32 log-sums, whatever ``precision`` or ``storage`` a query asks for.
 
-Everything else -- other structures, wider automata, a mixture of rank-one scales, inputs that are no slots -- is the general
-passes', and the answers agree to float rounding.
+Under an automaton at most :data:`COLUMNS` states wide at every boundary but the last (where the states that are left,
+accepted all, count for one) a sample's queries fit one block of the device each. A WIDER one (up to :data:`WIDE`) has what
+stands under the latents made a level a launch, by many blocks, and only the questions decoding asks: the first token past a
+decoded prefix, or the prefix's own probability (:meth:`Session.serves`). A session's other questions are the general passes'.
+
+Everything else -- other structures, a mixture of rank-one scales, inputs that are no slots -- is the general passes', and the
+answers agree to float rounding.
 """
 
 from __future__ import annotations
@@ -24,17 +28,27 @@ from typing import Optional
 
 import numpy as np
 import torch
+from numba import njit
 
 from pyjuice.utils.fast_inference import is_active, register_layer
 
+from ..compiled.layout import next_columns
 from ..external_params.low_rank import is_low_rank
 
 #: The kernels serve where they can; off: the general passes
 ENABLED = True
 
-#: The most latent states, slots, ranks of a sum's terms together, and automaton columns at a boundary; the most entries of the
-#: automaton's table (every column's next one by class, at every position)
+#: The most latent states, slots, ranks of a sum's terms together, and automaton columns at a boundary, in a block of the
+#: device's; the most entries of the automaton's table (every column's next one by class, at every position)
 SMALL, SLOTS, RANK, COLUMNS, ENTRIES = 64, 1024, 128, 64, 1 << 25
+#: The most columns of a wider automaton (16 bits number them), and the most moves of its states (the pairs of a state and a class
+#: that leads on)
+WIDE, MOVES = (1 << 16) - 1, 1 << 25
+#: The share of the device's memory that what stands under the latents may take for a batch, every column of a wider automaton's
+SHARE = 1 / 8
+#: The entries of the automaton's table (a state's next one by class) that are looked through at once for its moves; the most
+#: states times boundaries whose columns the host keeps
+TABLE, PLACES = 1 << 24, 1 << 27
 LN2 = math.log(2.0)
 _READ = ("sum_external_params", "soft_evidence_cat_ids")            # (the inputs the kernels read)
 _NONE, _NOWHERE = torch.Tensor(), np.zeros((0, 0), dtype = bool)
@@ -104,7 +118,7 @@ class Chain:
         """The backend's, or None where its circuit or its automaton is not one for the kernels."""
         tr, layout, C = backend.translation, backend.layout, backend.automaton.num_classes
         if tr is None or not tr.tables or not backend.satisfiable or backend.device.type != "cuda" or \
-                tr.source.params.dtype != torch.float32 or (W := _most_columns(layout)) > COLUMNS or layout.n * W * C > ENTRIES:
+                tr.source.params.dtype != torch.float32 or (W := _most_columns(layout)) > WIDE:
             return None
         levels, leaves = levels_of(tr), _slots(tr)
         if levels is None or leaves is None:
@@ -113,11 +127,18 @@ class Chain:
         mod = get_chain_module()
         if mod is None:
             return None
-        moves = _moves(layout, [level.table is not None for level in levels])
-        most = np.diff(moves["eoff"], axis = 0).max(axis = 0).tolist()                    # a position's moves, their classes
-        with torch.cuda.device(backend.device):                                           # (their shared memory holds it all?)
-            fits = mod.fits(-(-tr.num_values // 64) * 64, layout.token_class.numel(), C, W, layout.n, *most, len(levels), RANK)
-        return Chain(backend, levels, leaves, moves, mod) if fits else None
+        reads = [level.table is not None for level in levels]
+        for wide in (False, True):
+            if not wide and (W > COLUMNS or layout.n * W * C > ENTRIES):
+                continue
+            moves = _wide_moves(layout, reads, backend.device) if wide else _moves(layout, reads, backend.device)
+            if moves is None:
+                continue
+            most = np.diff(moves["eoff"], axis = 0).max(axis = 0).tolist()                # a position's moves, their classes
+            with torch.cuda.device(backend.device):                                       # (their shared memory holds it all?)
+                if mod.fits(-(-tr.num_values // 64) * 64, layout.token_class.numel(), C, W, layout.n, *most, len(levels), RANK, wide):
+                    return Chain(backend, levels, leaves, moves, mod)
+        return None
 
     def __init__(self, backend, levels: list, leaves: tuple, moves: dict, mod):
         tr, self.dev = backend.translation, backend.device
@@ -134,7 +155,12 @@ class Chain:
             lv[l, 8:10] = np.packbits(np.pad(fed, (0, SMALL - fed.size)), bitorder = "little").view(np.int32)
         tables = [i32(lv), torch.from_numpy(moves["nxt"]), *(i32(moves[k]) for k in ("eoff", "cptr", "clist", "fmove", "fcol")),
                   i32(backend.token_classes.host()), leaves[1]]
-        self.kernels = mod.Chain(*sums, tables, backend.token_classes.token_class.numel(), tr.num_values)
+        self.wide = "columns" in moves
+        wide = [i32(moves[k]) for k in ("columns", "steps")] + [torch.from_numpy(moves[k]) for k in ("first", "classes", "to", "place")] if self.wide else []
+        self.kernels = mod.Chain(*sums, tables, wide, backend.token_classes.token_class.numel(), tr.num_values)
+        self.backend = weakref.proxy(backend)
+        size = 4 * SMALL * _most_columns(backend.layout) * len(levels)                    # (bytes a sample)
+        self.most_batch = int(SHARE * torch.cuda.get_device_properties(self.dev).total_memory) // size if self.wide else None
 
     def _sum(self, mod, ns, first: dict):
         """A sum as the kernels read it: where the user's circuit keeps the blocks of its weights, its low-rank terms."""
@@ -172,7 +198,7 @@ class Chain:
             made = self.kernels.open(found, _NONE if ids is None else ids, self.leaves.params)
         except (KeyError, TypeError, AttributeError, IndexError, AssertionError, NotImplementedError):   # (not such tensors, or nodes)
             return None
-        return None if made is None else Session(self, made)
+        return None if made is None or self.wide and made.batch > self.most_batch else Session(self, made, inputs)
 
     def _expanded(self, given: dict) -> dict:
         """With every registered group's tensors as its nodes' slices of them."""
@@ -220,7 +246,39 @@ def _most_columns(layout) -> int:
     return int(layout.width[:layout.n].max())
 
 
-def _moves(layout, reads: list) -> dict:
+def live_moves(layout, device) -> Optional[tuple]:
+    """
+    The automaton of the states that a string can be in and still be accepted, at any boundary, on the host: ``(first int64
+    [states + 2], classes int32 [moves], to int32 [moves], place int32 [n + 1, states + 1], states int32 [n + 1, W])`` -- every
+    state's moves to such states, by class in order, from ``first`` on; its column at a boundary (-1: none); every column's
+    state --, the last state the dead one, which has no moves; or None: more than :data:`MOVES` or :data:`PLACES`. Read off the
+    device's tables, some states at a time (few of a large automaton's classes lead anywhere from a state: the host never has the
+    whole table).
+    """
+    tr = layout.transitions(device)
+    at = (tr.col_of_state >= 0).any(dim = 0).nonzero()[:, 0]
+    S = at.numel()
+    if (layout.n + 1) * (S + 1) > PLACES:
+        return None
+    number = torch.full((tr.K + 1,), S, dtype = torch.int32, device = device)         # (the last: a padded column's)
+    number[at] = torch.arange(S, dtype = torch.int32, device = device)
+    count, classes, to, total = [], [], [], 0
+    for some in at.split(max(1, TABLE // tr.C)):
+        nxt = number[tr.delta[some].long()]
+        q, c = (nxt < S).nonzero(as_tuple = True)
+        total += q.numel()
+        if total > MOVES:
+            return None
+        count.append(torch.bincount(q, minlength = some.numel()))
+        classes.append(c.to(torch.int32))
+        to.append(nxt[q, c])
+    first = torch.nn.functional.pad(torch.cat(count).cumsum(0), (1, 1), value = 0)
+    first[-1] = total
+    place = torch.nn.functional.pad(tr.col_of_state[:, at].to(torch.int32), (0, 1), value = -1)
+    return first.cpu(), torch.cat(classes).cpu(), torch.cat(to).cpu(), place.cpu(), number[tr.state_id.long()].cpu()
+
+
+def _moves(layout, reads: list, device) -> dict:
     """
     The automaton between the levels of a chain (``reads``: whether a level reads a variable), the columns after the last one's
     as one.
@@ -235,11 +293,14 @@ def _moves(layout, reads: list) -> dict:
     out = {k: [] for k in ("fmove", "count", "clist")}
     nxt, width = np.full((n, W, C), -1, dtype = np.int8), np.append(layout.width[:n].numpy(), 1)
     eoff, fcol, lv, t = np.zeros(n + 1, dtype = np.int64), np.zeros((n, W + 1), dtype = np.int64), np.zeros((L, 12), dtype = np.int32), 0
+    tr = layout.transitions(device)
+    every = torch.stack([torch.nn.functional.pad(next_columns(tr.delta, tr.state_id.long(), tr.col_of_state, k, int(width[k])).to(torch.int16),
+                                                 (0, 0, 0, W - int(width[k])), value = -1) for k in range(n)]).cpu().numpy()    # (the device's tables)
     for l in range(L):
         lv[l, :3], lv[l, 7] = (-1, width[t], width[t]), t
         if not reads[l]:
             continue
-        nx = layout.next_col_at(t).numpy()
+        nx = every[t, :width[t]].astype(np.int64)
         nx = np.where(nx >= 0, 0, -1) if t + 1 == n else nx
         nxt[t, :nx.shape[0]] = nx
         q, c = np.nonzero(nx >= 0)
@@ -257,6 +318,112 @@ def _moves(layout, reads: list) -> dict:
     return dict(nxt = nxt, eoff = np.stack([eoff, cptr[eoff]], axis = 1), fcol = fcol, levels = lv, cptr = cptr, **out)
 
 
+@njit(cache = True)
+def _steps(first, classes, to, salt):
+    """The distinct next states of every state, each by a set of classes: ``(ptr [states + 1], nxt [steps], sig [steps], count
+    [steps], step [moves])`` -- a state's steps from ``ptr`` on, ``sig`` the sum of its classes' numbers ``salt``, ``count`` how
+    many they are, ``step`` a move's."""
+    S, total = first.size - 1, 0
+    ptr, at, step = np.zeros(S + 1, dtype = np.int64), np.full(S, -1, dtype = np.int64), np.empty(to.size, dtype = np.int64)
+    for q in range(S):
+        for e in range(first[q], first[q + 1]):
+            s = to[e]
+            if at[s] < ptr[q]:                                      # (a state before's, or none)
+                at[s] = total
+                total += 1
+            step[e] = at[s]
+        ptr[q + 1] = total
+    nxt, sig, count = np.empty(total, dtype = np.int64), np.zeros(total, dtype = np.int64), np.zeros(total, dtype = np.int64)
+    for e in range(to.size):
+        k = step[e]
+        nxt[k] = to[e]
+        sig[k] += salt[classes[e]]
+        count[k] += 1
+    return ptr, nxt, sig, count, step
+
+
+@njit(cache = True)
+def _same_sets(classes, step, count, number, first, C):
+    """``(member [sets, C], whether every step's classes are those of its set)``: the sets' as their ``first`` step has them, the
+    others' compared one by one."""
+    member, size = np.zeros((first.size, C), dtype = np.bool_), np.zeros(first.size, dtype = np.int64)
+    for e in range(classes.size):
+        k = number[step[e]]
+        if first[k] == step[e]:
+            member[k, classes[e]] = True
+            size[k] += 1
+    for i in range(count.size):
+        if count[i] != size[number[i]]:
+            return member, False
+    for e in range(classes.size):
+        if not member[number[step[e]], classes[e]]:
+            return member, False
+    return member, True
+
+
+@njit(cache = True)
+def _column_steps(state_id, place, width, ptr, nxt, number, W):
+    """``(columns [n, W + 1], steps [..])``: every boundary's steps by column -- the next column (at the end: 0) ``<< 16 |`` the
+    number of the classes' set --, and every column's first one."""
+    n, total = state_id.shape[0] - 1, 0
+    columns = np.zeros((n, W + 1), dtype = np.int64)
+    for fill in (False, True):
+        steps, total = np.empty(total if fill else 0, dtype = np.int64), 0
+        for t in range(n):
+            for q in range(W):
+                columns[t, q] = total
+                if q >= width[t]:
+                    continue
+                st = state_id[t, q]
+                for e in range(ptr[st], ptr[st + 1]):
+                    c = place[t + 1, nxt[e]]
+                    if c >= 0:
+                        if fill:
+                            steps[total] = (0 if t + 1 == n else c) << 16 | number[e]
+                        total += 1
+            columns[t, W] = total
+    return columns, steps
+
+
+def _wide_moves(layout, reads: list, device) -> Optional[dict]:
+    """
+    The automaton between the levels of a chain, as :func:`_moves` has it, for one of many columns. Most of its moves share
+    their classes with others -- a string of one more character is one by the same tokens wherever it stands --, so the slots'
+    masses are summed by the distinct SETS of classes: what :func:`_moves` says of a variable's moves is here said of the sets,
+    the same ones for every variable (``fcol``: the sets' own numbers).
+
+    :returns: those tables, and ``columns``, ``steps`` (:func:`_column_steps`); on the host the automaton's ``first``,
+        ``classes``, ``to`` and ``place`` (:func:`live_moves`; at the end every state's column 0) -- or None: too large for them
+    """
+    n, W, C, L = layout.n, _most_columns(layout), layout.num_classes, len(reads)
+    table = live_moves(layout, device)
+    if table is None:
+        return None
+    first, classes, to, place, state_id = (a.numpy() for a in table)
+    ptr, nxt, sig, count, step = _steps(first, classes, to, np.random.default_rng(0).integers(1, 1 << 61, C, dtype = np.int64))
+    _, one, number = np.unique(sig, return_index = True, return_inverse = True)
+    if one.size >= 1 << 16:
+        return None
+    member, same = _same_sets(classes, step, count, number, one, C)
+    if not same:                                                    # (two sets of one sum: as good as impossible)
+        return None
+    S, (k, c) = one.size, np.nonzero(member)
+    P, ends = c.size, np.append(0, np.cumsum(np.bincount(k, minlength = S)))
+    width = np.append(layout.width[:n].numpy(), 1)
+    columns, steps = _column_steps(state_id, place, width, ptr, nxt, number, W)
+    lv, t = np.zeros((L, 12), dtype = np.int32), 0
+    for l in range(L):
+        lv[l, :3], lv[l, 7] = (-1, width[t], width[t]), t
+        if reads[l]:
+            lv[l, :7] = t, width[t], width[t + 1], 0, 0, t * S, S
+            t += 1
+    each, last = np.arange(n)[:, None], np.where(place[n] >= 0, 0, -1)[None]
+    return dict(nxt = np.zeros((1, 1, C), dtype = np.int8), eoff = np.arange(n + 1)[:, None] * np.array([S, P]), levels = lv,
+                cptr = np.append((ends[None, :-1] + each * P).ravel(), n * P), clist = np.tile(c, n), fmove = np.zeros(n * S, dtype = np.int64),
+                fcol = np.tile(np.arange(S + 1), n), columns = columns, steps = steps.astype(np.uint32).view(np.int32),
+                first = first, classes = classes, to = to, place = np.concatenate([place[:n], last]))
+
+
 class Session:
     """
     A decoder's inputs in the kernels' hands (:meth:`Chain.session`), and the queries under them.
@@ -266,8 +433,26 @@ class Session:
 
     free = free_host = None                                         # (as :class:`~..state.ExternalInputs`: they leave none free)
 
-    def __init__(self, chain: Chain, made):
-        self.chain, self.made, self.batch = chain, made, made.batch
+    def __init__(self, chain: Chain, made, inputs: dict):
+        self.chain, self.made, self.batch, self.inputs, self._general = chain, made, made.batch, inputs, None
+
+    def serves(self, miss: np.ndarray, targets: Optional[np.ndarray] = None) -> bool:
+        """Whether the kernels answer the question (bool [batch, variables], on the host: what is missing, and the conditional's
+        targets, or None for a marginal): any, under an automaton of few columns; under a wide one what decoding asks -- every
+        sample has a prefix and nothing after it, and no target but its first missing position."""
+        if not self.chain.wide:
+            return True
+        if (miss[:, :-1] & ~miss[:, 1:]).any():
+            return False
+        return targets is None or not (targets[:, 1:] & miss[:, :-1]).any()
+
+    def general(self):
+        """The session's inputs for the general passes (made at its first question that the kernels do not answer)."""
+        tr, make = self.chain.translation, self.chain.backend.general_inputs
+        tr.refresh()
+        if self._general is None:
+            self._general = make(self.inputs) if self.inputs else tr.no_inputs(make)
+        return self._general
 
     def begin(self):
         """Make the weights and the tables from the parameters as they are (else the first query does): while the device is at
@@ -277,10 +462,12 @@ class Session:
     def forget(self):
         """Drop what was made with the parameters as they were: the next query makes it again."""
         self.made.forget()
+        if self._general is not None:
+            self._general.forget()
 
     def close(self):
         """Drop everything: no query comes."""
-        self.made = None
+        self.made = self._general = self.inputs = None
 
     def _query(self, data: torch.Tensor, miss: np.ndarray, asked: np.ndarray, candidates: torch.Tensor = _NONE) -> tuple:
         return self.made.query(self.chain.translation.source.params, data.cpu().numpy(), miss, asked, candidates)

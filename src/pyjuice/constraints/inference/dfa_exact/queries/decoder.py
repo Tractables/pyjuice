@@ -33,6 +33,9 @@ The other inside values stay where the calls that left them laid them out (``par
 :func:`~..kernels.compact.compact_buffers`) until a call reads them, or new evidence on their scope gives them up --
 decoding left to right, the call at ``t`` reads the block after ``t`` alone of the suffixes' blocks it holds, so each
 is moved once instead of by every call.
+
+A chain of latents over a sample's slots (the Codpular HMM: :mod:`.chain`) has a shorter way, by kernels of its own, for the
+calls they answer; what the passes left for the next call then stays as it is.
 """
 
 from __future__ import annotations
@@ -51,7 +54,7 @@ from ..kernels.common import pack_aligned
 from ..kernels.compact import CompactLayout
 from ..kernels.live import Liveness
 from . import chain
-from .conditional import conditional
+from .conditional import conditional, host_mask
 from .marginal import marginal
 
 
@@ -160,6 +163,7 @@ class DFAExactDecoder(Decoder):
         self._regions = None                        # see `_region_tables`
         self._layouts = {}                          # batch size -> (sum offsets, sum widths) as int64 arrays
         self._aranges = {}                          # batch size -> its rows' identity parents (see `_identity`)
+        self._passes = True                         # whether the passes over the layers answered the last call
 
     def __enter__(self) -> "DFAExactDecoder":
         super().__enter__()
@@ -183,20 +187,26 @@ class DFAExactDecoder(Decoder):
             self._external.forget()
 
     def _remember(self, data: torch.Tensor, missing: torch.Tensor):
-        if not isinstance(self._external, chain.Session):       # (its queries continue none)
+        if self._passes:                                        # (what kernels of their own answered is no call to continue)
             super()._remember(data, missing)
 
-    def _chain(self, external):
-        """The session of a circuit and an automaton whose queries are a chain's (:mod:`.chain`, which keep what they need of
-        it themselves), or None."""
+    def _chain(self, external, missing: torch.Tensor, targets: Optional[torch.Tensor]) -> tuple:
+        """``(session, inputs)`` of a query under ``external``: the session of a circuit and an automaton whose queries are a
+        chain's (:mod:`.chain`, which keep what they need of it themselves), if its kernels answer this one (``targets``: None
+        for a marginal), or None and the inputs for the passes over the layers."""
         if external is None and self.cc.backend.chain is not None:
             external = self.cc.backend.chain.plain()
-        return external if isinstance(external, chain.Session) else None
+        session = external if isinstance(external, chain.Session) else None
+        if session is not None and session.chain.wide and \
+                not session.serves(missing.numpy(), None if targets is None else host_mask(targets, *missing.shape, "targets")):
+            session, external = None, session.general()
+        self._passes = session is None
+        return session, external
 
     def _marginal(self, data: torch.Tensor, missing: torch.Tensor, precision: str = "fp32",
                   storage: str = "auto", external = None) -> torch.Tensor:
         be = self.cc.backend
-        session = self._chain(external)
+        session, external = self._chain(external, missing, None)
         if session is not None:
             return marginal(be, data, missing, precision, storage = storage, external = session)
         held, keep, compact, carry = self._reuse(data, missing, None, precision, storage, marginal = True,
@@ -214,7 +224,7 @@ class DFAExactDecoder(Decoder):
                      return_log_marginal: bool, candidates: Optional[torch.Tensor], precision: str = "bf16",
                      storage: str = "auto", external = None):
         be = self.cc.backend
-        session = self._chain(external)
+        session, external = self._chain(external, missing, missing if targets is None else targets)
         if session is not None:
             return conditional(be, data, missing, targets, precision, return_log_marginal = return_log_marginal,
                                candidates = candidates, storage = storage, external = session)

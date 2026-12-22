@@ -57,7 +57,10 @@ def marginal(backend, data: torch.Tensor, missing_mask: Optional[torch.Tensor] =
         raise ValueError(f"The decoder's per-sample inputs have a batch of {external.batch}: a query's must be the "
                          f"same (or theirs 1), got {B}.")
     if isinstance(external, chain.Session):
-        return external.marginal(data, host_mask(missing_mask, B, n))
+        miss = host_mask(missing_mask, B, n)
+        if external.serves(miss):
+            return external.marginal(data, miss)
+        external = external.general()
     root_first, root_end = pc._root_node_range
     if not backend.satisfiable:
         return torch.full((B, root_end - root_first), -float("inf"), device = dev)

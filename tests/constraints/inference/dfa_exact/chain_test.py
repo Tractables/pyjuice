@@ -107,14 +107,14 @@ def random_chain(seed, **kwargs):
                  seed = seed, tied = pick([True, False]), **kwargs)
 
 
-def random_automaton(V, S, C, seed, dead = 0.35):
+def random_automaton(V, S, C, seed, dead = 0.35, initial = 0):
     """``S`` states over ``C`` classes, a share ``dead`` of the moves to a state nothing is accepted from."""
     g = torch.Generator().manual_seed(seed)
     delta = torch.randint(0, S, (S + 1, C), generator = g)
     delta[torch.rand(S + 1, C, generator = g) < dead] = S
     delta[S] = S
-    accept = [s for s in range(S) if s == 0 or float(torch.rand((), generator = g)) < 0.6]
-    return jc.DFA(V, torch.randint(0, C, (V,), generator = g), delta, 0, accept)
+    accept = [s for s in range(S) if s == initial or float(torch.rand((), generator = g)) < 0.6]
+    return jc.DFA(V, torch.randint(0, C, (V,), generator = g), delta, initial, accept)
 
 
 def some_slots(chain, B, V, seed, none = 0.1):
@@ -148,8 +148,11 @@ def joint(chain, given, dfa, ids, x, missing, of):
         ok = (token >= 0) & (missing[:, t, None] | (token == x[:, t, None]))
         e = torch.where(ok[:, None], E[of], -INF)                                                               # [Q, children, K]
         after = delta[:, token_class[token.clamp(min = 0)]].permute(1, 0, 2)                                    # [Q, S, K]
-        a = torch.stack([lse((c[:, :, :, None] + torch.where((after == s)[:, None], e[:, :, None], -INF)).flatten(2), 2)
-                         for s in range(S)], dim = 2)
+        x_ = (c[:, :, :, None] + e[:, :, None]).flatten(2)                                                      # [Q, children, S K]: by the state after
+        to = after.flatten(1)[:, None].expand_as(x_)
+        top = torch.full_like(c, -INF).scatter_reduce_(2, to, x_, "amax")
+        near = torch.where(torch.isfinite(x_), torch.exp(x_ - top.gather(2, to)), 0.0)
+        a = torch.where(torch.isfinite(top), torch.log(torch.zeros_like(top).scatter_add_(2, to, near)) + top, -INF)
     return lse(torch.where(dfa.accept.to(DEV), lse(a, 1), -INF), 1)
 
 
@@ -181,6 +184,7 @@ def assert_conditionals(got, want, total):
     want = torch.where(torch.isnan(want), -INF, want)                                              # (a sample with no string)
     assert got.shape == want.shape
     assert torch.equal(torch.isneginf(got), torch.isneginf(want))
+    assert not (got > 0).any()
     fin = torch.isfinite(want)
     size = want.abs() + total[:, None].abs().clamp(max = 1e4)
     assert ((got[fin].double() - want[fin]).abs() <= 3e-5 + 5e-7 * size[fin]).all(), ((got[fin].double() - want[fin]).abs() / size[fin]).max()
@@ -376,14 +380,14 @@ def test_as_many_slots_as_the_kernels_take():
 
 
 def test_many_columns():
-    """An automaton as wide as the kernels take, every column with many next ones, and one state wider: the layers' passes."""
+    """An automaton as wide as fits a block of the device, every column with many next ones, and one state wider."""
     chain, B = Chain([8] * 5, [True] * 5, 20, ["prior"] * 5, ["terms"] * 5), 2
     given, most = chain.tensors(B), chains.COLUMNS
     for S in (most, most + 1):
         for step, accept in ((1, 1), (5, 2)):                                                           # (token v leads v states on, or further)
             c = jc.DFA(20, torch.arange(20), (torch.arange(S)[:, None] * step + torch.arange(20)[None] + step // 5) % S, 0, list(range(0, S, accept)))
             cc = jc.compile(c, chain.pc)
-            assert (cc.backend.chain is not None) == (cc.backend.max_width <= most)
+            assert cc.backend.chain.wide == (cc.backend.max_width > most)
             for share in (0.0, 0.3, 0.7):
                 x, missing = evidence(chain, c, None, B, 20, S, share)
                 total, want = truth(chain, given, c, None, x, missing, missing, 20)
@@ -391,6 +395,112 @@ def test_many_columns():
                 assert_marginals(got, total, chain.n)
                 assert_conditionals(rows, want, total[missing.nonzero()[:, 0]])
         assert cc.backend.max_width == S
+
+
+@pytest.mark.parametrize("seed", range(12))
+def test_a_wide_automaton(seed, monkeypatch):
+    """More states at a position than a block of the device takes: what decoding asks a level a launch, other questions by the
+    layers' passes, in one session, in any order -- the exact answers."""
+    g = torch.Generator().manual_seed(seed)
+    pick = lambda xs: xs[int(torch.randint(len(xs), (), generator = g))]
+    L, B = pick([4, 5, 6]), 3
+    reads = [pick([True] * 4 + [False]) for _ in range(L - 3)] + [True] * 3
+    kinds, own, many = ["plain", "rank", "prior", "terms"], seed % 3, seed >= 10                        # (many moves a column)
+    chain = Chain([pick([4, 8, 12, 32]) for _ in range(L)], reads, 100 if many else pick([12, 20, 40]), [pick(kinds) for _ in range(L)],
+                  [pick(kinds[1:]) for _ in range(L)], seed = seed, tied = pick([True, False]))
+    n, V = chain.n, chain.K if own == 0 else chain.K + 5
+    dfa = random_automaton(V, pick([150, 250, 400]), V, seed, dead = 0.02 if many else pick([0.1, 0.4]), initial = seed % 4 * 9)
+    ids = None if own == 0 else some_slots(chain, B if own == 2 else 1, V, seed)
+    given, cc = chain.tensors(1 if seed % 4 == 3 else B, seed), jc.compile(dfa, chain.pc)
+    assert max(cc.backend.width_per_boundary.tolist()[:-1]) > chains.COLUMNS and cc.backend.chain is not None and cc.backend.chain.wide
+    x, _ = evidence(chain, dfa, ids, B, V, seed)
+    if seed % 2:
+        x[1, 0] = (x[1, 0] + 1) % V                                                                     # (whatever: maybe of no string)
+    passes = []
+    real = chains.Session.general
+    monkeypatch.setattr(chains.Session, "general", lambda session: passes.append(1) or real(session))
+    args = dict(sum_external_params = given) | ({} if ids is None else dict(soft_evidence_cat_ids = ids))
+    one = torch.arange(n, device = DEV)
+    with cc.decoder(precision = "fp32", **args) as d:
+        assert isinstance(d._external, chains.Session)
+        for p in torch.randperm(n + 1, generator = g).tolist():
+            each = torch.tensor([p, p, min(p + 1, n)] if pick([0, 1]) else [p] * 3, device = DEV)          # (a sample's prefix may be longer)
+            missing = one[None] >= each[:, None]
+            targets = one[None] == each[:, None]
+            total, want = truth(chain, given, dfa, ids, x, missing, targets, V)
+            assert_marginals(d.marginal(x, missing), total, n)
+            rows, logz = d.conditional(x, missing, targets = targets, return_log_marginal = True)
+            assert_conditionals(rows, want, total[targets.nonzero()[:, 0]])
+            assert_marginals(logz, total[targets.nonzero()[:, 0]], n)
+            few = torch.randint(-1, V + 2, (B, n, 9), generator = g).to(DEV)
+            some = d.conditional(x, missing, targets = targets, candidates = few)
+            for row, r, (b, t) in zip(rows, some, targets.nonzero().tolist()):
+                assert r.tolist() == [float(row[v]) if 0 <= v < V else -INF for v in few[b, t].tolist()]
+            assert not passes
+        for share in (0.3, 0.6):                                                                        # what the kernels leave to the passes
+            missing = torch.rand(B, n, generator = g).to(DEV) >= share
+            missing[0, 0], missing[0, 1] = True, False
+            total, want = truth(chain, given, dfa, ids, x, missing, missing, V)
+            assert_marginals(d.marginal(x, missing), total, n)
+            assert_conditionals(d.conditional(x, missing), want, total[missing.nonzero()[:, 0]])
+        assert len(passes) == 4
+        missing = one[None].expand(B, -1) >= 1
+        total, want = truth(chain, given, dfa, ids, x, missing, missing, V)                             # (every missing position: theirs too)
+        assert_conditionals(d.conditional(x, missing), want, total[missing.nonzero()[:, 0]])
+        assert len(passes) == (5 if n > 2 else 4)
+    if ids is None:                                                                                     # no session: the parameters alone
+        total, want = truth(chain, {}, dfa, None, x, one[None].expand(B, -1) >= 1, one[None].expand(B, -1) == 1, V)
+        assert_marginals(cc.marginal(x, one >= 1), total, n)
+        assert_conditionals(cc.conditional(x, one >= 1, targets = [1]), want, total)
+
+
+def test_a_wide_automaton_and_the_memory(monkeypatch):
+    """What stands under the latents, every column of a wide automaton for every sample, may take a share of the device's memory:
+    a batch it is not enough for is the layers' passes'."""
+    chain = Chain([8] * 3, [True] * 3, 20, ["prior"] * 3, ["rank"] * 3, seed = 3)
+    dfa = random_automaton(20, 200, 20, 3, dead = 0.1)
+    size = 4 * 64 * max(jc.compile(dfa, chain.pc).backend.width_per_boundary.tolist()[:-1]) * 3
+    monkeypatch.setattr(chains, "SHARE", 2.5 * size / torch.cuda.get_device_properties(DEV).total_memory)
+    cc = jc.compile(dfa, chain.pc)
+    assert cc.backend.chain.wide and cc.backend.chain.most_batch == 2
+    for B in (1, 2, 3):
+        given, x = chain.tensors(B, B), torch.zeros(B, 3, dtype = torch.long, device = DEV)
+        missing = torch.ones(B, 3, dtype = torch.bool, device = DEV)
+        targets = missing & (torch.arange(3, device = DEV) == 0)
+        total, want = truth(chain, given, dfa, None, x, missing, targets, 20)
+        with cc.decoder(precision = "fp32", sum_external_params = given) as d:
+            assert isinstance(d._external, chains.Session) == (B <= 2)
+            assert_conditionals(d.conditional(x, missing, targets = targets), want, total)
+
+
+def test_an_automaton_s_moves(monkeypatch):
+    """What the host keeps of a large automaton, read off its table however many states at a time: from every state, the column of
+    the next one by class. With more moves than it may keep, no kernels."""
+    pc = juice.compile(juice.structures.HMM(seq_length = 5, num_latents = 8, num_emits = 50), verbose = False, precision = "fp32").to(DEV)
+    for seed in range(3):
+        dfa = random_automaton(50, [3, 40, 40][seed], 12, seed, dead = [0.6, 0.6, 0.0][seed], initial = seed)
+        layout = jc.compile(dfa, pc).backend.layout
+        first, classes, to, place, states = (table.long() for table in chains.live_moves(layout, DEV))
+        S, n = first.numel() - 2, layout.n
+        assert first[S] == first[S + 1] == classes.numel() and (place[:, S] == -1).all() and (place[0, :S] >= 0).sum() == 1
+        for t in range(n):
+            for q in range(int(layout.width[t])):
+                a, b = int(first[states[t, q]]), int(first[states[t, q] + 1])
+                assert (classes[a:b].diff() > 0).all()                                                  # (in order)
+                got = torch.full((layout.num_classes,), -1).scatter_(0, classes[a:b], place[t + 1, to[a:b]])
+                assert torch.equal(got, layout.next_col_at(t)[q].long().cpu().clamp(min = -1))
+        for part in (1, 30, 12 * 7):
+            with monkeypatch.context() as m:
+                m.setattr(chains, "TABLE", part)
+                assert all(torch.equal(x.long(), y) for x, y in zip(chains.live_moves(layout, DEV), (first, classes, to, place, states)))
+        for most in (classes.numel(), classes.numel() - 1):
+            with monkeypatch.context() as m:
+                m.setattr(chains, "MOVES", most)
+                assert (chains.live_moves(layout, DEV) is None) == (most < classes.numel())
+        for most in ((n + 1) * (S + 1), (n + 1) * (S + 1) - 1):
+            with monkeypatch.context() as m:
+                m.setattr(chains, "PLACES", most)
+                assert (chains.live_moves(layout, DEV) is None) == (most < (n + 1) * (S + 1))
 
 
 def test_an_open_end():

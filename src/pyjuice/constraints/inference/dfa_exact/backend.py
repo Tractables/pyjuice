@@ -266,10 +266,13 @@ class DFAExactBackend(Backend):
     def external_inputs(self, inputs: Dict[str, Any]) -> ExternalInputs:
         """A decoder session's per-sample inputs (see :meth:`~pyjuice.constraints.ConstrainedCircuit.decoder`),
         checked against the PC by the input distributions that read them (their modules' ``check_inputs``), and the
-        gates of its gated sum nodes (``sum_external_params``, see :mod:`.external_params`)."""
+        gates of its gated sum nodes (``sum_external_params``, see :mod:`.external_params`) -- or, of a chain of latents,
+        the :class:`~.queries.chain.Session` whose kernels read them."""
         session = None if self.chain is None else self.chain.session(inputs)
-        if session is not None:
-            return session
+        return self.general_inputs(inputs) if session is None else session
+
+    def general_inputs(self, inputs: Dict[str, Any]) -> ExternalInputs:
+        """:meth:`external_inputs` as the passes over the circuit's layers read them."""
         inputs = dict(inputs) if self.translation is None else \
             self.translation.session_inputs(inputs, self.token_classes.token_class.numel())
         gates = None
@@ -330,7 +333,7 @@ class DFAExactBackend(Backend):
             return session
         self.translation.refresh()
         if external is None and self.translation.tables:
-            external = self.translation.no_inputs(self.external_inputs)
+            external = self.translation.no_inputs(self.general_inputs)
         return external
 
     def marginal(self, data: torch.Tensor, missing_mask: Optional[torch.Tensor] = None,
