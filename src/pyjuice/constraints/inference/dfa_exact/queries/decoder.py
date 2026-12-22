@@ -169,6 +169,8 @@ class DFAExactDecoder(Decoder):
 
     def __exit__(self, *exc) -> bool:
         self._forget()
+        if isinstance(self._external, chain.Session):
+            self._external.close()
         self.cc.backend.state.bf16_tokens = False
         self.cc.backend.state.set_prior_budget(None)
         return super().__exit__(*exc)

@@ -285,23 +285,21 @@ def test_sums_that_lie_far_apart(gap, where):
 
 
 def test_many_columns():
-    """An automaton as wide as the kernels take, and one state wider: the layers' passes."""
+    """An automaton as wide as the kernels take, every column with many next ones, and one state wider: the layers' passes."""
     chain, B = Chain([8] * 5, [True] * 5, 20, ["prior"] * 5, ["terms"] * 5), 2
-    given = chain.tensors(B)
-    for S, takes in ((96, True), (97, False)):
-        # a counter: token v moves v states on, so that every state is reached and can still be left
-        delta = (torch.arange(S)[:, None] + torch.arange(20)[None]) % S
-        dfa = jc.DFA(20, torch.arange(20), delta, 0, list(range(S)))
-        wide = jc.DFA(20, torch.arange(20), (torch.arange(S)[:, None] * 5 + torch.arange(20)[None] + 1) % S, 0, list(range(0, S, 2)))
-        for c in (dfa, wide):
+    given, most = chain.tensors(B), chains.COLUMNS
+    for S in (most, most + 1):
+        for step, accept in ((1, 1), (5, 2)):                                                           # (token v leads v states on, or further)
+            c = jc.DFA(20, torch.arange(20), (torch.arange(S)[:, None] * step + torch.arange(20)[None] + step // 5) % S, 0, list(range(0, S, accept)))
             cc = jc.compile(c, chain.pc)
-            assert (cc.backend.chain is not None) == (cc.backend.max_width <= 96)
-            x, missing = evidence(chain, c, None, B, 20, S, 0.3)
-            total, want = truth(chain, given, c, None, x, missing, missing, 20)
-            got, rows, _ = ask(cc, given, None, x, missing, None)
-            assert_marginals(got, total, chain.n)
-            assert_conditionals(rows, want, total[missing.nonzero()[:, 0]])
-    assert int(jc.compile(wide, chain.pc).backend.max_width) == 97
+            assert (cc.backend.chain is not None) == (cc.backend.max_width <= most)
+            for share in (0.0, 0.3, 0.7):
+                x, missing = evidence(chain, c, None, B, 20, S, share)
+                total, want = truth(chain, given, c, None, x, missing, missing, 20)
+                got, rows, _ = ask(cc, given, None, x, missing, None)
+                assert_marginals(got, total, chain.n)
+                assert_conditionals(rows, want, total[missing.nonzero()[:, 0]])
+        assert cc.backend.max_width == S
 
 
 def test_every_sample_its_own_questions():
