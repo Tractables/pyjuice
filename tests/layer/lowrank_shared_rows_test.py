@@ -493,6 +493,35 @@ def _mixing_chain(kc, precision):
     return pc
 
 
+def _mixing_inputs(kc, rounded, mapped = True, counts = (2, 0, 11, 2)):
+    """`_inputs` for `_mixing_chain`: the blocks' factors, the samples' priors, the map of rows, the evidence (S - 1 hard, S soft),
+    signed weights and a mask of the statistics; `mapped` False: a row a sample, no map. `counts` as `COUNTS`: under 16 samples
+    in all, for the chain's plain sums -- its branches' -- to compute in fp32 at "auto" too. From 16 on their products are bf16,
+    a step of which (to 8e-3 of a value) a last digit's difference between two passes may flip."""
+    dev = torch.device("cuda:0")
+    g = torch.Generator(device = dev).manual_seed(0)
+    B = sum(counts)
+    n = len(counts) if mapped else B
+    randn = lambda *shape: torch.randn(*shape, device = dev, generator = g)
+    rA = (lambda t: (t * LOG2E).half().float() / LOG2E) if rounded else (lambda t: t)
+    rB = (lambda t: t.half().float()) if rounded else (lambda t: t)
+    ts = [rA(randn(n, S * N, RE) * 0.5), rB(randn(n, S * RE, kc) * 0.5), randn(B, S * kc) - 1.0,
+          rA(randn(n, S * N, RT) * 0.5), rB(randn(n, S * RT, N) * 0.5), randn(B, S * N) * 0.5]
+    rows = None
+    if mapped:
+        rows = torch.repeat_interleave(torch.arange(n, device = dev), torch.tensor(counts, device = dev))
+        rows = rows[torch.randperm(B, device = dev, generator = g)]
+    ev = torch.full((B, 2 * S - 1, kc), -1.0e4, device = dev)
+    ev[torch.arange(B, device = dev)[:, None], torch.arange(S - 1, device = dev)[None, :],
+       torch.randint(0, kc, (B, S - 1), device = dev, generator = g)] = 0.0
+    ev[:, S - 1:, :] = randn(B, S, kc) * 2.0
+    w = torch.rand(B, device = dev, generator = g) + 0.5
+    w[1::2] *= -1.0
+    pmask = torch.ones(B, dtype = torch.bool, device = dev)
+    pmask[::5] = False
+    return ts, rows, ev, w, pmask
+
+
 @pytest.mark.parametrize("precision", ["auto", "fp32"])
 @pytest.mark.parametrize("kc", [64, 192])
 def test_children_read_in_place_compute_the_tables_bits(precision, kc, monkeypatch):
@@ -529,26 +558,11 @@ def test_children_read_in_place_compute_the_tables_bits(precision, kc, monkeypat
             return real_mod.sr_backward(*a, **k)
     monkeypatch.setattr(shared_rows, "_module", lambda: _Rec())
     pc = _mixing_chain(kc, precision)
-    dev = torch.device("cuda:0")
-    g = torch.Generator(device = dev).manual_seed(0)
-    nblk, B = len(COUNTS), sum(COUNTS)
-    randn = lambda *shape: torch.randn(*shape, device = dev, generator = g)
-    ts = (randn(nblk, S * N, RE) * 0.5, randn(nblk, S * RE, kc) * 0.5, randn(B, S * kc) - 1.0,
-          randn(nblk, S * N, RT) * 0.5, randn(nblk, S * RT, N) * 0.5, randn(B, S * N) * 0.5)
-    rows = torch.repeat_interleave(torch.arange(nblk, device = dev), torch.tensor(COUNTS, device = dev))
-    rows = rows[torch.randperm(B, device = dev, generator = g)]
-    ev = torch.full((B, 2 * S - 1, kc), -1.0e4, device = dev)
-    ev[torch.arange(B, device = dev)[:, None], torch.arange(S - 1, device = dev)[None, :],
-       torch.randint(0, kc, (B, S - 1), device = dev, generator = g)] = 0.0
-    ev[:, S - 1:, :] = randn(B, S, kc) * 2.0
-    w = torch.rand(B, device = dev, generator = g) + 0.5
-    w[1::2] *= -1.0
-    pmask = torch.ones(B, dtype = torch.bool, device = dev)
-    pmask[::5] = False
-    inner = torch.ones(pc.num_nodes, dtype = torch.bool, device = dev)
+    ts, rows, ev, w, pmask = _mixing_inputs(kc, False, counts = COUNTS)
+    inner = torch.ones(pc.num_nodes, dtype = torch.bool, device = ev.device)
     for layer in pc.input_layer_group:
         inner[layer._output_ind_range[0]:layer._output_ind_range[1]] = False
-    x = torch.zeros(B, 2 * S - 1, dtype = torch.long, device = dev)
+    x = torch.zeros(ev.size(0), 2 * S - 1, dtype = torch.long, device = ev.device)
 
     def call():
         tg = [t.clone().requires_grad_(True) for t in ts]
@@ -579,6 +593,43 @@ def test_children_read_in_place_compute_the_tables_bits(precision, kc, monkeypat
         for i, (u, v) in enumerate(zip(a["grads"], b["grads"])):
             assert bool(torch.isfinite(u).all()) and _rel(u, v) < 1e-5, (step, i, _rel(u, v))
         assert _rel(a["pf"], b["pf"]) < 1e-5 and _rel(a["dn"], b["dn"]) < 1e-5, step
+
+
+@pytest.mark.parametrize("precision", ["auto", "fp32"])
+@pytest.mark.parametrize("kc", [64, 192])
+def test_a_row_of_vanishing_flows(precision, kc, monkeypatch):
+    """A row whose samples all but rule the chain's lower positions out: its flows there under 2^-130, where the scale that puts
+    a row's largest at fp16's top is past fp32. Its gradients, like the others', are the torch passes' -- nothing, there -- and
+    finite."""
+    if not torch.cuda.is_available() or shared_rows._module() is None:
+        pytest.skip("the shared-rows CUDA kernels are not available here")
+    pc = _mixing_chain(kc, precision)
+    ts, rows, ev, w, pmask = _mixing_inputs(kc, precision == "auto")
+    ev[rows == 3, 0] -= 100.0                                   # (the token the top position observes)
+    x = torch.zeros(ev.size(0), 2 * S - 1, dtype = torch.long, device = ev.device)
+
+    def run(kernels, one = True):
+        monkeypatch.setattr(shared_rows, "ENABLED", kernels)
+        monkeypatch.setattr(shared_rows, "ONE_LAUNCH", one)
+        tg = [t.clone().requires_grad_(True) for t in ts]
+        pc.init_param_flows(flows_memory = 0.0)
+        ll = pc(x, external_params = {"em": tuple(tg[:3]), "tr": tuple(tg[3:])}, external_params_rows = rows,
+                latent_evidence_logp = ev, differentiable = True, param_flows_mask = pmask)
+        (ll.view(-1) * w).sum().backward()
+        return ll.detach().clone(), [t.grad for t in tg], pc.param_flows.clone(), pc.denom_param_flows.clone()
+
+    ref = run(False)
+    for p in (1, 2):                                            # (the transitions below that token)
+        lo, hi = pc.external_params_groups["tr"][0][p]._output_ind_range
+        assert float(pc.node_flows[lo:hi][:, rows == 3].max()) * LOG2E < -130.0
+    for one in (True, False):
+        got = run(True, one)
+        assert _rel(got[0], ref[0]) < 1e-5
+        for i, (a, b) in enumerate(zip(got[1], ref[1])):
+            assert bool(torch.isfinite(a).all()), i
+            assert _rel(a, b) < (1e-3 if precision == "fp32" and i % 3 == 0 else 1e-4), (i, _rel(a, b))
+        assert float(got[1][3][3, N:].abs().max()) < 1e-30 and float(got[1][4][3, RT:].abs().max()) < 1e-30
+        assert _rel(got[2], ref[2]) < 1e-4 and _rel(got[3], ref[3]) < 1e-4
 
 
 @pytest.mark.parametrize("kernels", [False, True])
@@ -666,8 +717,12 @@ def test_the_same_memory_given_to_two_nodes(asks, mapped, monkeypatch):
     x = torch.zeros(ev.size(0), 2 * S, dtype = torch.long, device = ev.device)
     piece = lambda t, p, n: t[:, p * n:(p + 1) * n].contiguous().clone()
     served, kernels_backward = [], shared_rows.backward
-    monkeypatch.setattr(shared_rows, "backward", lambda desc, layer, *a, **k: served.append(layer) or
-                        kernels_backward(desc, layer, *a, **k))
+
+    def noted(desc, layer, ns_tensors, grads, *a, **k):         # (those that make gradients: a process' first call has the
+        if any(g is not None for g in grads):                   #  autotuner time the backward without)
+            served.append(layer)
+        return kernels_backward(desc, layer, ns_tensors, grads, *a, **k)
+    monkeypatch.setattr(shared_rows, "backward", noted)
     layer = pc.external_params_nodes[em[0]]
     kw = dict(external_params_rows = rows, latent_evidence_logp = ev)
 

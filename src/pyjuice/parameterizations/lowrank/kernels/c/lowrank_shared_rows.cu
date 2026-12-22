@@ -1216,8 +1216,8 @@ __global__ void __launch_bounds__(NTB, 2) sr_bw_kernel(
         float gsc = 1.f, gun = 1.f;                                      // G in units of 2^E (|G| <= 1 by SCE's bound)
         if (GRADS) {
             const float e = one ? sce : dec_max(SCE[(long)f * R + r]);
-            if (e > NEG) {
-                const float E = ceilf(e + 1.f + log2f((float)nq));
+            if (e > NEG) {                                               // (a row of vanishing flows: 2^-E within fp32)
+                const float E = fmaxf(ceilf(e + 1.f + log2f((float)nq)), -120.f);
                 gsc = exp2f(-E);
                 gun = exp2f(E);
             }
