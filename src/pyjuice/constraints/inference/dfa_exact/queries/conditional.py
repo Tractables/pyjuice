@@ -26,7 +26,8 @@ from ..kernels.common import pack_aligned
 from ..kernels.compact import (STORAGES, compact_buffers, held_elsewhere, held_moves, partial_carry, query_layout,
                                regather_into, resolve_storage, worth_parking)
 from ..kernels.live import live_successors, liveness
-from ..kernels.score import (class_weight_rows, class_weight_walk, combine_set_weights, most_live_columns, score_group, score_tables,
+from ..kernels.score import (add_scores, class_weight_rows, class_weight_walk, combine_set_weights, most_live_columns, score_group, score_nodes,
+                             score_sample_tables, score_tables,
                              set_weight_lists, set_weight_rows, set_weights_always, set_weights_apply)
 from ..kernels.transitions import enumerated_args
 from .backend.plans import (PLANS_PER_POSITION, PLAN_CACHE_SIZE, per_sample_intervals, prior_regions, query_plan,
@@ -427,6 +428,7 @@ def conditional(backend, data: torch.Tensor, missing_mask: Optional[torch.Tensor
     _check(backend, data, precision, storage)
     n, dev = backend.n, backend.device
     B = data.size(0)
+    external = backend.query_inputs(external)
     if external is not None and external.batch not in (1, B):
         raise ValueError(f"The decoder's per-sample inputs have a batch of {external.batch}: a query's must be the "
                          f"same (or theirs 1), got {B}.")
@@ -490,7 +492,10 @@ def conditional(backend, data: torch.Tensor, missing_mask: Optional[torch.Tensor
                                   observed = (~miss).any(axis = 0), layout = layout, report = report,
                                   storage = storage, carry = carry, external = external, masses = masses,
                                   evidence = evidence)
-        if masses.token_ids is not None and cand is None:                   # top-k weights: only theirs are written
+        own = [None] * len(groups)                                          # (the nodes that have a table a sample)
+        if masses.tables is not None:
+            own = [masses.tables.columns(backend.input_range[0] + score.nodes[g][pos[0]]) for g, pos, *_ in groups]
+        if (masses.token_ids is not None or any(c is not None for c in own)) and cand is None:   # only the tokens with a
             out = torch.full((M, width), -float("inf"), device = dev)
         else:
             out = torch.empty(M, width, device = dev)
@@ -498,10 +503,21 @@ def conditional(backend, data: torch.Tensor, missing_mask: Optional[torch.Tensor
         enum = enumerated_args(prog, masses)
         for gi, ((g, pos, w, row, rep), sample) in enumerate(zip(groups, samples)):
             out_row = piece(2 + gi, len(pos) * B)
+            if own[gi] is not None:
+                every = own[gi].size == score.nodes[g].shape[1]
+                logz = score_sample_tables(out, w if every else w[:, own[gi]], row, score_nodes(prog, backend, g, pos, own[gi], every),
+                                           masses.tables, piece(2 + G + gi, len(pos)), out_row, backend.token_classes, cand)
+                if every:
+                    if log_marginal is not None:
+                        log_marginal[torch.where(out_row >= 0, out_row, M)] = logz
+                    continue
+                theirs = (out.clone(), logz)                                # (the position's other nodes: added below)
             table = backend.state.token_table(g, score.rows[g], precision)
             logz = score_group(out, table, w, row, score.rows_t[g], masses.table, out_row, backend.token_classes,
                                F.PRECISIONS[precision], piece(2 + G + gi, len(pos)), enum, candidates = cand,
                                sample = sample, rep = rep)
+            if own[gi] is not None:
+                logz = add_scores(out, logz, *theirs, out_row)
             if log_marginal is not None:
                 log_marginal[torch.where(out_row >= 0, out_row, M)] = logz
     return (out, log_marginal[:M]) if return_log_marginal else out

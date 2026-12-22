@@ -15,19 +15,20 @@ One module per parameterization, named as in :mod:`pyjuice.parameterizations`. E
 * ``log_normalizers(pc, cells, inputs)``: every node's ``log Z`` of every sample;
 
 and the helpers the backend's lifted sum kernels call where a layer has inputs (see
-:mod:`..kernels.sum`).
+:mod:`..kernels.sum`) -- or, where the kernels know no such sum, ``refusal`` and a translation of the circuit into one
+they do (:func:`.low_rank.translate`).
 
 Only the parameterizations in :data:`SUPPORTED` can be compiled under a constraint, matched by exact type.
 """
 
 from typing import Optional
 
-from pyjuice.parameterizations import BlockScale
+from pyjuice.parameterizations import BlockScale, LowRank
 
-from . import block_scale
+from . import block_scale, low_rank
 
 #: the module of every supported parameterization, by exact type
-SUPPORTED = {BlockScale: block_scale}
+SUPPORTED = {BlockScale: block_scale, LowRank: low_rank}
 
 
 def lookup(parameterization) -> Optional[object]:

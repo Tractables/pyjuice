@@ -30,3 +30,4 @@ from .class_weights import class_weight_walk, run_class_weights
 from .set_weights import (combine_set_weights, most_live_columns, no_lists_by_class, set_weight_lists, set_weight_rows, set_weights_always,
                           set_weights_apply)
 from .group import score_group
+from .sample_tables import add_scores, score_nodes, score_sample_tables

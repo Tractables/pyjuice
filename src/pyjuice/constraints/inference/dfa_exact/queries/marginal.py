@@ -51,6 +51,7 @@ def marginal(backend, data: torch.Tensor, missing_mask: Optional[torch.Tensor] =
     if data.dim() != 2 or data.size(1) != n:
         raise ValueError(f"`data` must be [batch, {n}], got {list(data.shape)}.")
     B = data.size(0)
+    external = backend.query_inputs(external)
     if external is not None and external.batch not in (1, B):
         raise ValueError(f"The decoder's per-sample inputs have a batch of {external.batch}: a query's must be the "
                          f"same (or theirs 1), got {B}.")

@@ -607,12 +607,14 @@ def test_gates_checked_and_refused(build_pc):
 
 
 def test_unsupported_gates_refused_at_compile():
-    """LowRank sums cannot be compiled under a constraint."""
+    """Sums with external parameters of another kind (a user's own) cannot be compiled under a constraint."""
+    class OtherScale(LowRank):
+        pass
     x = [inputs(v, num_node_blocks = 2, block_size = 4, dist = dists.Categorical(num_cats = V)) for v in range(2)]
     root = summate(multiply(x[0], x[1]), num_node_blocks = 2, block_size = 4,
-                   parameterization = LowRank(rank = 2))
+                   parameterization = OtherScale(rank = 2))
     root = summate(multiply(root), num_node_blocks = 1, block_size = 1)
     root.init_parameters()
     pc = juice.compile(root, verbose = False).to(DEV)
-    with pytest.raises(Exception, match = "LowRank"):
+    with pytest.raises(Exception, match = "OtherScale"):
         jc.compile(jc.DFA.anything(V), pc)
