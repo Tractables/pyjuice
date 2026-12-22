@@ -50,6 +50,7 @@ from ..kernels.blocks import move_blocks, move_table
 from ..kernels.common import pack_aligned
 from ..kernels.compact import CompactLayout
 from ..kernels.live import Liveness
+from . import chain
 from .conditional import conditional
 from .marginal import marginal
 
@@ -167,7 +168,7 @@ class DFAExactDecoder(Decoder):
         return self
 
     def __exit__(self, *exc) -> bool:
-        self._kept, self._layouts = None, {}
+        self._forget()
         self.cc.backend.state.bf16_tokens = False
         self.cc.backend.state.set_prior_budget(None)
         return super().__exit__(*exc)
@@ -177,9 +178,19 @@ class DFAExactDecoder(Decoder):
         if self._external is not None:
             self._external.forget()
 
+    def _chain(self, external):
+        """The session of a circuit and an automaton whose queries are a chain's (:mod:`.chain`, which keep what they need of
+        it themselves), or None."""
+        if external is None and self.cc.backend.chain is not None:
+            external = self.cc.backend.chain.plain()
+        return external if isinstance(external, chain.Session) else None
+
     def _marginal(self, data: torch.Tensor, missing: torch.Tensor, precision: str = "fp32",
                   storage: str = "auto", external = None) -> torch.Tensor:
         be = self.cc.backend
+        session = self._chain(external)
+        if session is not None:
+            return marginal(be, data, missing, precision, storage = storage, external = session)
         held, keep, compact, carry = self._reuse(data, missing, None, precision, storage, marginal = True,
                                                  external = external)
 
@@ -195,6 +206,10 @@ class DFAExactDecoder(Decoder):
                      return_log_marginal: bool, candidates: Optional[torch.Tensor], precision: str = "bf16",
                      storage: str = "auto", external = None):
         be = self.cc.backend
+        session = self._chain(external)
+        if session is not None:
+            return conditional(be, data, missing, targets, precision, return_log_marginal = return_log_marginal,
+                               candidates = candidates, storage = storage, external = session)
         held, keep, compact, carry = self._reuse(data, missing, targets, precision, storage, marginal = False,
                                                  external = external)
 

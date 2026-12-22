@@ -18,6 +18,7 @@ import torch
 import pyjuice as juice
 import pyjuice.constraints as jc
 import pyjuice.nodes.distributions as dists
+from pyjuice.constraints.inference.dfa_exact.queries import chain
 from pyjuice.nodes import inputs, multiply, summate
 from pyjuice.parameterizations import BlockScale, LowRank, LowRankTerm
 
@@ -185,6 +186,13 @@ def test_a_low_rank_scale_that_is_a_gate(build_pc):
 # Sums over slots: a sample's own candidates (the Codpular HMM's form)
 # -------------------------------------------------------------------------------------------------
 
+@pytest.fixture(params = ["chain", "layers"])
+def path(request, monkeypatch):
+    """The queries of a chain in the kernels of its own (:mod:`..queries.chain`, see chain_test.py), and in the passes over
+    the layers, every other circuit's."""
+    monkeypatch.setattr(chain, "ENABLED", request.param == "chain")
+
+
 def slot_chain(n, H, K, certain = True, tied = True, block = 4, transitions = True):
     """``(pc, {variable: (its emission, the sum over its latent or None)})``: a chain of latents of ``H`` states, each
     variable's emission a low-rank sum over ``K`` input nodes, node ``j`` certain of value ``j`` (``certain``)."""
@@ -217,6 +225,7 @@ def external(nodes):
     return [ns for pair in nodes.values() for ns in pair if ns is not None]
 
 
+@pytest.mark.usefixtures("path")
 @pytest.mark.parametrize("certain", [True, False])
 @pytest.mark.parametrize("tied", [True, False])
 def test_the_slots_are_the_tokens(certain, tied):
@@ -237,6 +246,7 @@ def test_the_slots_are_the_tokens(certain, tied):
             assert float((row.exp() - p / p.sum().clamp(min = 1e-300)).abs().max()) < 2e-5
 
 
+@pytest.mark.usefixtures("path")
 @pytest.mark.parametrize("own", [True, False])
 @pytest.mark.parametrize("some", [True, False])
 def test_candidates_of_a_larger_vocabulary(own, some):
@@ -277,6 +287,7 @@ def test_candidates_of_a_larger_vocabulary(own, some):
         assert bool(torch.isneginf(decoder.conditional(data, missing)[:n - 1]).all())
 
 
+@pytest.mark.usefixtures("path")
 def test_a_session_decodes_token_by_token(reference):
     """Every step of a session, its values reused, against a query of its own; samples in another order start anew."""
     n, H, K, B = 6, 8, 8, 4
@@ -298,6 +309,7 @@ def test_a_session_decodes_token_by_token(reference):
 # Ranges, parameters, sessions
 # -------------------------------------------------------------------------------------------------
 
+@pytest.mark.usefixtures("path")
 @pytest.mark.parametrize("gap", [60.0, 95.0, 300.0])
 def test_scores_that_lie_far_apart(gap, reference):
     """What the constraint leaves of a sum may score hundreds of nats under the rest of it: emissions where the only
@@ -324,6 +336,7 @@ def test_scores_that_lie_far_apart(gap, reference):
             assert bool(torch.isneginf(row[2:]).all())
 
 
+@pytest.mark.usefixtures("path")
 def test_the_parameters_as_they_are_now():
     """A constrained circuit is valid across updates of the user's circuit: every query outside a session, and a session
     that is reset, reads the parameters of the moment."""
@@ -378,6 +391,7 @@ def test_tensors_for_some_sums_and_other_kinds():
             assert_close(decoder.marginal(data, missing), pc(data, missing_mask = missing, sum_external_params = given), n)
 
 
+@pytest.mark.usefixtures("path")
 def test_registered_groups_and_shared_tensors():
     n, H, K, B = 4, 8, 4, 3
     pc, nodes = slot_chain(n, H, K)
@@ -401,6 +415,7 @@ def test_registered_groups_and_shared_tensors():
             assert_close(got, decoder.marginal(data, missing), n)
 
 
+@pytest.mark.usefixtures("path")
 def test_another_circuit_of_the_same_structure():
     n, H, K, B = 4, 8, 4, 3
     pc, nodes = slot_chain(n, H, K)
@@ -413,6 +428,7 @@ def test_another_circuit_of_the_same_structure():
         assert torch.equal(decoder.marginal(data, missing), want)
 
 
+@pytest.mark.usefixtures("path")
 def test_what_is_refused(build_pc):
     n, H, K, B = 4, 8, 4, 3
     pc, nodes = slot_chain(n, H, K)

@@ -13,9 +13,10 @@ import torch
 from ..kernels.compact import (STORAGES, compact_buffers, held_elsewhere, held_moves, query_layout,
                               resolve_storage, worth_parking)
 from ..kernels.live import live_successors, liveness
+from . import chain
 from .backend.forward import PRECISIONS, gate_context, kept_values, missing_tensor, run_forward
 from .backend.plans import per_sample_intervals, prior_regions, query_plan, read_regions
-
+from .conditional import host_mask
 
 
 def marginal(backend, data: torch.Tensor, missing_mask: Optional[torch.Tensor] = None, precision: str = "fp32",
@@ -55,6 +56,8 @@ def marginal(backend, data: torch.Tensor, missing_mask: Optional[torch.Tensor] =
     if external is not None and external.batch not in (1, B):
         raise ValueError(f"The decoder's per-sample inputs have a batch of {external.batch}: a query's must be the "
                          f"same (or theirs 1), got {B}.")
+    if isinstance(external, chain.Session):
+        return external.marginal(data, host_mask(missing_mask, B, n))
     root_first, root_end = pc._root_node_range
     if not backend.satisfiable:
         return torch.full((B, root_end - root_first), -float("inf"), device = dev)

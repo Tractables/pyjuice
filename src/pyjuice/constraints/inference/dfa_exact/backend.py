@@ -18,6 +18,7 @@ from ...structure import PCStructure, _runs, analyze_structure
 from ..base import Backend
 from .compiled.layout import BoundaryLayout, build_layout
 from .compiled.tables import build_pc_tables, buffer_layout
+from .queries import chain as chains
 from .state import ExternalInputs, State
 
 
@@ -71,6 +72,7 @@ class DFAExactBackend(Backend):
                  tables: Dict[str, Any], token_classes: Optional[distributions.TokenClasses] = None, translation = None):
         self.pc = pc
         self.translation = translation
+        self._chain = None                          # (see `chain`)
         self.device = pc.params.device
         pc.free_activation_buffers()                # queries use buffers of their own
         self.constraint = constraint
@@ -166,6 +168,7 @@ class DFAExactBackend(Backend):
 
     def to(self, device) -> None:
         device = torch.device(device)
+        self._chain = None
         if self.translation is not None:
             self.translation.to(device)
         self.product_rows = [tuple(t.to(device) for t in rows) for rows in self.product_rows]
@@ -264,6 +267,9 @@ class DFAExactBackend(Backend):
         """A decoder session's per-sample inputs (see :meth:`~pyjuice.constraints.ConstrainedCircuit.decoder`),
         checked against the PC by the input distributions that read them (their modules' ``check_inputs``), and the
         gates of its gated sum nodes (``sum_external_params``, see :mod:`.external_params`)."""
+        session = None if self.chain is None else self.chain.session(inputs)
+        if session is not None:
+            return session
         inputs = dict(inputs) if self.translation is None else \
             self.translation.session_inputs(inputs, self.token_classes.token_class.numel())
         gates = None
@@ -304,12 +310,24 @@ class DFAExactBackend(Backend):
                               free_host = None if free is None else free.cpu().numpy(), gates = gates,
                               observed = observed, scopes = scopes, evidence_batch = evidence_batch)
 
+    @property
+    def chain(self) -> Optional[chains.Chain]:
+        """The circuit and the automaton as a chain of latents, whose queries take a few launches (:mod:`.queries.chain`), or
+        None where they are none (found out once, and again on another device)."""
+        if self.translation is None or not chains.ENABLED:
+            return None
+        if self._chain is None:
+            self._chain = (chains.Chain.of(self),)
+        return self._chain[0]
+
     def query_inputs(self, external: Optional[ExternalInputs]) -> Optional[ExternalInputs]:
         """What a query under a session's ``external`` inputs (or None) reads: those -- and on a translated PC the
         parameters the user's has now, with inputs of its own where the query has none (its low-rank sums'
         distributions under their own parameters)."""
-        if self.translation is None:
+        if self.translation is None or isinstance(external, chains.Session):
             return external
+        if external is None and self.chain is not None and (session := self.chain.plain()) is not None:
+            return session
         self.translation.refresh()
         if external is None and self.translation.tables:
             external = self.translation.no_inputs(self.external_inputs)

@@ -30,13 +30,17 @@ from ..kernels.score import (add_scores, class_weight_rows, class_weight_walk, c
                              score_sample_tables, score_tables,
                              set_weight_lists, set_weight_rows, set_weights_always, set_weights_apply)
 from ..kernels.transitions import enumerated_args
+from . import chain
 from .backend.plans import (PLANS_PER_POSITION, PLAN_CACHE_SIZE, per_sample_intervals, prior_regions, query_plan,
                     read_regions, scope_intervals, top_down_prior)
 from .backend.top_down import run_backward
 
 
 
-def _host_mask(mask: torch.Tensor, B: int, n: int, name: str) -> np.ndarray:
+def host_mask(mask: Optional[torch.Tensor], B: int, n: int, name: str = "missing_mask") -> np.ndarray:
+    """A mask [n] or [B, n] as bool [B, n] on the host (None: False everywhere)."""
+    if mask is None:
+        return np.zeros((B, n), dtype = bool)
     m = mask.detach().cpu().numpy().astype(bool)
     if m.ndim == 1:
         m = m[None, :].repeat(B, axis = 0)
@@ -48,10 +52,10 @@ def _host_mask(mask: torch.Tensor, B: int, n: int, name: str) -> np.ndarray:
 def _masks(missing_mask: Optional[torch.Tensor], targets: Optional[torch.Tensor], B: int, n: int):
     """``(missing, targets)``, bool [B, n] on the host: every missing position targeted by default; each target must
     be missing."""
-    missing = np.zeros((B, n), dtype = bool) if missing_mask is None else _host_mask(missing_mask, B, n, "missing_mask")
+    missing = host_mask(missing_mask, B, n)
     if targets is None:
         return missing, missing
-    tgt = _host_mask(targets, B, n, "targets")
+    tgt = host_mask(targets, B, n, "targets")
     if (tgt & ~missing).any():
         raise ValueError("Every target must be a missing position (marginalized in `missing_mask`).")
     return missing, tgt
@@ -433,9 +437,11 @@ def conditional(backend, data: torch.Tensor, missing_mask: Optional[torch.Tensor
         raise ValueError(f"The decoder's per-sample inputs have a batch of {external.batch}: a query's must be the "
                          f"same (or theirs 1), got {B}.")
     if external is not None and external.free is not None:                 # (a decoder's queries have them already)
-        miss = np.zeros((B, n), dtype = bool) if missing_mask is None else _host_mask(missing_mask, B, n, "missing_mask")
+        miss = host_mask(missing_mask, B, n)
         missing_mask = torch.from_numpy(miss | external.free_host)
     miss, tgt = _masks(missing_mask, targets, B, n)                          # on the host: the query's one wait
+    if isinstance(external, chain.Session):
+        return external.conditional(data, miss, tgt, return_log_marginal, candidates)
     V = backend.token_classes.token_class.numel()
     width = V if candidates is None else candidates.size(2)
     rank, M, positions = _target_rows(tgt)                                   # a target's row, the rows, positions

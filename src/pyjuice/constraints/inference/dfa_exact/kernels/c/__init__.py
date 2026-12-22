@@ -141,3 +141,31 @@ def dense_live_arms(M: int, K: int, L: int):
             arms.append(c | (sp << 8))
     _dl_arms_cache[key] = arms
     return arms
+
+
+_ch_module = None
+_ch_attempted = False
+
+
+def get_chain_module():
+    """The queries of a constrained chain (``chain.cu``), its own extension, or None if it is unavailable (warns once): the
+    chain's queries then run as every other circuit's."""
+    global _ch_module, _ch_attempted
+    if _ch_attempted:
+        return _ch_module
+    _ch_attempted = True
+    if not ENABLE_CUDA_KERNELS or not torch.cuda.is_available():
+        return None
+    from torch.utils.cpp_extension import CUDA_HOME
+    cc = torch.cuda.get_device_capability()
+    if CUDA_HOME is None or cc < (8, 0):
+        return None
+    from pyjuice.utils.cuda_ext import jit_load
+    try:
+        _ch_module = jit_load("pyjuice_dfa_exact_chain_cuda", sources = [os.path.join(_THIS_DIR, "chain.cu")],
+                              extra_cuda_cflags = ["-O3", f"-arch=sm_{cc[0]}{cc[1]}", "-DNDEBUG"], verbose = False)
+    except Exception as e:
+        warnings.warn(f"pyjuice CUDA kernel 'pyjuice_dfa_exact_chain_cuda' failed to compile ({type(e).__name__}: {e}). "
+                      f"The dfa_exact backend runs a chain's queries as every other circuit's.", RuntimeWarning)
+        _ch_module = None
+    return _ch_module
