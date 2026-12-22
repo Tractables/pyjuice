@@ -382,14 +382,16 @@ def test_the_kernels_make_the_masses_gradient(precision, kc, mass_build, monkeyp
 
 @pytest.mark.parametrize("precision", ["auto", "fp32"])
 @pytest.mark.parametrize("kc", [64, 192])
-def test_scores_past_the_reach_of_the_kernels_factors(precision, kc, passes):
+@pytest.mark.parametrize("spread", [2.0, 8.0])
+def test_scores_past_the_reach_of_the_kernels_factors(precision, kc, spread, passes, monkeypatch):
     """The kernels make a mass's shares of one matrix an item -- the scores against its first sample's mass -- and two vectors a
-    sample. Scores tens of bits apart, and few children a sample, each its own: past what fp32 holds of those factors -- the
-    shares' own exponentials then, here in every item."""
+    sample. Scores tens of bits apart -- hundreds, past what the forward's own factors hold too --, and few children a sample, each
+    its own: past what fp32 holds of those factors -- the shares' own exponentials then, here in every item. The reference by the
+    torch passes, which sum in log space."""
     pc, ref = R._mixing_chain(kc, precision), R._mixing_chain(kc, precision)
     pc.register_child_mass("tr", "em")
     ts, rows, ev, w, pmask = R._mixing_inputs(kc, precision == "auto")
-    ts[0], ts[1] = ts[0] * 8.0, ts[1] * 2.0                     # (powers of two: numbers fp16 holds still)
+    ts[0], ts[1] = ts[0] * 8.0, ts[1] * spread                  # (powers of two: numbers fp16 holds still)
     few = torch.rand(ev.size(0), S, kc, device = DEV, generator = torch.Generator(device = DEV).manual_seed(6)) < 4 / kc
     few[:, :, 0] = True
     few[:, :S - 1] |= ev[:, :S - 1] == 0.0                      # (the candidate each position observes)
@@ -406,8 +408,12 @@ def test_scores_past_the_reach_of_the_kernels_factors(precision, kc, passes):
     by_hand = lambda t: _log_mass(t[0], t[1], t[2], rows)
     for step in range(2):
         new = _train(pc, ts, rows, ev, w, pmask)
+    monkeypatch.setattr(shared_rows, "ENABLED", False)
     old = _train(ref, ts, rows, ev, w, pmask, by_hand = by_hand)
-    _check(new, old, _tol(passes, precision == "auto"))
+    # (scores `wide` times as large: fp32's step of them too, and what it moves the gradients by; at "auto" such a step may flip a
+    #  bf16 product of the chain's plain sums, 2e-4 of the statistics)
+    wide = spread / 2.0
+    _check(new, old, [wide * t for t in _tol(passes, precision == "auto")], 1e-4 if wide == 1.0 else 1e-3)
 
 
 @pytest.mark.parametrize("passes", ["torch", "kernels"], indirect = True)

@@ -19,7 +19,7 @@ import torch
 import pyjuice as juice
 from pyjuice.nodes import inputs, multiply, summate, set_block_size
 from pyjuice.nodes.distributions import LatentSoftEvidence
-from pyjuice.parameterizations import LowRank
+from pyjuice.parameterizations import LowRank, LowRankTerm
 from pyjuice.parameterizations.lowrank import shared_rows
 from pyjuice.layer.fused_children import element_children
 import pyjuice.layer.kernels.autotune as autotune
@@ -439,11 +439,12 @@ def test_node_vectors_given_the_same_tensors_change_no_other_call(precision, chi
         assert torch.allclose(c, wc, atol = 5e-3 if precision == "auto" else 1e-5), (shared, float((c - wc).abs().max()))
 
 
-def _mixing_chain(kc, precision):
+def _mixing_chain(kc, precision, table = None, emissions = None):
     """The chain of `anemone.ChainSR` (Codpular's head), small: emissions over the products of one input each
     (`LatentSoftEvidence`, ``kc`` children: one chunk of the kernels' at 64, three at 192), transitions over the products of
     one child -- a branch sum of the position's soft emission and its hard emission times the transition below, fixed
-    weights -- tied, `child_log_prior` both; a position's hard and soft emission one slice"""
+    weights -- tied, `child_log_prior` both; a position's hard and soft emission one slice. `table`: the emissions' stored
+    weights `[N, kc]`; `emissions`: their parameterization (one pair of factors of rank RE)"""
     from pyjuice.nodes import structural_properties
     with set_block_size(block_size = BS):
         first = {}
@@ -452,7 +453,7 @@ def _mixing_chain(kc, precision):
             leaf = multiply(inputs(var, num_node_blocks = kc // BS, dist = LatentSoftEvidence()))
             if "em" not in first:
                 first["em"] = summate(leaf, num_node_blocks = N // BS,
-                                      parameterization = LowRank(rank = RE, child_log_prior = True))
+                                      parameterization = emissions or LowRank(rank = RE, child_log_prior = True))
                 return first["em"]
             return first["em"].duplicate(leaf, tie_params = True)
         hard, soft, tr, br = {}, {}, {}, []
@@ -477,7 +478,8 @@ def _mixing_chain(kc, precision):
                 zs = multiply(ns)
         root = summate(zs, num_node_blocks = 1, block_size = 1)
     g = torch.Generator().manual_seed(1)
-    first["em"].set_params(torch.rand(N, kc, generator = g) + 0.05)
+    drawn = torch.rand(N, kc, generator = g) + 0.05
+    first["em"].set_params(drawn if table is None else table)
     first["tr"].set_params(torch.rand(N, N, generator = g) + 0.05)
     i_ = torch.arange(N)
     for b_, p in br:
@@ -630,6 +632,105 @@ def test_a_row_of_vanishing_flows(precision, kc, monkeypatch):
             assert _rel(a, b) < (1e-3 if precision == "fp32" and i % 3 == 0 else 1e-4), (i, _rel(a, b))
         assert float(got[1][3][3, N:].abs().max()) < 1e-30 and float(got[1][4][3, RT:].abs().max()) < 1e-30
         assert _rel(got[2], ref[2]) < 1e-4 and _rel(got[3], ref[3]) < 1e-4
+
+
+@pytest.mark.parametrize("precision", ["auto", "fp32"])
+@pytest.mark.parametrize("kc", [64, 192])
+@pytest.mark.parametrize("form", ["pair", "terms"])
+def test_children_far_under_a_rows_best(form, kc, precision, monkeypatch):
+    """Samples whose children all score far under the best of their row: further than fp32 holds of the two factors the forward
+    sums the products of (118 nats), and than the largest prior and evidence at which the backward still looks (300). Every node's
+    value, the gradients of every row and sample and the statistics as the torch passes', which sum in log space. The emissions'
+    scores one pair of factors, or two terms, the first's columns shared by all children from `cut` on (Codpular's). A fifth of
+    the emissions' table is zeros, so that a sum may have no term at all -- -inf then, in both -- beside one whose terms are small.
+
+    A row's hot children (every 7th; the transitions' states likewise) score 0, 140 or 450 nats over the others. Its samples:
+    0  the hot children ruled out by the prior;
+    1  by the evidence: the prior's own sum, the denominator, has them;
+    2  all but one of them by the prior, and that one's seven neighbours: it carries the sums, though the prior has it `gap - 50`
+       nats under the cold children;
+    3  the same by the evidence;
+    4  the one child observed is one that no node emits: the others, at -600, carry what there is.
+    The children a position does not observe are at -1e4 in half of the samples, at -inf in the others."""
+    if not torch.cuda.is_available() or shared_rows._module() is None:
+        pytest.skip("the shared-rows CUDA kernels are not available here")
+    unseen, inf, half, cut = 3, float("inf"), RE // 2, 13
+    g = torch.Generator().manual_seed(8)
+    table = (torch.rand(N, kc, generator = g) + 0.05) * (torch.rand(N, kc, generator = g) > 0.2)
+    table[:, unseen] = 0.0
+    pc = _mixing_chain(kc, precision, table, None if form == "pair" else LowRank(
+        terms = (LowRankTerm(half, child_columns = [min(j, cut - 1) for j in range(kc)]), LowRankTerm(half)), child_log_prior = True))
+    ts, rows, ev, w, pmask = _mixing_inputs(kc, precision == "auto", counts = (5, 0, 5, 5))
+    dev, B = ev.device, ev.size(0)
+    gaps = torch.tensor([0.0, 0.0, 140.0, 450.0], device = dev)
+    kind = torch.empty(B, dtype = torch.long, device = dev)
+    for r in (0, 2, 3):
+        kind[rows == r] = torch.arange(5, device = dev)
+    hot, near = torch.arange(kc, device = dev) % 7 == 0, torch.arange(kc, device = dev) // 8 == 3
+    hot_z = torch.arange(N, device = dev) % 7 == 0
+    for A, Bm, rank, far in ((ts[0], ts[1], RE, hot), (ts[3], ts[4], RT, hot_z)):
+        A[:, :, rank // 2] = gaps[:, None]                      # (fp16 numbers in bits too, or rounded so by the kernels)
+        Bm[:, rank // 2::rank] = far.float()
+    if precision == "auto":
+        ts[0], ts[3] = ((t * LOG2E).half().float() / LOG2E for t in (ts[0], ts[3]))
+    C, Cz = ts[2].view(B, S, kc), ts[5].view(B, S, N)
+    down = (gaps[rows] - 50.0).clamp_min(0.0)
+
+    def one_hot(t, b):                                          # t [..., kc]: the hot child of the eight, down; cold ones elsewhere
+        t[..., near & hot] -= down[b]
+        t[..., near ^ hot] = -inf
+    for b in range(B):
+        k, seen = int(kind[b]), ev[b, :S - 1].argmax(1)
+        seen = torch.where(hot[seen] | near[seen] | (seen == unseen), torch.full_like(seen, 5), seen)
+        ev[b, :S - 1] = -600.0 if k == 4 else -inf if b % 2 else -1.0e4
+        ev[b, torch.arange(S - 1, device = dev), torch.full_like(seen, unseen) if k == 4 else seen] = 0.0
+        if k == 0:
+            C[b, :, hot], Cz[b, :, hot_z] = -inf, -inf
+        elif k == 1:
+            ev[b, S - 1:, hot] = -inf
+        elif k == 2:
+            one_hot(C[b], b)
+        elif k == 3:
+            one_hot(ev[b, S - 1:], b)
+            ev[b, :S - 1, near & hot] = -down[b]
+    if form == "terms":
+        A, Bm = ts[0], ts[1].view(len(gaps), S, RE, kc)
+        ts[:2] = [A[:, :, :half].contiguous(), Bm[:, :, :half, :cut].flatten(1, 2).contiguous(),
+                  A[:, :, half:].contiguous(), Bm[:, :, half:].flatten(1, 2).contiguous()]
+    x = torch.zeros(B, 2 * S - 1, dtype = torch.long, device = dev)
+    inner = torch.ones(pc.num_nodes, dtype = torch.bool, device = dev)
+    for layer in pc.input_layer_group:
+        inner[layer._output_ind_range[0]:layer._output_ind_range[1]] = False
+
+    def run(kernels, one_pass = True):
+        monkeypatch.setattr(shared_rows, "ENABLED", kernels)
+        monkeypatch.setattr(shared_rows, "DIRECT", one_pass)
+        monkeypatch.setattr(shared_rows, "ONE_LAUNCH", one_pass)
+        tg = [t.clone().requires_grad_(True) for t in ts]
+        pc.init_param_flows(flows_memory = 0.0)
+        ll = pc(x, external_params = {"em": tuple(tg[:-3]), "tr": tuple(tg[-3:])}, external_params_rows = rows,
+                latent_evidence_logp = ev, differentiable = True, param_flows_mask = pmask)
+        values = pc.node_mars[inner].clone()
+        (ll.view(-1) * w).sum().backward()
+        return ll.detach().view(-1).clone(), values, [t.grad for t in tg], pc.param_flows.clone(), pc.denom_param_flows.clone()
+
+    ref = run(False)
+    assert bool(torch.isfinite(ref[0]).all()) and float(ref[0][(rows == 3) & (kind == 1)]) < -400.0
+    assert bool((ref[1] == -inf).any())                         # (nodes with no term, in samples that are possible)
+    # (at "auto" the chain's plain sums round their products to bf16: a step of it is up to 8e-3 of a value)
+    tol = 2e-2 if precision == "auto" else 5e-3
+    for one_pass in (True, True, False):                        # (twice: the evidence read in place from the second on)
+        got = run(True, one_pass)
+        assert float((got[0] - ref[0]).abs().max()) < tol, (got[0] - ref[0], rows, kind)
+        off = (got[1] - ref[1]).abs()
+        off[got[1] == ref[1]] = 0.0                             # (-inf in both)
+        assert float(off.max()) < tol, (off.max(0).values, rows, kind)
+        # a row or a sample at a time, against its own largest (a sample's prior's: 0 where it leaves one child to carry all)
+        for i, (a, b) in enumerate(zip(got[2], ref[2])):
+            a, b = a.view(a.size(0), -1), b.view(b.size(0), -1)
+            e = (a - b).abs().amax(1) / b.abs().amax(1).clamp_min(0.1 if a.size(0) == B else 1e-20)
+            assert bool(torch.isfinite(a).all()) and float(e.max()) < 5e-3, (i, e, rows, kind)
+        assert _rel(got[3], ref[3]) < 1e-3 and _rel(got[4], ref[4]) < 1e-3
 
 
 @pytest.mark.parametrize("kernels", [False, True])

@@ -32,6 +32,10 @@
 // theta its first C operand); each row's terms E = 2^(L' - m + HEAD) (m the warp's running max of the row) times each
 // sample's factors y = 2^(c' - max c' + HEAD), u_v = 2^(U_v - max U_v + HEAD), summed on the CUDA cores in fp32; the
 // four warps of a row's children combined at the end. The row's first item keeps A' and B' (fp16) for the backward.
+// No exponential a sample, then -- and factors that flush to 0 where a sample's children (those its prior and its evidence
+// leave it) all score far under the row's best: a sum too small to be sure of (SURE), if it has a term at all
+// (`with_terms`), is made again by its terms' own exponentials (`far_sums`), and the vector's maximum in MXU set to -inf, for
+// the backward to skip none of its children.
 //
 // BACKWARD (`sr_bw_kernel`; EFL: the children's flows wanted -- else neither made nor stored, dC alone from the sums over
 // the nodes): a CTA a (chunk of BTN = 64 children, family, run of items), TWO CTAs an SM (8 warps each:
@@ -78,7 +82,8 @@ namespace {
 constexpr float LOG2E = 1.4426950408889634f;
 constexpr float LN2 = 0.6931471805599453f;
 constexpr float HEAD = 47.f;                   // the forward's headroom bits a factor (2 x 47 + 10 < 128)
-constexpr float SKIP2 = 433.f;                 // 300 nats in bits: a member's chunk this far under its largest U carries nothing
+constexpr float SKIP2 = 433.f;                 // 300 nats in bits: a member's children this far under its largest U carry nothing
+                                               // of a sum the forward was sure of
 constexpr unsigned FULL = 0xffffffffu;
 #ifdef SR_MASS
 constexpr bool MASS = true;                    // the backward that carries the gradient through the nodes' masses too
@@ -448,7 +453,7 @@ struct FwGeo {
     static constexpr int AH = 64 * AROW;                      // words a part of A'
     static constexpr int YV = QF * 3 * FTN;                   // floats a buffer of the factors y, u
     static constexpr int WORDS = NS * RAW + NS * VRAW + 2 * TA * BH + TA * AH + 2 * YV;
-    static constexpr int SCR = 4 * QF * 3 * 64 + 4 * 64;      // the epilogue's sums and maxima (over the raw stages, B')
+    static constexpr int SCR = 4 * QF * 3 * 64 + 4 * 64 + 4 * QF;  // the epilogue's (over the raw stages, B')
     static_assert(SCR <= NS * (RAW + VRAW) + 2 * TA * BH, "the epilogue's scratch within the raw stages and B'");
     static_assert(WORDS * 4 <= 101376, "a CTA's shared memory");
 };
@@ -467,6 +472,377 @@ __device__ __forceinline__ void split_h2(float x0, float x1, unsigned& hi, unsig
 // stored 2 t, 2 t + 1, 8 + 2 t, 9 + 2 t at 4 t .. 4 t + 3 -- the four a lane t of the sums reads (the MMAs' columns), one
 // 16-byte read
 __device__ __forceinline__ int y_at(int lane) { return 16 * (lane >> 3) + 4 * (lane & 3) + 2 * ((lane >> 2) & 1); }
+
+// A sum of the forward (units of 2^(m + max c' - 2 HEAD)) from here on is right to fp32's rounding: what flushed to 0 on the
+// way -- a factor under 2^-126, the sums so far where a maximum rose by more than 126 bits -- is under N 2^-30 in all; and the
+// children SKIP2 under the vector's maximum are under 2^-340 of it
+constexpr float SURE = 256.f;
+
+// B of an item's row, a chunk of 64 children at a time, as the forward's two passes read it. `issue`: chunk c's raw copies into
+// stage c % NS -- a thread 16-byte pieces pc = tid + NT u: rank pc / 16, children 4 (pc % 16) ..; zeros past K and N --, a rank
+// its term's B row, its children's columns through the term's map where it has one. `ahead`: the thread's map entries of a chunk
+// to come (the copies' addresses without a round trip to L2 in the issue). `convert`: the bytes the thread copied, into B' buffer
+// c & 1 (fl16(B), or its hi and lo parts) -- where `keep`, one term's into BP too, for the backward
+template <int KP, int TERMS, bool TT>
+struct RowB {
+    using Gm = FwGeo<KP, TERMS>;
+    static constexpr int NPC = KP * 16 / NT;                             // (a thread's 16-byte pieces a chunk)
+    const float *b0, *b1;                                                // the terms' rows, widths, maps
+    long w0, w1;
+    const int *map0 = nullptr, *map1 = nullptr;
+    int K, K0, N, NP, nch, tid;
+    float* raw;                                                          // [NS][KP][FTN]
+    unsigned* bh;                                                        // [2][TA][KP][BROW]
+    int4 mq[NPC];
+
+    __device__ __forceinline__ RowB(const long* fb, int r, int K_, int N_, int NP_, int tid_, float* raw_, unsigned* bh_)
+        : K(K_), K0(K_), N(N_), NP(NP_), nch(NP_ / FTN), tid(tid_), raw(raw_), bh(bh_) {
+        const long* const tf0 = term_of(fb, 0);
+        const long* const tf1 = term_of(fb, 1);
+        if (TT) K0 = (int)tf0[TF_K];                                     // (term 0's ranks; past them, term 1's)
+        b0 = term_B(tf0, r);
+        b1 = TT && K0 < K ? term_B(tf1, r) : b0;
+        w0 = TT ? tf0[TF_W] : N;
+        w1 = TT && K0 < K ? tf1[TF_W] : 0;
+        if (TT) map0 = reinterpret_cast<const int*>(tf0[TF_MAP]);
+        if (TT && K0 < K) map1 = reinterpret_cast<const int*>(tf1[TF_MAP]);
+    }
+    __device__ __forceinline__ void ahead(int c) {
+        if constexpr (TT) {
+#pragma unroll
+            for (int u = 0; u < NPC; u++) {
+                const int pc = tid + NT * u, k = pc >> 4, j = c * FTN + 4 * (pc & 15);
+                const int* const mp = k >= K0 ? map1 : map0;
+                if (c < nch && k < K && mp != nullptr) mq[u] = *reinterpret_cast<const int4*>(mp + min(j, N - 4));
+            }
+        }
+    }
+    __device__ __forceinline__ void issue(int c) const {
+        const uint32_t dst = smem_u32(raw + (c % Gm::NS) * Gm::RAW);
+#pragma unroll
+        for (int u = 0; u < NPC; u++) {
+            const int pc = tid + NT * u, k = pc >> 4, c4 = pc & 15, j = c * FTN + 4 * c4;
+            const uint32_t d = dst + (k * FTN + 4 * c4) * 4;
+            const int jc = min(j, N - 4), nb = j < N ? 4 : 0;               // (N a multiple of 4)
+            if (k >= K) {
+                cp_async16(d, b0 + jc, 0);                                  // (zeros past the rank: nothing read)
+            } else {
+                const bool s = TT && k >= K0;
+                const float* const b = s ? b1 + (k - K0) * w1 : b0 + k * w0;
+                if (!TT || (s ? map1 : map0) == nullptr) {
+                    cp_async16(d, b + jc, 4 * nb);
+                } else {                                             // (a map's columns: plain loads -- a 4-byte copy
+                    const int4 m = mq[u];                            //  costs the LSU a lane, a load a sector -- into
+                    float4 v = make_float4(0.f, 0.f, 0.f, 0.f);      //  the stage, converted by this thread)
+                    if (nb) v = make_float4(__ldg(b + m.x), __ldg(b + m.y), __ldg(b + m.z), __ldg(b + m.w));
+                    *reinterpret_cast<float4*>(raw + (c % Gm::NS) * Gm::RAW + k * FTN + 4 * c4) = v;
+                }
+            }
+        }
+    }
+    __device__ __forceinline__ void convert(int c, bool keep, __half* BP, long blk) const {
+        const float* const st = raw + (c % Gm::NS) * Gm::RAW;
+        unsigned* const to = bh + (c & 1) * Gm::TA * Gm::BH;
+#pragma unroll
+        for (int u = 0; u < NPC; u++) {
+            const int pc = tid + NT * u, k = pc >> 4, c4 = pc & 15;
+            uint2 h = make_uint2(0u, 0u), l = make_uint2(0u, 0u);
+            if (k < K) {
+                const float4 v = *reinterpret_cast<const float4*>(st + k * FTN + 4 * c4);
+                if constexpr (TERMS == 3) {
+                    split_h2(v.x, v.y, h.x, l.x);
+                    split_h2(v.z, v.w, h.y, l.y);
+                } else {
+                    h = make_uint2(pack_h2(v.x, v.y), pack_h2(v.z, v.w));
+                }
+            }
+            *reinterpret_cast<uint2*>(to + k * Gm::BROW + 2 * c4) = h;
+            if constexpr (TERMS == 3) *reinterpret_cast<uint2*>(to + Gm::BH + k * Gm::BROW + 2 * c4) = l;
+            if (TERMS == 1 && keep) *reinterpret_cast<uint2*>(BP + (blk * KP + k) * NP + c * FTN + 4 * c4) = h;
+        }
+    }
+};
+
+// A warp's logits L' = log2 theta + A' B', its 16 nodes by its 16 children of a chunk: S [n-tile][rows g, g + 8 x children 2 tq,
+// + 1]. A' from the registers `a` (one term) or read at `oA` (three: its hi and lo parts), B' at `ub`, log2 theta in `lt`
+template <int KP, int TERMS>
+__device__ __forceinline__ void logits(float (&S)[2][4], const unsigned (&a)[KP / 16][4], uint32_t oA, uint32_t ub,
+                                       const float2 (&lt)[4]) {
+    using Gm = FwGeo<KP, TERMS>;
+    const float lc0[4] = {lt[0].x, lt[0].y, lt[1].x, lt[1].y};
+    const float lc1[4] = {lt[2].x, lt[2].y, lt[3].x, lt[3].y};
+    if constexpr (TERMS == 1) {
+#pragma unroll
+        for (int ks = 0; ks < Gm::KS; ks++) {
+            unsigned bh[4];
+            ldsm4t(bh, ub + ks * 16 * Gm::BROW * 4);
+            if (ks == 0) {
+                mma_c(S[0], a[0], bh[0], bh[1], lc0);
+                mma_c(S[1], a[0], bh[2], bh[3], lc1);
+            } else {
+                mma_acc(S[0], a[ks], bh[0], bh[1]);
+                mma_acc(S[1], a[ks], bh[2], bh[3]);
+            }
+        }
+    } else {
+        float T[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};        // the cross terms hi lo + lo hi (x 2^11)
+#pragma unroll
+        for (int ks = 0; ks < Gm::KS; ks++) {
+            unsigned ah[4], al[4], bh[4], bl[4];
+            ldsm4(ah, oA + 32 * ks);
+            ldsm4(al, oA + Gm::AH * 4 + 32 * ks);
+            ldsm4t(bh, ub + ks * 16 * Gm::BROW * 4);
+            ldsm4t(bl, ub + Gm::BH * 4 + ks * 16 * Gm::BROW * 4);
+            if (ks == 0) {
+                mma_c(S[0], ah, bh[0], bh[1], lc0);
+                mma_c(S[1], ah, bh[2], bh[3], lc1);
+            } else {
+                mma_acc(S[0], ah, bh[0], bh[1]);
+                mma_acc(S[1], ah, bh[2], bh[3]);
+            }
+            mma_acc(T[0], ah, bl[0], bl[1]);
+            mma_acc(T[1], ah, bl[2], bl[3]);
+            mma_acc(T[0], al, bh[0], bh[1]);
+            mma_acc(T[1], al, bh[2], bh[3]);
+        }
+#pragma unroll
+        for (int nt = 0; nt < 2; nt++)
+#pragma unroll
+            for (int x = 0; x < 4; x++) S[nt][x] = fmaf(T[nt][x], LO_DOWN, S[nt][x]);
+    }
+}
+
+// The arguments of the forward and the thread's numbers, for the code after its loop that hardly ever runs (`with_terms`,
+// `far_sums`). Through `asm`, values of their own to the compiler: what that code and the loop have in common (a stride in 64
+// bits, a row's start) it would keep in registers through the loop, which needs them all -- 25 instructions more a chunk, 2.5%
+// of the pass
+struct ColdArgs {
+    const long* tab;
+    const int4* items;
+    const float *LT, *U;
+    int B, K, N, NP, nf, cta, tid;
+
+    static __device__ __forceinline__ int own(int x) {
+        int y;
+        asm volatile("mov.b32 %0, %1;" : "=r"(y) : "r"(x));
+        return y;
+    }
+    template <typename T>
+    static __device__ __forceinline__ T* own(T* x) {
+        T* y;
+        asm volatile("mov.b64 %0, %1;" : "=l"(y) : "l"(x));
+        return y;
+    }
+    __device__ __forceinline__ ColdArgs(const long* tab_, const int4* items_, const float* LT_, const float* U_, int B_, int K_,
+                                        int N_, int NP_, int nf_)
+        : tab(own(tab_)), items(own(items_)), LT(own(LT_)), U(own(U_)), B(own(B_)), K(own(K_)), N(own(N_)), NP(own(NP_)), nf(own(nf_)) {
+        asm volatile("mov.u32 %0, %%ctaid.x;" : "=r"(cta));
+        asm volatile("mov.u32 %0, %%tid.x;" : "=r"(tid));
+    }
+};
+
+// Of the sums that came out too small (`low`: the thread's sample tid / 64 and node tid % 64, a bit each of its vectors c', U_0,
+// U_1), those with a term at all: a child with a theta over 0 that the vector has too. The others are -inf, and right -- many
+// of them, where a table has zeros and a sample observes one child. By log2 theta and U alone, 2 NT children at a time: which
+// vectors have a child, a bit each in shared memory (two children a word); then a node's children, by eight threads
+__device__ __forceinline__ int with_terms(int low, const ColdArgs& p, float* smf) {
+    static_assert(QF * 3 <= 16 && QF <= NT / 64, "a bit a vector in half a word, a thread a (sample, node)");
+    constexpr int PT = 2 * NT / (NT / 64);                               // (a thread's share of a node's children)
+    const int f = p.cta % p.nf, i = p.tid & 63, part = p.tid >> 6;
+    const int4 it = p.items[p.cta / p.nf];
+    const int nq = it.z - it.y, nv = (int)p.tab[(long)f * F_STRIDE + T_NV];
+    unsigned* const has = reinterpret_cast<unsigned*>(smf);              // [NT]
+    unsigned* const flag = has + NT;                                     // [NT / 64][64]
+    const float* const lp = p.LT + ((long)f * 64 + i) * p.NP + part * PT;
+    flag[p.tid] = low;
+    __threadfence();                                                     // (U, where this block made it)
+    unsigned want = 0, got = 0;                                          // the node's: bit 3 q + o
+    for (int j0 = 0; j0 < p.NP; j0 += 2 * NT) {
+        const float* const up = p.U + ((long)f * 3 * p.B + it.y) * p.NP + j0 + 2 * p.tid;
+        unsigned h = 0;
+        if (j0 + 2 * p.tid < p.NP) {
+#pragma unroll
+            for (int e = 0; e < QF * 3; e++) {
+                if (e / 3 < nq && e % 3 <= nv) {
+                    const float2 u = *reinterpret_cast<const float2*>(up + ((e % 3 == 0 ? 2 : e % 3 - 1) * (long)p.B + e / 3) * p.NP);
+                    h |= (u.x > NEG ? 1u : 0u) << e | (u.y > NEG ? 1u : 0u) << (e + 16);
+                }
+            }
+        }
+        has[p.tid] = h;
+        __syncthreads();
+        if (j0 == 0)
+#pragma unroll
+            for (int q = 0; q < QF; q++) want |= flag[q * 64 + i] << (3 * q);
+#pragma unroll 1
+        for (int x = 0; x < PT && j0 + part * PT + x < p.NP; x += 4) {
+            const uint2 c = *reinterpret_cast<const uint2*>(has + (part * PT + x) / 2);
+            if ((c.x | c.x >> 16 | c.y | c.y >> 16) & want & ~got) {      // (a load where it may tell something: few)
+                const float4 l = *reinterpret_cast<const float4*>(lp + j0 + x);
+                got |= (l.x > NEG ? c.x : 0u) | (l.y > NEG ? c.x >> 16 : 0u) | (l.z > NEG ? c.y : 0u) | (l.w > NEG ? c.y >> 16 : 0u);
+            }
+        }
+        __syncthreads();
+    }
+    flag[p.tid] = got;
+    __syncthreads();
+    got = 0;
+#pragma unroll
+    for (int y = 0; y < NT / 64; y++) got |= flag[y * 64 + i];
+    return part < QF ? low & (int)(got >> (3 * part)) : 0;
+}
+
+// An item's sums over the children once more, each by its terms' own exponentials, 2^(L' + u_j) under the largest so far: the
+// log2 of those of the thread's sample and node (tid / 64, tid % 64) with its vectors c', U_0, U_1 (meaningless past them). The
+// pass again -- B streamed and the logits made as it makes them, A' where it left it in shared memory --, but with the vectors
+// themselves, out of U, in the place of their factors. By the whole CTA.
+// Inlined: a call's convention would take registers from the pass, which then spills (12% of it)
+template <int KP, int TERMS, bool TT>
+__device__ __forceinline__ float3 far_sums(int low, const ColdArgs& p, float* smf) {
+    using Gm = FwGeo<KP, TERMS>;
+    constexpr int KS = Gm::KS, NS = Gm::NS;
+    float* const sVr = smf + NS * Gm::RAW;
+    unsigned* const sBh = reinterpret_cast<unsigned*>(sVr + NS * Gm::VRAW);
+    unsigned* const sAh = sBh + 2 * Gm::TA * Gm::BH;
+    float* const sY = reinterpret_cast<float*>(sAh + Gm::TA * Gm::AH);
+    const int B = p.B, NP = p.NP, tid = p.tid;
+    const int w = tid >> 5, lane = tid & 31, g = lane >> 2, tq = lane & 3, lr = lane & 7, lq = lane >> 3, ng = w & 3, qq = w >> 2;
+    const int f = p.cta % p.nf, nch = NP / FTN;
+    const int4 it = p.items[p.cta / p.nf];
+    const int nq = it.z - it.y;
+    const long* const fb = p.tab + (long)f * F_STRIDE;
+    const int nv = (int)fb[T_NV];
+    RowB<KP, TERMS, TT> Bs(fb, it.x, p.K, p.N, NP, tid, smf, sBh);
+    const float* const up = p.U + ((long)f * 3 * B + it.y + w) * NP + 2 * lane;   // the warp's sample's U_0 (U_1, c': B NP on each)
+    const float* const ltp = p.LT + ((long)f * 64 + 16 * ng + g) * NP + 16 * qq + 2 * tq;
+    auto issue = [&](int c) {
+        if (c < nch) {
+            Bs.issue(c);
+            if (w < nq) {
+                const uint32_t d = smem_u32(sVr + (c % NS) * Gm::VRAW + (w * 3) * FTN + 2 * lane);
+#pragma unroll
+                for (int o = 0; o < 3; o++)
+                    if (o <= nv) cp_async8(d + o * FTN * 4, up + (o == 0 ? 2 : o - 1) * (long)B * NP + c * FTN, 8);
+            }
+        }
+        cp_commit();
+        Bs.ahead(c + 1);
+    };
+    auto convert = [&](int c) {
+        Bs.convert(c, false, nullptr, 0);
+        if (w < nq) {
+#pragma unroll
+            for (int o = 0; o < 3; o++)
+                *reinterpret_cast<float2*>(sY + (c & 1) * Gm::YV + (w * 3 + o) * FTN + y_at(lane)) =
+                    *reinterpret_cast<const float2*>(sVr + (c % NS) * Gm::VRAW + (w * 3 + o) * FTN + 2 * lane);
+        }
+    };
+    // the vectors with a sum to make at one of the warp's nodes: bit 3 q + o (c' with any of its sample's)
+    unsigned* const flag = reinterpret_cast<unsigned*>(smf);             // [QF][64]
+    if (tid < QF * 64) flag[tid] = low ? low | 1 : 0;
+    __syncthreads();
+    unsigned want = 0;
+#pragma unroll
+    for (int q = 0; q < QF; q++) want |= flag[q * 64 + 16 * ng + (lane & 15)] << (3 * q);
+#pragma unroll
+    for (int s_ = 8; s_; s_ >>= 1) want |= __shfl_xor_sync(FULL, want, s_);
+    __syncthreads();
+    float2 lt[4];
+    auto load_lt = [&](int c) {
+#pragma unroll
+        for (int e = 0; e < 4; e++) lt[e] = *reinterpret_cast<const float2*>(ltp + c * FTN + 8 * (e >> 1) + 8 * (e & 1) * NP);
+    };
+    __threadfence();                                                     // (U, where this block made it)
+    Bs.ahead(0);
+#pragma unroll
+    for (int c = 0; c < NS; c++) issue(c);
+    cp_wait<NS - 1>();
+    convert(0);
+    load_lt(0);
+    __syncthreads();
+    const uint32_t oA = smem_u32(sAh) + ((16 * ng + 8 * (lq & 1) + lr) * Gm::AROW + 4 * (lq >> 1)) * 4;
+    const uint32_t oB = smem_u32(sBh) + ((8 * (lq & 1) + lr) * Gm::BROW + 8 * qq + 4 * (lq >> 1)) * 4;
+    float m[QF][3][2], z[QF][3][2];                                      // [sample][c', U_0, U_1][rows g, g + 8]
+#pragma unroll
+    for (int e = 0; e < QF * 6; e++) {
+        m[e / 6][(e / 2) % 3][e & 1] = NEG;
+        z[e / 6][(e / 2) % 3][e & 1] = 0.f;
+    }
+#pragma unroll 1
+    for (int c = 0; c < nch; c++) {
+        if (c > 0) __syncthreads();
+        issue(c + NS);
+        unsigned a[KS][4];
+        if constexpr (TERMS == 1) {
+#pragma unroll
+            for (int ks = 0; ks < KS; ks++) ldsm4(a[ks], oA + 32 * ks);
+        }
+        float S[2][4];
+        logits<KP, TERMS>(S, a, oA, oB + (c & 1) * Gm::TA * Gm::BH * 4, lt);
+        if (c + 1 < nch) load_lt(c + 1);
+        const float* const yb = sY + (c & 1) * Gm::YV + 16 * qq + 4 * tq;
+#pragma unroll
+        for (int e = 0; e < QF * 3; e++) {
+            if (want >> e & 1) {
+                const float4 y = *reinterpret_cast<const float4*>(yb + e * FTN);
+#pragma unroll
+                for (int h = 0; h < 2; h++) {
+                    float &mr = m[e / 3][e % 3][h], &zr = z[e / 3][e % 3][h];
+                    const float v0 = S[0][2 * h] + y.x, v1 = S[0][2 * h + 1] + y.y, v2 = S[1][2 * h] + y.z, v3 = S[1][2 * h + 1] + y.w;
+                    const float mx = fmaxf(fmaxf(fmaxf(v0, v1), fmaxf(v2, v3)), mr);
+                    if (mx > NEG) zr = zr * exp2f(mr - mx) + exp2f(v0 - mx) + exp2f(v1 - mx) + exp2f(v2 - mx) + exp2f(v3 - mx);
+                    mr = mx;
+                }
+            }
+        }
+        if (c + 1 < nch) {
+            cp_wait<NS - 1>();
+            convert(c + 1);
+        }
+    }
+    cp_wait<0>();
+    __syncthreads();
+    // over the quads' lanes, then the four warps of a row's children: the maxima, the sums under them (`smf`: [4][QF][3][64])
+    auto put = [&](const float (&x)[QF][3][2]) {
+        if (tq == 0) {
+#pragma unroll
+            for (int e = 0; e < QF * 6; e++)
+                smf[((qq * QF + e / 6) * 3 + (e / 2) % 3) * 64 + 16 * ng + g + 8 * (e & 1)] = x[e / 6][(e / 2) % 3][e & 1];
+        }
+        __syncthreads();
+    };
+    auto get = [&](float (&x)[4][3]) {
+        if (tid < QF * 64) {
+#pragma unroll
+            for (int e = 0; e < 12; e++) x[e / 3][e % 3] = smf[(((e / 3) * QF + (tid >> 6)) * 3 + e % 3) * 64 + (tid & 63)];
+        }
+        __syncthreads();
+    };
+#pragma unroll
+    for (int e = 0; e < QF * 6; e++) {
+        float &mr = m[e / 6][(e / 2) % 3][e & 1], &zr = z[e / 6][(e / 2) % 3][e & 1];
+        float mx = fmaxf(mr, __shfl_xor_sync(FULL, mr, 1));
+        mx = fmaxf(mx, __shfl_xor_sync(FULL, mx, 2));
+        zr = mr > NEG ? zr * exp2f(mr - mx) : 0.f;
+        zr += __shfl_xor_sync(FULL, zr, 1);
+        zr += __shfl_xor_sync(FULL, zr, 2);
+        mr = mx;
+    }
+    float my[4][3], zy[4][3], l[3] = {NEG, NEG, NEG};
+    put(m);
+    get(my);
+    put(z);
+    get(zy);
+    if (tid < QF * 64)
+#pragma unroll
+        for (int o = 0; o < 3; o++) {
+            const float mx = fmaxf(fmaxf(my[0][o], my[1][o]), fmaxf(my[2][o], my[3][o]));
+            if (mx > NEG)
+                l[o] = mx + log2f(zy[0][o] * exp2f(my[0][o] - mx) + zy[1][o] * exp2f(my[1][o] - mx) + zy[2][o] * exp2f(my[2][o] - mx) +
+                                  zy[3][o] * exp2f(my[3][o] - mx));
+        }
+    return make_float3(l[0], l[1], l[2]);
+}
 
 // TT: the family's factors in two terms or read through a map (`LowRank`'s `terms`); else one pair (A, B) -- the code
 // of the pair alone (no term's registers). DIRECT: C and the children's values read in place (`vsrc`, `vrows`,
@@ -498,11 +874,7 @@ __global__ void __launch_bounds__(NT, 1) sr_fw_kernel(
     const long* const tf0 = term_of(fb, 0);
     const long* const tf1 = term_of(fb, 1);
     const int K0 = TT ? (int)tf0[TF_K] : K;                              // (term 0's ranks; past them, term 1's)
-    const float* const Br0 = term_B(tf0, r);
-    const float* const Br1 = TT && K0 < K ? term_B(tf1, r) : Br0;
-    const long W0 = TT ? tf0[TF_W] : N, W1 = TT && K0 < K ? tf1[TF_W] : 0;
-    const int* const map0 = TT ? reinterpret_cast<const int*>(tf0[TF_MAP]) : nullptr;
-    const int* const map1 = TT && K0 < K ? reinterpret_cast<const int*>(tf1[TF_MAP]) : nullptr;
+    RowB<KP, TERMS, TT> Bs(fb, r, K, N, NP, tid, sRaw, sBh);
     const int nv = (int)fb[T_NV];
     const long blk = (long)r * nf + f;
     const int nch = NP / FTN;
@@ -521,51 +893,14 @@ __global__ void __launch_bounds__(NT, 1) sr_fw_kernel(
         }
     }
 
-    // chunk c's raw copies into stage c % NS (a commit group, empty past the last chunk): B's KP rank rows of its 64
-    // children (a thread 16-byte pieces pc = tid + NT u: rank pc / 16, children 4 (pc % 16) ..; zeros past K and N) --
-    // a rank's term's B row, its children's columns through the term's map where it has one (4-byte copies) --, and
-    // warp q's sample-q vectors (o = 0: c', U's slot 2; 1, 2: member o - 1's; DIRECT: C, the members' children's values --
-    // raw, read in place), a lane two children. Each thread converts the bytes it copied, then copies a later chunk's
-    // into them: no barrier between a stage's landing and its conversion, nor between its conversion and its reuse
-    // (TT) a thread's pieces' map entries (where its rank's term has a map), a chunk ahead: the copies' addresses
-    // without a round trip to L2 in the issue
-    constexpr int NPC = KP * 16 / NT;                                    // (a thread's 16-byte pieces a chunk)
-    int4 mq[NPC];
-    auto load_map = [&](int c) {
-        if constexpr (TT) {
-#pragma unroll
-            for (int u = 0; u < NPC; u++) {
-                const int pc = tid + NT * u, k = pc >> 4, j = c * FTN + 4 * (pc & 15);
-                const int* const mp = k >= K0 ? map1 : map0;
-                if (c < nch && k < K && mp != nullptr) mq[u] = *reinterpret_cast<const int4*>(mp + min(j, N - 4));
-            }
-        }
-    };
+    // chunk c's raw copies into stage c % NS (a commit group, empty past the last chunk): B's, and warp q's sample-q vectors
+    // (o = 0: c', U's slot 2; 1, 2: member o - 1's; DIRECT: C, the members' children's values -- raw, read in place), a lane two
+    // children. Each thread converts the bytes it copied, then copies a later chunk's into them: no barrier between a stage's
+    // landing and its conversion, nor between its conversion and its reuse
     auto issue = [&](int c) {
         if (c < nch) {
             const int j0 = c * FTN;
-            const uint32_t dst = smem_u32(sRaw + (c % NS) * Gm::RAW);
-#pragma unroll
-            for (int u = 0; u < KP * 16 / NT; u++) {
-                const int pc = tid + NT * u, k = pc >> 4, c4 = pc & 15, j = j0 + 4 * c4;
-                const uint32_t d = dst + (k * FTN + 4 * c4) * 4;
-                const int jc = min(j, N - 4), nb = j < N ? 4 : 0;           // (N a multiple of 4)
-                if (k >= K) {
-                    cp_async16(d, Br0 + jc, 0);                             // (zeros past the rank: nothing read)
-                } else {
-                    const bool s = TT && k >= K0;
-                    const float* const b = s ? Br1 + (k - K0) * W1 : Br0 + k * W0;
-                    const int* const mp = s ? map1 : map0;
-                    if (!TT || mp == nullptr) {
-                        cp_async16(d, b + jc, 4 * nb);
-                    } else {                                         // (a map's columns: plain loads -- a 4-byte copy
-                        const int4 m = mq[u];                        //  costs the LSU a lane, a load a sector -- into
-                        float4 v = make_float4(0.f, 0.f, 0.f, 0.f);  //  the stage, converted by this thread)
-                        if (nb) v = make_float4(__ldg(b + m.x), __ldg(b + m.y), __ldg(b + m.z), __ldg(b + m.w));
-                        *reinterpret_cast<float4*>(sRaw + (c % NS) * Gm::RAW + k * FTN + 4 * c4) = v;
-                    }
-                }
-            }
+            Bs.issue(c);
             if (vw) {
                 const uint32_t d = smem_u32(sVr + (c % NS) * Gm::VRAW + (w * 3) * FTN + 2 * lane);
                 if constexpr (!DIRECT) {
@@ -593,7 +928,7 @@ __global__ void __launch_bounds__(NT, 1) sr_fw_kernel(
             }
         }
         cp_commit();
-        load_map(c + 1);                                                 // (issue's calls: consecutive chunks)
+        Bs.ahead(c + 1);                                                 // (issue's calls: consecutive chunks)
     };
     float mxw[3] = {NEG, NEG, NEG};                                      // (warp q: its vectors' largest values, the item's;
     if constexpr (!DIRECT) {                                             //  DIRECT: found below)
@@ -609,25 +944,7 @@ __global__ void __launch_bounds__(NT, 1) sr_fw_kernel(
     // sr_em makes them, -inf past N, and written into U)
     auto convert = [&](int c) {
         const int j0 = c * FTN;
-        const float* raw = sRaw + (c % NS) * Gm::RAW;
-        unsigned* bh = sBh + (c & 1) * Gm::TA * Gm::BH;
-#pragma unroll
-        for (int u = 0; u < KP * 16 / NT; u++) {
-            const int pc = tid + NT * u, k = pc >> 4, c4 = pc & 15;
-            uint2 h = make_uint2(0u, 0u), l = make_uint2(0u, 0u);
-            if (k < K) {
-                const float4 v = *reinterpret_cast<const float4*>(raw + k * FTN + 4 * c4);
-                if constexpr (TERMS == 3) {
-                    split_h2(v.x, v.y, h.x, l.x);
-                    split_h2(v.z, v.w, h.y, l.y);
-                } else {
-                    h = make_uint2(pack_h2(v.x, v.y), pack_h2(v.z, v.w));
-                }
-            }
-            *reinterpret_cast<uint2*>(bh + k * Gm::BROW + 2 * c4) = h;
-            if constexpr (TERMS == 3) *reinterpret_cast<uint2*>(bh + Gm::BH + k * Gm::BROW + 2 * c4) = l;
-            if (TERMS == 1 && keep) *reinterpret_cast<uint2*>(BP + (blk * KP + k) * NP + j0 + 4 * c4) = h;
-        }
+        Bs.convert(c, keep, BP, blk);
         if (vw) {
             const float* const st = sVr + (c % NS) * Gm::VRAW + (w * 3) * FTN + 2 * lane;
             float* const yd = sY + (c & 1) * Gm::YV + (w * 3) * FTN + y_at(lane);
@@ -671,7 +988,7 @@ __global__ void __launch_bounds__(NT, 1) sr_fw_kernel(
         }
     };
 
-    load_map(0);
+    Bs.ahead(0);
 #pragma unroll
     for (int c = 0; c < NS; c++) issue(c);
     // A' = log2 e A_r [64][KP] (zeros past M, K) as fl16 (kept by the row's first item) or hi and lo, a thread pieces of
@@ -799,49 +1116,8 @@ __global__ void __launch_bounds__(NT, 1) sr_fw_kernel(
     for (int c = 0; c < nch; c++) {
         if (c > 0) __syncthreads();
         issue(c + NS);
-        const float lc0[4] = {ltn[0].x, ltn[0].y, ltn[1].x, ltn[1].y};
-        const float lc1[4] = {ltn[2].x, ltn[2].y, ltn[3].x, ltn[3].y};
         float S[2][4];
-        const uint32_t ub = smem_u32(sBh + (c & 1) * Gm::TA * Gm::BH) + oB;
-        if constexpr (TERMS == 1) {
-#pragma unroll
-            for (int ks = 0; ks < KS; ks++) {
-                unsigned bh[4];
-                ldsm4t(bh, ub + ks * 16 * Gm::BROW * 4);
-                if (ks == 0) {
-                    mma_c(S[0], a[0], bh[0], bh[1], lc0);
-                    mma_c(S[1], a[0], bh[2], bh[3], lc1);
-                } else {
-                    mma_acc(S[0], a[ks], bh[0], bh[1]);
-                    mma_acc(S[1], a[ks], bh[2], bh[3]);
-                }
-            }
-        } else {
-            float T[2][4] = {{0.f, 0.f, 0.f, 0.f}, {0.f, 0.f, 0.f, 0.f}};    // the cross terms hi lo + lo hi (x 2^11)
-#pragma unroll
-            for (int ks = 0; ks < KS; ks++) {
-                unsigned ah[4], al[4], bh[4], bl[4];
-                ldsm4(ah, oA + 32 * ks);
-                ldsm4(al, oA + Gm::AH * 4 + 32 * ks);
-                ldsm4t(bh, ub + ks * 16 * Gm::BROW * 4);
-                ldsm4t(bl, ub + Gm::BH * 4 + ks * 16 * Gm::BROW * 4);
-                if (ks == 0) {
-                    mma_c(S[0], ah, bh[0], bh[1], lc0);
-                    mma_c(S[1], ah, bh[2], bh[3], lc1);
-                } else {
-                    mma_acc(S[0], ah, bh[0], bh[1]);
-                    mma_acc(S[1], ah, bh[2], bh[3]);
-                }
-                mma_acc(T[0], ah, bl[0], bl[1]);
-                mma_acc(T[1], ah, bl[2], bl[3]);
-                mma_acc(T[0], al, bh[0], bh[1]);
-                mma_acc(T[1], al, bh[2], bh[3]);
-            }
-#pragma unroll
-            for (int nt = 0; nt < 2; nt++)
-#pragma unroll
-                for (int x = 0; x < 4; x++) S[nt][x] = fmaf(T[nt][x], LO_DOWN, S[nt][x]);
-        }
+        logits<KP, TERMS>(S, a, oA, smem_u32(sBh + (c & 1) * Gm::TA * Gm::BH) + oB, ltn);
         if (c + 1 < nch) load_lt(c + 1);
         // the rows' running maxima (over the warp's children: the quad's), the sums so far rescaled where they rise
         float c0 = fmaxf(fmaxf(S[0][0], S[0][1]), fmaxf(S[1][0], S[1][1]));
@@ -898,6 +1174,9 @@ __global__ void __launch_bounds__(NT, 1) sr_fw_kernel(
     }
 
     // ---- the warps' sums over their children (the quads'), then over the four warps of a row's children
+    if constexpr (!DIRECT) {
+        if (vw) vs = order[pa + w];
+    }
 #pragma unroll
     for (int q = 0; q < QF; q++)
 #pragma unroll
@@ -911,6 +1190,8 @@ __global__ void __launch_bounds__(NT, 1) sr_fw_kernel(
     __syncthreads();                                                     // (the raw stages and B': the scratch)
     float* const scr = sRaw;                                             // [4 qq][QF][3][64 rows]
     float* const smx = scr + 4 * QF * 3 * 64;                            // [4 qq][64 rows]
+    float4* const smq = reinterpret_cast<float4*>(smx + 4 * 64);         // [QF]: a sample's maxima of c', U_0, U_1; its place
+    if (vw && lane == 0) smq[w] = make_float4(mxw[0], mxw[1], mxw[2], __int_as_float((int)vs));
     if (tq == 0) {
 #pragma unroll
         for (int q = 0; q < QF; q++)
@@ -923,14 +1204,16 @@ __global__ void __launch_bounds__(NT, 1) sr_fw_kernel(
         smx[qq * 64 + 16 * ng + g + 8] = m1;
     }
     __syncthreads();
-    for (int x = tid; x < nq * 64; x += NT) {
-        const int q = x >> 6, i = x & 63;
+    static_assert(QF * 64 <= NT, "a thread for each (sample, node)");
+    int low = 0;                                                         // the vectors of the thread's node whose sums are too
+    if (tid < nq * 64) {                                                 //  small to be sure of (bit 0: c', Z's; v + 1: U_v)
+        const int q = tid >> 6, i = tid & 63;
+        const float4 mq = smq[q];
+        const long s = __float_as_int(mq.w);
+        float mm = NEG, tz = 0.f, t0 = 0.f, t1 = 0.f;
         if (i < M) {
-            const long s = order[pa + q];
-            float mm = NEG;
 #pragma unroll
             for (int y = 0; y < 4; y++) mm = fmaxf(mm, smx[y * 64 + i]);
-            float tz = 0.f, t0 = 0.f, t1 = 0.f;
             if (mm > NEG) {
 #pragma unroll
                 for (int y = 0; y < 4; y++) {
@@ -940,18 +1223,40 @@ __global__ void __launch_bounds__(NT, 1) sr_fw_kernel(
                     t1 = fmaf(wt, scr[((y * QF + q) * 3 + 2) * 64 + i], t1);
                 }
             }
-            const float mxc = dec_max(MXU[((long)f * 3 + 2) * B + pa + q]);
-            const float lz2 = tz > 0.f ? mm + mxc - 2.f * HEAD + log2f(tz) : NEG;
+            const float lz2 = tz > 0.f ? mm + mq.x - 2.f * HEAD + log2f(tz) : NEG;
             LZ[((long)f * B + s) * M + i] = lz2 * LN2;
+            low = tz < SURE && mq.x > NEG ? 1 : 0;
 #pragma unroll
             for (int v = 0; v < 2; v++) {
                 if (v < nv) {
                     const float tv = v == 0 ? t0 : t1;
-                    const float mxu = dec_max(MXU[((long)f * 3 + v) * B + pa + q]);
-                    const float val = (tz > 0.f && tv > 0.f) ? (mxu - mxc + log2f(tv) - log2f(tz)) * LN2 : NEG;
+                    const float mxu = v == 0 ? mq.y : mq.z;
+                    const float val = (tz > 0.f && tv > 0.f) ? (mxu - mq.x + log2f(tv) - log2f(tz)) * LN2 : NEG;
                     nmars[(fb[T_NID0 + v] + i) * (long)B + s] = val;
+                    if (tv < SURE && mxu > NEG) low |= 2 << v;
                 }
             }
+            if (mm == NEG) low = 0;                                      // (no child at all)
+        }
+    }
+    if (__builtin_expect(__syncthreads_or(low), 0)) {
+        const ColdArgs args(tab, items, LT, U, B, K, N, NP, nf);
+        low = with_terms(low, args, smf);
+        if (!__syncthreads_or(low)) return;
+        const float3 ln = far_sums<KP, TERMS, TT>(low, args, smf);
+        if (low) {
+            const long s = order[pa + (tid >> 6)];
+            const int i = tid & 63;
+            int* const mxs = MXU + (long)f * 3 * B + pa + (tid >> 6);
+            if (low & 1) LZ[((long)f * B + s) * M + i] = ln.x * LN2;
+#pragma unroll
+            for (int v = 0; v < 2; v++) {
+                const float l = v == 0 ? ln.y : ln.z;
+                if (v < nv && (low & (1 | 2 << v)))
+                    nmars[(fb[T_NID0 + v] + i) * (long)B + s] = ln.x > NEG && l > NEG ? (l - ln.x) * LN2 : NEG;
+            }
+            if (low & 2) mxs[0] = enc_max(NEG);                          // (children SKIP2 under a maximum may carry such a
+            if (low & 4) mxs[B] = enc_max(NEG);                          //  sum: the backward skips none)
         }
     }
 }
