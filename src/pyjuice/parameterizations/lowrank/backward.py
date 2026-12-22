@@ -205,8 +205,8 @@ class _BackwardMixin:
         if not shared:
             return None
         from . import shared_rows
-        if not shared_rows.serves(self, layer, ns_tensors, node_mars, element_mars, params, kwargs,
-                                  grads = next((g for g in ns_grad_tensors if g is not None), None), fold = fold):
+        if not shared_rows.serves(self, layer, ns_tensors, node_mars, element_mars, params, kwargs, fold = fold,
+                                  grads = ns_grad_tensors if any(g is not None for g in ns_grad_tensors) else None):
             return None
         return pmask, signs, fold
 

@@ -647,3 +647,64 @@ def test_gradients_of_some_tensors_alone(kernels, wants):
         for a, b in zip(got, ref):
             assert (_rel(a, b) < 1e-5) if wanted else (a is None)
     assert _rel(some[2], full[2]) < 1e-5 and _rel(some[3], full[3]) < 1e-5
+
+
+@pytest.mark.parametrize("mapped", [True, False])
+@pytest.mark.parametrize("asks", ["hard", "soft", "both"])
+def test_the_same_memory_given_to_two_nodes(asks, mapped, monkeypatch):
+    """A position's two copies given the same memory (one family of the kernels', whose gradient they make whole), each by
+    tensors of its own, those of one or of both requiring gradients: each gets that of its own reading, as the torch passes
+    make it. Where the two are one entry of a group and the gradients the caller's -- one destination --, the kernels still
+    serve."""
+    if not torch.cuda.is_available() or shared_rows._module() is None:
+        pytest.skip("the shared-rows CUDA kernels are not available here")
+    pc, _ = _chain(True, True, "fp32")
+    ts, rows, ev, w, pmask = _inputs(False)
+    if not mapped:                                              # (every sample its own factors)
+        ts, rows = tuple(t if t.size(0) == rows.numel() else t[rows] for t in ts), None
+    em, tr = pc.external_params_groups["em"][0], pc.external_params_groups["tr"][0]
+    x = torch.zeros(ev.size(0), 2 * S, dtype = torch.long, device = ev.device)
+    piece = lambda t, p, n: t[:, p * n:(p + 1) * n].contiguous().clone()
+    served, kernels_backward = [], shared_rows.backward
+    monkeypatch.setattr(shared_rows, "backward", lambda desc, layer, *a, **k: served.append(layer) or
+                        kernels_backward(desc, layer, *a, **k))
+    layer = pc.external_params_nodes[em[0]]
+    kw = dict(external_params_rows = rows, latent_evidence_logp = ev)
+
+    def run(kernels):
+        monkeypatch.setattr(shared_rows, "ENABLED", kernels)
+        given = {tr[p]: tuple(piece(t, p, n) for t, n in zip(ts[3:], (N, RT, N))) for p in range(S - 1)}
+        leaves = {}
+        for p in range(S):                                      # (the group's entries: a position's hard copy, its soft)
+            own = tuple(piece(t, p, n) for t, n in zip(ts[:3], (N, RE, K)))
+            for ns, copy in zip(em[2 * p:2 * p + 2], ("hard", "soft")):
+                given[ns] = tuple(t.detach().requires_grad_(p == 1 and asks in (copy, "both")) for t in own)
+                if p == 1:
+                    leaves[copy] = given[ns]
+        pc.init_param_flows(flows_memory = 0.0)
+        ll = pc(x, external_params = given, differentiable = True, param_flows_mask = pmask, **kw)
+        assert (layer.__dict__.get("_lr_shared") is not None) == kernels
+        (ll.view(-1) * w).sum().backward()
+        return {copy: [t.grad for t in leaves[copy]] for copy in leaves}, pc.param_flows.clone(), pc.denom_param_flows.clone()
+
+    ref, got = run(False), run(True)
+    assert layer not in served
+    for copy in ("hard", "soft"):
+        for a, b in zip(got[0][copy], ref[0][copy]):
+            assert (_rel(a, b) < 1e-5) if asks in (copy, "both") else (a is None and b is None)
+    if asks == "both":
+        assert all(_rel(a, b) > 1e-2 for a, b in zip(ref[0]["hard"], ref[0]["soft"]))
+    assert _rel(got[1], ref[1]) < 1e-5 and _rel(got[2], ref[2]) < 1e-5
+
+    groups = {"em": tuple(ts[:3]), "tr": tuple(ts[3:])}
+    leaves = {name: tuple(t.clone().requires_grad_(True) for t in given) for name, given in groups.items()}
+    pc(x, external_params = leaves, differentiable = True, param_flows_mask = pmask, **kw).sum().backward()
+    assert layer in served
+    if rows is None:                                            # (left in the circuit's own buffer: a place a node)
+        by_node = []
+        for kernels in (False, True):
+            monkeypatch.setattr(shared_rows, "ENABLED", kernels)
+            pc(x, external_params = groups, **kw)
+            pc.backward(x, **kw)
+            by_node.append([t.clone() for ns in em for t in pc.get_external_params_grad(ns)])
+        assert all(_rel(a, b) < 1e-4 for a, b in zip(*by_node))

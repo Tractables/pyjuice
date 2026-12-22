@@ -115,6 +115,11 @@ def _families(desc, layer, ns_tensors, device) -> list:
     return [fams[k] for k in order]
 
 
+def _one_place(a, b) -> bool:
+    """Whether two node vectors' gradient destinations (a tensor a slot; None: no one asked for it) are the same memory."""
+    return a is b or (a is not None and b is not None and all(s.data_ptr() == t.data_ptr() for s, t in zip(a, b)))
+
+
 def _general(desc) -> bool:
     """Whether the kernels take the factors' general form (`TT`): two terms, or a term read through its
     `child_columns`; else the code of one pair `(A, B)` alone."""
@@ -130,8 +135,9 @@ def serves(desc, layer, ns_tensors, node_mars, element_mars, params, kwargs, gra
     """Whether the shared-rows kernels take the layer's pass: float32 buffers and parameters on a GPU, every node
     vector's parameters block-major in one run (`grid`) reaching every child, its children reached by it alone, its
     tensors float32 (`_inner_ok`), at most `VMAX` node vectors a family, one shape across the families (M <= 64 nodes,
-    rank <= 64 -- a multiple of 4 at "fp32" --, children a multiple of 4); where the gradients are wanted under a map of
-    rows, folded into the rows (the backward's); the module built."""
+    rank <= 64 -- a multiple of 4 at "fp32" --, children a multiple of 4); a backward with gradients (``grads``: the node
+    vectors' destinations, None where no one asked) folds them into the rows of a map, and a family's members have one
+    destination (its gradient is made whole); the module built."""
     if not ENABLED or not node_mars.is_cuda or node_mars.dtype != torch.float32 or element_mars.dtype != torch.float32 \
             or params.dtype != torch.float32:
         return False
@@ -141,10 +147,15 @@ def serves(desc, layer, ns_tensors, node_mars, element_mars, params, kwargs, gra
     dev = node_mars.device
     if not desc._kids_own(layer, dev):
         return False
+    dsts = None if grads is None else {id(info.ns): g for (info, _), g in zip(ns_tensors, grads)}
     shape = None
     for fam in _families(desc, layer, ns_tensors, dev):
         if len(fam) > VMAX:
             return False
+        if dsts is not None and len(fam) > 1:                   # (the same tensors, given to nodes one by one)
+            first, *rest = (dsts[id(info.ns)] for info, _, _ in fam)
+            if not all(_one_place(first, g) for g in rest):
+                return False
         for ns_info, tensors, geo in fam:
             if geo["grid"] is None or not geo["full"]:
                 return False
