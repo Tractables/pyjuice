@@ -202,6 +202,9 @@ forward’s map; the gradients it writes stay per sample (<cite>model/differenti
 The evidence too may have the rows’ batch (<cite>categorical_evidence_logp</cite>, <cite>soft_evidence_cat_ids</cite>: a row of
 evidence each, read through the map – by the leaves of a <cite>LowRank(top_k)</cite> parameterization only), and then
 so does its gradient, each sample’s added into its row</p></li>
+<li><p><strong>child_mass</strong> (<em>Dict</em><em>[</em><em>Union</em><em>[</em><a class="reference external" href="https://docs.python.org/3/builtins/stdtypes.html#str" title="(in Python v3.15)"><em>str</em></a><em>, </em><a class="reference internal" href="generated/pyjuice.nodes.CircuitNodes.html#pyjuice.nodes.CircuitNodes" title="pyjuice.nodes.CircuitNodes"><em>CircuitNodes</em></a><em>]</em><em>, </em><em>torch.Tensor</em><em>]</em>) – (keyword) <cite>{target: log masses}</cite> for the sum nodes registered to weigh their children by the
+masses of the nodes below (<code class="xref py py-func docutils literal notranslate"><span class="pre">register_child_mass()</span></code>), where the caller has them already – of the shape of the
+target’s log prior over its children –; a target it leaves out: made of the call’s external parameters</p></li>
 </ul>
 </dd>
 </dl>
