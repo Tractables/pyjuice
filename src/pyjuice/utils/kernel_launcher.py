@@ -1,4 +1,5 @@
 import inspect
+import threading
 import torch
 import triton
 from typing import Callable, Tuple, Union
@@ -14,6 +15,9 @@ _TRITON_META_PARAMS = frozenset({
 })
 
 _UNSEEN = object()                      # (a call pattern no launch has had yet)
+
+#: the recording of a launch site underway (:class:`pyjuice.utils.launches.Recording`), told of every launch; None almost always
+RECORDING = None
 
 
 class FastJITFunction3x:
@@ -253,22 +257,23 @@ class FastJITFunction3x:
                 if kernel is not None and hasattr(kernel, "result"):
                     kernel = kernel.result()
                 self.cache[sig] = kernel
-                return
-
-            stream = driver.get_current_stream(device)
-            ng = len(grid)
-            g0 = grid[0]
-            g1 = grid[1] if ng > 1 else 1
-            g2 = grid[2] if ng > 2 else 1
-            # launch_metadata is only consumed by the (optional) launch hooks, never by the kernel
-            # itself, so None is correctness-safe: with no hooks (the default) it is unused, and a
-            # registered profiling hook would fail loudly rather than silently corrupt results. A hook chain
-            # without a hook goes as None, which Triton's launcher skips (it would call the chain to do nothing).
-            runtime = self._knobs.runtime
-            kernel.run(g0, g1, g2, stream, kernel.function, kernel.packed_metadata, None,
-                       _hook_argument(runtime.launch_enter_hook), _hook_argument(runtime.launch_exit_hook), *vals)
+            else:
+                stream = driver.get_current_stream(device)
+                ng = len(grid)
+                g0 = grid[0]
+                g1 = grid[1] if ng > 1 else 1
+                g2 = grid[2] if ng > 2 else 1
+                # launch_metadata is only consumed by the (optional) launch hooks, never by the kernel
+                # itself, so None is correctness-safe: with no hooks (the default) it is unused, and a
+                # registered profiling hook would fail loudly rather than silently corrupt results. A hook chain
+                # without a hook goes as None, which Triton's launcher skips (it would call the chain to do nothing).
+                runtime = self._knobs.runtime
+                kernel.run(g0, g1, g2, stream, kernel.function, kernel.packed_metadata, None,
+                           _hook_argument(runtime.launch_enter_hook), _hook_argument(runtime.launch_exit_hook), *vals)
         except Exception:
             return jit_fn[grid](*args, **kwargs)           # safe fallback: always correct
+        if RECORDING is not None and RECORDING.thread == threading.get_ident():   # (a launch site being recorded; the
+            RECORDING.triton(self, grid, args, kwargs)     # C++ launcher tells of its own)
 
 
 class _NoHookChain:
@@ -431,3 +436,35 @@ def triton_jit(fn: Callable, device_check: bool = False):
         return FastJITFunction2x(fn, device_check=device_check)
     else:
         return triton.jit(fn)
+
+
+def records() -> bool:
+    """Whether every launch of :func:`triton_jit`'s kernels can be recorded (:mod:`pyjuice.utils.launches`): Triton 3, its launches through the fast launcher."""
+    return _FAST_LAUNCH and triton.__version__.split(".")[0] == "3" and _HookChain is not _NoHookChain
+
+
+def _knobs():
+    from triton import knobs
+    return knobs
+
+
+def hooked() -> bool:
+    """Whether somebody listens to Triton's launches (a profiler's hooks)."""
+    runtime = _knobs().runtime
+    return _hook_argument(runtime.launch_enter_hook) is not None or _hook_argument(runtime.launch_exit_hook) is not None
+
+
+class count_launches:
+    """From here to :meth:`remove`, ``recording.launched`` counts every launch Triton makes, through whatever launcher."""
+
+    __slots__ = ("_recording", "_hook")
+
+    def __init__(self, recording):
+        self._recording, self._hook = recording, _knobs().runtime.launch_enter_hook
+        self._hook.calls.append(self._count)
+
+    def _count(self, _):
+        self._recording.launched += 1
+
+    def remove(self) -> None:
+        self._hook.calls.remove(self._count)
