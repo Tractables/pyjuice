@@ -737,9 +737,10 @@ __device__ __forceinline__ float3 far_sums(int low, const ColdArgs& p, float* sm
                     *reinterpret_cast<const float2*>(sVr + (c % NS) * Gm::VRAW + (w * 3 + o) * FTN + 2 * lane);
         }
     };
-    // the vectors with a sum to make at one of the warp's nodes: bit 3 q + o (c' with any of its sample's)
+    // the vectors with a sum to make at one of the warp's nodes: bit 3 q + o (c' with any of its sample's, whose value it divides; all
+    // of them with c', whose values it changes)
     unsigned* const flag = reinterpret_cast<unsigned*>(smf);             // [QF][64]
-    if (tid < QF * 64) flag[tid] = low ? low | 1 : 0;
+    if (tid < QF * 64) flag[tid] = low & 1 ? (2 << nv) - 1 : low ? low | 1 : 0;
     __syncthreads();
     unsigned want = 0;
 #pragma unroll

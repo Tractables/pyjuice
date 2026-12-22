@@ -733,6 +733,69 @@ def test_children_far_under_a_rows_best(form, kc, precision, monkeypatch):
         assert _rel(got[3], ref[3]) < 1e-3 and _rel(got[4], ref[4]) < 1e-3
 
 
+@pytest.mark.parametrize("kc", [64, 192])
+@pytest.mark.parametrize("form", ["pair", "terms"])
+def test_random_sums_of_every_spread(form, kc, monkeypatch):
+    """Sums of 64 nodes, two copies on one slice, whose factors, priors and evidence have random scales and leave random shares of
+    the children: from one bit to thousands between a row's best score and what a sample has of it. The values and the gradients
+    of a differentiable call by the kernels against float64's.
+
+    A node has three sums -- its denominator, over the prior, and either copy's, over the evidence too --, and the forward makes
+    again those over 86 bits under the row's best score and their own vector's best: every combination of them occurs."""
+    if not torch.cuda.is_available() or shared_rows._module() is None:
+        pytest.skip("the shared-rows CUDA kernels are not available here")
+    dev, M, k, nr, B, inf = torch.device("cuda:0"), 64, 8, 24, 160, float("inf")
+    cols = [min(j, 12) for j in range(kc)]
+    with set_block_size(block_size = 16):
+        leaf = lambda v: multiply(inputs(v, num_node_blocks = kc // 16, dist = LatentSoftEvidence()))
+        a = summate(leaf(0), num_node_blocks = M // 16, parameterization = LowRank(rank = 2 * k, child_log_prior = True) if form == "pair"
+                    else LowRank(terms = (LowRankTerm(k, child_columns = cols), LowRankTerm(k)), child_log_prior = True))
+        b = a.duplicate(leaf(1), tie_params = True)
+        root = summate(multiply(a, b), num_node_blocks = 1, block_size = 1)
+    a.set_params(torch.rand(M, kc, generator = torch.Generator().manual_seed(1)) + 0.05)
+    pc = juice.compile(root, precision = "fp32", verbose = False).to(dev)
+    pc.register_external_params_group("s", [(a, b)])
+    theta, over = (pc.get_node_params(ns, as_matrix = True).double().log() for ns in (a, pc.root_ns))
+    monkeypatch.setattr(shared_rows, "ENABLED", True)
+    seen, lse, col = torch.zeros(8, dtype = torch.bool, device = dev), torch.logsumexp, torch.tensor(cols, device = dev)
+    for seed in range(8):
+        g = torch.Generator(device = dev).manual_seed(seed)
+        rand, randn = (lambda *n: torch.rand(*n, device = dev, generator = g)), (lambda *n: torch.randn(*n, device = dev, generator = g))
+        some = lambda t: t.masked_fill((rand(*t.shape) < rand(*t.shape[:-1], 1)) & (torch.arange(kc, device = dev) != 8), -inf)
+        rows, w = torch.randint(0, nr, (B,), device = dev, generator = g), randn(B)
+        A, Bm = randn(nr, M, 2 * k) * 10.0 ** (1.7 * rand(nr, 1, 1) - 0.7), randn(nr, 2 * k, kc) * (1.0 + 3.0 * rand(nr, 1, 1))
+        C, ev = some(randn(B, kc) * 10.0 ** (1.5 * rand(B, 1))), some(randn(B, 2, kc) * 10.0 ** (1.5 * rand(B, 2, 1) - 0.3))
+        ts = [A, Bm, C] if form == "pair" else [A[:, :, :k], Bm[:, :k, :13], A[:, :, k:], Bm[:, k:], C]
+        # float64
+        td = [t.double().requires_grad_(True) for t in ts]
+        score = td[0][rows] @ td[1][rows] if form == "pair" else td[0][rows] @ td[1][rows][:, :, col] + td[2][rows] @ td[3][rows]
+        L = theta + score + td[-1][:, None]
+        z = lse(L, 2)
+        both = torch.stack([lse(L + ev[:, v].double()[:, None], 2) for v in (0, 1)])
+        want = both - z
+        ll = lse(over + want.sum(0), 1)
+        ok = torch.isfinite(ll)
+        (ll[ok] * w.double()[ok]).sum().backward()
+        with torch.no_grad():
+            best = (theta + score).amax(2)
+            tops = torch.stack([C, C + ev[:, 0], C + ev[:, 1]]).double().amax(2)[:, :, None]
+            low = (best + tops - torch.cat([z[None], both])) * LOG2E > 86.0
+            seen[(low[0] + 2 * low[1] + 4 * low[2]).unique()] = True
+        # the kernels
+        for _ in range(2):                                      # (the evidence read in place from the second call on)
+            tg = [t.contiguous().clone().requires_grad_(True) for t in ts]
+            got = pc(torch.zeros(B, 2, dtype = torch.long, device = dev), external_params = {"s": tuple(tg)}, external_params_rows = rows,
+                     latent_evidence_logp = ev, differentiable = True)
+            values = torch.stack([pc.node_mars[ns._output_ind_range[0]:ns._output_ind_range[1]].t() for ns in (a, b)]).double()
+            (got.view(-1)[ok] * w[ok]).sum().backward()
+            off = (values - want).abs()
+            off[values == want] = 0.0                           # (-inf in both)
+            assert float(off.max()) < 5e-3, (seed, int((off >= 5e-3).sum()), low[:, (off.amax(0) >= 5e-3)].int())
+            for i, (p, q) in enumerate(zip(tg, td)):
+                assert _rel(p.grad, q.grad) < 2e-3, (seed, i, _rel(p.grad, q.grad))
+    assert bool(seen.all()), seen
+
+
 @pytest.mark.parametrize("kernels", [False, True])
 @pytest.mark.parametrize("wants", ["em", "tr", "one node"])
 def test_gradients_of_some_tensors_alone(kernels, wants):
