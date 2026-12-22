@@ -4,8 +4,9 @@ chains whose sums are plain or of every low-rank form the kernels take, with the
 emission sum between (a small one or a wide one), the root over the first variable's latent or the last's -- decoding from
 the root down then computes insides upwards. Sequences: variable by variable from either end, a prompt at once, evidence
 that jumps, goes and comes back. Besides: other structures, whichever way each call is answered; parameters of probability
-0, impossible evidence, sums of any number of children, evidence far below float32's range; how much a step computes; what
-the kernels leave to the layers' passes; draws against the exact distribution; a loop recorded in a CUDA graph.
+0, impossible evidence, sums of any number of children, evidence far below float32's range, children whose scores lie further
+apart than its exponents reach; how much a step computes; what the kernels leave to the layers' passes; draws against the
+exact distribution; a loop recorded in a CUDA graph.
 """
 
 import itertools
@@ -341,8 +342,8 @@ def test_sums_of_any_number_of_children(H, E, up, monkeypatch):
     assert count["served"] == count["asked"] == 7
 
 
-def _effective(pc, ns, ts):
-    """The sum's parameters of every sample, from the definition, in float64: ``[B, nodes, children]``."""
+def _log_effective(pc, ns, ts):
+    """Logs of the sum's parameters of every sample, from the definition, in float64: ``[B, nodes, children]``."""
     d, e, k = ns.parameterization, 0.0, 0
     for term in d.terms or (LowRankTerm(d.rank),):
         B = ts[k + 1].double()
@@ -350,7 +351,11 @@ def _effective(pc, ns, ts):
         k += 2
     if d.child_log_prior:
         e = e + ts[k].double()[:, None]
-    return torch.softmax(pc.get_node_params(ns.get_source_ns(), as_matrix = True).double().log()[None] + e, -1)
+    return torch.log_softmax(pc.get_node_params(ns.get_source_ns(), as_matrix = True).double().log()[None] + e, -1)
+
+
+def _effective(pc, ns, ts):
+    return _log_effective(pc, ns, ts).exp()
 
 
 @pytest.mark.parametrize("up", [False, True])
@@ -390,6 +395,192 @@ def test_evidence_far_below_the_range_of_a_float(up):
         got.append(last)
     for g in got:
         assert torch.allclose(g[:, 0].double(), want, atol = 0.0, rtol = 2e-5), float(((g[:, 0] - want) / want).abs().max())
+
+
+def _exact(pc, nodes, given, x, miss, H, E, C, up):
+    """``(t) -> [B, C]``: variable `t`'s conditional in `_chain`'s circuit, by messages in float64's logs."""
+    lse, leaf, cat, emit, into = torch.logsumexp, pc.input_layer_group[0], {}, {}, {}
+    (B, V), at = x.shape, torch.arange(x.size(0), device = DEV)
+    for ns in leaf.nodes:
+        a = ns._output_ind_range[0] - leaf._output_ind_range[0]
+        cat[ns.scope.to_list()[0]] = leaf.params[leaf.s_pids[a:a + ns.num_nodes].long()[:, None] +
+                                                 torch.arange(C, device = DEV)].double().log()
+    for k, ns in enumerate(nodes):                               # (a variable's emission, then the sum into its latent)
+        scope = ns.scope.to_list()
+        emission = E and k % 2 == 0
+        (emit if emission else into)[max(scope) if up else min(scope)] = _log_effective(pc, ns, given[ns])
+    down = list(range(V - 1, -1, -1)) if up else list(range(V))
+    p = {v: torch.cat([lse(e[..., None] + cat[v], 2) for e in emit[v].split(8)]) if E else cat[v].expand(B, H, C) for v in down}
+    seen = {v: p[v][at, :, x[:, v]].masked_fill(miss[:, v, None], 0.0) for v in down}
+    out = {down[0]: pc.get_node_params(pc.root_ns, as_matrix = True).double()[0].log().expand(B, H)}
+    below = {down[-1]: torch.zeros([B, H], dtype = torch.float64, device = DEV)}
+    for v, n in zip(down[-2::-1], down[:0:-1]):
+        below[v] = lse(into[n] + (seen[n] + below[n])[:, None], 2)
+    for v, n in zip(down, down[1:]):
+        out[n] = lse((out[v] + seen[v])[..., None] + into[n], 1)
+    return lambda t: torch.softmax(lse((out[t] + below[t])[..., None] + p[t], 1), 1)
+
+
+def _far_apart(form, by, H, E, C, up, gaps, B):
+    """`_chain`'s circuit of 5 variables where every sum's hot children (each 7th) score ``gaps`` bits over the others -- a gap a row
+    of the factors --, for them to be ruled out by the prior, or (`by`) by the evidence: the variables' hot input nodes have no
+    category but 0, the others never that one; "one": input node j is certain of category j. ``(pc, the nodes, the external
+    tensors by node, the hot children of n)``."""
+    pc, nodes = _chain(form, 5, H, E, C, up, leaf = lambda: dists.Categorical(num_cats = C))
+    leaf, n = pc.input_layer_group[0], E or H
+    hot = lambda many: torch.arange(many, device = DEV) % 7 == 0
+    for ns in leaf.nodes if by != "prior" else ():
+        a = ns._output_ind_range[0] - leaf._output_ind_range[0]
+        at = leaf.s_pids[a:a + n].long()[:, None] + torch.arange(C, device = DEV)
+        table = leaf.params[at] + 0.05
+        table[:, 0] = 0.0
+        table[hot(n)] = torch.eye(C, device = DEV)[0]
+        leaf.params[at] = torch.eye(C, device = DEV) if by == "one" else table / table.sum(1, keepdim = True)
+    given = _params(nodes, B, scale = 0.5)["sum_external_params"]
+    for ns, ts in given.items():
+        own = ns.parameterization.per_sample_slots(ns)
+        given[ns] = ts = tuple(t if i in own else t[:len(gaps)] for i, t in enumerate(ts))
+        A, Bm = ts[2 * (len(ts) // 2) - 2:][:2]                  # (the last term's, whose columns are the children)
+        A[:, :, 0], Bm[:, 0] = (torch.tensor(gaps, device = DEV) * math.log(2.0))[:, None], hot(Bm.size(2)).float()
+    return pc, nodes, given, hot
+
+
+def _check_far_apart(pc, nodes, given, x, H, E, C, up, gaps, monkeypatch):
+    """A session's conditionals, whatever is observed, against the messages in float64's logs; all by the path kernels. To what fp32
+    holds scores of the size of a sample's gap to: 700 bits to 6e-5 of one."""
+    B, count = x.size(0), _served(monkeypatch)
+    tol = 3e-6 + 5e-8 * torch.tensor(gaps, dtype = torch.float64, device = DEV)
+    every = {ns: tuple(t.expand(B, *t.shape[1:]) if t.size(0) == 1 else t for t in ts) for ns, ts in given.items()}
+    with juice.decoder(pc, sum_external_params = given) as decoder:
+        for seen in ([], [0], [0, 1], [0, 1, 2, 3], [4], [4, 3], [4, 3, 2, 1], [0, 4], [1, 3]):
+            miss = torch.ones(B, 5, dtype = torch.bool, device = DEV)
+            miss[:, seen] = False
+            want = _exact(pc, nodes, every, x, miss, H, E, C, up)
+            for t in set(range(5)) - set(seen):
+                off = (decoder.conditional(x, missing_mask = miss, target_vars = [t])[:, 0].double() - want(t)).abs().amax(1)
+                assert bool((off < tol).all()), (seen, t, off)
+    assert count["served"] == count["asked"] > 0
+
+
+_GAPS = [0.0, 40.0, 90.0, 125.0, 140.0, 150.0, 175.0, 190.0, 210.0, 260.0, 400.0, 700.0]
+_FAR = pytest.mark.parametrize("form, by", [("lowrank", "evidence"), ("rank_100", "evidence"), ("prior", "evidence"), ("prior", "prior"),
+                                            ("terms", "evidence"), ("terms", "prior")])
+
+
+@_FAR
+@pytest.mark.parametrize("H, E, C", [(64, 0, 40), (32, 32, 7), (64, 256, 30), (16, 1024, 12)])
+@pytest.mark.parametrize("up", [False, True])
+def test_children_whose_scores_lie_far_apart(form, by, H, E, C, up, monkeypatch):
+    """What the prior or the evidence leaves of every sum scores 0 .. 700 bits, by sample, under its best -- further than fp32's
+    exponentials reach --, and what a message holds lies as far apart. Against the messages in float64's logs, whatever is
+    observed."""
+    B = len(_GAPS)
+    pc, nodes, given, hot = _far_apart(form, by, H, E, C, up, _GAPS, B)
+    if by == "prior":
+        for ts in given.values():
+            ts[-1].masked_fill_(hot(ts[-1].size(1)), -float("inf"))
+    x = torch.randint(1, C, (B, 5), device = DEV, generator = torch.Generator(device = DEV).manual_seed(2))
+    _check_far_apart(pc, nodes, given, x, H, E, C, up, _GAPS, monkeypatch)
+
+
+@pytest.mark.parametrize("form", ["lowrank", "prior", "terms"])
+@pytest.mark.parametrize("up", [False, True])
+def test_the_one_child_left_far_under_the_best(form, up, monkeypatch):
+    """An observed variable that leaves its emission one child, 0 .. 700 bits under the best: alone in its half of a tile of the wide
+    sums', and in its tile, whose other sums have no term at all."""
+    B, H, E = len(_GAPS), 32, 128
+    pc, nodes, given, hot = _far_apart(form, "one", H, E, E, up, _GAPS, B)
+    cold = (~hot(E)).nonzero()[:, 0]
+    x = cold[torch.randint(0, cold.numel(), (B, 5), device = DEV, generator = torch.Generator(device = DEV).manual_seed(2))]
+    _check_far_apart(pc, nodes, given, x, H, E, E, up, _GAPS, monkeypatch)
+
+
+def _set_table(pc, ns, table):
+    """`table` [nodes, children] as the sum's own parameters."""
+    (a, b), (at, cell), bs, cbs = ns._param_range, pc._node_param_index(ns, DEV), ns.block_size, ns.ch_block_size
+    blocks = table.reshape(ns.num_node_blocks, bs, -1, cbs).permute(0, 2, 1, 3).reshape(-1, bs, cbs)[cell]
+    pc.params[a:b].view(-1, cbs, bs)[at] = blocks.permute(0, 2, 1).to(pc.params.dtype)
+    assert torch.equal(pc.get_node_params(ns, as_matrix = True), table)
+
+
+@pytest.mark.parametrize("by", ["factors", "prior"])
+@pytest.mark.parametrize("E", [0, 256])
+@pytest.mark.parametrize("up", [False, True])
+def test_one_sum_alone_far_under_its_best(by, E, up, monkeypatch):
+    """One node's sum 300 bits under its best term, those made beside it at theirs, or of no term at all: node m's child p(m) lies
+    that far off by the factors, and is all that the evidence leaves it; or by the prior, and is all that any sample leaves it.
+    The sample's latent is m or m + 32, another such node, summed elsewhere: a sum lost, or of a wrong size, shows in their odds."""
+    H, bit, gen = 64, math.log(2.0), torch.Generator(device = DEV).manual_seed(6)
+    N, B = E or H, 4 * H if E else H
+    C, any_of = N // 2, lambda n, *shape: torch.randint(0, n, shape, device = DEV, generator = gen)       # (input nodes j, j + C: category j)
+    pc, nodes = _chain(lambda n: LowRank(rank = H, child_log_prior = True), 5, H, E, C, up,
+                       leaf = lambda: dists.Categorical(num_cats = C))
+    leaf, m, b = pc.input_layer_group[0], torch.arange(H, device = DEV), torch.arange(B, device = DEV)
+    leaf.params[leaf.s_pids.long()[:, None] + torch.arange(C, device = DEV)] = \
+        torch.eye(C, device = DEV)[torch.arange(N, device = DEV) % C].repeat(5, 1)
+    var = lambda ns: (max if up else min)(ns.scope.to_list())
+    into, first = {var(ns): ns for ns in (nodes[1::2] if E else nodes)}, 3 if up else 1
+    far = {var(ns): ns for ns in nodes[::2]}[2] if E else into[2]        # (2's emission, or the sum from first's latent into 2's)
+    cat = 2 * torch.randperm(C // 2, device = DEV, generator = gen)[:32] + any_of(2, 32) if E else \
+        torch.randperm(C, device = DEV, generator = gen)                 # m's and m + 32's (under the wide sum not its neighbour's)
+    p = torch.cat([cat, cat]) + C * torch.cat([side := any_of(2, 32), 1 - side])
+    here = b // 4 if E else b                                    # the sample's m; under the wide sum in one of each four samples, which
+    alone = b % 4 == any_of(4, H)[here] if E else b >= 0         # are summed together
+
+    near = torch.arange(N, device = DEV) // 32 == p[:, None] // 32       # (32 children are summed at once: node m has p(m) of its
+    table = torch.zeros(H, N, device = DEV)                      # own, and by the factors another to lie far under)
+    if by == "factors":
+        table = (torch.rand(H, N, device = DEV, generator = gen) + 0.1) * ~near
+        table[m, p ^ (2 + any_of(30, H))] = 1.0
+    table[m, (p + C) % N], table[m, p] = 0.0, 1.0
+    _set_table(pc, far, table / table.sum(1, keepdim = True))
+    given = {}
+    for ns in nodes:
+        a, c, prior = ns.parameterization.tensor_shapes(ns, 1)
+        given[ns] = (torch.zeros(a, device = DEV), torch.zeros(c, device = DEV), torch.zeros(B, prior[1], device = DEV))
+    A, Bm, prior = given[far]
+    if by == "factors":
+        A[0], Bm[0, m, p] = -bit * torch.diag(300.0 + m % 3), 1.0
+    else:
+        prior[b[alone], p[here[alone]]] = -300.0 * bit
+        prior[b[alone], (p[here[alone]] + C) % N] = -303.0 * bit * (here[alone] % 2)       # (m + 32's: as far off, or not)
+        if E:
+            near[:, p] = False                                   # (to the sample too it is the only one there, but for other nodes' own)
+            prior[alone] = prior[alone].masked_fill(near[here[alone]], -float("inf"))
+
+    x = any_of(C, B, 5)
+    if E:                                                        # (the other samples: a category of no such child, or of such a one near)
+        x[:, 2] = torch.where(alone, p[here], p[any_of(H, B)] ^ (by == "factors")) % C
+        given[into[2]][2][alone] = torch.where((here[alone, None] - m) % 32 == 0, 0.0, -float("inf"))
+    else:
+        x[:, first], x[:, 2] = here % C, p % C
+    miss, count = torch.ones(B, 5, dtype = torch.bool, device = DEV), _served(monkeypatch)
+    miss[:, [2] if E else [first, 2]] = False
+    want = _exact(pc, nodes, given, x, miss, H, E, C, up)
+    with juice.decoder(pc, sum_external_params = given) as decoder:
+        for t in torch.nonzero(miss[0])[:, 0].tolist():
+            off = (decoder.conditional(x, missing_mask = miss, target_vars = [t])[:, 0].double() - want(t)).abs().amax(1)
+            assert bool((off < 2e-5).all()), (t, off)
+    assert count["served"] == count["asked"] > 0
+
+
+@_FAR
+@pytest.mark.parametrize("H, E, C", [(64, 0, 40), (64, 256, 30), (16, 1024, 12)])
+@pytest.mark.parametrize("gap", [160.0, 500.0])
+def test_samples_of_one_row_whose_children_lie_far_apart(form, by, H, E, C, gap, monkeypatch):
+    """As before, 45 samples reading one row of the factors -- the wide sums' then share a CTA by the dozen --, the hot children
+    ruled out in some of them alone: what one sample's sums need made again, its neighbours' do not."""
+    B, gen = 45, torch.Generator(device = DEV).manual_seed(3)
+    pc, nodes, given, hot = _far_apart(form, by, H, E, C, False, [gap], B)
+    ruled = torch.rand(B, 5, device = DEV, generator = gen) < 0.3    # ... in sample b, about variable v
+    x = torch.randint(1, C, (B, 5), device = DEV, generator = gen)
+    if by == "prior":
+        for ns, ts in given.items():
+            v = min(ns.scope.to_list())
+            ts[-1].masked_fill_(ruled[:, v, None] & hot(ts[-1].size(1)), -float("inf"))
+    else:
+        x[~ruled] = 0                                            # (the hot children's category)
+    _check_far_apart(pc, nodes, given, x, H, E, C, False, [gap], monkeypatch)
 
 
 @pytest.mark.parametrize("form", ["lowrank", "prior", "terms"])

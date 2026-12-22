@@ -23,6 +23,11 @@
 // each launched under the tail of the one before (programmatic dependent launch): it reads and makes its factors' part at once
 // and waits only for the few numbers the launch before hands it. PART and LAST are launched where there is a wide sum.
 //
+// A sample's evidence or prior may rule out all of a sum's children but some that score hundreds of bits under the others. Every
+// sum is right however far apart its terms lie: it is first made of exponentials within fp32's range, and where what those may
+// have lost would count, again from the logs -- a step's by `scatter8` in logs, a wide sum's by `far_part`, the conditional's by
+// `far_last`.
+//
 // The products A B on the tensor cores from fp16 pieces (hi + 2^-11 lo, three MMAs a k16: ~2^-22 a factor), everything else
 // fp32; logs base 2 inside, natural where stored. A message is stored up to a factor a sample -- an outside relative to its
 // group's largest, an inside to the largest of what stands beside its sum --: a conditional is normalized, and evidence of a
@@ -42,7 +47,11 @@ namespace {
 
 #define NEG (-CUDART_INF_F)
 constexpr float LOG2E = 1.4426950408889634f, LN2 = 0.6931471805599453f, LO_UP = 2048.f, LO_DOWN = 1.f / 2048.f;
-constexpr float HEAD = 47.f;            // (a row's largest exponential 2^47: the small ones far from underflow, 64 x 64 of them from overflow)
+// Exponentials under 2^-126 are 0 (`ex2`). PART's sums are of products of two factors, each relative to its own largest and that 2^HEAD:
+// what they lose so is under 2^-74 in all; a step's terms are at most 1, their loss under 2^-120. A sum of SURE_PART, of SURE_STEP or more
+// has all its digits then. LAST's factors have 2^HEAD_Q, and its sums are probabilities: where no node's best child times the best prior is
+// over 2^FAR_Q (it may be over 1: they need not be the same child's), what is lost is under 2^-80
+constexpr float HEAD = 47.f, SURE_PART = 0x1p-49f, SURE_STEP = 0x1p-95f, HEAD_Q = 24.f, FAR_Q = 64.f;
 constexpr unsigned FULL = 0xffffffffu;
 constexpr int NT = 256, TN = 64;        // the threads that make one tile, its nodes and children
 constexpr int QM = 32, QW = QM / (NT / 32);      // the most samples a CTA of a wide sum, a warp of it
@@ -93,6 +102,8 @@ __device__ __forceinline__ void ldsm2t(unsigned (&r)[2], uint32_t a) {
 }
 __device__ __forceinline__ void pdl_wait() { asm volatile("griddepcontrol.wait;" ::: "memory"); }
 __device__ __forceinline__ void pdl_trigger() { asm volatile("griddepcontrol.launch_dependents;" :::); }
+// 2^x, 0 under 2^-126 (`exp2f` without fast math makes the subnormal numbers too, in four instructions)
+__device__ __forceinline__ float ex2(float x) { float y; asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
 // log2 (2^a + 2^b)
 __device__ __forceinline__ float lse2(float a, float b) {
     const float h = fmaxf(a, b), l = fminf(a, b);
@@ -263,27 +274,112 @@ __device__ __forceinline__ void logits_rows(float (&S)[4][4], const float (&lt)[
 #pragma unroll
         for (int x = 0; x < 4; x++) S[n][x] = fmaf(T[n][x], LO_DOWN, S[n][x]);
 }
-// log2 theta at those cells: loaded, then what lies past the sum's nodes and children dropped
+// ... of all 64 nodes by warp w's children 8 w .. + 7: a lane, in each of four m-tiles of 16 nodes, rows 16 n + g, + 8 and columns 2 tq, 2 tq + 1
+template <int KP>
+__device__ __forceinline__ void logits_cols(float (&S)[4][4], const float (&lt)[4][4], const unsigned* sA, const unsigned* sB, int w, int lane) {
+    using g = G<KP>;
+    const int lr = lane & 7, lq = lane >> 3;
+    const uint32_t oB = su(sB + (8 * (lq & 1) + lr) * BROW + 4 * w);
+    float T[4][4];
+#pragma unroll
+    for (int n = 0; n < 4; n++)
+#pragma unroll
+        for (int x = 0; x < 4; x++) T[n][x] = 0.f;
+#pragma unroll
+    for (int ks = 0; ks < KP / 16; ks++) {
+        unsigned bh[2], bl[2];
+        ldsm2t(bh, oB + ks * 16 * BROW * 4); ldsm2t(bl, oB + g::BH * 4 + ks * 16 * BROW * 4);
+#pragma unroll
+        for (int n = 0; n < 4; n++) {
+            const uint32_t oA = su(sA + (16 * n + 8 * (lq & 1) + lr) * g::AROW + 4 * (lq >> 1)) + 32 * ks;
+            unsigned ah[4], al[4];
+            ldsm4(ah, oA); ldsm4(al, oA + g::AH * 4);
+            if (ks == 0) mma_c(S[n], ah, bh[0], bh[1], lt[n]); else mma_acc(S[n], ah, bh[0], bh[1]);
+            mma_acc(T[n], ah, bl[0], bl[1]);
+            mma_acc(T[n], al, bh[0], bh[1]);
+        }
+    }
+#pragma unroll
+    for (int n = 0; n < 4; n++)
+#pragma unroll
+        for (int x = 0; x < 4; x++) S[n][x] = fmaf(T[n][x], LO_DOWN, S[n][x]);
+}
+// log2 theta at the cells of `logits_rows`, or (COLS) of `logits_cols`: loaded, then what lies past the sum's nodes and children dropped
+template <bool COLS>
 struct Lt {
     float2 v[4][2];
     __device__ __forceinline__ void load(const Sum& s, int j0, int w, int lane) {
-        const int i = 16 * (w & 3) + (lane >> 2), c0 = j0 + 32 * (w >> 2) + 2 * (lane & 3);
+        const int i = (COLS ? 0 : 16 * (w & 3)) + (lane >> 2), c0 = j0 + (COLS ? 8 * w : 32 * (w >> 2)) + 2 * (lane & 3);
 #pragma unroll
         for (int n = 0; n < 4; n++)
 #pragma unroll
-            for (int h = 0; h < 2; h++) v[n][h] = ldg2(s.LT + (long)min(i + 8 * h, s.M - 1) * s.N + min(c0 + 8 * n, s.N - 2));
+            for (int h = 0; h < 2; h++) v[n][h] = ldg2(s.LT + (long)min(i + (COLS ? 16 * n : 0) + 8 * h, s.M - 1) * s.N + min(c0 + (COLS ? 0 : 8 * n), s.N - 2));
     }
     __device__ __forceinline__ void put(float (&lt)[4][4], const Sum& s, int j0, int w, int lane) const {
-        const int i = 16 * (w & 3) + (lane >> 2), c0 = j0 + 32 * (w >> 2) + 2 * (lane & 3);
+        const int i = (COLS ? 0 : 16 * (w & 3)) + (lane >> 2), c0 = j0 + (COLS ? 8 * w : 32 * (w >> 2)) + 2 * (lane & 3);
 #pragma unroll
         for (int n = 0; n < 4; n++)
 #pragma unroll
             for (int h = 0; h < 2; h++) {
-                const bool ok = i + 8 * h < s.M && c0 + 8 * n < s.N;
+                const bool ok = i + (COLS ? 16 * n : 0) + 8 * h < s.M && c0 + (COLS ? 0 : 8 * n) < s.N;
                 lt[n][2 * h] = ok ? v[n][h].x : NEG; lt[n][2 * h + 1] = ok ? v[n][h].y : NEG;
             }
     }
 };
+// The thread's and the CTA's numbers for the code that hardly ever runs after a kernel's loops, read anew: by `asm`, values of their own to the
+// compiler, which then keeps nothing of that code's in registers through the loops
+struct Own {
+    int tid, x, y, z;
+    __device__ __forceinline__ Own() {
+        asm volatile("mov.u32 %0, %%tid.x;" : "=r"(tid)); asm volatile("mov.u32 %0, %%ctaid.x;" : "=r"(x));
+        asm volatile("mov.u32 %0, %%ctaid.y;" : "=r"(y)); asm volatile("mov.u32 %0, %%ctaid.z;" : "=r"(z));
+    }
+};
+
+// PART's sums too small to be sure of, made again: a term's exponential its own, relative to the largest of them. By a warp, its nodes and
+// children, for the groups of four samples in `bad` (bit 8 v + q / 4)
+template <int KP>
+__device__ __forceinline__ void far_part(const PartArgs& A, unsigned bad, const unsigned* sA, const unsigned* sB) {
+    const Own own;
+    const Part& p = A.p[own.z];
+    const Sum& s = p.s;
+    const int lane = own.tid & 31, w = own.tid >> 5, tq = lane & 3, j0 = own.x * TN, q0 = own.y * A.Q, nq = min(A.Q, A.B - q0);
+    Lt<false> ltv;
+    float lt[4][4], S[4][4];
+    ltv.load(s, j0, w, lane);
+    ltv.put(lt, s, j0, w, lane);
+    logits_rows<KP>(S, lt, sA, sB, w, lane);
+#pragma unroll 1
+    for (int k = 0; k < 2 * nq; k++) {
+        const int v = k >= nq, q = k - v * nq;
+        if (!(bad >> (8 * v + q / 4) & 1)) continue;
+        const long bb = q0 + q, x = v ? A.x[bb * A.xs + p.var] : 0;
+        const bool seen = v && !A.miss[bb * A.ms + p.var];
+        float t[4][4], m[2] = {NEG, NEG}, c[2] = {0.f, 0.f};
+#pragma unroll
+        for (int n = 0; n < 4; n++) {
+            const int at = j0 + 32 * (w >> 2) + 8 * n + 2 * tq, j = min(at, s.N - 2);
+            float2 y = make_float2(0.f, 0.f);
+            if (s.C) y = ldg2(s.C + (s.crow ? s.crow[bb] : bb) * s.cs + j);
+            y.x = at < s.n ? y.x * LOG2E : NEG; y.y = at + 1 < s.n ? y.y * LOG2E : NEG;
+            if (seen) { y.x += log2f(__ldg(p.cat + p.pid[j] + x)); y.y += log2f(__ldg(p.cat + p.pid[j + 1] + x)); }
+#pragma unroll
+            for (int e = 0; e < 4; e++) { t[n][e] = S[n][e] + (e & 1 ? y.y : y.x); m[e >> 1] = fmaxf(m[e >> 1], t[n][e]); }
+        }
+#pragma unroll
+        for (int e = 0; e < 2; e++) { m[e] = fmaxf(m[e], shx(m[e], 1)); m[e] = fmaxf(m[e], shx(m[e], 2)); }
+#pragma unroll
+        for (int n = 0; n < 4; n++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) if (m[e >> 1] > NEG) c[e >> 1] += ex2(t[n][e] - m[e >> 1]);
+        float* const o = A.P + (((long)(p.slot + v) * A.B + bb) * A.np + 2 * own.x + (w >> 2)) * 64 + 16 * (w & 3) + (lane >> 2);
+#pragma unroll
+        for (int e = 0; e < 2; e++) {
+            c[e] += shx(c[e], 1); c[e] += shx(c[e], 2);
+            if (tq == 0) o[8 * e] = m[e] > NEG ? m[e] + log2f(c[e]) : NEG;
+        }
+    }
+}
 
 // P [slot][B][np][64] (log2): part 2 tile + h the children 64 tile + 32 h .. + 31 of a wide sum, a slot the sum of e^(logits + C) over
 // them, or with the children's values (F's second)
@@ -294,7 +390,9 @@ __global__ void __launch_bounds__(NT) lp_part_kernel(const PartArgs A) {
     using g_ = G<KP>;
     unsigned* const sA = raw; unsigned* const sB = sA + 2 * g_::AH;
     float* const sY = reinterpret_cast<float*>(sB + 2 * g_::BH);         // [Q][2][TN] (Q: four samples' room at least)
-    float* const sM = sY + max(A.Q, 4) * 2 * TN;                         // [Q][2]
+    float* const sM = sY + max(A.Q, 4) * 2 * TN;                         // [Q][2], the largest over the tile
+    float* const sH = sM + max(A.Q, 4) * 2;                              // [Q][2][2], over either half
+    unsigned char* const sL = reinterpret_cast<unsigned char*>(sH + max(A.Q, 4) * 4);        // [2][8][64], `low` of four samples
     const Part& p = A.p[blockIdx.z];
     const Sum& s = p.s;
     const int j0 = blockIdx.x * TN, q0 = blockIdx.y * A.Q, nq = min(A.Q, A.B - q0);
@@ -304,7 +402,7 @@ __global__ void __launch_bounds__(NT) lp_part_kernel(const PartArgs A) {
     const bool in0 = j0 + 2 * lane < s.n, in1 = j0 + 2 * lane + 1 < s.n;
     const long r = s.rows ? s.rows[q0] : q0;
     Fac<KP> fac;
-    Lt ltv;
+    Lt<false> ltv;
     // the samples' values, a warp up to QW of them (past the last: its again, dropped), a lane two children
     float2 c[QW], kv[QW];
     long xv[QW], pid[2] = {0, 0};
@@ -355,18 +453,21 @@ __global__ void __launch_bounds__(NT) lp_part_kernel(const PartArgs A) {
         mm[u][0] = fmaxf(a0, a1); mm[u][1] = fmaxf(yy[u][1][0], yy[u][1][1]);
     }
 #pragma unroll
-    for (int o = 16; o; o >>= 1)
+    for (int o = 8; o; o >>= 1)
 #pragma unroll
         for (int u = 0; u < QW; u++) { mm[u][0] = fmaxf(mm[u][0], shx(mm[u][0], o)); mm[u][1] = fmaxf(mm[u][1], shx(mm[u][1], o)); }
+    // a factor of a term: over 0 wherever there is one, however small
+    auto part_of = [](float x, float e) { return x > NEG ? fmaxf(ex2(x + e), 0x1p-126f) : 0.f; };
 #pragma unroll
     for (int u = 0; u < QW; u++) {
         const int q = w + (NT / 32) * u;
         if (q < nq)
 #pragma unroll
             for (int v = 0; v < 2; v++) {
-                const float mx = mm[u][v], e = mx > NEG ? HEAD - mx : 0.f;
+                const float mx = fmaxf(mm[u][v], shx(mm[u][v], 16)), e = mx > NEG ? HEAD - mx : 0.f;
                 if (lane == 0) sM[q * 2 + v] = mx;
-                *reinterpret_cast<float2*>(sY + (q * 2 + v) * TN + 2 * lane) = make_float2(exp2f(yy[u][v][0] + e), exp2f(yy[u][v][1] + e));
+                if ((lane & 15) == 0) sH[(q * 2 + v) * 2 + (lane >> 4)] = mm[u][v];
+                *reinterpret_cast<float2*>(sY + (q * 2 + v) * TN + 2 * lane) = make_float2(part_of(yy[u][v][0], e), part_of(yy[u][v][1], e));
             }
     }
     __syncthreads();
@@ -379,8 +480,9 @@ __global__ void __launch_bounds__(NT) lp_part_kernel(const PartArgs A) {
     for (int e = 0; e < 2; e++) { m[e] = fmaxf(m[e], shx(m[e], 1)); m[e] = fmaxf(m[e], shx(m[e], 2)); }
     const float h0 = HEAD - (m[0] > NEG ? m[0] : 0.f), h1 = HEAD - (m[1] > NEG ? m[1] : 0.f);
 #pragma unroll
-    for (int n = 0; n < 4; n++) { S[n][0] = exp2f(S[n][0] + h0); S[n][1] = exp2f(S[n][1] + h0); S[n][2] = exp2f(S[n][2] + h1); S[n][3] = exp2f(S[n][3] + h1); }
+    for (int n = 0; n < 4; n++) { S[n][0] = part_of(S[n][0], h0); S[n][1] = part_of(S[n][1], h0); S[n][2] = part_of(S[n][2], h1); S[n][3] = part_of(S[n][3], h1); }
     const int v0 = p.z ? 0 : 1, nv = p.f ? 2 : 1;
+    unsigned bad = 0;                                                    // the groups of four samples with a sum too small to be sure of (bit 8 v + q / 4)
     for (int v = v0; v < nv; v++)
 #pragma unroll 1
         for (int q4 = 0; q4 < nq; q4 += 4) {                             // (four samples at a time: past the last, nothing stored)
@@ -407,13 +509,41 @@ __global__ void __launch_bounds__(NT) lp_part_kernel(const PartArgs A) {
                     o[0] = c0[u] > 0.f ? log2f(c0[u]) + m[0] + mx[u] - 2.f * HEAD : NEG;
                     o[8] = c1[u] > 0.f ? log2f(c1[u]) + m[1] + mx[u] - 2.f * HEAD : NEG;
                 }
+            unsigned low = 0;                                            // sums too small to be sure of, where node and sample have children here
+#pragma unroll
+            for (int u = 0; u < 4; u++)
+                if (q4 + u < nq && sH[((q4 + u) * 2 + v) * 2 + h] > NEG)
+                    low |= ((c0[u] < SURE_PART && m[0] > NEG ? 1u : 0u) | (c1[u] < SURE_PART && m[1] > NEG ? 2u : 0u)) << (2 * u);
+            if (__builtin_expect(__any_sync(FULL, low), 0)) {
+                bad |= 1u << (8 * v + q4 / 4);
+                if (tq == 0) sL[(8 * v + q4 / 4) * 64 + (tid >> 2)] = low;
+            }
         }
+    if (__builtin_expect(bad != 0, 0)) {
+        unsigned far = 0;                                                // those where one of them has a term at all (one that has none is 0, and right)
+#pragma unroll 1
+        for (int k = 0; k < 16; k++) {
+            if (!(bad >> k & 1)) continue;
+            const float* y = sY + (8 * (k & 7) + (k >> 3)) * TN + 32 * h + 2 * tq;
+            unsigned has = 0;
+#pragma unroll
+            for (int n = 0; n < 4; n++)
+#pragma unroll
+                for (int u = 0; u < 4; u++) {
+                    const float2 e = *reinterpret_cast<const float2*>(y + u * 2 * TN + 8 * n);
+                    const float t0 = fmaxf(fminf(S[n][0], e.x), fminf(S[n][1], e.y)), t1 = fmaxf(fminf(S[n][2], e.x), fminf(S[n][3], e.y));
+                    has |= ((t0 > 0.f ? 1u : 0u) | (t1 > 0.f ? 2u : 0u)) << (2 * u);
+                }
+            if (__any_sync(FULL, sL[k * 64 + (tid >> 2)] & has)) far |= 1u << k;
+        }
+        if (far) far_part<KP>(A, far, sA, sB);
+    }
 }
 
 // PATH's shared memory past its factors, in words: F's insides [64], W's normalizers [64], the message down and the children's values of a
-// step up, linear [2][64], a pair of sums' row maxima and totals [2][2][2][64], a word a warp [8], F's normalizers as kept [64], what stands
-// beside the steps [ML][64], the insides made here [ML][64], the node of such a group at each child [ML][NS][64]; then the parameters of the
-// third step on [64][64] each (the first two's lie over their factors)
+// step up, log2 relative to their largest [2][64], a pair of sums' row maxima and totals [2][2][2][64], a word a warp [8], F's normalizers
+// as kept [64], what stands beside the steps [ML][64], the insides made here [ML][64], the node of such a group at each child
+// [ML][NS][64]; then the parameters of the third step on [64][64] each (the first two's lie over their factors)
 constexpr int PATH_WORDS = 64 * 4 + 512 + 8 + 64 + 2 * ML * 64 + ML * NS * 64;
 
 template <int KP>
@@ -428,7 +558,7 @@ __global__ void __launch_bounds__(2 * NT, 1) lp_path_kernel(const PathArgs A) {
     int* const sAt = reinterpret_cast<int*>(sUp + ML * 64); float* const sX = reinterpret_cast<float*>(sAt + ML * NS * 64);
     float* const sM = sM_ + 128 * half; float* const sS = sS_ + 128 * half;
     const long BS = A.BS;
-    auto par = [&](int l) { return l < 2 ? reinterpret_cast<float*>(raw + l * g_::WORDS) : sX + (l - 2) * 4096; };       // step l's parameters, normalized
+    auto par = [&](int l) { return l < 2 ? reinterpret_cast<float*>(raw + l * g_::WORDS) : sX + (l - 2) * 4096; };       // step l's parameters, normalized: log2
     if (threadIdx.x == 64 && A.sel) A.sel[bb] = 0ull;                    // (the draws', made here or in LAST: both long after)
     if (threadIdx.x < 64) {                                              // (what is known of the factors beside the steps: read ahead)
         const int i = threadIdx.x;
@@ -463,7 +593,7 @@ __global__ void __launch_bounds__(2 * NT, 1) lp_path_kernel(const PathArgs A) {
         const int l = 2 * pr + half;
         const bool on = l < A.nl;
         Fac<KP> fac;
-        Lt ltv;
+        Lt<false> ltv;
         float2 cv[4];
         float S[4][4], lt[4][4];
         if (on) {
@@ -494,7 +624,7 @@ __global__ void __launch_bounds__(2 * NT, 1) lp_path_kernel(const PathArgs A) {
 #pragma unroll
             for (int n = 0; n < 4; n++)
 #pragma unroll
-                for (int x = 0; x < 4; x++) { S[n][x] = m[x >> 1] > NEG ? exp2f(S[n][x] - m[x >> 1]) : 0.f; t[x >> 1] += S[n][x]; }
+                for (int x = 0; x < 4; x++) t[x >> 1] += m[x >> 1] > NEG ? ex2(S[n][x] - m[x >> 1]) : 0.f;
 #pragma unroll
             for (int e = 0; e < 2; e++) {
                 t[e] += shx(t[e], 1); t[e] += shx(t[e], 2);
@@ -509,11 +639,11 @@ __global__ void __launch_bounds__(2 * NT, 1) lp_path_kernel(const PathArgs A) {
                 const int i = 16 * ng + g + 8 * e;
                 const float m0 = sM[i], m1 = sM[64 + i], mm = fmaxf(m0, m1);
                 float z = 0.f;
-                if (m0 > NEG) z += sS[i] * exp2f(m0 - mm);
-                if (m1 > NEG) z += sS[64 + i] * exp2f(m1 - mm);
-                const float u = z > 0.f && m[e] > NEG ? exp2f(m[e] - mm) / z : 0.f;
+                if (m0 > NEG) z += sS[i] * ex2(m0 - mm);
+                if (m1 > NEG) z += sS[64 + i] * ex2(m1 - mm);
+                const float u = mm > NEG ? mm : 0.f, lz = mm > NEG ? log2f(z) : 0.f;       // (z from 1 to 64; two steps: S - u is exact where it counts)
 #pragma unroll
-                for (int n = 0; n < 4; n++) *reinterpret_cast<float2*>(P + i * 64 + 32 * h + 8 * n + 2 * tq) = make_float2(S[n][2 * e] * u, S[n][2 * e + 1] * u);
+                for (int n = 0; n < 4; n++) *reinterpret_cast<float2*>(P + i * 64 + 32 * h + 8 * n + 2 * tq) = make_float2((S[n][2 * e] - u) - lz, (S[n][2 * e + 1] - u) - lz);
             }
         }
     }
@@ -551,7 +681,7 @@ __global__ void __launch_bounds__(2 * NT, 1) lp_path_kernel(const PathArgs A) {
         }
         __syncthreads();
     };
-    // ---- the steps. 64 logs (one a holder): their largest, returned; each relative to it, linear, into `to` (readable after the next barrier)
+    // ---- the steps. 64 logs (one a holder): their largest, returned; each relative to it into `to` (readable after the next barrier)
     auto level = [&](float v, float* to) {
         const float mw = wmax(holds ? v : NEG);
         if (first && lane == 0) sW[w] = mw;
@@ -559,7 +689,7 @@ __global__ void __launch_bounds__(2 * NT, 1) lp_path_kernel(const PathArgs A) {
         float m = NEG;
 #pragma unroll
         for (int e = 0; e < NT / 32; e++) m = fmaxf(m, sW[e]);
-        if (holds) to[own] = m > NEG ? exp2f(v - m) : 0.f;
+        if (holds) to[own] = m > NEG ? v - m : NEG;
         __syncthreads();
         return m;
     };
@@ -571,7 +701,7 @@ __global__ void __launch_bounds__(2 * NT, 1) lp_path_kernel(const PathArgs A) {
             if (e < A.st[l].nby && A.st[l].by[e].kind == HERE) u += (A.st[l].by[e].from < 0 ? sIn : sUp + A.st[l].by[e].from * 64)[sAt[(l * NS + e) * 64 + own]];
         return u;
     };
-    float lo = NEG;                                                      // the message down: log2 relative to its largest, linear in sLo
+    float lo = NEG;                                                      // the message down: log2 relative to its largest, all 64 in sLo
     bool down = false;
     auto begin = [&]() {
         if (down) return;
@@ -588,35 +718,54 @@ __global__ void __launch_bounds__(2 * NT, 1) lp_path_kernel(const PathArgs A) {
         for (int e = 0; e < NS; e++) here = here || (e < T.nby && T.by[e].kind == HERE && T.by[e].from < 0);
         if (here) parts();
         const float* const P = par(l);
-        float v[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-        if (T.up) {
-            level(holds && own < T.s.n ? beside(l) : NEG, sV);
+        if (T.up) level(holds && own < T.s.n ? beside(l) : NEG, sV); else begin();
+        float c = NEG;                                                   // (a holder's sum, log2: of the step's node `own`, or child)
+        if (first) {
+            float v[8];
+            // the warp's eight sums, nodes 8 w .. + 7 of a step up or children of one down: a lane two terms of each; sum i's, log2, to `add`
+            auto terms = [&](auto add) {
 #pragma unroll
-            for (int e = 0; e < 2; e++) {                                // nodes 8 w .. + 7, a lane two children
-                const int j = 2 * lane + e;
-                const float x = sV[j];
+                for (int e = 0; e < 2; e++) {
+                    const int j = 2 * lane + e;
+                    if (T.up) {
+                        const float x = sV[j];
 #pragma unroll
-                for (int i = 0; i < 8; i++) v[i] = fmaf(x, P[(8 * w + i) * 64 + j], v[i]);
+                        for (int i = 0; i < 8; i++) add(i, x + P[(8 * w + i) * 64 + j]);
+                    } else {
+                        const float o = sLo[j];
+                        const float4 x = *reinterpret_cast<const float4*>(P + j * 64 + 8 * w), y = *reinterpret_cast<const float4*>(P + j * 64 + 8 * w + 4);
+                        add(0, o + x.x); add(1, o + x.y); add(2, o + x.z); add(3, o + x.w);
+                        add(4, o + y.x); add(5, o + y.y); add(6, o + y.z); add(7, o + y.w);
+                    }
+                }
+            };
+#pragma unroll
+            for (int i = 0; i < 8; i++) v[i] = 0.f;
+            terms([&](int i, float t) { v[i] += ex2(t); });
+            c = scatter8<false>(v, lane);
+            bool far = __any_sync(FULL, holds && own < (T.up ? T.s.M : T.s.n) && c < SURE_STEP);
+            if (__builtin_expect(far, 0)) {                              // (too small to be sure of; a sum of no term is 0 and right)
+                unsigned some = 0;
+                terms([&](int i, float t) { some |= (t > NEG ? 1u : 0u) << i; });
+#pragma unroll
+                for (int o = 16; o; o >>= 1) some |= __shfl_xor_sync(FULL, some, o);
+                far = __any_sync(FULL, holds && c < SURE_STEP && (some >> (lane >> 2) & 1));
             }
-            const float c = scatter8<false>(v, lane);
+            if (__builtin_expect(far, 0)) {
+#pragma unroll
+                for (int i = 0; i < 8; i++) v[i] = NEG;
+                terms([&](int i, float t) { v[i] = lse2(v[i], t); });
+                c = scatter8<true>(v, lane);
+            } else c = log2f(c);
+        }
+        if (T.up) {
             if (holds) {
-                const float u = c > 0.f ? log2f(c) : NEG;
-                sUp[l * 64 + own] = u;
-                if (own < T.s.M) A.nm[(long)(T.out + own) * BS + bb] = u * LN2;
+                sUp[l * 64 + own] = c;
+                if (own < T.s.M) A.nm[(long)(T.out + own) * BS + bb] = c * LN2;
             }
             __syncthreads();
         } else {
-            begin();
-#pragma unroll
-            for (int e = 0; e < 2; e++) {                                // children 8 w .. + 7, a lane two nodes
-                const int i = 2 * lane + e;
-                const float o = sLo[i];
-                const float4 x = *reinterpret_cast<const float4*>(P + i * 64 + 8 * w), y = *reinterpret_cast<const float4*>(P + i * 64 + 8 * w + 4);
-                v[0] = fmaf(o, x.x, v[0]); v[1] = fmaf(o, x.y, v[1]); v[2] = fmaf(o, x.z, v[2]); v[3] = fmaf(o, x.w, v[3]);
-                v[4] = fmaf(o, y.x, v[4]); v[5] = fmaf(o, y.y, v[5]); v[6] = fmaf(o, y.z, v[6]); v[7] = fmaf(o, y.w, v[7]);
-            }
-            const float c = scatter8<false>(v, lane);
-            lo = holds && own < T.s.n && c > 0.f ? log2f(c) + beside(l) : NEG;
+            lo = holds && own < T.s.n && c > NEG ? c + beside(l) : NEG;
             const float m = level(lo, sLo);
             if (m > NEG) lo -= m;
             if (holds && own < T.s.n && T.out >= 0) A.no[(long)(T.out + own) * BS + bb] = lo * LN2;
@@ -626,7 +775,7 @@ __global__ void __launch_bounds__(2 * NT, 1) lp_path_kernel(const PathArgs A) {
     if (A.zw < 0 && !A.q) return;                                        // (a launch on the way)
     // ---- the target's conditional, or the weights of the sum above it
     begin();
-    const float part = wsum(holds ? sLo[own] : 0.f);
+    const float part = wsum(holds ? ex2(lo) : 0.f);
     if (first && lane == 0) sW[w] = part;
     __syncthreads();
     float total = 0.f;
@@ -642,6 +791,51 @@ __global__ void __launch_bounds__(2 * NT, 1) lp_path_kernel(const PathArgs A) {
     }
 }
 
+// The conditional of sample bb at the children c, c + 1, and what they draw
+__device__ __forceinline__ void give(const LastArgs& A, int bb, int c, float v0, float v1) {
+    const int n = A.s.n;
+    float* const p = A.q + (long)bb * n + c;
+    if (c < n) p[0] = v0;
+    if (c + 1 < n) p[1] = v1;
+    if (A.sel) {
+        const unsigned long long k0 = c < n ? ticket(v0, A.rng, bb, c) : 0ull, k1 = c + 1 < n ? ticket(v1, A.rng, bb, c + 1) : 0ull;
+        const unsigned long long k = k0 > k1 ? k0 : k1;
+        if (k) atomicMax(A.sel + bb, k);
+    }
+}
+// LAST's answers for the groups of four samples in `far` (bit q / 4), where a factor could be past fp32: each term's exponential its own --
+// log2 of a term, a probability, is at most 0. By a warp, its children; W in `sW`
+template <int KP>
+__device__ __forceinline__ void far_last(const LastArgs& A, unsigned far, const unsigned* sA, const unsigned* sB, const float* sW) {
+    const Own own;
+    const Sum& s = A.s;
+    const int lane = own.tid & 31, w = own.tid >> 5, g = lane >> 2, j0 = own.x * TN, q0 = own.y * A.Q, c = j0 + 8 * w + 2 * (lane & 3), j = min(c, s.N - 2);
+    Lt<true> ltv;
+    float lt[4][4], S[4][4];
+    ltv.load(s, j0, w, lane);
+    ltv.put(lt, s, j0, w, lane);
+    logits_cols<KP>(S, lt, sA, sB, w, lane);
+#pragma unroll 1
+    for (int q = 0; q < min(A.Q, A.B - q0); q++) {
+        if (!(far >> (q / 4) & 1)) continue;
+        const long bb = q0 + q;
+        float2 y = make_float2(0.f, 0.f);
+        if (s.C) y = ldg2(s.C + (s.crow ? s.crow[bb] : bb) * s.cs + j);
+        y.x = c < s.n ? y.x * LOG2E : NEG; y.y = c + 1 < s.n ? y.y * LOG2E : NEG;
+        float v0 = 0.f, v1 = 0.f;
+#pragma unroll
+        for (int n = 0; n < 4; n++)
+#pragma unroll
+            for (int h = 0; h < 2; h++) {
+                const float o = sW[q * 64 + 16 * n + g + 8 * h];
+                v0 += ex2(o + (S[n][2 * h] + y.x)); v1 += ex2(o + (S[n][2 * h + 1] + y.y));
+            }
+#pragma unroll
+        for (int o = 4; o <= 16; o <<= 1) { v0 += shx(v0, o); v1 += shx(v1, o); }
+        if (g == 0) give(A, bb, c, v0, v1);
+    }
+}
+
 template <int KP>
 __global__ void __launch_bounds__(NT) lp_last_kernel(const LastArgs A) {
     extern __shared__ __align__(128) unsigned raw[];
@@ -650,18 +844,16 @@ __global__ void __launch_bounds__(NT) lp_last_kernel(const LastArgs A) {
     float* const sY = reinterpret_cast<float*>(sB + 2 * g_::BH); float* const sM = sY + max(A.Q, 4) * TN; float* const sW = sM + max(A.Q, 4);      // [Q][TN], [Q], [Q][64]
     const Sum& s = A.s;
     const int j0 = blockIdx.x * TN, q0 = blockIdx.y * A.Q, nq = min(A.Q, A.B - q0);
-    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, g = lane >> 2, tq = lane & 3, lr = lane & 7, lq = lane >> 3;
+    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, g = lane >> 2, tq = lane & 3;
     const long r = s.rows ? s.rows[q0] : q0;
     Fac<KP> fac;
+    Lt<true> ltv;
     fac.first(s, r, j0, tid);
-    float S[4][4], T[4][4], lt[4][4];                                    // m-tile n: the nodes 16 n + g, + 8; the children 8 w + 2 tq, + 1
-    float2 lv[4][2], cv[QW];
+    float S[4][4], lt[4][4];                                             // m-tile n: the nodes 16 n + g, + 8; the children 8 w + 2 tq, + 1
+    float2 cv[QW];
     const int c = j0 + 8 * w + 2 * tq, j = min(j0 + 2 * lane, s.N - 2);
     const bool in0 = j0 + 2 * lane < s.n, in1 = j0 + 2 * lane + 1 < s.n;
-#pragma unroll
-    for (int n = 0; n < 4; n++)
-#pragma unroll
-        for (int h = 0; h < 2; h++) lv[n][h] = ldg2(s.LT + (long)min(16 * n + g + 8 * h, s.M - 1) * s.N + min(c, s.N - 2));
+    ltv.load(s, j0, w, lane);
 #pragma unroll
     for (int u = 0; u < QW; u++) {
         const long bb = q0 + min(w + (NT / 32) * u, nq - 1);
@@ -669,16 +861,7 @@ __global__ void __launch_bounds__(NT) lp_last_kernel(const LastArgs A) {
         if (s.C) cv[u] = ldg2(s.C + (s.crow ? s.crow[bb] : bb) * s.cs + j);
     }
     fac.second(s, r, j0, tid);
-#pragma unroll
-    for (int n = 0; n < 4; n++) {
-#pragma unroll
-        for (int h = 0; h < 2; h++) {
-            const bool ok = 16 * n + g + 8 * h < s.M && c < s.N;
-            lt[n][2 * h] = ok ? lv[n][h].x : NEG; lt[n][2 * h + 1] = ok ? lv[n][h].y : NEG;
-        }
-#pragma unroll
-        for (int x = 0; x < 4; x++) T[n][x] = 0.f;
-    }
+    ltv.put(lt, s, j0, w, lane);
     convert<KP>(s, j0, fac.a, fac.b, tid, sA, sB);
     float my[QW];
 #pragma unroll
@@ -691,41 +874,25 @@ __global__ void __launch_bounds__(NT) lp_last_kernel(const LastArgs A) {
     for (int u = 0; u < QW; u++) {
         const int q = w + (NT / 32) * u;
         if (q < nq) {
-            const float e = my[u] > NEG ? HEAD - my[u] : 0.f;
-            *reinterpret_cast<float2*>(sY + q * TN + 2 * lane) = make_float2(exp2f(cv[u].x + e), exp2f(cv[u].y + e));
+            const float e = my[u] > NEG ? HEAD_Q - my[u] : 0.f;
+            *reinterpret_cast<float2*>(sY + q * TN + 2 * lane) = make_float2(ex2(cv[u].x + e), ex2(cv[u].y + e));
             if (lane == 0) sM[q] = my[u];
         }
     }
     __syncthreads();
-    const uint32_t oB = su(sB + (8 * (lq & 1) + lr) * BROW + 4 * w);
+    logits_cols<KP>(S, lt, sA, sB, w, lane);
+    float m[4][2];                                                       // (a node's largest over the warp's children)
 #pragma unroll
-    for (int ks = 0; ks < KP / 16; ks++) {
-        unsigned bh[2], bl[2];
-        ldsm2t(bh, oB + ks * 16 * BROW * 4); ldsm2t(bl, oB + g_::BH * 4 + ks * 16 * BROW * 4);
-#pragma unroll
-        for (int n = 0; n < 4; n++) {
-            const uint32_t oA = su(sA + (16 * n + 8 * (lq & 1) + lr) * g_::AROW + 4 * (lq >> 1)) + 32 * ks;
-            unsigned ah[4], al[4];
-            ldsm4(ah, oA); ldsm4(al, oA + g_::AH * 4);
-            if (ks == 0) mma_c(S[n], ah, bh[0], bh[1], lt[n]); else mma_acc(S[n], ah, bh[0], bh[1]);
-            mma_acc(T[n], ah, bl[0], bl[1]);
-            mma_acc(T[n], al, bh[0], bh[1]);
-        }
-    }
-    float m[4][2];
-#pragma unroll
-    for (int n = 0; n < 4; n++) {
-#pragma unroll
-        for (int x = 0; x < 4; x++) S[n][x] = fmaf(T[n][x], LO_DOWN, S[n][x]);
+    for (int n = 0; n < 4; n++)
 #pragma unroll
         for (int h = 0; h < 2; h++) {
             float v = fmaxf(S[n][2 * h], S[n][2 * h + 1]);
             v = fmaxf(v, shx(v, 1)); v = fmaxf(v, shx(v, 2));
             m[n][h] = v;
-            const float e = HEAD - (v > NEG ? v : 0.f);
-            S[n][2 * h] = exp2f(S[n][2 * h] + e); S[n][2 * h + 1] = exp2f(S[n][2 * h + 1] + e);
+            const float e = HEAD_Q - (v > NEG ? v : 0.f);
+            S[n][2 * h] = ex2(S[n][2 * h] + e); S[n][2 * h + 1] = ex2(S[n][2 * h + 1] + e);
         }
-    }
+    const float m0 = tq < 2 ? (tq ? m[1][0] : m[0][0]) : tq == 2 ? m[2][0] : m[3][0], m1 = tq < 2 ? (tq ? m[1][1] : m[0][1]) : tq == 2 ? m[2][1] : m[3][1];
     pdl_wait();
     float2 wv[QW];
 #pragma unroll
@@ -733,9 +900,14 @@ __global__ void __launch_bounds__(NT) lp_last_kernel(const LastArgs A) {
 #pragma unroll
     for (int u = 0; u < QW; u++) { const int q = w + (NT / 32) * u; if (q < nq) *reinterpret_cast<float2*>(sW + q * 64 + 2 * lane) = wv[u]; }
     __syncthreads();
+    unsigned far = 0;
 #pragma unroll 1
     for (int q4 = 0; q4 < nq; q4 += 4) {                                 // (four samples at a time: past the last, nothing stored)
-        float c0[4], c1[4];
+        float c0[4], c1[4], most = NEG;                                  // (over all nodes: a lane two of them)
+#pragma unroll
+        for (int u = 0; u < 4; u++)
+            if (q4 + u < nq) { const float* const o = sW + (q4 + u) * 64 + 16 * tq + g; most = fmaxf(most, sM[q4 + u] + fmaxf(o[0] + m0, o[8] + m1)); }
+        if (__builtin_expect(__any_sync(FULL, most > FAR_Q), 0)) { far |= 1u << (q4 / 4); continue; }       // (`far_last`'s)
 #pragma unroll
         for (int u = 0; u < 4; u++) c0[u] = c1[u] = 0.f;
 #pragma unroll
@@ -744,7 +916,7 @@ __global__ void __launch_bounds__(NT) lp_last_kernel(const LastArgs A) {
             for (int h = 0; h < 2; h++)
 #pragma unroll
                 for (int u = 0; u < 4; u++) {
-                    const float v = sW[(q4 + u) * 64 + 16 * n + g + 8 * h] + m[n][h] + sM[q4 + u] - 2.f * HEAD, e = v > NEG ? exp2f(v) : 0.f;
+                    const float e = ex2(sW[(q4 + u) * 64 + 16 * n + g + 8 * h] + m[n][h] + sM[q4 + u] - 2.f * HEAD_Q);
                     c0[u] = fmaf(e, S[n][2 * h], c0[u]); c1[u] = fmaf(e, S[n][2 * h + 1], c1[u]);
                 }
 #pragma unroll
@@ -757,17 +929,10 @@ __global__ void __launch_bounds__(NT) lp_last_kernel(const LastArgs A) {
                 if (q4 + u < nq) {
                     const int bb = q0 + q4 + u;
                     const float2 e = *reinterpret_cast<const float2*>(sY + (q4 + u) * TN + 8 * w + 2 * tq);
-                    float* const p = A.q + (long)bb * s.n + c;
-                    const float v0 = c0[u] * e.x, v1 = c1[u] * e.y;
-                    if (c < s.n) p[0] = v0;
-                    if (c + 1 < s.n) p[1] = v1;
-                    if (A.sel) {
-                        const unsigned long long k0 = c < s.n ? ticket(v0, A.rng, bb, c) : 0ull, k1 = c + 1 < s.n ? ticket(v1, A.rng, bb, c + 1) : 0ull;
-                        const unsigned long long k = k0 > k1 ? k0 : k1;
-                        if (k) atomicMax(A.sel + bb, k);
-                    }
+                    give(A, bb, c, c0[u] * e.x, c1[u] * e.y);
                 }
     }
+    if (__builtin_expect(far, 0)) far_last<KP>(A, far, sA, sB, sW);
 }
 
 // Rows a session was given on the device, each of `most`: one outside ends the program -- reported at a later CUDA call, as torch's own
@@ -969,7 +1134,7 @@ struct Path {
             A.Q = sw && sf ? per(nj * (np + 1) / 2, B) : 1;
             const int kp = pad(std::max(w ? w->rank() : 0, f ? f->rank() : 0));
             const dim3 grid((np + 1) / 2, (B + A.Q - 1) / A.Q, nj);
-            RUN(lp_part_kernel, kp, std::max(A.Q, 4) * (2 * TN + 2), 1, grid, NT, A, false)
+            RUN(lp_part_kernel, kp, std::max(A.Q, 4) * (2 * TN + 6) + 16 * 16, 1, grid, NT, A, false)
         }
         {
             PathArgs A{};
