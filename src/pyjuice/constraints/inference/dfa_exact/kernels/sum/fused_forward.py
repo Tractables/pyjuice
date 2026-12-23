@@ -14,7 +14,7 @@ from pyjuice.utils.util import host_cdiv, host_next_power_of_2
 
 from ...external_params.block_scale import _chunk_gates, _edge_gates, _node_log_z
 from ..common import _child, _tf32_operand, grid_chunks
-from . import tile_rules
+from . import light, tile_rules
 from .fused_cuda import _cuda_forward, _cuda_plan
 from .steps import (_column_sample, _gate_segment, _gate_tile, _lse_dot_step, _lse_dot_step_biased, _lse_dot_step_pre,
                     _lse_dot_step_rows, _node_gates_per_tile, _row_tile, _split_merge, gate_launch)
@@ -317,6 +317,9 @@ def fused_sum(node_mars: torch.Tensor, element_mars: torch.Tensor, params: torch
     num_blocks, num_edges = cids.shape
     if count is not None:
         num_blocks = count
+    if aliased is None and light.forward(node_mars, element_mars, params, nids, cids, pids, nb_reg, regions, elem_first, elem_width, batch_size, block_size, max_cols, liveness, sel,
+                                         num_blocks, gated, None if gated is None else gate_launch(gated, cids, gated.get("idx"), None, gated.get("ck"))):
+        return
     tm, te, tb, warps, stages = _TILES[precision]
     TILE_M = min(tm, max(16, host_next_power_of_2(block_size)))
     TILE_E = min(te, max(16, host_next_power_of_2(num_edges)))

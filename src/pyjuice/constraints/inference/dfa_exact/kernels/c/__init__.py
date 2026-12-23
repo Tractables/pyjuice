@@ -78,6 +78,33 @@ def get_class_weights_module():
     return _cw_module
 
 
+_ls_module = None
+_ls_attempted = False
+
+
+def get_light_module():
+    """The sums over few columns (``light_sum.cu``: ``light_sum``), its own extension, or None if it is unavailable (warns once): those sums then run as the wide ones do."""
+    global _ls_module, _ls_attempted
+    if _ls_attempted:
+        return _ls_module
+    _ls_attempted = True
+    if not ENABLE_CUDA_KERNELS or not torch.cuda.is_available():
+        return None
+    from torch.utils.cpp_extension import CUDA_HOME
+    cc = torch.cuda.get_device_capability()
+    if CUDA_HOME is None or cc < (8, 0):
+        return None
+    from pyjuice.utils.cuda_ext import jit_load
+    try:
+        _ls_module = seen(jit_load("pyjuice_dfa_exact_light_sum_cuda", sources = [os.path.join(_THIS_DIR, "light_sum.cu")],
+                                   extra_cuda_cflags = ["-O3", f"-arch=sm_{cc[0]}{cc[1]}", "-DNDEBUG"], verbose = False), "light_sum", grids = dict(light_sum = 2))
+    except Exception as e:
+        warnings.warn(f"pyjuice CUDA kernel 'pyjuice_dfa_exact_light_sum_cuda' failed to compile ({type(e).__name__}: {e}). The dfa_exact backend runs its sums over "
+                      f"few columns as it runs the others.", RuntimeWarning)
+        _ls_module = None
+    return _ls_module
+
+
 _dl_module = None
 _dl_attempted = False
 

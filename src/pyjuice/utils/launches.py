@@ -166,13 +166,19 @@ class Recording:
     """A launch site being recorded (:meth:`Sites.record`): the C++ side takes its launches down as they are made -- Triton's told by the fast launcher, an extension's by
     its ``PJ_NOTE`` calls once :meth:`extension` said which tensors the site passes it."""
 
-    __slots__ = ("thread", "launched", "count")
+    __slots__ = ("thread", "launched", "count", "left")
 
     def __init__(self, count: Optional["Count"] = None):
-        self.thread, self.launched, self.count = threading.get_ident(), 0, count   # (Triton's launches, as its own launcher says)
+        self.thread, self.launched, self.count, self.left = threading.get_ident(), 0, count, False   # (Triton's launches, as its own launcher says)
 
     def fail(self, why: str) -> None:
         core().fail(why)
+
+    def leave(self) -> None:
+        """The site says that what it launches here cannot be kept, by its nature: it is run as it is whenever its key comes, not recorded again. (What it went by up to here must be
+        in its key, as ever.)"""
+        self.left = True
+        core().fail("left as it is")
 
     def triton(self, launcher, grid: tuple, args: tuple, kwargs: dict) -> None:
         """A launch of Triton's just made in Python (a kernel's first, or where the fast launcher has no C++ side)."""
@@ -185,13 +191,17 @@ class Recording:
 
     def extension(self, function: Callable, args: tuple):
         """A call of an extension's function that launches."""
-        c = core()
+        c, axes = core(), args[:function.axes]                            # (what it says of its launches' grids)
         c.call(args)
-        if self.count is not None:                                       # (it may go by its tensors' sizes too)
+        if self.count is not None and not axes:                          # (it may go by its tensors' sizes too)
             self.count.pin()
-            args = tuple(a.pin() if type(a) is Count else a for a in args)
+        rest = tuple(_plain(a) for a in args[len(axes):])
+        axes = tuple(a if type(a) is Count else _plain(a) for a in axes)
         try:
-            return function(*args)
+            out = function.function(*(int.__int__(a) for a in axes), *rest)
+            if axes:
+                c.grid_of_call(axes)
+            return out
         finally:
             c.call(None)
 
@@ -257,22 +267,27 @@ def on_device(arrays: Sequence[np.ndarray], device: torch.device) -> List[torch.
     return [up[s:s + a.nbytes].view(torch.from_numpy(np.empty(0, dtype = a.dtype)).dtype).view(a.shape) for a, s in zip(arrays, starts.tolist())]
 
 
-def seen(module, *names: str):
+def seen(module, *names: str, grids: Optional[Dict[str, int]] = None):
     """An extension's ``module`` with its functions ``names``, those that launch, seen by a recording; the module notes their launches (``launch_note.cuh``: it
-    exports ``set_note``)."""
+    exports ``set_note``). ``grids``: those of them whose first so many arguments are the first axes of their launches' grids, nothing else of a launch going by them, nor by how many
+    of something the site runs: they may be numbers kept for others (:class:`Count`)."""
     if module is None:
         return None
     out = types.SimpleNamespace(**{k: getattr(module, k) for k in dir(module) if not k.startswith("__")})
     if core() is not None:
         module.set_note(*core().note_address())
 
-    def of(function):
-        def call(*args):
+    class Of:                                                            # (a function with an attribute: an extension's own takes none)
+        __slots__ = ("function", "axes")
+
+        def __init__(self, function, axes):
+            self.function, self.axes = function, axes
+
+        def __call__(self, *args):
             r = kernel_launcher.RECORDING
-            return function(*args) if r is None or r.thread != threading.get_ident() else r.extension(function, args)
-        return call
+            return self.function(*args) if r is None or r.thread != threading.get_ident() else r.extension(self, args)
     for name in names:
-        setattr(out, name, of(getattr(module, name)))
+        setattr(out, name, Of(getattr(module, name), (grids or {}).get(name, 0)))
     return out
 
 
@@ -297,12 +312,13 @@ class Sites:
         self.version = version
         self.refused: Dict[int, List] = {}                               # site -> [tries in a row that failed, why the last did]
 
-    def run(self, site: np.ndarray, numbers: np.ndarray, own: np.ndarray, first: int, tables: list, given: tuple) -> Tuple[int, int]:
-        """The steps from ``first`` on, launched while their keys are known. ``(i, j)``: ``i`` the first whose key is not (how many there are: none); where ``j`` is ``i`` too its site is
+    def run(self, site: np.ndarray, numbers: np.ndarray, own: np.ndarray, first: int, tables: list, given: tuple, base: int = 0) -> Tuple[int, int]:
+        """The steps from ``first`` on, launched while their keys are known (``own``: the addresses of a step's own slots, 0 for none; with a ``base``, how many 4-byte entries past
+        that address they are, -1 for none). ``(i, j)``: ``i`` the first whose key is not (how many there are: none); where ``j`` is ``i`` too its site is
         to be recorded (:meth:`record`), else the sites of the steps ``i`` .. ``j - 1`` are to be run and no more -- their keys' first time (see ``Engine::run``)."""
         if self.version != version:
             self.start_over()
-        return self.engine.run(site, numbers, own, first, tables, given)
+        return self.engine.run(site, numbers, own, first, tables, given, base)
 
     def start_over(self) -> None:
         """Drop what was kept: under other tunables than now (:func:`watch`)."""
@@ -313,11 +329,10 @@ class Sites:
     def record(self, site: int, numbers: Sequence[int], own: Sequence[Optional[torch.Tensor]], tables: list, given: tuple, make: Callable[[Optional[list]], None],
                count: Optional[Count] = None) -> None:
         """
-        ``count``: None, or the first of the ``numbers`` as ``make`` is to see it: what it launches is kept for every count that decides as this one.
-
-        Run a site for a step and keep what it launches: ``make(asked)`` runs it, putting into ``asked`` (None: this is not being kept) what it read of the ``tables``: ``(table, entries, entries or
-        None)`` each -- the most of the entries, or of the products of two of them -- by :func:`bounded` values, or the entries' own where the table is among the
-        caller's ``exact`` ones.
+        Run a site for a step and keep what it launches: ``make(asked)`` runs it, putting into ``asked`` (None: this is not being kept) what it read of the ``tables``: ``(table, entries,
+        entries or None)`` each -- the most of the entries, or of the products of two of them -- by :func:`bounded` values, or the entries' own where the table is among the caller's
+        ``exact`` ones; and, fourth, where the site was given it as a :class:`Count`, its :class:`Number`: then it is kept for every value of it that would have been decided the same.
+        ``count``: None, or the first of the ``numbers`` as ``make`` is to see it, likewise.
         """
         failed = self.refused.get(site)
         if (failed is not None and failed[0] >= TRIES) or not _recording.acquire(blocking = False):
@@ -339,91 +354,210 @@ class Sites:
         counter = kernel_launcher.count_launches(r)
         try:
             make(asked)
-            launched = r.launched
+            launched = -2 if r.left else r.launched
         finally:
             counter.remove()
             kernel_launcher.RECORDING = None
             bounds = (numbers[0], numbers[0]) if count is None and len(numbers) else (0, 0) if count is None else tuple(count.bounds)
-            why = self.engine.end(site, numbers, [(t, a, b, t in self.exact) for t, a, b in asked], tables, launched, *bounds)
+            conditions = [c for number in ([] if count is None else [count.of]) + [x[3] for x in asked if len(x) > 3] for c in number.conditions]
+            why = self.engine.end(site, numbers, [(t, a, b, t in self.exact, *(number[0].bounds if number else (0, 0))) for t, a, b, *number in asked], tables, launched, *bounds,
+                                  conditions)
         if why:
             self.refused[site] = [1 if failed is None else failed[0] + 1, why]
         elif failed is not None:
             del self.refused[site]
 
 
+class Number:
+    """What a launch site goes by that it does not know the use of: how many of something it runs (``place`` 0), or the ``place``-th size it asked for. ``value`` what it is this time,
+    ``bounds`` the values that would have been decided the same so far -- and ``conditions`` on it and another number together: ``(u, w, k, v, at most)``, whether ``k u w <= v``, for
+    ``u``, ``w`` as ``(place, a, b, c)`` (:class:`Product`)."""
+
+    __slots__ = ("value", "bounds", "place", "conditions")
+
+    def __init__(self, value: int, place: int = 0, least: int = 1):
+        self.value, self.place, self.bounds, self.conditions = value, place, [least, 1 << 40], []
+
+    def above(self, b: int) -> None:                                     # (it is `b` at least)
+        self.bounds[0] = max(self.bounds[0], b)
+
+    def below(self, b: int) -> None:                                     # (... at most)
+        self.bounds[1] = min(self.bounds[1], b)
+
+
 class Count(int):
     """
-    How many of something a launch site runs, as the site sees it while it is recorded. A grid of so many programs for each (``count * k`` of them on its first axis) is kept as that, and
-    the launch for every count that would have been decided the same: a comparison narrows ``bounds`` to the counts on this side of it. Anything else done with the number -- another
-    operation, a kernel's argument, a grid's other axis, an extension's call -- keeps the launch for this count alone.
+    A :class:`Number` as a launch site sees it while it is recorded -- or what the site made of it: ``a ceil(b x / c)`` of the number ``x``. A grid of so many programs along an axis is
+    kept as that, and the launch for every ``x`` that would have been decided the same: a comparison narrows the number's ``bounds`` to the values on this side of it. Anything else done
+    with it -- another operation, a kernel's argument, an extension's call that does not say what it does with it (:func:`seen`) -- pins it: the launch is kept for the ``x`` it comes
+    out the same of (one, or all that fill as many tiles).
     """
 
-    def __new__(cls, value: int, unit: int = 1, bounds: Optional[list] = None):
+    def __new__(cls, value: int, of: Optional[Number] = None, a: int = 1, b: int = 1, c: int = 1):
         x = int.__new__(cls, value)
-        x.unit, x.bounds = unit, [1, 1 << 40] if bounds is None else bounds   # (the number is `unit` times the count)
+        x.of, x.a, x.b, x.c = Number(value) if of is None else of, a, b, c
         return x
 
+    @property
+    def bounds(self) -> list:
+        return self.of.bounds
+
     def pin(self) -> int:
-        """The number itself: it is not any other count's."""
+        """The number itself, whatever is done with it."""
         value = int.__int__(self)
-        self.bounds[0] = max(self.bounds[0], value // self.unit)
-        self.bounds[1] = min(self.bounds[1], value // self.unit)
+        self._above(value)
+        self._below(value)
         return value
 
+    def _made(self, a: int, b: int, c: int) -> "Count":
+        return Count(a * -(-b * self.of.value // c), self.of, a, b, c)
+
     def __mul__(self, k):
+        if type(k) is Count and k.of is not self.of:
+            return Product(self, k)
+        k = _plain(k)
         if type(k) is int and k > 0:
-            return Count(int.__mul__(self, k), self.unit * k, self.bounds)
+            return self._made(self.a, self.b * k, 1) if self.c == 1 else self._made(self.a * k, self.b, self.c)
         return self.pin() * k
 
     __rmul__ = __mul__
 
-    def _above(self, b: int) -> None:                                    # (the number is `b` at least)
-        self.bounds[0] = max(self.bounds[0], -(-b // self.unit))
+    def cdiv(self, k: int):
+        """``ceil(self / k)`` (:func:`~pyjuice.utils.util.host_cdiv`)."""
+        k = _plain(k)
+        if type(k) is int and k > 0 and self.a % k == 0:
+            return self._made(self.a // k, self.b, self.c)
+        if type(k) is int and k > 0 and self.a == 1:
+            return self._made(1, self.b, self.c * k)
+        return -(-self.pin() // k)
 
-    def _below(self, b: int) -> None:                                    # (... at most)
-        self.bounds[1] = min(self.bounds[1], b // self.unit)
+    def next_power_of_2(self) -> "Power":
+        """The smallest power of two at least it (:func:`~pyjuice.utils.util.host_next_power_of_2`)."""
+        return Power(self)
 
-    def _compare(self, b, holds: Callable[[int, int], bool], at_most: int):
-        """Whether ``self <= b + at_most`` (the comparisons, as one), noted."""
+    def _above(self, v: int) -> None:                                    # (it is `v` at least)
+        q = -(-v // self.a)
+        self.of.above(self.c * (q - 1) // self.b + 1)
+
+    def _below(self, v: int) -> None:                                    # (... at most)
+        self.of.below(self.c * (v // self.a) // self.b)
+
+
+class Power(int):
+    """The smallest power of two at least a number ``y`` of a launch site's (0 for 0), or what a power of two ``k`` goes into it: compared, it narrows ``y`` as far as that goes -- capped
+    at 64, it says that ``y`` is over 32 and no more --; anything else is the same for the ``y`` between two powers of two."""
+
+    def __new__(cls, y: Count, k: int = 1):
+        value = int.__int__(y)
+        x = int.__new__(cls, (1 << (value - 1).bit_length() if value > 0 else 0) // k)
+        x.y, x.k = y, k
+        return x
+
+    def pin(self) -> int:
+        value = int.__int__(self)
+        self._above(value)
+        self._below(value)
+        return value
+
+    def __floordiv__(self, k):
+        return Power(self.y, self.k * k) if type(k) is int and k > 0 and k & (k - 1) == 0 else self.pin() // _plain(k)
+
+    def _below(self, v: int) -> None:                                    # (the power itself at most (v + 1) k - 1)
+        most = (v + 1) * self.k - 1
+        self.y._below(1 << (most.bit_length() - 1) if most >= 1 else 0)
+
+    def _above(self, v: int) -> None:                                    # (... at least v k)
+        least = v * self.k
+        if least >= 1:
+            self.y._above((1 << (least - 1).bit_length()) // 2 + 1)
+
+
+class Product(int):
+    """Two numbers of a launch site's multiplied (:class:`Count`, and a plain ``k``): compared, it leaves the first a condition on both; anything else pins them."""
+
+    def __new__(cls, u: Count, w: Count, k: int = 1):
+        x = int.__new__(cls, int.__int__(u) * int.__int__(w) * k)
+        x.u, x.w, x.k = u, w, k
+        return x
+
+    def pin(self) -> int:
+        self.u.pin()
+        self.w.pin()
+        return int.__int__(self)
+
+    def __mul__(self, k):
+        k = _plain(k)
+        return Product(self.u, self.w, self.k * k) if type(k) is int and k > 0 else self.pin() * k
+
+    __rmul__ = __mul__
+
+    def _holds(self, v: int, at_most: bool) -> None:
+        self.u.of.conditions.append(((self.u.of.place, self.u.a, self.u.b, self.u.c), (self.w.of.place, self.w.a, self.w.b, self.w.c), self.k, v, at_most))
+
+    def _below(self, v: int) -> None:
+        self._holds(v, True)
+
+    def _above(self, v: int) -> None:
+        self._holds(v - 1, False)
+
+
+_NOTING = (Count, Power, Product)
+
+
+def _plain(x):
+    """``x``, a number that notes its uses as the number it is."""
+    return x.pin() if isinstance(x, _NOTING) else x
+
+
+def _equal(self, b):
+    b = _plain(b)
+    value = int.__int__(self)
+    if type(b) is not int:
+        return self.pin() == b
+    if value >= b:
+        self._above(b if value == b else b + 1)
+    if value <= b:
+        self._below(b if value == b else b - 1)
+    return value == b
+
+
+def _compared(name: str, at_most: int):
+    of = getattr(int, name)
+
+    def operation(self, b):
+        """Whether ``self <= b + at_most``, or not, noted."""
+        b = _plain(b)
         if type(b) is not int:
-            return holds(self.pin(), b.pin() if isinstance(b, Count) else b)
+            return of(self.pin(), b)
         value = int.__int__(self)
         if value <= b + at_most:
             self._below(b + at_most)
         else:
             self._above(b + at_most + 1)
-        return holds(value, b)
-
-    def __lt__(self, b):
-        return self._compare(b, int.__lt__, -1)
-
-    def __ge__(self, b):
-        return self._compare(b, int.__ge__, -1)
-
-    def __le__(self, b):
-        return self._compare(b, int.__le__, 0)
-
-    def __gt__(self, b):
-        return self._compare(b, int.__gt__, 0)
-
-    def __hash__(self):
-        return hash(self.pin())
+        return of(value, b)
+    operation.__name__ = name
+    return operation
 
 
 def _pinned(name: str):
     of = getattr(int, name)
 
     def operation(self, *args):
-        return of(self.pin(), *(a.pin() if isinstance(a, Count) else a for a in args))
+        return of(self.pin(), *(_plain(a) for a in args))
     operation.__name__ = name
     return operation
 
 
-for _name in dir(int):
-    if callable(getattr(int, _name)) and _name not in Count.__dict__ and _name not in ("__class__", "__new__", "__init__", "__init_subclass__", "__subclasshook__", "__getattribute__",
-                                                                                     "__setattr__", "__delattr__", "__dir__", "__doc__", "__getstate__", "__reduce__", "__reduce_ex__",
-                                                                                     "__sizeof__", "__getnewargs__", "from_bytes"):
-        setattr(Count, _name, _pinned(_name))
+for _class in _NOTING:
+    _class.__eq__, _class.__ne__ = _equal, lambda self, b: not self == b
+    _class.__bool__, _class.__hash__ = lambda self: self != 0, lambda self: hash(self.pin())
+    for _name, _at_most in (("__lt__", -1), ("__ge__", -1), ("__le__", 0), ("__gt__", 0)):
+        setattr(_class, _name, _compared(_name, _at_most))
+    for _name in dir(int):
+        if callable(getattr(int, _name)) and _name not in _class.__dict__ and _name not in ("__class__", "__new__", "__init__", "__init_subclass__", "__subclasshook__", "__setattr__",
+                                                                                           "__getattribute__", "__delattr__", "__dir__", "__doc__", "__getstate__", "__reduce__",
+                                                                                           "__reduce_ex__", "__sizeof__", "__getnewargs__", "from_bytes"):
+            setattr(_class, _name, _pinned(_name))
 
 
 class Site:
@@ -431,16 +565,18 @@ class Site:
     A launch site on its own: ``site(numbers, given, make)`` launches what ``make()`` does -- natively where it was recorded under these ``numbers``, with the tensors ``given``
     (or None) in the places of theirs --, else by running it, recorded, or, where launches cannot be issued natively, by running it. ``numbers`` are all it goes by, besides
     which of ``given`` are one tensor or none, their types and the shapes of those ``shaped`` says (by place); everything else it launches at must be among ``tables`` (None:
-    nothing is).
+    nothing is). ``counted``: the first of the ``numbers`` is how many of something the site runs, and ``make`` is given it -- as a :class:`Count` while it is recorded, so what it
+    launches is kept for every value that would have been decided the same.
     """
 
     def __init__(self, places: int, tables: Optional[Tables] = None, shaped: Iterable[int] = ()):
         self._of = [str(i) for i in range(places)], [str(i) for i in shaped], Tables(lambda: ()) if tables is None else tables
         self.sites: Optional[Sites] = None                               # (made at its first call: what it is made of builds then)
 
-    def __call__(self, numbers: tuple, given: tuple, make: Callable[[], None]) -> None:
+    def __call__(self, numbers: tuple, given: tuple, make: Callable[..., None], counted: bool = False) -> None:
+        count = numbers[:1] if counted else ()
         if not available(CUDA):
-            make()
+            make(*count)
             return
         s = self.sites
         if s is None:
@@ -450,9 +586,10 @@ class Site:
             s.start_over()
         known = s.engine.one(0, numbers, given)
         if known < 0:
-            make()
+            make(*count)
         elif known == 0:
-            s.record(0, numbers, (), [], given, lambda asked: make())
+            noting = Count(numbers[0]) if counted else None
+            s.record(0, numbers, (), [], given, lambda asked: make(*(count if asked is None or not counted else (noting,))), noting)
 
 
 def bounded(x: int) -> int:

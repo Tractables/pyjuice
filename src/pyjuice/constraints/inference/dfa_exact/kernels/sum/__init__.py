@@ -22,9 +22,11 @@ paths:
   product layer group's region, and are skipped. A gated sum layer's node blocks
   (:mod:`..external_params.block_scale`) run it with their gates (``GATED``, that module's kernel
   helpers), every one of them: the dense path has no per-sample weights.
+
+Either way a sum over few columns -- most of a small batch's, under a constraint -- is one launch of a light kernel instead (:mod:`.light`).
 """
 
-from . import tile_rules, steps, fused_cuda, fused_forward, dense_common, dense_live, dense, fused_top_down, dense_top_down
+from . import tile_rules, steps, fused_cuda, light, fused_forward, dense_common, dense_live, dense, fused_top_down, dense_top_down
 from .steps import gate_launch
 from .fused_forward import fused_sum
 from .dense_common import narrow, query_weights, sample_spans, stacked_weights

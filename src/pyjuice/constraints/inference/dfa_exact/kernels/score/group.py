@@ -4,6 +4,7 @@ A class's weight to its tokens' scores: the kernels of a next-token distribution
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Optional
 
 import torch
@@ -33,11 +34,23 @@ def _column_rows(nodes, mrow, mstride, b, ks, km, STRIDE: tl.constexpr):
     return r
 
 
+@triton.jit
+def _column_group(n, t, K, off, first, col_K, place, GROUPS: tl.constexpr):
+    """``(rows, weights, masses' rows, nodes)`` of a column's row group, ``n`` the column and ``t`` its position: how many rows, its first weight in ``w``, and where its rows'
+    numbers and its position's input nodes are. One group: ``K``, and the tables its own. ``GROUPS``, a query's together (:class:`Together`): its own of each."""
+    if GROUPS:
+        at = tl.load(place + t)
+        return tl.load(col_K + n).to(tl.int32), tl.load(off + tl.load(first + n)), at, at
+    else:
+        zero = tl.zeros([], dtype = tl.int64)
+        return K, zero, zero, t * K
+
+
 @triton_jit
 def _score_weights_kernel(w, row, rep, class_mars, rows, nodes, positions, mrow, mstride, lognorm, shift, zc, part,
-                          class_of_stored, C, K, B, KS, Cs, TC: tl.constexpr, TK: tl.constexpr,
+                          class_of_stored, off, first, col_K, place, C, K, B, KS, Cs, TC: tl.constexpr, TK: tl.constexpr,
                           PER_COLUMN: tl.constexpr, STRIDE: tl.constexpr, SHARES: tl.constexpr, FINISH: tl.constexpr,
-                          SPLIT: tl.constexpr):
+                          SPLIT: tl.constexpr, GROUPS: tl.constexpr):
     """One program per (column ``n``, tile of ``TC`` STORED classes, share ``s`` of the rows ``[s KS, (s + 1) KS)``) of a
     row group's log class weights ``w`` [live rows, K], (column, class)'s row ``row[n, c]`` (-1: dead, its weights
     -inf; see :class:`ClassWeightRows`) -- an enumerated class's weights are left as they are: its token's
@@ -55,7 +68,8 @@ def _score_weights_kernel(w, row, rep, class_mars, rows, nodes, positions, mrow,
     them would be masked off -- and writes what they would have left: -inf shifts and parts. ``SPLIT`` (classes
     sharing rows, see :class:`ClassWeightRows`): every class reads its row's weights in the first launch (the shifts,
     the parts, the shares' parts), and the second (``FINISH``) exponentiates every row once, by the class that owns it
-    (``rep[n, c] == c``, its representative), from the shift the first wrote."""
+    (``rep[n, c] == c``, its representative), from the shift the first wrote. ``GROUPS``: the columns are a query's, of
+    several row groups (:func:`_column_group`)."""
     n = tl.program_id(0).to(tl.int64)
     ct = tl.program_id(1)
     sh_ = tl.program_id(2)
@@ -65,9 +79,10 @@ def _score_weights_kernel(w, row, rep, class_mars, rows, nodes, positions, mrow,
     rr = tl.load(row + n * C + cs, mask = cm, other = -1)                    # the classes' rows (-1: dead, -inf)
     lv = cm & (rr >= 0)
     any_live = tl.max(lv.to(tl.int32), axis = 0) > 0
-    base = w + tl.maximum(rr, 0).to(tl.int64) * K
     t = tl.load(positions + n // B)
     b = n % B
+    K, w0, r0, u0 = _column_group(n, t, K, off, first, col_K, place, GROUPS)
+    base = w + w0 + tl.maximum(rr, 0).to(tl.int64) * K
     k_lo = sh_ * KS
     k_hi = tl.where(any_live, tl.minimum(K, k_lo + KS), k_lo)               # (no live class: no rows to walk)
     if not FINISH:
@@ -78,10 +93,10 @@ def _score_weights_kernel(w, row, rep, class_mars, rows, nodes, positions, mrow,
             ks = k0 + tl.arange(0, TK)
             km = ks < k_hi
             if PER_COLUMN:
-                r = _column_rows(nodes + t * K, mrow, mstride, b, ks, km, STRIDE)
+                r = _column_rows(nodes + u0, mrow, mstride, b, ks, km, STRIDE)
                 lz = tl.load(lognorm + r, mask = km, other = 0.0)
             else:
-                r = tl.load(rows + ks, mask = km, other = 0).to(tl.int64)
+                r = tl.load(rows + r0 + ks, mask = km, other = 0).to(tl.int64)
                 lz = tl.zeros([TK], dtype = tl.float32)
             mk = lv[:, None] & km[None, :]
             v = tl.load(base[:, None] + ks[None, :], mask = mk, other = float("-inf"))                  # [TC, TK]
@@ -127,7 +142,7 @@ def _score_weights_kernel(w, row, rep, class_mars, rows, nodes, positions, mrow,
         ks = k0 + tl.arange(0, TK)
         km = ks < k_hi
         if PER_COLUMN:
-            r = _column_rows(nodes + t * K, mrow, mstride, b, ks, km, STRIDE)
+            r = _column_rows(nodes + u0, mrow, mstride, b, ks, km, STRIDE)
             lz = tl.load(lognorm + r, mask = km, other = 0.0)
         else:
             lz = tl.zeros([TK], dtype = tl.float32)
@@ -208,9 +223,9 @@ def _log_dot(trow, wrow, nodes_t, mrow, mstride, lognorm, b, ok, enum, K, BH: tl
 
 @triton_jit
 def _score_tokens_kernel(table, w, row, enum_tokens, token_class, code, tok_ptr, enum_logw, positions, nodes, mrow,
-                         mstride, lognorm, out_row, out, uz, N, K, V, C, B, E, logw_stride, BV: tl.constexpr,
-                         BH: tl.constexpr, EVEN_K: tl.constexpr, LOGW: tl.constexpr, WRITE: tl.constexpr,
-                         PER_COLUMN: tl.constexpr, STRIDE: tl.constexpr):
+                         mstride, lognorm, out_row, out, uz, off, first, col_K, place, table_at, N, K, V, C, B, E, logw_stride,
+                         BV: tl.constexpr, BH: tl.constexpr, EVEN_K: tl.constexpr, LOGW: tl.constexpr, WRITE: tl.constexpr,
+                         PER_COLUMN: tl.constexpr, STRIDE: tl.constexpr, GROUPS: tl.constexpr):
     """One program per (column ``n``, tile of ``BV`` of the ``E`` enumerated classes' tokens): ``u_v = log sum_k T[v, k]
     exp(w[row[n, c(v)], k])`` (:func:`_log_dot`) -- ``LOGW``: plus the token's log-weight for the column's sample,
     ``enum_logw[b, tok_ptr[t] + e]``, ``e`` its number among the live enumerated tokens of the column's position ``t``
@@ -218,7 +233,8 @@ def _score_tokens_kernel(table, w, row, enum_tokens, token_class, code, tok_ptr,
     -inf, its dot skipped -- the
     token's UNNORMALIZED log score, into ``out[out_row[n], v]`` (``WRITE``; ``out`` [M, V]), and ``uz[n, tile] = log
     sum_v exp(u_v)`` over the tile: the tokens' part of ``p(e, C)`` (see :func:`_logz_kernel`). Columns of no row
-    (``out_row[n]`` -1): -inf, nothing written."""
+    (``out_row[n]`` -1): -inf, nothing written. ``GROUPS``: the columns are a query's, of several row groups (:func:`_column_group`), the table of position ``t``'s from
+    ``table_at[t]`` on."""
     n = tl.program_id(0).to(tl.int64)
     tile = tl.program_id(1)
     es = tile * BV + tl.arange(0, BV)
@@ -226,6 +242,9 @@ def _score_tokens_kernel(table, w, row, enum_tokens, token_class, code, tok_ptr,
     r = tl.load(out_row + n)
     t = tl.load(positions + n // B)
     b = n % B
+    K, w0, r0, u0 = _column_group(n, t, K, off, first, col_K, place, GROUPS)
+    if GROUPS:
+        table += tl.load(table_at + t)
     tk = tl.load(enum_tokens + es, mask = em, other = 0).to(tl.int64)
     c = tl.load(token_class + tk, mask = em, other = 0).to(tl.int64)
     x = tl.load(code + t * C + c, mask = em, other = 0)
@@ -240,7 +259,7 @@ def _score_tokens_kernel(table, w, row, enum_tokens, token_class, code, tok_ptr,
         lw = tl.where(live, 0.0, float("-inf"))
     ok = lw > float("-inf")
     KD = tl.where(tl.max(ok.to(tl.int32), axis = 0) > 0, K, 0)              # (no lane on: no dot, every lane -inf)
-    acc, m = _log_dot(table + tk[:, None] * K, w + tl.maximum(rw, 0).to(tl.int64)[:, None] * K, nodes + t * K, mrow,
+    acc, m = _log_dot(table + tk[:, None] * K, w + w0 + tl.maximum(rw, 0).to(tl.int64)[:, None] * K, nodes + u0, mrow,
                       mstride, lognorm, b, ok, ok, KD, BH, EVEN_K, True, PER_COLUMN, STRIDE)
     u = tl.where(ok, tl.log(acc) + m + lw, float("-inf"))
     top = tl.max(u, axis = 0)
@@ -293,22 +312,30 @@ def _normalize_kernel(out, out_row, logz, idx, off, L, V, KC, BV: tl.constexpr, 
 
 
 @triton_jit
-def _score_kernel(table, w, row, shift, logz, toks, tile_cls, out_row, out, logw, logw_off, N, K, V, C, KW,
+def _score_kernel(table, w, row, shift, logz, toks, tile_cls, out_row, out, logw, logw_off, positions, off, group_first, col_K, table_at, N, K, V, C, KW, B, BLOCKS,
                   BB: tl.constexpr, BV: tl.constexpr, BH: tl.constexpr, EVEN_K: tl.constexpr,
-                  PRECISION: tl.constexpr, WEIGHTS: tl.constexpr):
+                  PRECISION: tl.constexpr, WEIGHTS: tl.constexpr, GROUPS: tl.constexpr):
     """One program per (``BB`` columns, tile of ``BV`` tokens of one stored class): ``log sum_k T[v, k] w[row[n, c],
     k] + shift[n, c] - logz[n]`` (a dead row, -1: -inf) from the token-major table ``T`` [V, K] (fp32 or bf16) and
     the shifted, exponentiated weights (:func:`_score_weights_kernel`), into row ``out_row[n]`` of ``out`` [M, V] (-1:
     not requested); -inf where ``p(e, C)`` is 0. ``EVEN_K``: ``BH`` divides ``K``. ``WEIGHTS``: plus the column's
     tokens' log-weights, ``logw[logw_off[n] + v]`` for ``v < KW`` (-inf beyond; none for a column whose offset is
-    -1)."""
+    -1). ``GROUPS``: the columns are a query's, of several row groups (:class:`Together`): the ``BLOCKS`` blocks of ``BB`` of each, its rows, weights and table its own."""
     pid_n = tl.program_id(0)
     pid_v = tl.program_id(1)
     tk = tl.load(toks + pid_v * BV + tl.arange(0, BV))                        # -1: padding
     ok = tk >= 0
     c = tl.load(tile_cls + pid_v)
-    ns = pid_n * BB + tl.arange(0, BB)
-    nm = ns < N
+    if GROUPS:
+        f = tl.load(group_first + pid_n // BLOCKS)
+        ns = (f + (pid_n % BLOCKS) * BB).to(tl.int32) + tl.arange(0, BB)
+        nm = ns < tl.load(group_first + pid_n // BLOCKS + 1)
+        K = tl.load(col_K + f).to(tl.int32)
+        w += tl.load(off + f)
+        table += tl.load(table_at + tl.load(positions + f // B))
+    else:
+        ns = pid_n * BB + tl.arange(0, BB)
+        nm = ns < N
     trow = table + tk.to(tl.int64)[None, :] * K
     rw = tl.load(row + ns.to(tl.int64) * C + c, mask = nm, other = -1)       # the columns' rows of the class
     nl = nm & (rw >= 0)                                                       # (-1: dead, weights -inf)
@@ -340,9 +367,9 @@ def _score_kernel(table, w, row, shift, logz, toks, tile_cls, out_row, out, logw
 
 @triton_jit
 def _score_candidates_kernel(table, w, row, shift, token_class, code, positions, nodes, mrow, mstride, lognorm, cand,
-                             out_row, out, uz, logw, logw_off, ids, N, K, V, C, B, KC, KW, BV: tl.constexpr,
-                             BH: tl.constexpr, EVEN_K: tl.constexpr, WEIGHTS: tl.constexpr, STEPS: tl.constexpr,
-                             UZ: tl.constexpr, ENUM: tl.constexpr, PER_COLUMN: tl.constexpr, STRIDE: tl.constexpr):
+                             out_row, out, uz, logw, logw_off, ids, off, first, col_K, place, table_at, N, K, V, C, B, KC, KW,
+                             BV: tl.constexpr, BH: tl.constexpr, EVEN_K: tl.constexpr, WEIGHTS: tl.constexpr, STEPS: tl.constexpr,
+                             UZ: tl.constexpr, ENUM: tl.constexpr, PER_COLUMN: tl.constexpr, STRIDE: tl.constexpr, GROUPS: tl.constexpr):
     """One program per (column ``n``, tile of ``BV`` of its row's candidates): ``log sum_k T[v, k] exp(w[row[n,
     c(v)], k])`` (a dead row, -1: -inf), the UNNORMALIZED log score (less ``logz`` afterwards,
     :func:`_normalize_kernel`), for every candidate ``v = cand[r, j]`` of row ``r = out_row[n]`` (-1: not requested),
@@ -355,13 +382,16 @@ def _score_candidates_kernel(table, w, row, shift, token_class, code, positions,
     (found in ``STEPS`` halvings; the others -inf); 3: the candidates are that run's tokens themselves, each scored
     into ``out[r, v]`` (``out`` [M, V]; the rest of the row is not written). ``UZ``: ``uz[n, tile] = log sum exp`` of
     the tile's enumerated candidates' scores: the tokens' part of ``p(e, C)`` (see :func:`_logz_kernel`) -- when the
-    candidates are every token with a weight (3)."""
+    candidates are every token with a weight (3). ``GROUPS``: as :func:`_score_tokens_kernel`'s."""
     n = tl.program_id(0).to(tl.int64)
     js = tl.program_id(1) * BV + tl.arange(0, BV)
     r = tl.load(out_row + n)
     rr = tl.where(r >= 0, r, 0).to(tl.int64)
     t = tl.load(positions + n // B)
     b = n % B
+    K, w0, r0, u0 = _column_group(n, t, K, off, first, col_K, place, GROUPS)
+    if GROUPS:
+        table += tl.load(table_at + t)
     if WEIGHTS != 0:
         wo = tl.load(logw_off + n)
         wb = tl.maximum(wo, 0)
@@ -381,7 +411,7 @@ def _score_candidates_kernel(table, w, row, shift, token_class, code, positions,
     else:
         enum = on & (c < 0)
     KD = tl.where(tl.max(on.to(tl.int32), axis = 0) > 0, K, 0)              # (no lane on: no dot, every lane -inf)
-    acc, m = _log_dot(table + tks[:, None] * K, w + tl.maximum(rw, 0).to(tl.int64)[:, None] * K, nodes + t * K, mrow,
+    acc, m = _log_dot(table + tks[:, None] * K, w + w0 + tl.maximum(rw, 0).to(tl.int64)[:, None] * K, nodes + u0, mrow,
                       mstride, lognorm, b, on, enum, KD, BH, EVEN_K, ENUM, PER_COLUMN, STRIDE)
     sc = tl.where(enum, m, tl.load(shift + n * C + c, mask = on & ~enum, other = float("-inf")))
     val = tl.where(on, tl.log(acc) + sc, float("-inf"))
@@ -431,10 +461,41 @@ SCORE_TILES = {("fp32", "tf32x3"): ((16, 128, 32, 4, 2), (32, 64, 32, 8, 3), (32
                ("bf16", "tf32"): ((16, 64, 64, 4, 2), (32, 64, 64, 4, 2), (32, 128, 64, 8, 3))}
 
 
+@dataclass
+class Together:
+    """
+    A query's row groups scored in one round (:func:`score_group`): what of a column is its group's own. Its columns are the query's, the groups' one after the other.
+
+    :ivar rows: every group's rows (host), in the order of their columns
+    :ivar blocks: how many columns each has (host)
+    :ivar off, first, col_K: int64 [N + 1], [N], [N] on the device: where a column's weights start (:attr:`~.class_rows.ClassWeightRows.off`; its row numbers count from its
+        group's first column's), its group's first column and its group's rows
+    :ivar group_first: int64 [groups + 1] on the device: every group's first column, then ``N``
+    :ivar place: int64 [positions of the PC] on the device: where a position's entries in the tables by position start (:class:`~.tables.Places`)
+    :ivar table_at: int64 [positions of the PC] on the device: where a position's token table starts, from ``table`` (:meth:`~..state.State.token_places`)
+    """
+
+    rows: list
+    blocks: list
+    off: torch.Tensor
+    first: torch.Tensor
+    col_K: torch.Tensor
+    group_first: torch.Tensor
+    place: torch.Tensor
+    table_at: torch.Tensor
+
+
+def fits_together(blocks: list) -> bool:
+    """Whether a query's row groups, of ``blocks`` columns each, are scored in one round: :func:`_score_kernel` gives each as many programs as the largest, which should not be most of
+    them for nothing."""
+    each = [host_cdiv(b, SCORE_TILES[("fp32", "tf32")][0][0]) for b in blocks]
+    return len(each) > 1 and len(each) * max(each) <= 2 * sum(each)
+
+
 def score_group(out: torch.Tensor, table: torch.Tensor, w: torch.Tensor, row: torch.Tensor, rows: torch.Tensor,
                 class_mars: torch.Tensor, out_row: torch.Tensor, classes, precision: str, positions: torch.Tensor,
                 enum: dict, candidates: Optional[torch.Tensor] = None, sample: Optional[dict] = None,
-                rep: Optional[torch.Tensor] = None) -> torch.Tensor:
+                rep: Optional[torch.Tensor] = None, together: Optional[Together] = None) -> torch.Tensor:
     """
     Score one row group: ``out[out_row[n], v] = log p(x_t = v | e, C)`` for every column ``n`` (a target position's
     sample) that ``out_row`` asks for, from its log class weights -- ``w`` [live rows, K] (the stored classes'
@@ -466,9 +527,12 @@ def score_group(out: torch.Tensor, table: torch.Tensor, w: torch.Tensor, row: to
         without ``candidates`` only those tokens are written: the rest of ``out``'s rows must be -inf already)
     :param rep: None, or int32 [N, C]: every (column, class)'s representative, when classes share rows (see
         :class:`ClassWeightRows`): every row is then exponentiated once, by its representative
+    :param together: None, or the row groups of the columns, several scored in one round (:class:`Together`): ``w`` is then all of the query's weights (flat), ``table`` the
+        token table the others' places count from, and ``rows`` and ``sample["nodes"]`` are by position (:class:`~.tables.Places`)
     :returns: ``log p(e, C)`` of every column, [N]
     """
-    (N, C), K = row.shape, w.size(1)
+    (N, C), Ks = row.shape, [w.size(1)] if together is None else together.rows
+    K, most, groups = max(Ks), N if together is None else max(together.blocks), together is not None      # (the columns that read one table: the most)
     V = table.size(0)
     B = N // positions.numel()
     dev = w.device
@@ -480,7 +544,10 @@ def score_group(out: torch.Tensor, table: torch.Tensor, w: torch.Tensor, row: to
     stride = per_column and sample["stride"] is not None
     columns = dict(nodes = sample["nodes"] if per_column else rows, mrow = sample["row"] if per_column else rows,
                    mstride = sample["stride"] if stride else rows, lognorm = sample["lognorm"] if per_column else w)
-    modes = dict(PER_COLUMN = per_column, STRIDE = stride)
+    modes = dict(PER_COLUMN = per_column, STRIDE = stride, GROUPS = groups)
+    own = dict(off = together.off, first = together.first, col_K = together.col_K, place = together.place) if groups else dict(off = rows, first = rows, col_K = rows, place = rows)
+    table_at, group_first = (together.table_at, together.group_first) if groups else (rows, rows)
+    even = lambda BH: all(k % BH == 0 for k in Ks)
 
     # the stored classes: the shifts, the weights exponentiated, their parts of p(e, C)
     TC, TK = min(64, max(16, host_next_power_of_2(Cs))), 64
@@ -504,7 +571,7 @@ def score_group(out: torch.Tensor, table: torch.Tensor, w: torch.Tensor, row: to
     whole = Cs > 0 and candidates is None and ids is None
     dtype = "bf16" if table.dtype == torch.bfloat16 else "fp32"
     prec = "tf32" if dtype == "bf16" else precision
-    BB, BV, BH, warps, stages = SCORE_TILES[(dtype, prec)][0 if N <= 16 else 1 if N <= 64 else 2]
+    BB, BV, BH, warps, stages = SCORE_TILES[(dtype, prec)][0 if most <= 16 else 1 if most <= 64 else 2]
     BV = min(BV, max(16, host_next_power_of_2(-(-V // max(Cs, 1)))))        # many small classes: narrower tiles
     toks, tile_cls = classes.class_tiles(BV, stored = True) if whole else (None, None)
 
@@ -515,7 +582,7 @@ def score_group(out: torch.Tensor, table: torch.Tensor, w: torch.Tensor, row: to
     def make():
         if Cs > 0:
             args = (w, row, row if rep is None else rep, class_mars, rows, columns["nodes"], positions, columns["mrow"],
-                    columns["mstride"], columns["lognorm"], shift, zc, part, classes.class_of_stored32, C, K, B, KS, Cs)
+                    columns["mstride"], columns["lognorm"], shift, zc, part, classes.class_of_stored32, *own.values(), C, K, B, KS, Cs)
             consts = dict(TC = TC, TK = TK, SHARES = shares, SPLIT = rep is not None, num_warps = SCORE_WEIGHT_WARPS, **modes)
             _score_weights_kernel[(N, ctiles, shares)](*args, FINISH = False, **consts)
             if shares > 1 or rep is not None:
@@ -526,17 +593,17 @@ def score_group(out: torch.Tensor, table: torch.Tensor, w: torch.Tensor, row: to
             _score_candidates_kernel[(N, host_cdiv(KC, cBV))](
                 table, w, row, shift, classes.token_class, enum["code"], positions, columns["nodes"], columns["mrow"],
                 columns["mstride"], columns["lognorm"], candidates if candidates is not None else rows, out_row, out, uz,
-                ids = ids if ids is not None else rows, N = N, K = K, V = V, C = C, B = B, KC = KC, BV = cBV, BH = cBH,
-                EVEN_K = K % cBH == 0, WEIGHTS = mode, STEPS = max(1, int(weights["KW"]).bit_length()),
-                UZ = run and E > 0, ENUM = E > 0, num_warps = cwarps, **weights, **modes)
+                ids = ids if ids is not None else rows, table_at = table_at, N = N, K = K, V = V, C = C, B = B, KC = KC, BV = cBV, BH = cBH,
+                EVEN_K = even(cBH), WEIGHTS = mode, STEPS = max(1, int(weights["KW"]).bit_length()),
+                UZ = run and E > 0, ENUM = E > 0, num_warps = cwarps, **own, **weights, **modes)
         if by_tokens:
             tBV, tBH, twarps = tokens_tile
             _score_tokens_kernel[(N, UT)](table, w, row, classes.enumerated_tokens, classes.token_class, enum["code"],
                                           enum["tok_ptr"], enum["enum_logw"], positions, columns["nodes"], columns["mrow"],
-                                          columns["mstride"], columns["lognorm"], out_row, out, uz, N = N, K = K, V = V,
+                                          columns["mstride"], columns["lognorm"], out_row, out, uz, table_at = table_at, N = N, K = K, V = V,
                                           C = C, B = B, E = E, logw_stride = enum["logw_stride"], BV = tBV, BH = tBH,
-                                          EVEN_K = K % tBH == 0, LOGW = enum["LOGW"] and per_column,
-                                          WRITE = candidates is None and ids is None, num_warps = twarps, **modes)
+                                          EVEN_K = even(tBH), LOGW = enum["LOGW"] and per_column,
+                                          WRITE = candidates is None and ids is None, num_warps = twarps, **own, **modes)
         _logz_kernel[(N,)](zc, uz, logz, Cs, UT, TC = min(1024, max(16, host_next_power_of_2(max(Cs, UT, 1)))),
                            num_warps = 1)
         if candidates is not None or ids is not None:
@@ -547,18 +614,20 @@ def score_group(out: torch.Tensor, table: torch.Tensor, w: torch.Tensor, row: to
             _normalize_kernel[(N, UT)](out, out_row, logz, classes.enumerated_tokens, rows, E, V, V, BV = tokens_tile[0], MODE = 2,
                                        num_warps = 1)
         if Cs > 0:
-            _score_kernel[(host_cdiv(N, BB), tile_cls.numel())](table, w, row, shift, logz, toks, tile_cls, out_row, out,
-                                                                N = N, K = K, V = V, C = C, BB = BB, BV = BV, BH = BH,
-                                                                EVEN_K = K % BH == 0, PRECISION = prec,
-                                                                WEIGHTS = per_column, num_warps = warps,
-                                                                num_stages = stages, **weights)
+            each = host_cdiv(most, BB)                                      # (a group's programs)
+            _score_kernel[(len(Ks) * each, tile_cls.numel())](table, w, row, shift, logz, toks, tile_cls, out_row, out, positions = positions, off = own["off"],
+                                                              group_first = group_first, col_K = own["col_K"], table_at = table_at, N = N, K = K, V = V, C = C, B = B,
+                                                              BLOCKS = each, BB = BB, BV = BV, BH = BH, EVEN_K = even(BH), PRECISION = prec, WEIGHTS = per_column,
+                                                              GROUPS = groups, num_warps = warps, num_stages = stages, **weights)
     _SCORES((N, C, K, V, B, Cs, E, KC, int(weights["KW"]), enum["logw_stride"], bool(enum["LOGW"]), candidates is None, sorted(SCORE_TILES).index((dtype, prec)),
-             0 if tile_cls is None else tile_cls.numel(), table.dtype == torch.bfloat16),
+             0 if tile_cls is None else tile_cls.numel(), table.dtype == torch.bfloat16, len(Ks), most, sum(1 << i for i, BH in enumerate(_CHUNKS) if even(BH))),
             (out, table, w, row, rep, rows, class_mars, out_row, positions, candidates, ids, weights["logw"], weights["logw_off"], columns["nodes"], columns["mrow"], columns["mstride"],
              columns["lognorm"], enum["code"], enum["tok_ptr"], enum["enum_logw"], classes.class_of_stored32, classes.token_class, classes.enumerated_tokens, toks, tile_cls,
-             shift, zc, logz, part, uz), make)
+             shift, zc, logz, part, uz, *(own.values() if groups else (None,) * 4), table_at if groups else None, group_first if groups else None), make)
     return logz
 
 
+#: the rows a dot of the scoring takes at a time, over its kernels
+_CHUNKS = sorted({t[1] for t in SCORE_TOKEN_TILES + SCORE_CANDIDATE_TILES} | {t[2] for ts in SCORE_TILES.values() for t in ts})
 #: the site of :func:`score_group`: what it launches is a function of its sizes alone, every tensor it reads or writes being given
-_SCORES = launches.Site(30)
+_SCORES = launches.Site(36)

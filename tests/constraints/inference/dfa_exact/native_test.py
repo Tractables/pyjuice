@@ -89,16 +89,17 @@ def as_their_sites(m) -> list:
             assert kept == now, (site, numbers, given)
             compared[0] += len(now)
 
-    def none_kept(self, site, numbers, own, first, tables, given):
+    def none_kept(self, site, numbers, own, first, tables, given, base = 0):
         if self.version != launches.version:
             self.start_over()
         return first, first + int(site[first] < 0)                               # (to be recorded, whether it came before or not)
 
-    def one(self, numbers, given, make):
+    def one(self, numbers, given, make, counted = False):
         if self.sites is None or self.sites.version != launches.version or not launches.available(launches.CUDA):
-            call(self, numbers, given, make)
+            call(self, numbers, given, make, counted)
         else:
-            self.sites.record(0, numbers, (), [], given, lambda asked: make())
+            count = launches.Count(numbers[0]) if counted else None
+            self.sites.record(0, numbers, (), [], given, lambda asked: make(*(() if not counted else (numbers[0],) if asked is None else (count,))), count)
     m.setattr(launches.Sites, "run", none_kept)
     m.setattr(launches.Sites, "record", recorded)
     m.setattr(launches.Site, "__call__", one)

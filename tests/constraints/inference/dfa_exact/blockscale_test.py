@@ -286,7 +286,8 @@ def test_gates_far_from_the_values(node_gate, child_gate):
     """One gated block of 32 nodes over 32 children ``x0[c] x1[c]``, every other child gate's children ~85 nats less
     likely per input and gated 200 nats above the others: those far children are the nodes' values, so a sum that
     shifts its children before their gates scale them loses them. pyjuice's gated forward is the truth: the marginals,
-    and the conditionals as its log-softmax over the completions."""
+    and the conditionals as its log-softmax over the completions (at the default precision they are scored on TF32
+    operands: 11 bits, 5e-4 a factor)."""
     x = [inputs(v, num_node_blocks = 1, block_size = 32, dist = dists.Categorical(num_cats = V)) for v in range(2)]
     gate = BlockScale(block_size = None if node_gate == 32 else node_gate, ch_block_size = child_gate)
     s = summate(multiply(x[0], x[1]), num_node_blocks = 1, block_size = 32, parameterization = gate)
@@ -307,15 +308,19 @@ def test_gates_far_from_the_values(node_gate, child_gate):
     data = torch.zeros(2, 2, dtype = torch.long, device = DEV)
     m = torch.tensor([[False, False], [False, True]], device = DEV)
     cc = jc.compile(jc.DFA.anything(V), pc)
-    with cc.decoder(sum_external_params = gates) as decoder:
-        marg = decoder.marginal(data, m)
-        cond = decoder.conditional(data, m)
     want = pc(data, missing_mask = m, sum_external_params = gates)
     assert want.max() < -80                                                  # the far children's values
-    assert_close(marg, want, 2)
     xs = torch.tensor([[0, v] for v in range(V)], device = DEV)
     lls = pc(xs, sum_external_params = {ns: lphi[1:].expand(V, -1, -1).to(DEV)}).view(1, V)
-    assert_rows_close(cond, torch.log_softmax(lls, dim = 1), 2)
+    for precision in ("fp32", "bf16"):
+        with cc.decoder(sum_external_params = gates, precision = precision) as decoder:
+            marg = decoder.marginal(data, m)
+            cond = decoder.conditional(data, m)
+        assert_close(marg, want, 2)
+        if precision == "fp32":
+            assert_rows_close(cond, torch.log_softmax(lls, dim = 1), 2)
+        else:
+            assert float((cond - torch.log_softmax(lls, dim = 1)).abs().max()) < 2e-3
 
 
 @pytest.mark.parametrize("child_gate, node_gate", [("fine", "block"), ("block", "half")])

@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import weakref
 from dataclasses import dataclass
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Sequence
 
 import numpy as np
 import torch
@@ -187,6 +187,7 @@ class State:
         self._prior_pool = None                     # where they are kept, under a budget (see `prior_buffer`)
         self._prior_budget = None                   # bytes, a decoder session's (None: PRIOR_MEMORY_SHARE)
         self._token_tables = None                   # token-major input parameters kept by a scope (`token_table`)
+        self._token_places = {}                     # dtype -> where they are, for one launch over several (`token_places`)
         self._enum_probs = None                     # the enumerated tokens', fp32, kept by a scope (`enumerated_probs`)
         self._prow = None                           # every shared class-mass row's own number (see `masses`)
         self.bf16_tokens = False                    # a decoder session's: token tables in bfloat16 ("auto": at tf32)
@@ -587,9 +588,7 @@ class State:
         session that asks for it (``bf16_tokens``, see :class:`~.queries.decoder.DFAExactDecoder`; "auto": for a
         query whose ``precision`` is "tf32" or "bf16").
         """
-        bf16 = bf16_params_allowed() or self.bf16_tokens is True or \
-            (self.bf16_tokens == "auto" and precision in ("tf32", "bf16"))
-        dtype = torch.bfloat16 if bf16 else torch.float32
+        dtype = self._token_dtype(precision)
         key = (group, dtype)
         if self._token_tables is not None and key in self._token_tables:
             return self._token_tables[key]
@@ -608,6 +607,32 @@ class State:
             self._token_tables[key] = table
         return table
 
+    def _token_dtype(self, precision: str) -> torch.dtype:
+        """:meth:`token_table`'s."""
+        bf16 = bf16_params_allowed() or self.bf16_tokens is True or \
+            (self.bf16_tokens == "auto" and precision in ("tf32", "bf16"))
+        return torch.bfloat16 if bf16 else torch.float32
+
+    def token_places(self, groups: Sequence[int], score, precision: str = "fp32") -> tuple:
+        """
+        The token tables (:meth:`token_table`) of several row ``groups`` for one launch, each where it is: ``(table, places)``, one of them and, per position (int64 [n] on the
+        device), how many elements past that one's first its own group's starts. Inside a scope that keeps them, and as they are: the tables stay until it exits.
+
+        :param score: the program's :class:`~.kernels.score.ScoreTables`
+        """
+        dtype = self._token_dtype(precision)
+        kept = self._token_places.get(dtype)
+        if kept is None or not kept[0].issuperset(groups):
+            tables = {g: self.token_table(g, score.rows[g], precision) for g in groups}
+            assert self._token_tables is not None, "the token tables' places are asked for outside a scope that keeps them"
+            tables.update({g: t for (g, d), t in self._token_tables.items() if d == dtype})
+            table, at = tables[groups[0]], np.zeros(len(score.group_of), dtype = np.int64)
+            for g, t in tables.items():
+                assert t.is_contiguous()
+                at[score.group_of == g] = (t.data_ptr() - table.data_ptr()) // t.element_size()
+            kept = self._token_places[dtype] = (frozenset(tables), table, torch.from_numpy(at).to(self._device))
+        return kept[1:]
+
     def _release_fast_inference_params(self, poison: bool = False):
         """The :func:`pyjuice.fast_inference` scope that kept the class masses, the input-independent values, the
         stacked weights or the token tables exited: parameters may change from now on (``poison``: fill the released
@@ -615,7 +640,7 @@ class State:
         dropped). Safe to call again."""
         self._class_mars_kept = False
         self._kept_stacks = None
-        self._token_tables = None
+        self._token_tables, self._token_places = None, {}
         self._enum_probs = None
         self._prior_kept = False
         self._session = None

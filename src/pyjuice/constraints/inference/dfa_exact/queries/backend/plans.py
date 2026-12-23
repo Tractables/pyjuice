@@ -302,18 +302,15 @@ def query_plan(prog, observed: np.ndarray, targets: Optional[np.ndarray], valid:
         td_key = ("top_down", tbytes, top_down["once"].tobytes(), top_down["valid"].tobytes(),
                   None if h is None else h.tobytes(), scoring)
         td = prog.plans.get(td_key)
-        if td is None and in_one:
-            td = flat.plan_down(prog, top_down["program"], targets, top_down["once"], top_down["valid"], h, scoring)
-            _keep(prog, td_key, td)
-        elif td is None:
+        if td is not None:
+            prog.plans.move_to_end(td_key)
+        elif not in_one:                              # (else planned below, with the inside values)
             shared = prog.assembly.plans.get(td_key)
             if shared is None:
                 shared = top_down_plan(prog, top_down["program"], targets, top_down["once"], top_down["valid"], h, scoring)
             _keep_shared(prog, td_key, shared)
             td = replace(shared, fold_sizes = cut_sizes(prog, shared.fold_part, shared.fold_ptr))
             _keep(prog, td_key, td)
-        else:
-            prog.plans.move_to_end(td_key)
     key = (observed.tobytes(), tbytes, valid.tobytes(), prior.tobytes(), None if held is None else held.tobytes(),
            td_key)                                       # what the plan is a function of
     plan = prog.plans.get(key)
@@ -321,7 +318,11 @@ def query_plan(prog, observed: np.ndarray, targets: Optional[np.ndarray], valid:
         prog.plans.move_to_end(key)
         return plan
     if in_one:
-        plan = flat.plan_up(prog, observed, targets, valid, prior, held, td)
+        if top_down is None or td is not None:
+            plan = flat.plan_up(prog, observed, targets, valid, prior, held, td)
+        else:
+            plan, td = flat.plan_both(prog, observed, targets, valid, prior, held, top_down)
+            _keep(prog, td_key, td)
         _keep(prog, key, plan)
         return plan
     shared = prog.assembly.plans.get(key)

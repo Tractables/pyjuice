@@ -63,7 +63,8 @@ class Calls:
 
     :ivar made: what Python runs, ``(kind, product layer group, once, ..)`` each (:meth:`call`)
     :ivar step: of which of the plan's steps every one is
-    :ivar site, numbers, own, indices: what C++ goes by: int64 [S] (-1: in Python always), int64 [S, NUMBERS], and the addresses (int64 [S, OWN]) of its index lists (:meth:`lists`);
+    :ivar site, numbers, own, indices: what C++ goes by: int64 [S] (-1: in Python always), int64 [S, NUMBERS], and the addresses (int64 [S, OWN]) of its index lists (:meth:`lists`; with
+        a ``base``, how many 4-byte entries past that address they are, -1 for none);
         ``compact``: the numbers of a query whose values are compact, whose sites do not go by the plan's slots
     :ivar temps, temp_flows: the product layers with scratch rows, for inside and for top-down values: ``(number, rows, the intervals kept there per sample)`` each
     :ivar walks: whether some call walks the successors of its columns per sample
@@ -79,6 +80,7 @@ class Calls:
     temps: list
     temp_flows: list
     walks: bool
+    base: int = 0
 
     def __len__(self) -> int:
         return len(self.made)
@@ -169,8 +171,8 @@ def forward_calls(prog, plan) -> Calls:
                 block_size, *modes = layer
                 for once, parts in zip((True, False), modes):
                     for runs, num_edges, fused in parts:
-                        if runs:
-                            out.add(("dense", prod_index, once, block_size, num_edges, runs), None)
+                        for run in runs:
+                            out.add(("dense", prod_index, once, block_size, num_edges, [run]), ("dense", id(run[2]), once), (1,))
                         if fused is not None:
                             _, sel, count, slots_at, _ = fused
                             out.add(("fused", prod_index, once, block_size, num_edges, fused), ("fused", slots_at), (count, int(sel is not None)),
@@ -188,8 +190,8 @@ def top_down_calls(prog, td) -> Calls:
             if kind == "sum":
                 block_size, dense_runs, fused_groups = layer
                 for once, runs, groups in zip((True, False), dense_runs, fused_groups):
-                    if runs:
-                        out.add(("dense", prod_index, once, block_size, runs), None)
+                    for run in runs:
+                        out.add(("dense", prod_index, once, block_size, [run]), ("dense down", id(run), once), (1,))
                     for cbs, tables, idx in groups:
                         t = None if idx is None else idx.tensor
                         out.add(("fused", prod_index, once, block_size, cbs, tables, idx), ("fused down", tables["number"], once),
@@ -216,6 +218,14 @@ def top_down_calls(prog, td) -> Calls:
     return out.done()
 
 
+def noted(asked: list, value: int, table: int, a, b = None) -> launches.Count:
+    """A size of the query's, ``value``, the most of its ``table``'s entries ``a`` (or of their products with the entries ``b``), as a site being recorded sees it: noted in ``asked``, and
+    noting itself what it is used for."""
+    number = launches.Number(value, place = len(asked) + 1, least = 0)
+    asked.append((table, a, b, number))
+    return launches.Count(value, number)
+
+
 class Asked:
     """A query's :class:`~...kernels.compact.CompactLayout` as a launch site being recorded sees it: what the site asks of its sizes is noted."""
 
@@ -226,16 +236,13 @@ class Asked:
 
     def lanes(self, ivs) -> int:
         ivs = np.asarray(ivs, dtype = np.int64)
-        self._asked.append((LANES, ivs, None))
-        return self._layout.lanes(ivs)
+        return noted(self._asked, self._layout.lanes(ivs), LANES, ivs)
 
     def most(self, at) -> int:
-        self._asked.append((COLUMNS, np.asarray(at), None))
-        return self._layout.most(at)
+        return noted(self._asked, self._layout.most(at), COLUMNS, np.asarray(at))
 
     def most_lanes(self, a, e) -> int:
-        self._asked.append((COLUMNS, np.asarray(a), np.asarray(e)))
-        return self._layout.most_lanes(a, e)
+        return noted(self._asked, self._layout.most_lanes(a, e), COLUMNS, np.asarray(a), np.asarray(e))
 
 
 class AskedRows:
@@ -247,12 +254,10 @@ class AskedRows:
 
     @property
     def most(self) -> int:
-        self._asked.append((CLASS_ROWS, [0], None))
-        return self._rows.most
+        return noted(self._asked, self._rows.most, CLASS_ROWS, [0])
 
     def longest(self, at) -> int:
-        self._asked.append((COLUMNS, np.asarray(at), None))
-        return self._rows.longest(at)
+        return noted(self._asked, self._rows.longest(at), COLUMNS, np.asarray(at))
 
 
 class AskedLists:
@@ -354,7 +359,7 @@ def run(sites: Optional[launches.Sites], calls: Calls, compact, tables: list, gi
     i, numbers = 0, calls.numbers if compact is None else calls.compact
     while i < S:
         slots = given()
-        i, end = sites.run(calls.site, numbers, calls.own, i, tables, slots)
+        i, end = sites.run(calls.site, numbers, calls.own, i, tables, slots, calls.base)
         if i < end:                                                               # (their like comes for the first time: run, not recorded)
             for i in range(i, end):
                 launch(calls.call(i), None, None)

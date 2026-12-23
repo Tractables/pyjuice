@@ -27,6 +27,8 @@ _spec.loader.exec_module(strong)
 Float64Reference, check_against_reference, run_session, schedule, small_case = (
     strong.Float64Reference, strong.check_against_reference, strong.run_session, strong.schedule, strong.small_case)
 
+pytestmark = pytest.mark.usefixtures("wide_sums")                                  # (whatever the columns: the light kernel is light_sum_test.py's)
+
 DEV = torch.device("cuda:0")
 NEG = -float("inf")
 

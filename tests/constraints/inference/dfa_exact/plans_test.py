@@ -320,7 +320,7 @@ def device_tensors(obj):
     elif isinstance(obj, (UpCalls, DownCalls)):
         for i in range(len(obj)):
             lists = obj.lists(i)
-            assert [0 if t is None else t.data_ptr() for t in lists] == obj.own[i].tolist()     # (the addresses the launches get)
+            assert [0 if t is None else t.data_ptr() for t in lists] == [0 if a < 0 else obj.base + 4 * a for a in obj.own[i].tolist()]     # (the addresses the launches get)
             yield from device_tensors(lists)
 
 

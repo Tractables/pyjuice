@@ -26,7 +26,7 @@ from ...compiled.tables import _align
 from ...kernels.prod import run_products as products
 from ...external_params import block_scale
 from ...kernels.compact import fresh_counts, fresh_order
-from ...kernels.sum import dense_sum, fused_sum, query_weights, stacked_weights
+from ...kernels.sum import dense_sum, fused_sum, light, query_weights, stacked_weights
 from . import native
 from .plans import kept_plan
 
@@ -228,11 +228,11 @@ def run_forward(backend, bufs: dict, plan, x: torch.Tensor, missing: torch.Tenso
             part = (*part[:2], count, *part[3:])
         if kind == "dense":
             if once_:
-                _dense(backend, part, num_edges, block_size, prior["mars"], element_mars, params, prior["offset"], prior["width"], elem_first, elem_width, 1, None, stacks, kept,
+                _dense(backend, part, num_edges, block_size, prior["mars"], element_mars, params, once, prior["offset"], prior["width"], elem_first, elem_width, 1, None, stacks, kept,
                        precision)
             else:
-                _dense(backend, part, num_edges, block_size, node_mars, element_mars, params, lay["sum_offsets"], lay["sum_widths"], elem_first, elem_width, B, liveness, stacks, kept,
-                       precision, compact, hold if compact is not None else None)
+                _dense(backend, part, num_edges, block_size, node_mars, element_mars, params, regions, lay["sum_offsets"], lay["sum_widths"], elem_first, elem_width, B, liveness, stacks,
+                       kept, precision, compact, hold if compact is not None else None, layout)
         elif once_:
             _fused(prog, part, prior["mars"], element_mars, params, once, elem_first, elem_width, 1, None, block_size, dot, frags, bf16, plan.part_slots, None, gates, True)
         else:
@@ -293,13 +293,23 @@ def scratch_widths(temps, prog, B: int, compact) -> dict:
     return {no: _align(B * prog.temp_slots[no]) if compact is None else compact.row_width(ivs, prog.temp_slots[no]) for no, _, ivs in temps}
 
 
-def _dense(backend, runs, num_edges: int, block_size: int, nodes: torch.Tensor, element_mars: torch.Tensor, params: torch.Tensor, offsets, widths, elem_first: int, elem_width: int,
-           B: int, liveness, stacks: dict, kept: bool, precision: str, compact = None, hold: Optional[dict] = None):
+def _dense(backend, runs, num_edges: int, block_size: int, nodes: torch.Tensor, element_mars: torch.Tensor, params: torch.Tensor, regions: dict, offsets, widths, elem_first: int,
+           elem_width: int, B: int, liveness, stacks: dict, kept: bool, precision: str, compact = None, hold: Optional[dict] = None, layout = None):
     """The dense ``runs`` (``(region, c0, blocks, key)``) of a sum layer's part a query plan runs (:func:`~.plans.query_plan`) into ``nodes`` -- ``node_mars``, or ``prior_mars`` with
     ``B`` 1 and no pruning -- whose sum regions' rows are at ``offsets``, ``widths`` wide (host, a value per region). ``compact``: the query's
-    :class:`~...kernels.compact.CompactLayout`, by which the rows are compact -- every lane computed. ``hold``: see :func:`run_forward`."""
+    :class:`~...kernels.compact.CompactLayout`, by which the rows are compact -- every lane computed. ``hold``: see :func:`run_forward`. Over few columns
+    a run is one light launch (:mod:`...kernels.sum.light`), which finds the rows in ``regions`` (device tensors; ``layout``: ``compact``, as a launch site being recorded asks it)."""
     prog, dot = backend.program(), PRECISIONS[precision]
-    for r, c0, blocks, key in runs:
+    for run in runs:
+        r, c0, blocks, key = run
+        if hold is None:
+            most = B * prog.slots[r] if compact is None else layout.lanes([prog.reg_iv_all[r]])
+            if most == 0:
+                continue
+            if light.forward_run(prog, run, num_edges, block_size, nodes, element_mars, params, regions, elem_first, elem_width, B if compact is None else 1, most,
+                                 liveness if compact is None else None):
+                continue
+            light.leave()
         region = (int(offsets[r]), int(widths[r]), prog.firsts[r])
         ncols = B * prog.slots[r]
         cols = None                                                  # every column live

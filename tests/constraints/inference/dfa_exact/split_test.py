@@ -17,6 +17,8 @@ import pyjuice.nodes.distributions as dists
 from pyjuice.constraints.inference.dfa_exact.kernels import sum as lifted_sum
 from pyjuice.nodes import inputs, multiply, summate
 
+pytestmark = pytest.mark.usefixtures("wide_sums")                                  # (whatever the columns: the light kernel is light_sum_test.py's)
+
 V = 3
 DEV = torch.device("cuda:0")
 KINDS = {"hmm": 6, "hmm_untied": 6, "hmm_block_sparse": 6, "left_linear": 6, "pd": 6, "pd_prod_dominated": 6,

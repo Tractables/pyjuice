@@ -292,7 +292,7 @@ def _rect_product_exact(ap, a0, a_stride, a_slot, a_pos, a_ncols, bp, b0, b_stri
 def compact_tiles(rows: int, cols: int):
     """``(TM, TN, TK, warps)`` of a compact ``block @ block`` launch whose samples have at most ``rows`` and ``cols``
     live columns at its outputs' ends (see :func:`_block_block_compact_kernel`)."""
-    return (32, 32, 16, 4) if max(rows, cols) >= 32 else (16, 16, 16, 2)
+    return (32, 32, 16, 4) if rows >= 32 or cols >= 32 else (16, 16, 16, 2)
 
 
 @triton_jit

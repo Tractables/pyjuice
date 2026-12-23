@@ -33,7 +33,7 @@ from ...kernels.common import SUM, tensor
 from ...kernels.prod import run_products as products
 from ...kernels.prod_top_down import run_top_down
 from ...kernels.score import run_class_weights
-from ...kernels.sum import (dense_sum_top_down, fill_dead_rows, fused_sum_top_down, narrow, per_sample_dense_sum_top_down, query_weights,
+from ...kernels.sum import (dense_sum_top_down, fill_dead_rows, fused_sum_top_down, light, narrow, per_sample_dense_sum_top_down, query_weights,
                             sample_spans, stacked_weights)
 
 
@@ -135,7 +135,7 @@ def run_backward(backend, bufs: dict, flows: dict, plan, x: torch.Tensor, missin
                 weights = dict(class_weights, rows = native.AskedRows(class_weights["rows"], asked))
         if kind == "dense":
             block_size, runs = what
-            _dense(runs, once_, block_size, elem_first, ew)
+            _dense(runs, once_, block_size, elem_first, ew, layout)
         elif kind == "fused":
             block_size, cbs, tables, idx = what
             _fused(tables, idx, once_, block_size, cbs, elem_first, ew, layout, count)
@@ -164,11 +164,19 @@ def run_backward(backend, bufs: dict, flows: dict, plan, x: torch.Tensor, missin
                 run_class_weights([tuple(what[:3])], weights, prog, (temp, tw), element_flows, temp_flows, node_mars, liveness, elem_first, ew, B, srcs, td.once_iv, regions,
                                   compact = layout, tflow_width = fw, inside = mars is not None)
 
-    def _dense(runs, once_, block_size, elem_first, ew):
-        """A sum layer's dense runs, once or per sample."""
+    def _dense(runs, once_, block_size, elem_first, ew, layout):
+        """A sum layer's dense runs, once or per sample: over few columns a light launch each (:mod:`...kernels.sum.light`)."""
         nf, nb = (pf["flows"], 1) if once_ else (node_flows, nbatch)
         offsets, rwidths = (pf["offset"], pf["width"]) if once_ else (f_offsets, f_widths)
-        for r, c0, E, piece, blocks, key, add in runs:
+        for run in runs:
+            r, c0, E, piece, blocks, key, add = run
+            pruned = liveness if not once_ and compact is None else None
+            most = nb * prog.slots[r] if once_ or compact is None else layout.lanes([prog.reg_iv_all[r]])
+            if most == 0:
+                continue
+            if light.top_down_run(prog, run, block_size, element_flows, nf, params, once if once_ else fregions, elem_first, ew, nb, most, pruned):
+                continue
+            light.leave()
             ncols = nb * prog.slots[r]
             cols = None
             if not once_ and compact is not None:        # a compact row's lanes, in order

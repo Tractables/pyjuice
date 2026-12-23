@@ -424,7 +424,8 @@ def test_shared_rows_are_exact_whatever_the_keys(kind, storage, pattern, build_p
 def test_the_querys_host_arrays_are_numpys(seed):
     """A conditional's host arrays (numba) are numpy's formulas: every target's row (`_target_rows`: a running count,
     sample by sample), the targets' number and positions; every column's row of a row group's positions
-    (`_column_rows`, -1 off the targets); and the host evidence (`_host_evidence`): the tokens (0 where missing), their
+    (`_column_rows`, -1 off the targets); the target columns by row group (`_columns`; no answer for a target position
+    of none); and the host evidence (`_host_evidence`): the tokens (0 where missing), their
     classes (int32, -1 where missing; a negative token's from the vocabulary's end) and the missing flags, or the first
     token out of the vocabulary, flat."""
     from pyjuice.constraints.inference.dfa_exact.queries.conditional import _column_rows, _host_evidence, _target_rows
@@ -438,6 +439,20 @@ def test_the_querys_host_arrays_are_numpys(seed):
     pos = np.nonzero(positions)[0]
     for part in (pos, pos[::2]):
         assert np.array_equal(_column_rows(tgt, rank, part), np.where(tgt[:, part], want[:, part], -1).T.ravel())
+    group_of, rows = rng.integers(0, 4, n).astype(np.int64), rng.integers(1, 9, 4).astype(np.int64)
+    ok, which, starts, col, K, col_pos, col_K, col_first, group_first = QC._columns(positions, group_of, rows, B)
+    groups = [(g, np.nonzero(positions & (group_of == g))[0]) for g in np.unique(group_of[positions])]
+    first = np.cumsum([0] + [p.size * B for _, p in groups])
+    assert ok and which.tolist() == [g for g, _ in groups] and np.array_equal(group_first, first) and np.array_equal(starts * B, first)
+    assert np.array_equal(col_pos, np.concatenate([p for _, p in groups] + [np.zeros(0, dtype = np.int64)]))
+    assert np.array_equal(col_K, np.repeat(rows[group_of[col_pos]], B)) and np.array_equal(col_first, np.repeat(first[:-1], [p.size * B for _, p in groups]))
+    want_col = np.full(n, -1)
+    want_col[col_pos] = np.arange(col_pos.size) * B
+    assert np.array_equal(col, want_col) and np.array_equal(K, np.where(positions, rows[group_of], 0))
+    if positions.any():
+        none = group_of.copy()
+        none[rng.choice(np.nonzero(positions)[0])] = -1
+        assert not QC._columns(positions, none, rows, B)[0]
     token_class = rng.integers(0, 50, V).astype(np.int64)
     data = rng.integers(-V, V, (B, n)).astype(np.int64)
     x, cls, m, bad = _host_evidence(miss, data, token_class)

@@ -10,11 +10,15 @@ import math
 # eager step. Same formulas, so the same values. Kernels keep using Triton's (these are plain Python).
 
 def host_cdiv(x: int, y: int) -> int:
+    if type(x) is not int and hasattr(x, "cdiv"):                       # (a number that notes what it is used for, see `pyjuice.utils.launches.Count`)
+        return x.cdiv(y)
     return (x + y - 1) // y
 
 
 def host_next_power_of_2(n: int) -> int:
     """The smallest power of 2 >= `n` (as `triton.next_power_of_2`, including its 0 for 0)."""
+    if type(n) is not int and hasattr(n, "next_power_of_2"):            # (as in `host_cdiv`)
+        return n.next_power_of_2()
     n -= 1
     n |= n >> 1
     n |= n >> 2
