@@ -180,27 +180,42 @@ def test_as_the_passes(precision, monkeypatch):
 @pytest.mark.parametrize("sizes, block, states", [([16] * 6, 4, 6), ([64] * 6, 8, 6), ([256] * 5, 16, 6), ([96] * 5, 8, 45), ([32] * 5, 8, 45)])
 @pytest.mark.parametrize("gap", [30.0, 60.0, 120.0])
 def test_ways_far_apart(sizes, block, states, gap):
-    """Two kinds of latents that never turn into each other, the odd ones behind by ``gap`` bits at the root and by 40 more a token: in one
-    half of the samples a token that the others lack comes at the end, or in the middle, and what the odd ones alone make is all there is."""
-    chain = Plain(sizes, 8, block = block, tied = False, seed = 3, perturbation = 1.0)
+    """Two kinds of latents, those of odd numbers far behind the others."""
+    two_kinds(Plain(sizes, 8, block = block, tied = False, seed = 3, perturbation = 1.0), lambda N: torch.arange(N, device = DEV) % 2 == 1, states, gap)
+
+
+@pytest.mark.parametrize("behind", [slice(128, 256), slice(0, 128), slice(100, 104), slice(252, 256)])
+def test_a_part_far_behind(behind):
+    """... and those of one part of them: whichever threads have these tell that a sum lost them."""
+    def second(N):
+        out = torch.zeros(N, dtype = torch.bool, device = DEV)
+        out[behind] = True
+        return out
+    two_kinds(Plain([256] * 5, 8, block = 16, tied = False, seed = 3, perturbation = 1.0), second, 6, 120.0)
+
+
+def two_kinds(chain, second, states, gap):
+    """Latents of two kinds (``second(N)``: which of ``N`` are of the second) that never turn into each other, the second behind by ``gap`` bits at the root and by 40 more
+    a token: in one half of the samples a token that the first lacks comes at the end, or in the middle, and what the second alone makes is all there is."""
     n, V = chain.n, chain.V
     dfa = random_automaton(V, states, 5, 2, dead = 0.0)
     with torch.no_grad():
         for t, ns in enumerate(chain.sums):
             a, b = ns._param_range
-            w = chain.pc.params[a:b].view(-1, ns.ch_block_size, ns.block_size)                                            # [blocks, children, nodes]
+            w = chain.pc.params[a:b].view(ns.num_node_blocks, -1, ns.ch_block_size, ns.block_size)                        # [node blocks, child blocks, children, nodes]
+            child = second(w.size(1) * w.size(2)).view(w.size(1), w.size(2))
             if t == 0:
-                w[:, 1::2] *= 2.0 ** -gap
+                w *= torch.where(child, 2.0 ** -gap, 1.0)[None, :, :, None]
             else:
-                w[:, ::2, 1::2] = 0.0
-                w[:, 1::2, ::2] = 0.0
+                w *= child[None, :, :, None] == second(w.size(0) * w.size(3)).view(w.size(0), w.size(3))[:, None, None]
         for t, leaf in enumerate(chain.leaves):
             for layer in chain.pc.input_layer_group:
                 if leaf in layer.nodes:
                     a, b = leaf._param_range
                     p = layer.params[a:b].view(-1, V)
-                    p[1::2] *= 2.0 ** -40
-                    p[::2, 7] = 0.0
+                    of = second(p.size(0))
+                    p[of] *= 2.0 ** -40
+                    p[~of, 7] = 0.0
     truth = Truth(chain, dfa)
     x = torch.randint(0, 7, (6, n), generator = torch.Generator().manual_seed(0))
     x[0, -1] = x[1, n // 2] = x[2, 0] = 7
@@ -214,6 +229,28 @@ def test_ways_far_apart(sizes, block, states, gap):
             ask(d, truth, x, missing, None)
             total, _ = truth(x, missing, [])
             assert float(total[:3].max()) < -gap / 1.5 and torch.isfinite(total[:3]).any()
+
+
+@pytest.mark.parametrize("sizes, block", [([16] * 6, 4), ([64] * 6, 8), ([256] * 5, 16)])
+@pytest.mark.parametrize("zeros, far", [(0.7, False), (0.97, False), (0.9, True)])
+def test_exact_zeros(sizes, block, zeros, far):
+    """Transitions and probabilities of tokens that are 0, most of them: what no way leads to is impossible, not improbable -- also beside
+    numbers a hundred bits under the others (``far``), of which some sums are made alone."""
+    chain, g = Plain(sizes, 12, block = block, tied = False, seed = 5), torch.Generator(device = DEV).manual_seed(5)
+    with torch.no_grad():
+        p = chain.pc.params
+        p[torch.rand(p.shape, device = DEV, generator = g) < zeros] = 0.0
+        p[torch.rand(p.shape, device = DEV, generator = g) < (0.3 if far else 0.0)] *= 2.0 ** -60
+        for layer in chain.pc.input_layer_group:
+            q = layer.params
+            q[torch.rand(q.shape, device = DEV, generator = g) < zeros] = 0.0
+            q[torch.rand(q.shape, device = DEV, generator = g) < (0.3 if far else 0.0)] *= 2.0 ** -70
+    dfa = random_automaton(chain.V, 8, 6, 9, dead = 0.1)
+    truth, cc = Truth(chain, dfa), jc.compile(dfa, chain.pc)
+    with cc.decoder(precision = "fp32") as d:
+        for x, missing, targets in questions(dfa, chain.n, 4, 14, 11):
+            ask(d, truth, x, missing, targets)
+            assert not d._passes
 
 
 @pytest.mark.parametrize("H, where", [(256, slice(200, 256)), (256, slice(0, 12)), (512, slice(300, 316)), (64, slice(60, 64))])
@@ -308,6 +345,40 @@ def test_many_columns(H, S):
         for x, missing, targets in questions(dfa, chain.n, 2, 7, 4):
             ask(d, truth, x, missing, targets)
             assert not d._passes
+
+
+@pytest.mark.parametrize("H", [16, 256])
+def test_many_ways(H):
+    """Hundreds of classes that lead on in hundreds of ways, as a JSON schema's do: a target is told those that differ between its columns, or
+    makes all of them, shared among CTAs; its candidates, its log marginal, the passes' scoring kernel."""
+    chain, V, S = Plain([H] * 6, 400, seed = 7, block = 8), 400, 40
+    g = torch.Generator().manual_seed(7)
+    delta = torch.randint(0, S, (S + 1, V), generator = g)
+    delta[torch.rand(S + 1, V, generator = g) < 0.8] = S
+    delta[S] = S
+    dfa = jc.DFA(V, torch.arange(V) // 2, delta[:, ::2], 0, list(range(0, S, 3)))
+    truth, shared = Truth(chain, dfa), set()
+    for most in (1 << 60, -1):
+        with pytest.MonkeyPatch.context() as m, jc.compile(dfa, chain.pc).decoder(precision = "fp32") as d:
+            m.setattr(prefix, "SCORE_MOST", most)
+            for x, missing, targets in questions(dfa, chain.n, 3, 10, 9):
+                ask(d, truth, x, missing, targets, few = torch.randint(0, V, (x.size(0), 60), generator = g))
+                assert not d._passes
+                shared.add(d._sweep.sweep.launched[-1][5] > (H + 127) // 128)
+    assert shared == {True, False}
+
+
+def test_short_of_shared_memory():
+    """Many latents under many columns and sets of classes: fewer rows at once, the weights where they lie."""
+    chain, S = Plain([1024] * 4, 90, seed = 3, block = 8), 150
+    dfa = random_automaton(90, S, 90, 3, dead = 0.0)
+    truth, cc, ways = Truth(chain, dfa), jc.compile(dfa, chain.pc), set()
+    with cc.decoder(precision = "fp32") as d:
+        for x, missing, targets in questions(dfa, chain.n, 1, 6, 4):
+            ask(d, truth, x, missing, targets)
+            assert not d._passes
+            ways |= {(q[1], q[2]) for q in d._sweep.sweep.launched if q[3]}
+    assert any(rows < 16 for rows, _ in ways) and any(not kept for _, kept in ways), ways
 
 
 @pytest.mark.parametrize("H, B", [(16, 130), (64, 70), (256, 25)])

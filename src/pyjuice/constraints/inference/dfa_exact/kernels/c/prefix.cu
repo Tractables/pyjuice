@@ -659,5 +659,5 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     py::class_<Columns, std::shared_ptr<Columns>>(m, "Columns")
         .def(py::init<const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, torch::Device>());
     m.attr("COLUMNS") = (int)COLUMNS; m.attr("INPUTS") = (int)INPUTS;
-    py::class_<Sweep>(m, "Sweep").def("bind", &Sweep::bind).def("limit", &Sweep::limit).def("answer", &Sweep::answer).def("forget", &Sweep::forget).def_readonly("high", &Sweep::high).def_readonly("low", &Sweep::low).def_readonly("freed", &Sweep::freed);
+    py::class_<Sweep>(m, "Sweep").def("bind", &Sweep::bind).def("limit", &Sweep::limit).def("answer", &Sweep::answer).def("forget", &Sweep::forget).def_readonly("launched", &Sweep::launched);
 }
