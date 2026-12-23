@@ -203,10 +203,11 @@ def get_chain_module():
 _px_modules = {}
 
 
-def get_prefix_module(gated: bool = False, circuits: bool = False):
+def get_prefix_module(gated: bool = False, circuits: bool = False, wide: bool = False):
     """The queries of a plain chain (``prefix.cu``), its own extension, or None if it is unavailable (warns once): those queries then run as every
-    other. ``gated``: the same kernels under a session's gates; ``circuits``: any circuit's (``regions.cuh``): extensions of their own, so that the plain ones cost nothing more."""
-    kind = "_gated" if gated else "_regions" if circuits else ""
+    other. ``gated``: the same kernels under a session's gates; ``circuits``: any circuit's (``regions.cuh``); ``wide``: a plain chain's under an automaton of many columns (``wide.cuh``):
+    extensions of their own, so that the plain ones cost nothing more."""
+    kind = "_gated" if gated else "_regions" if circuits else "_wide" if wide else ""
     if kind in _px_modules:
         return _px_modules[kind]
     _px_modules[kind] = None
@@ -217,7 +218,7 @@ def get_prefix_module(gated: bool = False, circuits: bool = False):
     if CUDA_HOME is None or cc < (8, 0):
         return None
     from pyjuice.utils.cuda_ext import jit_load
-    name, define = f"pyjuice_dfa_exact_prefix{kind}_cuda", {"": [], "_gated": ["-DPJ_GATED=1"], "_regions": ["-DPJ_CIRCUITS=1"]}[kind]
+    name, define = f"pyjuice_dfa_exact_prefix{kind}_cuda", {"": [], "_gated": ["-DPJ_GATED=1"], "_regions": ["-DPJ_CIRCUITS=1"], "_wide": ["-DPJ_WIDE=1"]}[kind]
     try:
         _px_modules[kind] = jit_load(name, sources = [os.path.join(_THIS_DIR, "prefix.cu")],
                                      extra_cuda_cflags = ["-O3", f"-arch=sm_{cc[0]}{cc[1]}", "-DNDEBUG"] + define, verbose = False)

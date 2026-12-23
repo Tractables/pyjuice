@@ -175,5 +175,9 @@ class Circuit:
         """From how large a question on it is the passes' to answer (:data:`LARGE`)."""
         return LARGE
 
+    def sweeps(self) -> bool:
+        """Whether a session's questions are these kernels' (:meth:`.prefix.Chain.sweeps`)."""
+        return self.columns is not None
+
     def gated(self) -> None:
         """No kernels under a session's gates (:meth:`.prefix.Chain.gated`)."""

@@ -11,7 +11,7 @@ import pytest
 import torch
 
 import pyjuice.constraints as jc
-from pyjuice.constraints.inference.dfa_exact.queries import prefix
+from pyjuice.constraints.inference.dfa_exact.queries import prefix, wide
 
 from .conftest import categorical_probs, sum_weights
 from .prefix_test import CIRCUITS, DEV, INF, Plain, close, random_automaton, strings
@@ -155,7 +155,7 @@ def test_random_questions(circuit, seed, monkeypatch):
     chain = SWEEPS[circuit](seed)
     dfa = random_automaton(chain.V, [5, 12, 30, 20][seed], [4, 9, 16, 30][seed], [17, 11, 12, 13][seed], dead = [0.3, 0.1, 0.4, 0.2][seed], initial = [0, 3, 0, 1][seed])
     truth, g, cc = Truth(chain, dfa), torch.Generator().manual_seed(seed), jc.compile(dfa, chain.pc)
-    assert cc.backend.prefixes.columns is not None
+    assert cc.backend.prefixes.sweeps()
     with cc.decoder(precision = "fp32") as d:
         for k, (x, missing, targets) in enumerate(questions(dfa, chain.n, [1, 4, 7, 3][seed] if circuit != "many" else 1, 16, seed)):
             few = torch.randint(-1, chain.V + 3, [(11,), (x.size(0), 5), (x.size(0), chain.n, 37)][k % 3], generator = g, device = "cpu", dtype = torch.long if k % 2 else torch.int32)
@@ -346,7 +346,7 @@ def test_many_columns(H, S):
     dfa = random_automaton(60, S, 24, 6, dead = 0.02)
     truth = Truth(chain, dfa)
     cc = jc.compile(dfa, chain.pc)
-    assert cc.backend.prefixes.columns is not None
+    assert cc.backend.prefixes.sweeps()
     with cc.decoder(precision = "fp32") as d:
         for x, missing, targets in questions(dfa, chain.n, 2, 7, 4):
             ask(d, truth, x, missing, targets)
@@ -532,14 +532,16 @@ def test_masks_and_errors():
 
 
 def test_which_automata(monkeypatch):
-    """The sweeps take automata of at most 256 states at any boundary; the passes begin a session under wider ones, the walks go on."""
+    """Of at most 256 states at any boundary, or of some thousands (``wide_test``); the passes begin a session under wider ones, and the walks go on."""
     chain = CIRCUITS["tied"](2)
     of = lambda dfa: jc.compile(dfa, chain.pc).backend.prefixes
     assert of(random_automaton(chain.V, 8, 6, 1)).columns is not None
-    wide = random_automaton(chain.V, 1500, 30, 1, dead = 0.0)
-    assert of(wide) is not None and of(wide).columns is None
-    x, n = strings(wide, 2, chain.n, 0), chain.n
-    with jc.compile(wide, chain.pc).decoder(precision = "fp32") as d:
-        for p in range(n):
-            close(d.conditional(x, (torch.arange(n) >= p)[None].expand(2, n), targets = [p]), chain.exact(wide, x.to(DEV), p)[1])
-            assert d._passes == (p == 0)
+    many = random_automaton(chain.V, 1500, 30, 1, dead = 0.0)
+    assert of(many) is not None and of(many).columns is None
+    x, n = strings(many, 2, chain.n, 0), chain.n
+    for most in (wide.COLUMNS, 1000):
+        monkeypatch.setattr(wide, "COLUMNS", most)
+        with jc.compile(many, chain.pc).decoder(precision = "fp32") as d:
+            for p in range(n):
+                close(d.conditional(x, (torch.arange(n) >= p)[None].expand(2, n), targets = [p]), chain.exact(many, x.to(DEV), p)[1])
+                assert d._passes == (most == 1000 and p == 0)

@@ -62,7 +62,7 @@ __device__ __forceinline__ float max4(float4 a) { return fmaxf(fmaxf(a.x, a.y), 
 __device__ __forceinline__ float4 logp4(float4 a) { return make_float4(logp(a.x), logp(a.y), logp(a.z), logp(a.w)); }
 // An input's exponential from here on, times any normal parameter, is a normal number: a row's sums, all of whose inputs' are, or none (0), have lost nothing, and a sum of 0 has no term
 constexpr float KEPT = 0x1p24f;
-// GATED: a sum from here on is sure whatever of a parameter times a gate was no normal number: each less than 2^100 2^-126
+// A sum from here on is sure whatever of its terms were no normal numbers before they were made 2^100 times as large: each less than 2^100 2^-126 (GATED: a parameter times a gate; `steps.cuh`)
 constexpr float SURE2 = 0x1p12f;
 __device__ __forceinline__ float amount0(float x, float m) { return m <= LOW ? 0.f : amount(x, m); }
 __device__ __forceinline__ float4 amount4(float4 a, float m) { return make_float4(amount0(a.x, m), amount0(a.y, m), amount0(a.z, m), amount0(a.w, m)); }
@@ -656,6 +656,7 @@ struct Columns {
     std::vector<short> jump; std::vector<int> sign, set_ptr, set_items;  // the next column by a sign [n][signs][W] (-1: none); a class's sign [C]; the classes of the sets, then of the signs, as SETS reads them
     torch::Tensor d_jump, d_sign, d_ptr, d_items;                        // on the device
     const short* leads(int t, int k) const { return jump.data() + ((int64_t)t * signs + sign[k]) * W; }
+    Columns() = default;                                                 // (one that says it otherwise: `wide.cuh`)
 
     // columns int64 [n][W + 1], steps int32, jump int16 [n][signs][W], sign int16 [C], ptr int32 [sets + signs + 1], items int32; on the host
     Columns(const torch::Tensor& columns, const torch::Tensor& steps, const torch::Tensor& jumps, const torch::Tensor& signs_of, const torch::Tensor& ptr, const torch::Tensor& items, torch::Device dev)
@@ -757,8 +758,8 @@ struct Sweep {
 };
 
 using SweepKernel = void (*)(SweepArgs);
-#if PJ_CIRCUITS
-SweepKernel sweep_kernel(bool, int) { return nullptr; }                  // (none of a chain's)
+#if PJ_CIRCUITS || PJ_WIDE
+SweepKernel sweep_kernel(bool, int) { return nullptr; }                  // (none of these)
 #else
 SweepKernel sweep_kernel(bool solo, int J) { return solo ? pf_sweep_kernel<true, ALONE> : J == 16 ? pf_sweep_kernel<false, 16> : J == 32 ? pf_sweep_kernel<false, 32> : pf_sweep_kernel<false, 64>; }
 #endif
@@ -798,7 +799,7 @@ struct Question {
 
     Question(Sweep& s) : s(s), h(*s.c), f(*s.a), n(s.c->n), W(s.a->W), apart(GATED && s.gates.defined() && s.gates.size(0) > 1) { for (const Level& v : h.levels) K = std::max(K, v.N); }
     Mask& at(int l, int64_t b) { return live[l * B + b]; }
-    // what a circuit of another shape says of itself (`regions.cuh`)
+    // what a circuit of another shape (`regions.cuh`), or an automaton of many columns (`wide.cuh`), says of itself
     virtual ~Question() = default;
     virtual std::pair<int, int> room(bool solo, int J, int smem) const { return room_for(reinterpret_cast<const void*>(sweep_kernel(solo, J)), smem); }
     virtual bool all_columns() const { return false; }                   // whether it reads what is live at every boundary
@@ -1017,7 +1018,9 @@ struct Question {
     std::vector<int> first_entry, map_of; std::vector<short> maps;       // a target's first vector among its group's; the map from the classes to its ways (-1: nowhere): one of these [..][C], where they are not the signs' own
     std::vector<int> way_of, spot; int64_t telling = 0;                  // (scratch: a sign's way; a way's, by the hash of what it leads to); the steps taken to tell ways apart
     int wide = WIDE, share = 1 << 20, across = 1, blocks = 1, aseg = 0;
-    bool by_way() const { return f.signs > SIGNS; }
+    virtual bool by_way() const { return f.signs > SIGNS; }
+    virtual int asks() const { return heads.size(); }                    // how many targets there are; and what their CTAs are told
+    virtual void asks_write(int* to) const { for (size_t r = 0; r < heads.size(); r++) std::copy(columns[r].begin(), columns[r].end(), std::copy(heads[r].begin(), heads[r].end(), to + (int64_t)r * aseg)); }
 
     // The distinct ways in which the signs lead from the columns `above` of boundary t to those `below`, a sign of each to `q`: how many. A sign's to way_of (-1: nowhere)
     int ways_of(int t, const int* above, int na, const Mask& below, std::vector<int>& q) {
@@ -1138,7 +1141,7 @@ struct Question {
     // ---- all of it in one copy, with what the scores are told; one block for that and for all that the kernels leave one another
     torch::Tensor block, ln, cand; int64_t a_few = 0, a_row = 0, a_place = 0, a_from = 0, a_maps = 0; bool in_order = true, any_few = false; int* told = nullptr; float *total = nullptr, *logs = nullptr, *vec = nullptr, *top = nullptr, *sums = nullptr;
     // the tokens that can come at every target, where each has a class of its own and they are FEWEST at most (else -2)
-    std::vector<int> few() {
+    virtual std::vector<int> few() {
         std::vector<int> out;
         for (auto& [g, ts] : targets) for (const Target& o : ts) {
             int may[FEWEST], many = 0;
@@ -1168,7 +1171,7 @@ struct Question {
             only = few();
             for (const auto& [g, ts] : targets) for (const Target& o : ts) from.push_back(o.b * cand.stride(0) + o.t * cand.stride(1));
         }
-        const int count_of = heads.size(), sums_of = totals();
+        const int count_of = asks(), sums_of = totals();
         int64_t hold = 0, ints = walks_told(hold);
         const int64_t a_asked = ints;
         a_few = a_asked + (int64_t)count_of * aseg; a_row = a_few + (any_few ? (int64_t)only.size() : 0); a_place = a_row + 2 * R; a_from = (a_place + R + 1) & ~1ll; a_maps = a_from + 2 * (int64_t)from.size();
@@ -1176,7 +1179,7 @@ struct Question {
         s.words.resize(ints);
         int* const w = s.words.data();
         walks_write(w);
-        for (int r = 0; r < count_of; r++) std::copy(columns[r].begin(), columns[r].end(), std::copy(heads[r].begin(), heads[r].end(), w + a_asked + (int64_t)r * aseg));
+        asks_write(w + a_asked);
         if (any_few) std::copy(only.begin(), only.end(), w + a_few);
         for (int r = 0; r < R; r++) { w[a_row + 2 * r] = map_of[r]; w[a_row + 2 * r + 1] = first_entry[r]; }
         std::copy(place.begin(), place.end(), w + a_place);
@@ -1223,7 +1226,7 @@ struct Question {
             TORCH_CHECK(e == cudaSuccess, "a sweep's launch: ", cudaGetErrorString(e));
         }
     }
-    virtual int totals() const { return heads.size(); }                  // how many sums there are to tell
+    virtual int totals() const { return asks(); }                        // how many sums there are to tell
     void keep() {
         if (!fits) { s.over.assign(n * B, Mask{}); s.under.assign(n * B, Mask{}); }
         for (int l = high + 1; l <= last; l++) std::copy_n(&at(l, 0), B, &s.over[l * B]);

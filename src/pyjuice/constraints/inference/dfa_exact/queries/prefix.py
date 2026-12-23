@@ -13,10 +13,11 @@ probability; the host plans nothing but which states of the automaton the sample
 A walk answers a session's conditionals of the token after every row's prefix, and the marginals of prefixes, all of one length,
 wherever the values it reads are held.
 
-Any other question, and the first one (:class:`Sweep`), under an automaton of at most 256 states at any boundary: what is observed and what
-is asked for may be any variables, others for every row. What stands above and below the latents under a query's evidence is made by one
-launch that walks along the chain both ways, over the variables between what changed since the session's last question and what is asked
-for; the rest is kept, and what stands below with nothing observed for the session.
+Any other question, and the first one (:class:`Sweep`): what is observed and what is asked for may be any variables, others for every row.
+What stands above and below the latents under a query's evidence is made by one launch that walks along the chain both ways, over the
+variables between what changed since the session's last question and what is asked for; the rest is kept, and what stands below with nothing
+observed for the session. Under an automaton of at most 256 states at any boundary a few CTAs make a step of it (``kernels/c/sweep.cuh``);
+under one of more, up to :data:`.wide.COLUMNS`, many do, each some states' (``kernels/c/wide.cuh``, :mod:`.wide`).
 
 A chain's sums may be gated (:class:`pyjuice.parameterizations.BlockScale`). A session without gates is a plain one; one with gates asks everything of sweeps (:meth:`Chain.gated`), whose
 steps weigh the sums' parameters by them. Gates of its own make what stands below a sample's alone, with nothing observed too.
@@ -39,6 +40,7 @@ from pyjuice.utils.fast_inference import param_copies_allowed
 from ..kernels.score import score_group, score_tables
 from ..kernels.transitions import enumerated_args
 from .backend.forward import PRECISIONS
+from . import wide
 from .chain import _column_steps, _first_places, _most_columns, _one_to_one, _same_sets, _steps, live_moves
 
 #: The walks serve where they can; off: the passes
@@ -53,6 +55,8 @@ SCORE_MOST = 1 << 27
 #: The most latents times latents times rows (a sample's columns) of a sum that a sweep makes: of more the passes' kernels, which read a sum's
 #: parameters once for more rows, are as fast
 SWEEP_LARGE = 1 << 30
+#: ... and the most of all its sums together under an automaton of many columns (:mod:`.wide`)
+WIDE_LARGE = 1 << 37
 #: The most entries of the tables of an automaton that a sweep steps by (a state's or a boundary's columns times classes), and the share of the device's memory
 #: that the values of its queries may take
 TABLES, SHARE = 1 << 25, 1 / 8
@@ -169,23 +173,31 @@ class Chain:
         self._levels, self._device, self._gated = levels, backend.device, None
         self._rest, self._tables = automaton_of(backend, moves, mod.COLUMNS if all(level[10] > 0 for level in levels) else 0)       # (a session's other questions: a sweep's, where the automaton is one for it)
         self.kernels, self.columns = self._of(mod)
+        self._backend_of_wide, self._wide = (backend, moves) if self._tables is None and all(level[10] > 0 for level in levels) else None, None
 
-    def _of(self, mod) -> tuple:
+    def _of(self, mod, plain: bool = True) -> tuple:
         """The circuit and the automaton, and its columns (None: they are too many), as the kernels of ``mod`` hold them."""
         levels = [mod.Level(*level) for level in self._levels]
         for level, gate in zip(levels, self.gates):
             if gate is not None:
                 level.gate(*gate[1:])
-        return mod.Chain(levels, *self._rest), None if self._tables is None else mod.Columns(*self._tables, self._device)
+        return mod.Chain(levels, *self._rest), None if self._tables is None or not plain else mod.Columns(*self._tables, self._device)
 
     def session(self, gates = None):
         """The kernels' side of a session's questions of any kind (``gates``: under a session's)."""
+        if gates is None and self.columns is None:
+            kernels, table = self.wide()
+            return table.session(kernels)
         kernels, columns = (self.kernels, self.columns) if gates is None else self.gated()
         return kernels.sweep(columns)
 
     def large(self) -> int:
-        """From how large a question on it is the passes' to answer (:data:`SWEEP_LARGE`)."""
-        return SWEEP_LARGE
+        """From how large a question on it is the passes' to answer (:data:`SWEEP_LARGE`, :data:`WIDE_LARGE`)."""
+        return SWEEP_LARGE if self.columns is not None else WIDE_LARGE
+
+    def sweeps(self) -> bool:
+        """Whether a session's other questions than those of a prefix are a sweep's."""
+        return self.columns is not None or self.wide() is not None
 
     def gated(self) -> Optional[tuple]:
         """The same for sweeps under a session's gates, whose kernels are a module of their own (made at the first), or None: no such module, or no sweeps."""
@@ -194,6 +206,21 @@ class Chain:
             mod = None if self._tables is None else get_prefix_module(gated = True)
             self._gated = (None if mod is None else self._of(mod),)
         return self._gated[0]
+
+
+    def wide(self) -> Optional[tuple]:
+        """The kernels of sweeps under an automaton of more columns than :attr:`columns` may have, and the automaton as they read it (a module of their own; made at the first), or None."""
+        if self._wide is None:
+            from ..kernels.c import get_prefix_module
+            tables, mod = None, None
+            if self._backend_of_wide is not None and _most_columns(self._backend_of_wide[0].layout) <= wide.COLUMNS:
+                mod = get_prefix_module(wide = True)
+            if mod is not None:
+                backend, moves = self._backend_of_wide
+                tables = wide.tables_of(backend.layout, backend.token_classes, [a.numpy() for a in moves], mod.MANY)
+            self._wide = (None if tables is None else (self._of(mod, plain = False)[0], mod.Table(*tables, self._device)),)
+            self._backend_of_wide = None
+        return self._wide[0]
 
 
 def emission_of(leaf, t: int, layers: list, score, prog, mod) -> Optional[tuple]:

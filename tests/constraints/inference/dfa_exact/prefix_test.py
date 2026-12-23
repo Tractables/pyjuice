@@ -11,7 +11,7 @@ import torch
 import pyjuice as juice
 import pyjuice.constraints as jc
 import pyjuice.nodes.distributions as dists
-from pyjuice.constraints.inference.dfa_exact.queries import prefix
+from pyjuice.constraints.inference.dfa_exact.queries import prefix, wide
 from pyjuice.nodes import inputs, multiply, summate
 from pyjuice.parameterizations import BlockScale
 
@@ -23,8 +23,9 @@ INF = float("inf")
 
 @pytest.fixture(autouse = True)
 def by_the_walks(monkeypatch):
-    """(The sweeps, which answer any question under an automaton of few states, have tests of their own: ``sweep_test``.)"""
+    """(The sweeps, which answer any question, have tests of their own: ``sweep_test``, ``wide_test``.)"""
     monkeypatch.setattr(prefix, "TABLES", 0)
+    monkeypatch.setattr(wide, "COLUMNS", 0)
 
 
 # -------------------------------------------------------------------------------------------------

@@ -32,12 +32,15 @@
 #include "logs.cuh"
 #include "automaton.cuh"
 
-// This file is three modules (`..c.get_prefix_module`): a plain chain's; the sweeps under a session's gates; any circuit's (`regions.cuh`)
+// This file is four modules (`..c.get_prefix_module`): a plain chain's; the sweeps under a session's gates; any circuit's (`regions.cuh`); a plain chain's sweeps under an automaton of many columns (`wide.cuh`)
 #ifndef PJ_GATED
 #define PJ_GATED 0
 #endif
 #ifndef PJ_CIRCUITS
 #define PJ_CIRCUITS 0
+#endif
+#ifndef PJ_WIDE
+#define PJ_WIDE 0
 #endif
 
 namespace {
@@ -652,6 +655,9 @@ struct Walk {
 #if PJ_CIRCUITS
 #include "regions.cuh"
 #endif
+#if PJ_WIDE
+#include "wide.cuh"
+#endif
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     namespace py = pybind11;
@@ -692,5 +698,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def_readonly("in_size", &Circuit::in_size).def_readonly("out_size", &Circuit::out_size);
     py::class_<Regions>(m, "Regions", local()).def("bind", [](Regions& r, torch::Tensor a, std::vector<torch::Tensor> b, torch::Tensor c, std::vector<torch::Tensor> d, std::vector<int> e, double f, double g, double h) { r.bind(a, b, c, d, e, f, g, h); })
         .def("answer", &Regions::answer).def("forget", &Regions::forget).def_readonly("levels", &Regions::levels).def_readonly("steps", &Regions::steps).def_readonly("work", &Regions::work).def_property_readonly("launched", [](const Regions& r) { return r.launched; });
+#endif
+#if PJ_WIDE
+    m.attr("MANY") = (int)MANY;
+    py::class_<Table, std::shared_ptr<Table>>(m, "Table", local())
+        .def(py::init<const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, torch::Device>())
+        .def("session", [](std::shared_ptr<Table> t, std::shared_ptr<Chain> c) { Wide w; w.c = c; w.a = t; w.t = t; return w; });
+    py::class_<Wide>(m, "Wide", local()).def("bind", [](Wide& w, torch::Tensor a, std::vector<torch::Tensor> b, torch::Tensor c, std::vector<torch::Tensor> d, std::vector<int> e, double f, double g, double h) { w.bind(a, b, c, d, e, f, g, h); })
+        .def("answer", &Wide::answer).def("forget", &Wide::forget).def_readonly("levels", &Wide::levels).def_readonly("steps", &Wide::steps).def_readonly("work", &Wide::work).def_property_readonly("launched", [](const Wide& w) { return w.launched; });
 #endif
 }
