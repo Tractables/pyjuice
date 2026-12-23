@@ -90,19 +90,7 @@ template <int F> __device__ __forceinline__ void fold(float (&a)[16], int p, int
         for (int i = 0; i < m; i++) { const float give = up ? a[i] : a[i + m], keep = up ? a[i + m] : a[i]; a[i] = keep + shx(give, d << shift); }
     }
 }
-// log2 of the sum over k < n of 2^x[by k] c[M k], in logs
-__device__ __noinline__ float exact_sum(const float* x, int by, const float* c, int M, int n) {
-    Acc e; e.clear();
-    for (int k = 0; k < n; k += 8) {
-        float a[8], t[8];
-#pragma unroll
-        for (int u = 0; u < 8; u++) { a[u] = k + u < n ? x[(long)(k + u) * by] : NEG; t[u] = k + u < n ? __ldg(c + (long)(k + u) * M) : 0.f; }
-#pragma unroll
-        for (int u = 0; u < 8; u++) e.add(a[u] + logp(t[u]));
-    }
-    return e.log();
-}
-// ... of 2^x[by k] c[M k] times the gate of k, by the 2^li `si` apart
+// `exact_sum` of 2^x[by k] c[M k] times the gate of k, by the 2^li `si` apart
 __device__ __noinline__ float exact_sum(const float* x, int by, const float* c, int M, int n, const float* gate, int si, int li) {
     Acc e; e.clear();
     for (int k = 0; k < n; k += 8) {
@@ -1260,9 +1248,9 @@ struct Question {
     }
 
     // ---- the scores
-    template <class T> void scores(const T* table, const Group& now, const torch::Tensor& out) {
+    template <class T> void scores(const T* table, long apart, const Group& now, const torch::Tensor& out) {
         ScoreArgs<T> P{};
-        P.table = table; P.token_class = rd<int>(h.token_class); P.map = by_way() ? reinterpret_cast<const short*>(told + a_maps) : rd<short>(f.d_sign); P.row = told + a_row + 2 * now.first; P.place = in_order ? nullptr : told + a_place + now.first;
+        P.table = table; P.apart = apart; P.token_class = rd<int>(h.token_class); P.map = by_way() ? reinterpret_cast<const short*>(told + a_maps) : rd<short>(f.d_sign); P.row = told + a_row + 2 * now.first; P.place = in_order ? nullptr : told + a_place + now.first;
         P.vec = vec + now.to; P.logs = logs + now.to; P.top = top + now.entry; P.total = total + now.first; P.part = sums + (has(cand) ? now.first : (int64_t)now.first * h.tile_count);
         P.V = h.V; P.N = now.N; P.C = h.C; P.B = now.count; P.out = out.data_ptr<float>() + (in_order ? now.first * out.size(1) : 0);
         if (has(cand)) {
@@ -1274,13 +1262,8 @@ struct Question {
                 P.total = F.out;
             }
             launch(pf_pick_kernel<T>, 0, dim3((P.KC + TILE - 1) / TILE, now.count), P);
-        } else {
-            P.tokens = rd<int>(h.tiles); P.tile_class = rd<int>(h.tile_class); P.Q = samples_at_once(now); P.tiles = h.tile_count;
-            launch(pf_score_kernel<T>, 4 * (P.Q * now.N + WARPS * EIGHT), dim3((now.count + P.Q - 1) / P.Q, h.tile_count), P);
-            launch(pf_even_kernel, 4 * WARPS, dim3((h.V + ROW - 1) / ROW, now.count), EvenArgs{P.part, P.out, P.place, h.V, h.tile_count});
-        }
+        } else score_all(P, h);
     }
-    static int samples_at_once(const Group& now) { return std::max(1, std::min(std::min(now.count, EIGHT), ROOM / now.N)); }
     // the vectors, natural logs, and which of them a class of a row has (-1: none), for another's scoring kernel; a class of one token is its own
     Sweep::Answer vectors(const Group& now) {
         const int C = h.C;
@@ -1305,13 +1288,13 @@ struct Question {
     Sweep::Answer score(const std::vector<torch::Tensor>& tokens) {
         if (!R) return {ln, {}, {}};
         if (!has(cand) && groups.size() == 1) {
-            const Group& now = groups[0].second; const int Q = samples_at_once(now);
+            const Group& now = groups[0].second; const int Q = samples_at_once(now.count, now.N);
             if ((double)h.V * now.N * ((now.count + Q - 1) / Q - 1) > s.most) return vectors(now);
         }
         const torch::Tensor out = torch::empty({(int64_t)R, has(cand) ? cand.size(2) : (int64_t)h.V}, s.f32());
         for (const auto& [g, now] : groups) {
-            const torch::Tensor& table = tokens[g];
-            if (table.scalar_type() == torch::kBFloat16) scores(reinterpret_cast<const u16*>(table.const_data_ptr()), now, out); else scores(rd<float>(table), now, out);
+            const Level& v = h.levels[targets[g][0].t];                  // (the group's variables are of one)
+            numbers_of(tokens[g], s.probs[v.layer], v, [&](const auto* numbers, long apart) { scores(numbers, apart, now, out); });
         }
         return {ln, out, {}};
     }

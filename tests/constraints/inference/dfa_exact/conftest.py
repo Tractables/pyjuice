@@ -914,3 +914,12 @@ def pre(request, monkeypatch):
     if request.param == "always":
         monkeypatch.setattr(_lifted_sum.tile_rules, "PRE_MIN_TILES", 1)
     return request.param
+
+
+@pytest.fixture(params = ["straight", "a table"])
+def scored(request, monkeypatch):
+    """A test's sessions score every token one way (``queries.prefix.Tokens``): straight from the parameters, or from a copy by token."""
+    from pyjuice.constraints.inference.dfa_exact.queries import prefix
+    monkeypatch.setattr(prefix, "STRAIGHT", 1 << 20 if request.param == "straight" else 0)
+    monkeypatch.setattr(prefix, "OFTEN", 0)
+    return request.param

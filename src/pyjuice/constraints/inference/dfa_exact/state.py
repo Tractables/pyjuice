@@ -609,6 +609,10 @@ class State:
             self._token_tables[key] = table
         return table
 
+    def has_token_table(self, group: int, precision: str = "fp32") -> bool:
+        """Whether :meth:`token_table` has it already."""
+        return self._token_tables is not None and (group, self._token_dtype(precision)) in self._token_tables
+
     def _token_dtype(self, precision: str) -> torch.dtype:
         """:meth:`token_table`'s."""
         bf16 = bf16_params_allowed() or self.bf16_tokens is True or \

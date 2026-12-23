@@ -140,7 +140,10 @@ class DFAExactDecoder(Decoder):
     ``bf16_token_table``: whether the conditionals score the tokens against a bfloat16 copy of the token table
     (:meth:`~..state.State.token_table`) -- half the bytes their scoring reads, at the scores' cost: ~2e-4 nats on
     Codpula's and Ctrl-G's circuits (no best token changed), up to ~3e-3 on small ones. "auto" (the default): under
-    ``precision = "tf32"`` or "bf16" (approximate products anyway), not under "fp32"; True / False: always / never.
+    ``precision = "tf32"`` or "bf16" (approximate products anyway), not under "fp32"; True / False: always / never. The
+    kernels of a session's own questions (:mod:`.prefix`, :mod:`.regions`) need no table, of either kind, where they read
+    the parameters themselves (:class:`~.prefix.Tokens`: of few latents, and the first times of a variable with
+    distributions of its own); under True they do as said.
 
     ``memory_budget``: the bytes the inside values the session keeps once -- those of scopes no sample observes,
     computed once and read by every call: decoding left to right, the suffixes after the prefix -- may take

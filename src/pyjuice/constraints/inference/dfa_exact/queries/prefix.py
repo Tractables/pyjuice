@@ -22,8 +22,10 @@ under one of more, up to :data:`.wide.COLUMNS`, many do, each some states' (``ke
 A chain's sums may be gated (:class:`pyjuice.parameterizations.BlockScale`). A session without gates is a plain one; one with gates asks everything of sweeps (:meth:`Chain.gated`), whose
 steps weigh the sums' parameters by them, a few CTAs' under an automaton of up to 256 states at any boundary. Gates of its own make what stands below a sample's alone, with nothing observed too.
 
-What neither takes is the passes'. The answers agree to float rounding: the token tables are the ones the passes score with (bfloat16 at
-their default precision), the rest is fp32. A row adds up to 1 as the passes' do, and a token that is the only one possible has all of it.
+Tokens are scored straight from the parameters where their latents are few, or a variable's are its own and it is asked for the first times, else from the token tables the passes score with (:class:`Tokens`).
+
+What neither takes is the passes'. The answers agree to the rounding of the token tables (bfloat16 at the passes' default precision), all else is fp32. A row adds up to 1 as the passes' do, and a token
+that is the only one possible has all of it.
 """
 
 from __future__ import annotations
@@ -66,6 +68,10 @@ NARROW = 80
 #: The most entries of the tables of an automaton that a sweep steps by (a state's or a boundary's columns times classes), and the share of the device's memory
 #: that the values of its queries may take
 TABLES, SHARE = 1 << 25, 1 / 8
+#: The most latents whose tokens' probabilities the kernels always read straight from the parameters, not from a copy by token (:meth:`~..state.State.token_table`); of more, how often those of a variable that
+#: shares them with no other, before it has a copy: this costs about as much as reading it for three questions, and in a text from left to right there is one. MEASURED (RTX PRO 6000, 151,936 tokens nearly all
+#: possible, us, straight / from a bf16 copy, which takes 37 to make at 64 latents): 64 latents 10 / 27, eight samples 19 / 37; 128 latents 14 / 27, 31 / 39; 256 latents 106 / 31, 176 / 52
+STRAIGHT, OFTEN = 128, 3
 _NONE = torch.Tensor()
 
 
@@ -217,6 +223,10 @@ class Chain:
             self._few = (by_columns(*self._automaton, self._module.COLUMNS) if self._even else None,)
         return None if self._few[0] is None else mod.Columns(*self._few[0], self._device)
 
+    def lies_evenly(self, t: int) -> bool:
+        """Whether variable ``t``'s distributions lie evenly among the parameters."""
+        return self._levels[t][10] > 0
+
     def session(self, gates = None):
         """The kernels' side of a session's questions of any kind (``gates``: under a session's)."""
         if gates is None and self.columns is None:
@@ -309,6 +319,28 @@ def by_columns(layout, classes, moves: tuple, most: int) -> Optional[tuple]:
                                                *automaton.class_lists(begin, members, sign, one.size, classes.items())))
 
 
+class Tokens:
+    """Where a session's kernels read the probabilities of the tokens of a group of variables (``score``: the circuit's :class:`~..kernels.score.ScoreTables`)."""
+
+    def __init__(self, backend, score):
+        self.backend, self.score, self.sizes, self.asked = backend, score, np.bincount(score.group_of, minlength = len(score.rows)), {}
+
+    def of(self, g: int, precision: str, even: bool = True) -> torch.Tensor:
+        """Group ``g``'s table, or :data:`_NONE`: straight from the parameters (``even``: whether those of its latents lie evenly; :data:`STRAIGHT`), unless the session asks for a bf16 table."""
+        state, rows = self.backend.state, self.score.rows[g]
+        if even and state.bf16_tokens is not True:
+            if len(rows) <= STRAIGHT or not param_copies_allowed():
+                return _NONE
+            if self.sizes[g] == 1 and self.asked.get(g, 0) < OFTEN and not state.has_token_table(g, precision):
+                self.asked[g] = self.asked.get(g, 0) + 1
+                return _NONE
+        return self.table(g, precision)
+
+    def table(self, g: int, precision: str) -> torch.Tensor:
+        """Its table in any case."""
+        return self.backend.state.token_table(g, self.score.rows[g], precision)
+
+
 class Sweep:
     """A decoder session's questions of any kind, and what is kept of the last one's values (``chain``: a :class:`Chain`, or a circuit of another shape, :class:`~.regions.Circuit`; ``budget``: the
     bytes it may take, or None; ``gates``: None, or the session's, :class:`~..external_params.block_scale.SessionGates`, of a chain that has the kernels for them: :meth:`Chain.gated`)."""
@@ -317,12 +349,12 @@ class Sweep:
         self.backend, self.chain, self.sweep, self.gates = backend, chain, chain.session(gates), gates
         self.room = SHARE * torch.cuda.get_device_properties(backend.device).total_memory
         self.room = self.room if budget is None else min(self.room, budget)
-        self.groups, self.masses, self.tables = len(chain.score.rows), None, {}         # tables: the token tables made, by precision and group
+        self.groups, self.masses, self.tokens = len(chain.score.rows), None, Tokens(backend, chain.score)
 
     def forget(self):
         """Drop what was made with the parameters as they were."""
         self.sweep.forget()
-        self.masses, self.tables = None, {}
+        self.masses = None
 
     def _bind(self):
         score, pc = self.chain.score, self.backend.pc
@@ -333,15 +365,10 @@ class Sweep:
             self.sweep.gate(self.gates.values, [gate is not None and bool(self.gates.layers[gate[0]]) for gate in self.chain.gates])
 
     def _tables(self, asked: torch.Tensor, precision: str) -> list:
-        """The token tables of the groups of variables that are asked for (:data:`_NONE`: another's); a session that keeps its tables builds one once."""
-        tables = self.tables.get(precision)
-        if tables is None or not param_copies_allowed():
-            tables = self.tables[precision] = [_NONE] * self.groups
-        if any(t is _NONE for t in tables):
-            score = self.chain.score
-            for g in np.unique(score.group_of[asked.numpy().any(axis = 0)]).tolist():
-                if tables[g] is _NONE:
-                    tables[g] = self.backend.state.token_table(g, score.rows[g], precision)
+        """The token tables of the groups of variables that are asked for (:data:`_NONE`: another's, or one read straight from the parameters)."""
+        tables = [_NONE] * self.groups
+        for g in (0,) if self.groups == 1 else np.unique(self.chain.score.group_of[asked.numpy().any(axis = 0)]).tolist():
+            tables[g] = self.tokens.of(g, precision)
         return tables
 
     def answer(self, data: torch.Tensor, missing: torch.Tensor, asked: Optional[torch.Tensor], precision: str, candidates: Optional[torch.Tensor] = None, whole: bool = True) -> Optional[tuple]:
@@ -357,8 +384,9 @@ class Sweep:
         if of is not None:                                              # (`rows`: the vectors by the classes' signs, `of`: which a class of a row has)
             score, dev, at = self.chain.score, self.backend.device, np.nonzero(asked.numpy())[1]
             R, g = of.size(1), int(score.group_of[at[0]])
-            out = torch.empty(R, tables[g].size(0), device = dev)
-            score_group(out, tables[g], rows, of[0], score.rows_t[g], self.masses.table, torch.arange(R, device = dev), self.backend.token_classes, PRECISIONS[precision],
+            table = tables[g] if tables[g] is not _NONE else self.tokens.table(g, precision)
+            out = torch.empty(R, table.size(0), device = dev)
+            score_group(out, table, rows, of[0], score.rows_t[g], self.masses.table, torch.arange(R, device = dev), self.backend.token_classes, PRECISIONS[precision],
                         torch.from_numpy(at).to(dev), enumerated_args(self.backend.program(), self.masses), rep = of[1])
             rows = out
         return total, rows
@@ -368,7 +396,7 @@ class Walk:
     """A decoder session's prefixes as far as its queries have come."""
 
     def __init__(self, backend, chain: Chain):
-        self.backend, self.chain, self.walk, self.bound = backend, chain, chain.kernels.walk(), False
+        self.backend, self.chain, self.walk, self.bound, self.tokens = backend, chain, chain.kernels.walk(), False, Tokens(backend, chain.score)
 
     def forget(self):
         """Drop what was made with the parameters as they were."""
@@ -392,11 +420,12 @@ class Walk:
         if not self.bound:
             self.walk.bind(pc.params, [layer.params for layer in pc.input_layer_group])
             self.bound = True
-        tokens = _NONE if g is None else state.token_table(g, chain.score.rows[g], precision)
-        total, rows, of = self.walk.ask(data.numpy(), p, table["mars"], table["offset"], table["width"], tokens, _NONE if candidates is None else candidates, LARGE,
+        tokens = _NONE if g is None else self.tokens.of(g, precision, chain.lies_evenly(p))
+        total, rows, of = self.walk.ask(data.numpy(), p, table["mars"], table["offset"], table["width"], score, tokens, _NONE if candidates is None else candidates, LARGE,
                                         SCORE_MOST, whole)
         if of is not None:                                              # (`rows`: the class weights, `of`: which a class of a sample has)
             B, prog, masses = of.size(1), self.backend.program(), state.masses(None)
+            tokens = tokens if tokens is not _NONE else self.tokens.table(g, precision)
             out = torch.empty(B, tokens.size(0), device = dev)
             score_group(out, tokens, rows, of[0], chain.score.rows_t[g], masses.table, torch.arange(B, device = dev), self.backend.token_classes,
                         PRECISIONS[precision], torch.tensor([p], device = dev), enumerated_args(prog, masses), rep = of[1])

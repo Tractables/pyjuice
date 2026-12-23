@@ -24,7 +24,7 @@ from pyjuice.constraints.inference.dfa_exact import state as S
 from pyjuice.constraints.inference.dfa_exact.kernels import compact as CP
 from pyjuice.constraints.inference.dfa_exact.kernels.blocks import move_blocks, move_table
 from pyjuice.constraints.inference.dfa_exact.kernels.live import liveness
-from pyjuice.constraints.inference.dfa_exact.queries import decoder as QD
+from pyjuice.constraints.inference.dfa_exact.queries import decoder as QD, prefix
 from pyjuice.utils.fast_inference import is_active
 
 pytestmark = pytest.mark.usefixtures("by_the_passes")               # (what a session reuses, to the bit)
@@ -739,8 +739,9 @@ def test_hmm_decoding_gives_the_circuits_rows(kind, sum_path, build_pc, referenc
         assert_close(got[t], reference.conditional(cc, data, missing, targets = targets), n)
 
 
-def test_the_session_is_a_fast_inference_scope(build_pc):
+def test_the_session_is_a_fast_inference_scope(build_pc, monkeypatch):
     """Open inside, closed after; its options reach the scope (bf16 token tables); it nests in a caller's scope."""
+    monkeypatch.setattr(prefix, "STRAIGHT", 0)                               # (else so few latents need no table)
     n = KINDS["hmm"]
     cc = jc.compile(jc.DFA.contains([[1, 2]], V), build_pc("hmm", n, V))
     data = torch.randint(0, V, (2, n))
@@ -757,9 +758,10 @@ def test_the_session_is_a_fast_inference_scope(build_pc):
 
 
 @pytest.mark.parametrize("option", ["auto", True, False])
-def test_the_bf16_token_table_option(option, build_pc):
+def test_the_bf16_token_table_option(option, build_pc, monkeypatch):
     """``bf16_token_table``: the conditionals' token tables in bfloat16 -- "auto" (the default) at tf32 only -- the
     scores within ~1e-2 of the fp32 table's; never outside the session."""
+    monkeypatch.setattr(prefix, "STRAIGHT", 0)                               # (else so few latents need no table)
     n = KINDS["hmm"]
     cc = jc.compile(jc.DFA.contains([[1, 2]], V), build_pc("hmm", n, V))
     data = torch.randint(0, V, (2, n), generator = torch.Generator().manual_seed(0))

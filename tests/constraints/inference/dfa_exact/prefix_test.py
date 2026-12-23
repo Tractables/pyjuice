@@ -258,6 +258,7 @@ def test_other_questions_between():
                 assert d._passes
 
 
+@pytest.mark.usefixtures("scored")
 @pytest.mark.parametrize("gap", [60.0, 250.0])
 def test_latents_hard_to_reach(gap):
     """Every accepted string goes through latents that the sums above them all but rule out."""
@@ -283,6 +284,7 @@ def test_latents_hard_to_reach(gap):
             assert d._passes == (p == 0)
 
 
+@pytest.mark.usefixtures("scored")
 @pytest.mark.parametrize("large", [0, 1 << 27])
 @pytest.mark.parametrize("others", ["end nowhere", "lack a token"])
 @pytest.mark.parametrize("gap", [30.0, 120.0])
@@ -477,6 +479,7 @@ def test_samples_far_apart(monkeypatch):
         assert float(total.max() - total.min()) > 300
 
 
+@pytest.mark.usefixtures("scored")
 @pytest.mark.parametrize("precision", ["bf16", "fp32"])
 def test_rows_of_large_classes(precision, monkeypatch):
     """Classes of many tokens, that fill the blocks they are scored in: rows that add up to 1."""
@@ -495,6 +498,7 @@ def test_rows_of_large_classes(precision, monkeypatch):
             assert p == 0 or float((rows[some].double().exp().sum(1) - 1).abs().max()) < 2e-6 and not d._passes
 
 
+@pytest.mark.usefixtures("scored")
 @pytest.mark.parametrize("precision", ["bf16", "fp32"])
 @pytest.mark.parametrize("dead", [0.97, 0.9, 0.3])
 def test_rows_add_up_to_one(dead, precision, monkeypatch):
