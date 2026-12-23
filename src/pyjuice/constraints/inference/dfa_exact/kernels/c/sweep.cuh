@@ -17,6 +17,11 @@
 //            all that lead on alike from the sample's columns to its next ones
 //
 // and then the scores, as along prefixes. Everything is log2.
+//
+// GATED (a module of its own): a sum's parameters are weighed by a session's gates, one for every block of its nodes and of its children, every sample's own or all samples',
+// and each node's add up to 1 then (`...external_params.block_scale`). NORMS makes what they add up to, once a session, and the gates relative to the largest of their node's,
+// which counts for nothing. A step's sums take these as factors, relative to the largest of an output's; the nodes' norms are taken off where a step has the nodes: its sums (up),
+// or its inputs (down). Under gates of its own nothing is another sample's too: a team walks for one, and `free` is not used
 #pragma once
 #include <cooperative_groups.h>
 
@@ -28,14 +33,16 @@ constexpr int INPUTS = 1 << 14;          // floats of the inputs' exponentials t
 constexpr int WIDE = 128;                // the most latents of the answers a CTA makes: four a lane
 constexpr int SHARE = 16;                // ways that a CTA makes, where a target has many and the device CTAs for them: a warp two
 constexpr int PROGRAM = 4096;            // ints of a team's program from which on another launch goes on
-constexpr int RECORD = 16;               // ints of a step in it
+constexpr int RECORD = GATED ? 24 : 16;  // ints of a step in it
+constexpr int NORMED = 256, NORMS = 16;  // nodes a CTA of NORMS does; what it leaves behind a level's norms: the least parameter of every such tile
 constexpr int HEAD = 20;                 // ints of a target before its columns
 constexpr int SIGNS = 2 * WARPS;         // of an automaton of more signs a target is told its own ways ..
 constexpr int TELLING = 1 << 14;         // .. where a question's columns times signs are so many at most (some 20 us of the host's)
 
 // told: a team's program {its steps, the rows of the values its first step starts from, these values (none: they are all 0)}; the steps' records {inputs, outputs, rows,
 // weights}, {the sum's matrix, the level's values, which it makes}, {the probabilities of the tokens under the first latent, the sets' masses}, {how far on the next latent's
-// are, its tables: weights, rows, edges}; the tables, first of the places of the rows it starts from. A weight: a set of classes, or -1 - a token; a row: its place among the
+// are, its tables: weights, rows, edges}, GATED {its gates (none: they are all 1), its nodes' norms}, {how far on the next output's gate is, the next input's, log2 of the latents of an output's
+// gate | an input's << 8 | whether the outputs are the nodes << 16}; the tables, first of the places of the rows it starts from. A weight: a set of classes, or -1 - a token; a row: its place among the
 // level's, its first edge | their number << 16; an edge: the row at the other end, of the step before | its weight << 16
 // asked: a target's {columns above, columns below, latents, the token there (-1: missing)}, {what stands above, below (none: all 0)}, {the signs' masses, or the token's
 // probabilities; how far on the next latent's is, the token's sign}, {its first vector's float, its first entry (-1: p(evidence, constraint) alone), the variable}, {its row of `ln`, its ways,
@@ -44,7 +51,7 @@ constexpr int TELLING = 1 << 14;         // .. where a question's columns times 
 struct SweepArgs {
     const int* told; int* tops; float* moved; const int* asked; const short* jump;       // what a team's CTAs tell one another of a step's inputs, in turns: a row's largest, `ordered` [3][teams][R]; their logs [2][teams][R / 4][K][4]
     float* logs; float* vec; float* top; int* peak; float* part; float* total; float* ln; // the vectors, their exponentials, their largest (peak: `ordered`, while several CTAs find it); [targets][blocks]; p(evidence, constraint) by target, and by row, in natural logs (or none)
-    int K, W, T, teams, seg, steps, R, Q, weights, signs, targets, wide, share, across, blocks, aseg, entries, G;                    // R: the most rows of a step; Q: those of the exponentials; weights: the most of a step (0: a move asks for them itself); wide, share: latents and ways of the answers a CTA makes; blocks: CTAs a target, `across` for its latents
+    int K, W, T, teams, seg, steps, R, Q, weights, signs, targets, wide, share, across, blocks, aseg, entries, G, gates;                    // R: the most rows of a step; Q: those of the exponentials; weights: the most of a step (0: a move asks for them itself); wide, share: latents and ways of the answers a CTA makes; blocks: CTAs a target, `across` for its latents
 };
 __device__ __forceinline__ float4 load4(const float* p) { return *reinterpret_cast<const float4*>(p); }                  // (what the launch itself writes: never by __ldg)
 __device__ __forceinline__ void store4(float* p, float4 x) { *reinterpret_cast<float4*>(p) = x; }
@@ -55,6 +62,8 @@ __device__ __forceinline__ float max4(float4 a) { return fmaxf(fmaxf(a.x, a.y), 
 __device__ __forceinline__ float4 logp4(float4 a) { return make_float4(logp(a.x), logp(a.y), logp(a.z), logp(a.w)); }
 // An input's exponential from here on, times any normal parameter, is a normal number: a row's sums, all of whose inputs' are, or none (0), have lost nothing, and a sum of 0 has no term
 constexpr float KEPT = 0x1p24f;
+// GATED: a sum from here on is sure whatever of a parameter times a gate was no normal number: each less than 2^100 2^-126
+constexpr float SURE2 = 0x1p12f;
 __device__ __forceinline__ float amount0(float x, float m) { return m <= LOW ? 0.f : amount(x, m); }
 __device__ __forceinline__ float4 amount4(float4 a, float m) { return make_float4(amount0(a.x, m), amount0(a.y, m), amount0(a.z, m), amount0(a.w, m)); }
 // whether one of the numbers a, not -inf, has an exponential e less than KEPT
@@ -93,6 +102,18 @@ __device__ __noinline__ float exact_sum(const float* x, int by, const float* c, 
     }
     return e.log();
 }
+// ... of 2^x[by k] c[M k] times the gate of k, by the 2^li `si` apart
+__device__ __noinline__ float exact_sum(const float* x, int by, const float* c, int M, int n, const float* gate, int si, int li) {
+    Acc e; e.clear();
+    for (int k = 0; k < n; k += 8) {
+        float a[8], t[8], g[8];
+#pragma unroll
+        for (int u = 0; u < 8; u++) { const bool on = k + u < n; a[u] = on ? x[(long)(k + u) * by] : NEG; t[u] = on ? __ldg(c + (long)(k + u) * M) : 0.f; g[u] = on && gate ? __ldg(gate + (long)((k + u) >> li) * si) : 0.f; }
+#pragma unroll
+        for (int u = 0; u < 8; u++) e.add(a[u] + logp(t[u]) + g[u]);
+    }
+    return e.log();
+}
 // four terms at once to four running sums
 __device__ __forceinline__ void add_four(Acc& s, float a, float b, float c, float d) {
     const float m = fmaxf(s.m, fmaxf(fmaxf(a, b), fmaxf(c, d)));
@@ -112,19 +133,23 @@ template <bool SOLO, int J> struct Walker {
     static constexpr int FOLD = F < 4 ? F : 4, PARTS = WARPS * F / FOLD, ROWS4 = 4;                    // the parts of a sum that meet in shared memory; fours of rows at a time, at most
     const SweepArgs& A;
     const int tid, lane, w, team, block, k0;
-    float* sE; float* sX; float* sO; float* sW; float* sV; float* sM; int* sL; int* sP;
+    float* sE; float* sX; float* sO; float* sW; float* sV; float* sM; int* sL; int* sP; float* sF; float* sG; int* sT;
     // the inputs' exponentials [Q / 4][K][4]; a SOLO's logs [R][J]; the logs of the last step's sums [R][J]; the weights of the next moves [weights][J]; parts of sums [PARTS][4 ROWS4][J]; the rows' largest inputs [R];
-    // whether a row has an input less than KEPT (a SOLO's [R]; else a bit a group of rows at once, by the warps that saw it [WARPS]); the program
+    // whether a row has an input less than KEPT (a SOLO's [R]; else a bit a group of rows at once, by the warps that saw it [WARPS]); the program; GATED: the gates of its outputs relative to the largest
+    // of each [inputs' gates][its outputs' gates], log2 of these largest [J], whether a gate's product with a parameter is less than a normal number (by the warps that saw one [WARPS])
 
     static constexpr int own(int R, int weights) { return ((SOLO ? 2 : 1) * R + weights + PARTS * 4 * ROWS4) * J + R + (SOLO ? R : WARPS); }          // floats of these, but for sE and sP
     __device__ Walker(const SweepArgs& A, float* raw, int tid, int team, int block) : A(A), tid(tid), lane(tid & 31), w(tid >> 5), team(team), block(block), k0(block * J) {
         sE = raw; sX = sE + A.K * A.Q; sO = SOLO ? sX + A.R * J : sX; sW = sO + A.R * J; sV = sW + A.weights * J; sM = sV + PARTS * 4 * ROWS4 * J; sL = reinterpret_cast<int*>(sM + A.R); sP = sL + (SOLO ? A.R : WARPS);
+        if constexpr (GATED) { sF = reinterpret_cast<float*>(sP + A.seg); sG = sF + A.gates; sT = reinterpret_cast<int*>(sG + J); }
     }
-    struct Step { int N, M, rows, weights; const float* matrix; float* to; const float* probs; const float* masses; int stride; const int* weight; const int2* row; const int* edge; };
+    struct Step { int N, M, rows, weights; const float* matrix; float* to; const float* probs; const float* masses; int stride; const int* weight; const int2* row; const int* edge; const float* gate; const float* norm; int so, si, lo, li; bool up; };
     __device__ __forceinline__ Step step(int s) const {
         const int4* const h = reinterpret_cast<const int4*>(sP + 4 + RECORD * s); const int* const tables = sP + 4 + RECORD * sP[0];
         const int4 a = h[0], b = h[1], c = h[2], d = h[3];
-        return {a.x, a.y, a.z, a.w, address<const float>(b.x, b.y), address<float>(b.z, b.w), address<const float>(c.x, c.y), address<const float>(c.z, c.w), d.x, tables + d.y, reinterpret_cast<const int2*>(tables + d.z), tables + d.w};
+        Step x{a.x, a.y, a.z, a.w, address<const float>(b.x, b.y), address<float>(b.z, b.w), address<const float>(c.x, c.y), address<const float>(c.z, c.w), d.x, tables + d.y, reinterpret_cast<const int2*>(tables + d.z), tables + d.w};
+        if constexpr (GATED) { const int4 g = h[4], o = h[5]; x.gate = address<const float>(g.x, g.y); x.norm = address<const float>(g.z, g.w); x.so = o.x; x.si = o.y; x.lo = o.z & 255; x.li = o.z >> 8 & 255; x.up = o.z >> 16; }
+        return x;
     }
     __device__ __forceinline__ float* moved(int s) const { return A.moved + (long)((s & 1) * A.teams + team) * A.R * A.K; }
     __device__ __forceinline__ int* tops(int s) const { return A.tops + (s % 3 * A.teams + team) * A.R; }
@@ -155,6 +180,38 @@ template <bool SOLO, int J> struct Walker {
         }
     }
 
+    // GATED: the gates between a step's inputs and its own latents, as factors, a warp an output's. What of a parameter times one is no normal number is made again in logs (`sums`)
+    __device__ __forceinline__ void gates(const Step& d) {
+        const int own = max(1, J >> d.lo), in = (d.N + (1 << d.li) - 1) >> d.li;
+        float least = 0.f;                                               // (the least parameter there is: of its own nodes, or of all)
+        if (d.norm) { if (d.up) least = fminf(least, __ldg(d.norm + A.K + k0 / NORMED)); else for (int t = 0; t < d.N; t += NORMED) least = fminf(least, __ldg(d.norm + A.K + t / NORMED)); }
+        int tiny = 0;
+        for (int g = w; g < own; g += WARPS) {
+            const int o = (k0 >> d.lo) + g; const bool on = d.gate && ((long)o << d.lo) < d.M;
+            auto ask = [&](int i) { return on ? __ldg(d.gate + (long)o * d.so + (long)i * d.si) : 0.f; };
+            float m = 0.f;                                               // (the nodes': relative to their largest as they are)
+            if (!d.up) {
+                m = LOW;
+                for (int i = lane; i < in; i += 32) m = fmaxf(m, ask(i));
+                m = wmax(m);
+            }
+            for (int i = lane; i < in; i += 32) {
+                const float x = ask(i), y = x - m; const bool none = x <= NEG;
+                sF[i * own + g] = none ? 0.f : ex2(y);
+                tiny |= !none && y < -125.9f - least;
+            }
+            if (lane == 0) sG[g] = m;
+        }
+        tiny = __reduce_or_sync(FULL, tiny);
+        if (lane == 0) sT[w] = tiny;
+    }
+    // the parameters of its own latents o .. o + 3 for input k, times these
+    __device__ __forceinline__ float4 weighed(const Step& d, float4 t, int k, int o) const {
+        const float* const f = sF + (k >> d.li) * max(1, J >> d.lo); const float a = f[o >> d.lo];
+        if (d.lo >= 2) return make_float4(t.x * a, t.y * a, t.z * a, t.w * a);
+        return make_float4(t.x * a, t.y * f[(o + 1) >> d.lo], t.z * f[(o + 2) >> d.lo], t.w * f[(o + 3) >> d.lo]);
+    }
+
     // The inputs of step s's sum, those of its own latents: over the edges into a row, the values at their other ends times what the variable between weighs
     __device__ __forceinline__ void move(const Step& d, int s) {
         const int n = ((d.rows + 3) & ~3) << across;                     // (to whole fours of rows)
@@ -183,6 +240,7 @@ template <bool SOLO, int J> struct Walker {
                     }
                     y = v.log();
                 }
+                if constexpr (GATED) if (!d.up && d.norm) { const float4 z = ask4(d.norm + k0 + k); y = make_float4(y.x - z.x, y.y - z.y, y.z - z.z, y.w - z.w); }
             }
             const int h = __reduce_max_sync(((1u << quads) - 1) << (lane & ~(quads - 1)), ordered(max4(y)));                                          // (over a row's lanes, at most half a warp)
             const bool one = !(lane & (quads - 1)) && r < d.rows;
@@ -242,6 +300,10 @@ template <bool SOLO, int J> struct Walker {
             float4 t[U];
 #pragma unroll
             for (int u = 0; u < U; u++) t[u] = mine && k + u * parts < d.N ? ask4(matrix + (k + u * parts) * d.M) : all4(0.f);
+            if constexpr (GATED) if (mine) {
+#pragma unroll
+                for (int u = 0; u < U; u++) if (k + u * parts < d.N) t[u] = weighed(d, t[u], k + u * parts, 4 * q);
+            }
             for (int g = 0; g < groups; g++) {
                 float v[16]; float4 x[U];
 #pragma unroll
@@ -280,15 +342,25 @@ template <bool SOLO, int J> struct Walker {
             bool lost;
             if constexpr (SOLO) lost = sL[row];
             else { const int4 a = reinterpret_cast<const int4*>(sL)[0], b = reinterpret_cast<const int4*>(sL)[1]; lost = (a.x | a.y | a.z | a.w | b.x | b.y | b.z | b.w) >> (r >> 2) & 1; }
-            float y[4] = {x[0].x, x[0].y, x[0].z, x[0].w}; unsigned small = 0;       // (too small to be sure of: in logs)
+            float y[4] = {x[0].x, x[0].y, x[0].z, x[0].w}, up[4] = {0.f, 0.f, 0.f, 0.f}; unsigned small = 0;       // (too small to be sure of: in logs)
+            bool tiny = false;
+            if constexpr (GATED) {
+                const int4 a = reinterpret_cast<const int4*>(sT)[0], b = reinterpret_cast<const int4*>(sT)[1]; tiny = (a.x | a.y | a.z | a.w | b.x | b.y | b.z | b.w) && m > LOW;
 #pragma unroll
-            for (int j = 0; j < 4; j++) { if (y[j] < SURE1 && lost) small |= 1u << j; y[j] = m <= LOW || y[j] == 0.f ? NEG : lg(y[j]) - UP1 + m; }
+                for (int j = 0; j < 4; j++) up[j] = sG[(k + j) >> d.lo];
+            }
+#pragma unroll
+            for (int j = 0; j < 4; j++) { if (y[j] < SURE1 && lost || GATED && tiny && y[j] < SURE2) small |= 1u << j; y[j] = m <= LOW || y[j] == 0.f ? NEG : lg(y[j]) - UP1 + m; if constexpr (GATED) y[j] += up[j]; }
             for (; __builtin_expect(small != 0, 0); small &= small - 1) {
                 const int j = __ffs(small) - 1;
-                const float z = exact_sum(SOLO ? sX + row * J : moved(s) + (long)4 * A.K * (row >> 2) + (row & 3), SOLO ? 1 : 4, d.matrix + at + j, d.M, d.N);
+                const float* const from = SOLO ? sX + row * J : moved(s) + (long)4 * A.K * (row >> 2) + (row & 3);
+                float z;
+                if constexpr (GATED) z = exact_sum(from, SOLO ? 1 : 4, d.matrix + at + j, d.M, d.N, d.gate ? d.gate + (long)((at + j) >> d.lo) * d.so : nullptr, d.si, d.li);
+                else z = exact_sum(from, SOLO ? 1 : 4, d.matrix + at + j, d.M, d.N);
 #pragma unroll
                 for (int i = 0; i < 4; i++) if (i == j) y[i] = z;
             }
+            if constexpr (GATED) if (d.up && d.norm) { const float4 z = ask4(d.norm + at); y[0] -= z.x; y[1] -= z.y; y[2] -= z.z; y[3] -= z.w; }
             const float4 z = make_float4(y[0], y[1], y[2], y[3]);
             store4(sO + row * J + k, z);
             store4(d.to + (long)d.row[row].x * A.K + at, z);
@@ -302,6 +374,7 @@ template <bool SOLO, int J> struct Walker {
         float4 x0 = weight(d, tid), x1 = weight(d, tid + NT);
         begin(d.N);
         keep(d, x0, x1);
+        if constexpr (GATED) gates(d);
         __syncthreads();
         move(d, 0);
         for (int i = 0;; i++) {
@@ -321,6 +394,7 @@ template <bool SOLO, int J> struct Walker {
             }
             if (!more) return;
             d = next;
+            if constexpr (GATED) gates(d);
             move(d, i + 1);
         }
     }
@@ -473,6 +547,72 @@ __global__ void __launch_bounds__(NT) pf_matrix_kernel(const MatrixArgs A) {    
     }
 }
 
+// GATED: a level's sum and its gates [nodes' gates][children's] of a sample, as the host tells them (first: the addresses of its blocks' parameters; on: whether it has any)
+struct NormLevel { const int* first; long long cell; int M, N, lb, lc, blocks, grid, lgn, lgc, on, pad; };
+struct NormArgs { const NormLevel* levels; const float* theta; const float* gates; float* open; float* norm; float* root; long long cells; int K, stride; };
+// Of level l's sum under sample b's gates: these relative to the largest of their node's, log2 (`open`, as the gates lie); what a node's parameters times those add up to, log2 [b][l][K] (0 of a node
+// that has none), then the least parameter of every tile of nodes, log2; of the root's sum what each child is worth [b][K]
+__global__ void __launch_bounds__(NT) pf_norms_kernel(const NormArgs A) {                                      // CTA (NORMED nodes, level, sample)
+    extern __shared__ __align__(16) float raw[];
+    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, l = blockIdx.y; const NormLevel v = A.levels[l];
+    if (l ? (int)blockIdx.x * NORMED >= v.M || !v.on : blockIdx.x > 0) return;
+    const long at = (long)blockIdx.z * A.cells + v.cell; const float* const gate = v.on ? A.gates + at : nullptr;
+    auto parameter = [&](int i, int j) {
+        const int f = __ldg(v.first + (long)(i >> v.lb) * v.blocks + (j >> v.lc));
+        return f < 0 ? 0.f : __ldg(A.theta + f + ((long)(j & ((1 << v.lc) - 1)) << v.lb) + (i & ((1 << v.lb) - 1)));
+    };
+    auto relative = [&](float x, float m) { return m == NEG ? NEG : (x - m) * LOG2E; };
+    // the largest gate of a node
+    auto largest = [&](const float* row, int first, int step) {
+        float m = NEG;
+        for (int g = first; g < v.grid; g += 8 * step) {
+            float x[8];
+#pragma unroll
+            for (int u = 0; u < 8; u++) x[u] = g + u * step < v.grid ? __ldg(row + g + u * step) : NEG;
+#pragma unroll
+            for (int u = 0; u < 8; u++) m = fmaxf(m, x[u]);
+        }
+        return m;
+    };
+    static_assert(NT == NORMED);
+    if (!l) {
+        const float m = gate ? wmax(largest(gate, tid, NT)) : 0.f;
+        if (lane == 0) raw[w] = m;
+        __syncthreads();
+        const float all = wmax(lane < WARPS ? raw[lane] : NEG);
+        __syncthreads();
+        Acc a; a.clear();
+        for (int j = tid; j < v.N; j += NT) a.add(raw[WARPS + j] = logp(parameter(0, j)) + (gate ? relative(__ldg(gate + (j >> v.lgc)), all) : 0.f));
+        const float x = lanes_log(a);
+        if (lane == 0) raw[w] = x;
+        __syncthreads();
+        a.clear(); a.add(lane < WARPS ? raw[lane] : NEG);
+        const float whole = lanes_log(a), z = v.on && whole > NEG ? whole : 0.f;
+        for (int j = tid; j < v.N; j += NT) A.root[(long)blockIdx.z * A.K + j] = raw[WARPS + j] - z;
+        return;
+    }
+    const int i = NORMED * blockIdx.x + tid, size = min(1 << v.lgn, NORMED), node = i >> v.lgn; const bool mine = i < v.M; const float* const row = gate + (long)node * v.grid;
+    const float m = mine ? largest(row, 0, 1) : NEG;
+    if (mine && node << v.lgn >= NORMED * (int)blockIdx.x) for (int g = i & (size - 1); g < v.grid; g += size) A.open[at + (long)node * v.grid + g] = relative(__ldg(row + g), m);              // (its nodes' together)
+    Acc a; a.clear(); float least = __builtin_inff();
+    if (mine) for (int j = 0; j < v.N; j += 8) {
+        float x[8], q[8];
+#pragma unroll
+        for (int u = 0; u < 8; u++) { const bool on = j + u < v.N; q[u] = on ? parameter(i, j + u) : 0.f; x[u] = on ? relative(__ldg(row + ((j + u) >> v.lgc)), m) : NEG; }
+#pragma unroll
+        for (int u = 0; u < 8; u++) { a.add(logp(q[u]) + x[u]); if (q[u] > 0.f) least = fminf(least, q[u]); }
+    }
+    float* const to = A.norm + ((long)blockIdx.z * A.stride) + (long)l * (A.K + NORMS);
+    const float y = a.log();
+    if (mine) to[i] = y > NEG ? y : 0.f;
+    const float x = -wmax(-least);
+    if (lane == 0) raw[w] = x;
+    __syncthreads();
+    if (w) return;
+    const float z = -wmax(lane < WARPS ? -raw[lane] : NEG);
+    if (lane == 0) to[A.K + blockIdx.x] = logp(z);
+}
+
 // The masses of sets k of classes under the latents: `items` [ptr[k] .. ptr[k + 1]) its classes, a column of the class masses, natural logs, or -1 - an only token
 struct SetsArgs { const float* table; const long long* rows; const int* ptr; const int* items; const float* probs; float* out; long long pid, step; int N, columns; };
 __global__ void __launch_bounds__(NT) pf_sets_kernel(const SetsArgs A) {                                       // CTA (NT latents, set)
@@ -555,11 +695,14 @@ struct Sweep {
     // the session's: the parameters, those of the input layers, the class masses, natural logs; by group of variables (`group`) their latents' rows of these; the most numbers a level's sum may
     // multiply, the bytes a question's values may take, and what `Walk::ask` says of `most`
     torch::Tensor theta; std::vector<torch::Tensor> probs; torch::Tensor masses; std::vector<torch::Tensor> rows_of; std::vector<int> group; double large = 0, most = 0, room = 0;
+    // GATED: the gates [samples, or 1: all theirs][cells], natural logs; the levels that have some; NORMS' [samples][cells] and [samples][n][K + NORMS] (the root's go to `root` [samples][K])
+    torch::Tensor gates, open, norm; std::vector<bool> on;
+    void gate(torch::Tensor gates1, std::vector<bool> on1) { gates = std::move(gates1); on = std::move(on1); }
     void bind(torch::Tensor theta1, std::vector<torch::Tensor> probs1, torch::Tensor masses1, std::vector<torch::Tensor> rows1, std::vector<int> group1, double large1, double most1, double room1) {
         theta = std::move(theta1); probs = std::move(probs1); masses = std::move(masses1); rows_of = std::move(rows1); group = std::move(group1); large = large1; most = most1; room = room1;
     }
     void limit(double large1, double room1) { large = large1; room = room1; }
-    void forget() { above = below = free = root = torch::Tensor(); theta = masses = torch::Tensor(); probs.clear(); rows_of.clear(); sets.clear(); matrices.clear(); held.clear(); seen.clear(); B = 0; }
+    void forget() { above = below = free = root = torch::Tensor(); theta = masses = gates = open = norm = torch::Tensor(); probs.clear(); rows_of.clear(); sets.clear(); matrices.clear(); held.clear(); seen.clear(); B = 0; }
 
     // Of samples [B][n] (int64), which of their variables are missing, and which are asked for (bool; undefined: only p(evidence, constraint)); on the host: (p(evidence, constraint) by sample,
     // or by row, natural logs, if `whole`; natural log conditionals of the tokens of every variable asked for [rows][V], a sample's after another's, or of `cand` [B][n][k] there; what
@@ -581,6 +724,22 @@ struct Sweep {
         torch::Tensor& m = matrices[{rd<int>(v.first), up}];
         if (!m.defined()) m = matrix_of(l, up, false);
         return rd<float>(m);
+    }
+    // GATED: `open`, `norm` and `root`
+    void norms(int K) {
+        const Chain& h = *c; const int n = h.n; const int64_t B = gates.size(0), stride = (int64_t)n * (K + NORMS); int most = 1;
+        std::vector<NormLevel> told(n);
+        for (int l = 0; l < n; l++) {
+            const Level& v = h.levels[l];
+            told[l] = {rd<int>(v.first), v.cell, v.M, v.N, __builtin_ctz(v.block), __builtin_ctz(v.ch_block), (int)v.first.size(1), v.grid, v.lgn, v.lgc, on[l], 0};
+            if (l && on[l]) most = std::max(most, v.M);
+        }
+        const int64_t head = (sizeof(NormLevel) * n + 255) / 256 * 64;
+        const torch::Tensor levels = torch::empty({head}, f32());
+        TORCH_CHECK(cudaMemcpyAsync(levels.data_ptr<float>(), told.data(), sizeof(NormLevel) * n, cudaMemcpyHostToDevice, at::cuda::getCurrentCUDAStream()) == cudaSuccess, "a sweep's gates");
+        open = torch::empty_like(gates); norm = torch::empty({B, stride}, f32()); root = torch::empty({B, (int64_t)K}, f32());
+        launch(pf_norms_kernel, 4 * (WARPS + K), dim3((most + NORMED - 1) / NORMED, n, B), NormArgs{reinterpret_cast<const NormLevel*>(levels.data_ptr<float>()), rd<float>(theta), rd<float>(gates), open.data_ptr<float>(), norm.data_ptr<float>(),
+                                                                                                    root.data_ptr<float>(), (long long)gates.size(1), K, (int)stride});
     }
     // the masses of the class sets, and of the signs, under the latents of variable t [sets + signs][N]
     const float* masses_of(int t) {
@@ -626,10 +785,12 @@ struct Question {
     bool fits = false; int high = 0, low = 0, freed = 0;                 // what is there still: above up to level `high`, below from `low` on, free from `freed` on
     struct Target { int64_t b; int t, row; };                            // a sample, a variable, the row of the answer
     std::map<int, std::vector<Target>> targets; int R = 0, first = 0, last = 0;                      // by the group of their tokens' probabilities; how many, the first variable of them and the last
+    const bool apart;                                                    // GATED: whether every sample has gates of its own
     int bottom = 0, need = 0;                                            // below is read from level `bottom` on, free from `need`
     float *above_at = nullptr, *below_at = nullptr, *free_at = nullptr;
+    const float* root_of(int64_t b) const { return rd<float>(s.root) + (apart ? b * K : 0); }
 
-    Question(Sweep& s) : s(s), h(*s.c), f(*s.a), n(s.c->n), W(s.a->W) { for (const Level& v : h.levels) K = std::max(K, v.N); }
+    Question(Sweep& s) : s(s), h(*s.c), f(*s.a), n(s.c->n), W(s.a->W), apart(GATED && s.gates.defined() && s.gates.size(0) > 1) { for (const Level& v : h.levels) K = std::max(K, v.N); }
     Mask& at(int l, int64_t b) { return live[l * B + b]; }
 
     // ---- what it says; false: it asks for nothing, or for what is observed
@@ -659,6 +820,7 @@ struct Question {
     // Both follow from the last question's: where a sample's first tokens are the same, what they reach is, and where its last are, what these accept. Of what is reached as far as is read
     void reach() {
         for (int64_t b = 0; b < B; b++) for (int t = n; t > end; t--) if (x[b * n + t - 1] >= 0) end = t;
+        if (apart) end = n;                                              // (what is below with nothing observed is a sample's own too)
         const int far = R ? std::max(last + 1, end) : n; const bool same = s.seen.size() == x.size();
         if (!same) { s.ahead.assign((n + 1) * B, Mask{}); s.behind.assign((n + 1) * B, Mask{}); s.reached = 0; }
         for (int64_t b = 0; b < B; b++) {
@@ -729,14 +891,14 @@ struct Question {
             s.above = torch::empty({(int64_t)n, B, (int64_t)W, (int64_t)K}, s.f32()); s.below = torch::empty_like(s.above);
         }
         if (!s.free.defined()) { s.free = torch::empty({(int64_t)n, (int64_t)W, (int64_t)K}, s.f32()); s.freed = n; }
-        if (!s.root.defined()) s.root = s.matrix_of(0, false, true)[0];
+        if (!s.root.defined()) { if (GATED && s.gates.defined()) s.norms(K); else s.root = s.matrix_of(0, false, true)[0]; }
         above_at = s.above.data_ptr<float>(); below_at = s.below.data_ptr<float>(); free_at = s.free.data_ptr<float>();
     }
 
     // ---- the steps
     // some samples' in one direction, as the CTAs of a team are told them (`SweepArgs::told`); in a launch after those of lower ranks
     struct Team {
-        int rank = 0, first = 0, rows = 0, weights = 0; const float* from = nullptr;                 // first: the rows of the values it starts from; the most of a step
+        int rank = 0, first = 0, rows = 0, weights = 0; std::array<int, 3> gates{}; const float* from = nullptr;                 // first: the rows of the values it starts from; the most of a step (gates: by a CTA's latents, 16, 32 or 64)
         std::vector<int> records, tables;
         int steps() const { return records.size() / RECORD; }
         int size() const { return 4 + records.size() + tables.size(); }
@@ -799,6 +961,12 @@ struct Question {
             int r[RECORD] = {down ? v.M : v.N, down ? v.N : v.M, rows, (int)weights.size()};
             tell(r + 4, s.matrix(l, !down)); tell(r + 6, values + l * each_level); tell(r + 8, rd<float>(s.probs[u.layer]) + u.at); tell(r + 10, s.masses_of(t));
             r[12] = (int)u.step; r[13] = a_weights; r[14] = a_rows; r[15] = a_edges;
+            if constexpr (GATED) {
+                const bool on = s.gates.defined() && s.on[l]; const int64_t b = apart ? of[0] : 0; const int lo = !on ? 16 : down ? v.lgc : v.lgn, li = !on ? 16 : down ? v.lgn : v.lgc;
+                tell(r + 16, on ? rd<float>(s.open) + b * s.open.size(1) + v.cell : nullptr); tell(r + 18, on ? rd<float>(s.norm) + b * s.norm.size(1) + (int64_t)l * (K + NORMS) : nullptr);
+                r[20] = down ? 1 : v.grid; r[21] = down ? v.grid : 1; r[22] = lo | li << 8 | (down ? 0 : 1 << 16);
+                for (int j = 0; j < 3; j++) m.gates[j] = std::max(m.gates[j], std::max(1, (16 << j) >> lo) * ((r[0] + (1 << li) - 1) >> li));
+            }
             for (const std::vector<int>* t : {&lines, &weights, &edges}) m.tables.insert(m.tables.end(), t->begin(), t->end());
             m.records.insert(m.records.end(), r, r + RECORD); m.rows = std::max(m.rows, rows); m.weights = std::max<int>(m.weights, weights.size());
             std::swap(prev, now);
@@ -809,7 +977,7 @@ struct Question {
     int at_once() const { int k = 16; while (k > 4 && K * k > INPUTS) k /= 2; return k; }            // rows whose inputs a CTA has room for
     // the samples, by the teams that walk levels l0 .. l1: of many latents as many as a CTA takes at once, of few one, unless there are more samples than CTAs for them
     std::vector<std::vector<int64_t>> by_team(int l0, int l1) {
-        std::vector<std::vector<int64_t>> g; int used = 1 << 30; const int most = K > ALONE ? at_once() : B > 64 ? 16 : 0;
+        std::vector<std::vector<int64_t>> g; int used = 1 << 30; const int most = apart ? 0 : K > ALONE ? at_once() : B > 64 ? 16 : 0;
         for (int64_t b = 0; b < B; b++) {
             int k = 0;
             for (int l = l0; l <= l1; l++) k = std::max(k, count(at(l, b)));
@@ -821,7 +989,7 @@ struct Question {
     void walks() {
         slot.assign(f.sets, -1);
         int rank = 0;
-        if (high < last) for (const auto& of : by_team(high + 1, last)) walk(0, of, true, high + 1, last, high ? above_at + high * level : rd<float>(s.root), high > 0);
+        if (high < last) for (const auto& of : by_team(high + 1, last)) walk(0, of, true, high + 1, last, high ? above_at + high * level : root_of(of[0]), high > 0);
         if (need < freed) rank = walk(0, {}, false, freed - 1, need, freed < n ? free_at + freed * level1 : nullptr, false) + 1;
         if (bottom < low) for (const auto& of : by_team(bottom, low - 1)) walk(rank, of, false, low - 1, bottom, low == n ? nullptr : low == end ? free_at + low * level1 : below_at + low * level, low < end);
         std::stable_sort(teams.begin(), teams.end(), [](const Team& p, const Team& q) { return p.rank < q.rank; });
@@ -867,7 +1035,7 @@ struct Question {
         const int na = q.size();
         each(at(l + 1, b), [&](int k) { q.push_back(k); });
         std::array<int, HEAD> d{na, (int)q.size() - na, v.N, (int)y};
-        tell(&d[4], l ? above_at + l * level + b * level1 : rd<float>(s.root)); tell(&d[6], l + 1 == n ? nullptr : l + 1 < end ? below_at + (l + 1) * level + b * level1 : free_at + (l + 1) * level1);
+        tell(&d[4], l ? above_at + l * level + b * level1 : root_of(b)); tell(&d[6], l + 1 == n ? nullptr : l + 1 < end ? below_at + (l + 1) * level + b * level1 : free_at + (l + 1) * level1);
         if (y >= 0) { tell(&d[8], rd<float>(s.probs[v.layer]) + v.at + y); d[10] = (int)v.step; d[11] = f.sign[h.kind[y]]; } else tell(&d[8], s.masses_of(l) + (int64_t)f.sets * v.N);
         int ways = y >= 0 ? 1 : f.signs, edges = 0; const int nc = q.size();
         if (y < 0 && by_way()) {
@@ -919,19 +1087,20 @@ struct Question {
     }
 
     // ---- the launches: some teams of a rank each, the last one with the targets; false: a CTA has no room for them
-    struct Part { size_t from, to; int J, T, seg, steps, R, Q, weights, smem, G; bool solo; int64_t told, tops; };
+    struct Part { size_t from, to; int J, T, seg, steps, R, Q, weights, smem, G; bool solo; int64_t told, tops; int gates; };
     std::vector<Part> parts;
     bool divide() {
         const int all = heads.size() * blocks;
         for (size_t i = 0; i < teams.size() || parts.empty();) {
-            size_t j = i; int seg = 0, steps = 0, rows = 4, weights = 1;
+            size_t j = i; int seg = 0, steps = 0, rows = 4, weights = 1; std::array<int, 3> gates{};
             for (; j < teams.size() && teams[j].rank == teams[i].rank; j++) {
                 const Team& m = teams[j];
                 seg = std::max(seg, (m.size() + 3) & ~3); steps = std::max(steps, m.steps()); rows = std::max(rows, (m.rows + 3) & ~3); weights = std::max(weights, m.weights);
+                for (int k = 0; k < 3; k++) gates[k] = std::max(gates[k], (m.gates[k] + 3) & ~3);
             }
             auto plan = [&](bool solo, int J, int at_once, bool kept) {
-                Part p{i, j, J, solo ? 1 : (K + J - 1) / J, seg, steps, rows, solo ? rows : std::min(at_once, rows), kept ? weights : 0, 0, 0, solo, 0, 0};
-                p.smem = whole_kb(std::max(i < teams.size() ? 4 * (K * p.Q + own_of(solo, J, rows, p.weights) + seg) : 0, answers(wide, share)));
+                Part p{i, j, J, solo ? 1 : (K + J - 1) / J, seg, steps, rows, solo ? rows : std::min(at_once, rows), kept ? weights : 0, 0, 0, solo, 0, 0, gates[J / 32]};
+                p.smem = whole_kb(std::max(i < teams.size() ? 4 * (K * p.Q + own_of(solo, J, rows, p.weights) + seg + (GATED ? p.gates + J + WARPS : 0)) : 0, answers(wide, share)));
                 return p;
             };
             Part p{}; int fit = 0, sms = 0;                              // (alone, if a CTA can take it; else the fewest latents each for which every CTA has an SM)
@@ -1020,7 +1189,7 @@ struct Question {
             const bool final = p.to >= teams.size();
             s.launched.push_back({p.solo ? 0 : p.J, p.Q, p.weights > 0, (int)(p.to - p.from), p.G, final ? blocks : 0});
             SweepArgs S{told + p.told, told + p.tops, o + b_moved, told + a_asked, rd<short>(f.d_jump), logs, vec, top, reinterpret_cast<int*>(part + (int64_t)count_of * blocks), part, total, whole ? ln.data_ptr<float>() : nullptr,
-                        K, W, p.T, (int)(p.to - p.from), p.seg, p.steps, p.R, p.Q, p.weights, f.signs, final ? count_of : 0, wide, share, across, blocks, aseg, final ? (int)entries : 0, p.G};
+                        K, W, p.T, (int)(p.to - p.from), p.seg, p.steps, p.R, p.Q, p.weights, f.signs, final ? count_of : 0, wide, share, across, blocks, aseg, final ? (int)entries : 0, p.G, p.gates};
             void* args[] = {&S};
             const cudaError_t e = cudaLaunchCooperativeKernel(reinterpret_cast<const void*>(sweep_kernel(p.solo, p.J)), dim3(p.G), dim3(NT), args, p.smem, stream);
             TORCH_CHECK(e == cudaSuccess, "a sweep's launch: ", cudaGetErrorString(e));

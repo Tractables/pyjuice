@@ -200,17 +200,15 @@ def get_chain_module():
     return _ch_module
 
 
-_px_module = None
-_px_attempted = False
+_px_modules = {}
 
 
-def get_prefix_module():
-    """Decoding along the prefixes of a plain chain (``prefix.cu``), its own extension, or None if it is unavailable (warns
-    once): those queries then run as every other."""
-    global _px_module, _px_attempted
-    if _px_attempted:
-        return _px_module
-    _px_attempted = True
+def get_prefix_module(gated: bool = False):
+    """The queries of a plain chain (``prefix.cu``), its own extension, or None if it is unavailable (warns once): those queries then run as every
+    other. ``gated``: the same kernels under a session's gates, an extension of their own, so that the plain ones cost nothing more."""
+    if gated in _px_modules:
+        return _px_modules[gated]
+    _px_modules[gated] = None
     if not ENABLE_CUDA_KERNELS or not torch.cuda.is_available():
         return None
     from torch.utils.cpp_extension import CUDA_HOME
@@ -218,11 +216,11 @@ def get_prefix_module():
     if CUDA_HOME is None or cc < (8, 0):
         return None
     from pyjuice.utils.cuda_ext import jit_load
+    name = f"pyjuice_dfa_exact_prefix{'_gated' if gated else ''}_cuda"
     try:
-        _px_module = jit_load("pyjuice_dfa_exact_prefix_cuda", sources = [os.path.join(_THIS_DIR, "prefix.cu")],
-                              extra_cuda_cflags = ["-O3", f"-arch=sm_{cc[0]}{cc[1]}", "-DNDEBUG"], verbose = False)
+        _px_modules[gated] = jit_load(name, sources = [os.path.join(_THIS_DIR, "prefix.cu")],
+                                      extra_cuda_cflags = ["-O3", f"-arch=sm_{cc[0]}{cc[1]}", "-DNDEBUG"] + ["-DPJ_GATED=1"] * gated, verbose = False)
     except Exception as e:
-        warnings.warn(f"pyjuice CUDA kernel 'pyjuice_dfa_exact_prefix_cuda' failed to compile ({type(e).__name__}: {e}). "
-                      f"The dfa_exact backend decodes along prefixes as it answers every other query.", RuntimeWarning)
-        _px_module = None
-    return _px_module
+        warnings.warn(f"pyjuice CUDA kernel '{name}' failed to compile ({type(e).__name__}: {e}). "
+                      f"The dfa_exact backend answers a chain's queries as every other circuit's.", RuntimeWarning)
+    return _px_modules[gated]

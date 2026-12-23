@@ -20,6 +20,8 @@ import pyjuice.nodes.distributions as dists
 from pyjuice.nodes import inputs, multiply, summate
 from pyjuice.parameterizations import BlockScale, LowRank
 
+pytestmark = pytest.mark.usefixtures("by_the_passes")               # (the passes' own gated sums: a gated HMM's kernels are gated_sweep_test.py's)
+
 V = 3
 KINDS = {"hmm": 6, "hmm_untied": 6, "hmm_block_sparse": 6, "left_linear": 6, "pd": 6, "pd_prod_dominated": 6,
          "pd_blockified": 6, "hand": 5, "hand_permuted": 5, "hand_unit": 4, "hand_left": 5, "hand_shared": 4,

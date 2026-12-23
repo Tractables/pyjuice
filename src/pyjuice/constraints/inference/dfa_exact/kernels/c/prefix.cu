@@ -32,8 +32,13 @@
 #include "logs.cuh"
 #include "automaton.cuh"
 
+#ifndef PJ_GATED
+#define PJ_GATED 0
+#endif
+
 namespace {
 
+constexpr bool GATED = PJ_GATED;         // whether the sweeps take a session's gates (`sweep.cuh`): a module of its own (`..c.get_prefix_module`), so that the others cost nothing more
 using u16 = unsigned short;
 constexpr int NT = 256, WARPS = NT / 32;
 constexpr int KIDS = WARPS;              // children a CTA of ADVANCE makes: a warp one
@@ -409,7 +414,8 @@ template <class F, class A> void launch(F* k, int smem, dim3 grid, const A& args
 // a level: its sum (first [node blocks][child blocks]), its children's distributions (pid: where each begins among its layer's parameters), the layer,
 // the place of what is below its nodes among the regions kept; where the parameters of a sum of every pair of blocks begin, a node block's after another's
 // (else -1); where the first child's distribution begins, how far on the next one's does (0: they do not lie evenly)
-struct Level { torch::Tensor first, pid; int block, ch_block, M, N, layer, region; int64_t start, at, step; };
+// GATED: where its gates begin among a session's, [nodes' gates][children's: `grid`], log2 of the nodes and of the children one is for
+struct Level { torch::Tensor first, pid; int block, ch_block, M, N, layer, region; int64_t start, at, step; int64_t cell = -1; int grid = 0, lgn = 0, lgc = 0; };
 
 // vec [B][M] times such a level's parameters [B][N], in fp32 as it is, by cuBLAS
 torch::Tensor product_of(const torch::Tensor& theta, const Level& v, const torch::Tensor& vec) {
@@ -643,10 +649,12 @@ struct Walk {
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     namespace py = pybind11;
     m.attr("ROOM") = (int)ROOM;
-    py::class_<Level>(m, "Level").def(py::init([](torch::Tensor first, torch::Tensor pid, int block, int ch_block, int M, int N, int layer, int region, int64_t start, int64_t at, int64_t step) {
-        return Level{first, pid, block, ch_block, M, N, layer, region, start, at, step}; }));
-    py::class_<Walk>(m, "Walk").def("bind", &Walk::bind).def("ask", &Walk::ask).def("forget", &Walk::forget).def_readonly("at", &Walk::at);
-    py::class_<Chain, std::shared_ptr<Chain>>(m, "Chain")
+    using local = py::module_local;                                      // (this file is two modules: `GATED`)
+    py::class_<Level>(m, "Level", local()).def(py::init([](torch::Tensor first, torch::Tensor pid, int block, int ch_block, int M, int N, int layer, int region, int64_t start, int64_t at, int64_t step) {
+        return Level{first, pid, block, ch_block, M, N, layer, region, start, at, step}; }))
+        .def("gate", [](Level& v, int64_t cell, int grid, int nodes, int children) { v.cell = cell; v.grid = grid; v.lgn = __builtin_ctz(nodes); v.lgc = __builtin_ctz(children); });
+    py::class_<Walk>(m, "Walk", local()).def("bind", &Walk::bind).def("ask", &Walk::ask).def("forget", &Walk::forget).def_readonly("at", &Walk::at);
+    py::class_<Chain, std::shared_ptr<Chain>>(m, "Chain", local())
         .def(py::init([](std::vector<Level> levels, torch::Tensor token_class, torch::Tensor tiles, torch::Tensor tile_class, std::vector<torch::Tensor> automaton, std::vector<bool> stored) {
             auto c = std::make_shared<Chain>();
             const auto dev = levels[0].first.device();
@@ -661,8 +669,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         }))
         .def("walk", [](std::shared_ptr<Chain> c) { Walk w; w.c = c; return w; })
         .def("sweep", [](std::shared_ptr<Chain> c, std::shared_ptr<Columns> a) { Sweep w; w.c = c; w.a = a; return w; });
-    py::class_<Columns, std::shared_ptr<Columns>>(m, "Columns")
+    py::class_<Columns, std::shared_ptr<Columns>>(m, "Columns", local())
         .def(py::init<const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, torch::Device>());
     m.attr("COLUMNS") = (int)COLUMNS; m.attr("INPUTS") = (int)INPUTS;
-    py::class_<Sweep>(m, "Sweep").def("bind", &Sweep::bind).def("limit", &Sweep::limit).def("answer", &Sweep::answer).def("forget", &Sweep::forget).def_readonly("launched", &Sweep::launched);
+    py::class_<Sweep>(m, "Sweep", local()).def("bind", &Sweep::bind).def("gate", &Sweep::gate).def("limit", &Sweep::limit).def("answer", &Sweep::answer).def("forget", &Sweep::forget).def_readonly("launched", &Sweep::launched);
 }

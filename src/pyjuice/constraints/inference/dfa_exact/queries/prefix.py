@@ -18,6 +18,9 @@ is asked for may be any variables, others for every row. What stands above and b
 launch that walks along the chain both ways, over the variables between what changed since the session's last question and what is asked
 for; the rest is kept, and what stands below with nothing observed for the session.
 
+A chain's sums may be gated (:class:`pyjuice.parameterizations.BlockScale`). A session without gates is a plain one; one with gates asks everything of sweeps (:meth:`Chain.gated`), whose
+steps weigh the sums' parameters by them. Gates of its own make what stands below a sample's alone, with nothing observed too.
+
 What neither takes is the passes'. The answers agree to float rounding: the token tables are the ones the passes score with (bfloat16 at
 their default precision), the rest is fp32. A row adds up to 1 as the passes' do, and a token that is the only one possible has all of it.
 """
@@ -30,6 +33,7 @@ import numpy as np
 import torch
 
 from pyjuice.nodes.distributions import Categorical
+from pyjuice.parameterizations import BlockScale
 from pyjuice.utils.fast_inference import param_copies_allowed
 
 from ..kernels.score import score_group, score_tables
@@ -56,10 +60,10 @@ _NONE = torch.Tensor()
 
 
 def levels_of(root, n: int) -> Optional[list]:
-    """``[(sum, the input nodes beside the next one)]`` from the root down, or None where the circuit is no such chain."""
+    """``[(sum, the input nodes beside the next one)]`` from the root down, or None where the circuit is no such chain. A sum may be gated."""
     out, ns = [], root
     for t in range(n):
-        if not ns.is_sum() or getattr(ns, "parameterization", None) is not None or len(ns.chs) != 1 or \
+        if not ns.is_sum() or type(getattr(ns, "parameterization", None)) not in (type(None), BlockScale) or len(ns.chs) != 1 or \
                 torch.unique(ns.edge_ids, dim = 1).size(1) != ns.edge_ids.size(1):
             return None
         child, leaf, below = ns.chs[0], None, None
@@ -112,6 +116,8 @@ class Chain:
         nothing observed the kernels read, and ``intervals`` its number among the sum intervals (what is held:
         :meth:`~..state.State.prior_validity`)
     :ivar scattered: the most latents times latents of a sum that is no plain matrix
+    :ivar gates: per level None, or of a gated sum the number of its layer among the gated ones, where its gates begin in a session's rows of them (:class:`~..external_params.block_scale.Cells`),
+        how many a node gate has, and how many nodes and children one is for
     """
 
     @staticmethod
@@ -158,9 +164,9 @@ class Chain:
                 tables[of] = torch.from_numpy(first).to(backend.device), _in_a_row(first, of.block_size * of.ch_block_size)
             found.append((tables[of][0], at, of.block_size, of.ch_block_size, ns.num_nodes, N, k, r, tables[of][1], int(begins[0]), even))
         moves = live_moves(layout, backend.device)
-        return None if moves is None else Chain(backend, mod, found, score, moves)
+        return None if moves is None else Chain(backend, mod, found, score, moves, [_gate_of(ns, prog.gate_cells) for ns, _ in levels])
 
-    def __init__(self, backend, mod, levels: list, score, moves: tuple):
+    def __init__(self, backend, mod, levels: list, score, moves: tuple, gates: list):
         layout, classes, prog = backend.layout, backend.token_classes, backend.program()
         *moves, states = moves
         moves[3][-1] = torch.where(moves[3][-1] >= 0, 0, -1)             # (at the end the states, accepted all, are one column)
@@ -168,13 +174,36 @@ class Chain:
         self.regions = [level[7] for level in levels]
         self.scattered = max((level[4] * level[5] for level in levels[1:] if level[8] < 0), default = 0)
         self.intervals = [int(prog.reg_iv_np[r]) if r >= 0 else -1 for r in self.regions]
-        self.score, self.n = score, layout.n
-        self.kernels = mod.Chain([mod.Level(*level) for level in levels], torch.from_numpy(classes.host().copy()),
-                                 tokens, tile_class, moves, (classes.stored_of_class >= 0).tolist())
-        self.columns = None
+        self.score, self.n, self.gates = score, layout.n, gates
+        self._levels, self._rest = levels, (torch.from_numpy(classes.host().copy()), tokens, tile_class, moves, (classes.stored_of_class >= 0).tolist())
+        self._tables, self._device, self._gated = None, backend.device, None
         if all(level[10] > 0 for level in levels):                       # (a session's other questions: a sweep's, where the automaton is one for it)
-            tables = _by_columns(layout, classes, [a.numpy() for a in (*moves, states)], mod.COLUMNS)
-            self.columns = None if tables is None else mod.Columns(*tables, backend.device)
+            self._tables = _by_columns(layout, classes, [a.numpy() for a in (*moves, states)], mod.COLUMNS)
+        self.kernels, self.columns = self._of(mod)
+
+    def _of(self, mod) -> tuple:
+        """The circuit and the automaton, and its columns (None: they are too many), as the kernels of ``mod`` hold them."""
+        levels = [mod.Level(*level) for level in self._levels]
+        for level, gate in zip(levels, self.gates):
+            if gate is not None:
+                level.gate(*gate[1:])
+        return mod.Chain(levels, *self._rest), None if self._tables is None else mod.Columns(*self._tables, self._device)
+
+    def gated(self) -> Optional[tuple]:
+        """The same for sweeps under a session's gates, whose kernels are a module of their own (made at the first), or None: no such module, or no sweeps."""
+        if self._gated is None:
+            from ..kernels.c import get_prefix_module
+            mod = None if self._tables is None else get_prefix_module(gated = True)
+            self._gated = (None if mod is None else self._of(mod),)
+        return self._gated[0]
+
+
+def _gate_of(ns, cells) -> Optional[tuple]:
+    """What :attr:`Chain.gates` says of a sum."""
+    if getattr(ns, "parameterization", None) is None:
+        return None
+    owner = ns.parameterization.storage_owner(ns)
+    return next(k for k, layer in enumerate(cells.layers) if ns in layer.nodes), cells.base[owner], cells.shape[owner][1], *ns.parameterization.gate_sizes(ns)
 
 
 def _by_columns(layout, classes, moves: list, most: int) -> Optional[tuple]:
@@ -212,10 +241,12 @@ def _by_columns(layout, classes, moves: list, most: int) -> Optional[tuple]:
 
 
 class Sweep:
-    """A decoder session's questions of any kind, and what is kept of the last one's values (``budget``: the bytes it may take, or None)."""
+    """A decoder session's questions of any kind, and what is kept of the last one's values (``budget``: the bytes it may take, or None; ``gates``: None, or the session's,
+    :class:`~..external_params.block_scale.SessionGates`, of a chain that has the kernels for them: :meth:`Chain.gated`)."""
 
-    def __init__(self, backend, chain: Chain, budget: Optional[int] = None):
-        self.backend, self.chain, self.sweep = backend, chain, chain.kernels.sweep(chain.columns)
+    def __init__(self, backend, chain: Chain, budget: Optional[int] = None, gates = None):
+        kernels, columns = (chain.kernels, chain.columns) if gates is None else chain.gated()
+        self.backend, self.chain, self.sweep, self.gates = backend, chain, kernels.sweep(columns), gates
         self.room = SHARE * torch.cuda.get_device_properties(backend.device).total_memory
         self.room = self.room if budget is None else min(self.room, budget)
         self.groups, self.masses, self.tables = len(chain.score.rows), None, {}         # tables: the token tables made, by precision and group
@@ -230,6 +261,8 @@ class Sweep:
         self.masses = self.backend.state.masses(None)
         self.sweep.bind(pc.params, [layer.params for layer in pc.input_layer_group], self.masses.table, score.rows_t, score.group_of.tolist(), SWEEP_LARGE, SCORE_MOST,
                         self.room)
+        if self.gates is not None:
+            self.sweep.gate(self.gates.values, [gate is not None and bool(self.gates.layers[gate[0]]) for gate in self.chain.gates])
 
     def _tables(self, asked: torch.Tensor, precision: str) -> list:
         """The token tables of the groups of variables that are asked for (:data:`_NONE`: another's); a session that keeps its tables builds one once."""

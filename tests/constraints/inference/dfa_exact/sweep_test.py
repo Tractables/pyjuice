@@ -23,13 +23,19 @@ from .prefix_test import CIRCUITS, DEV, INF, Plain, close, random_automaton, str
 
 class Truth:
     """``log p(evidence, accepted)`` and the conditionals of every variable, in float64 logs: a pass each way over latents and automaton
-    states, a class of tokens at a time."""
+    states, a class of tokens at a time. ``gates``: the log gates of the sums that have some, by node group [samples or 1, node gates, child gates]."""
 
-    def __init__(self, chain, dfa):
+    def __init__(self, chain, dfa, gates = None):
         self.chain, self.n, self.dfa = chain, chain.n, dfa
         self.delta, self.cls, self.accept = dfa.delta.to(DEV).long(), dfa.token_class.to(DEV).long(), dfa.accept.to(DEV)      # [states, classes], [V], [states]
         self.S, self.C = self.delta.shape
-        self.W = [torch.log(sum_weights(chain.pc, ns).double()) for ns in chain.sums]                                     # [nodes, children]
+        self.W = [torch.log(sum_weights(chain.pc, ns).double())[None] for ns in chain.sums]                               # [samples or 1, nodes, children]
+        for t, ns in enumerate(chain.sums):
+            if gates is not None and ns in gates:
+                node, child = ns.parameterization.gate_sizes(ns)
+                w = self.W[t] + gates[ns].to(DEV).double().repeat_interleave(node, 1).repeat_interleave(child, 2)
+                whole = torch.logsumexp(w, 2, keepdim = True)
+                self.W[t] = torch.where(torch.isfinite(whole), w - whole, -INF)
         self.P = [torch.log(categorical_probs(chain.pc, leaf).double()) for leaf in chain.leaves]                         # [latents, V]
         self.mass = [torch.stack([torch.logsumexp(p[:, self.cls == c], 1) if (self.cls == c).any() else p.new_full((p.size(0),), -INF)
                                   for c in range(self.C)], 1) for p in self.P]                                            # [latents, classes]
@@ -49,9 +55,9 @@ class Truth:
         below = [None] * n + [ends[None, None].expand(B, self.P[-1].size(0), self.S)]                                      # below[t]: [B, latents of t - 1, states]
         for t in range(n - 1, 0, -1):
             here = torch.stack([torch.logsumexp(weigh[t] + below[t + 1][:, :, self.delta[s]], 2) for s in range(self.S)], 2)
-            below[t] = torch.logsumexp(self.W[t][None, :, :, None] + here[:, None], 2)
+            below[t] = torch.logsumexp(self.W[t][:, :, :, None] + here[:, None], 2)
         above = torch.full((B, self.P[0].size(0), self.S), -INF, dtype = torch.float64, device = DEV)
-        above[:, :, self.dfa.initial] = self.W[0][0]
+        above[:, :, self.dfa.initial] = self.W[0][:, 0]
         total, out = None, {}
         for t in range(n):
             by_class = torch.stack([torch.logsumexp(above + below[t + 1][:, :, self.delta[:, c]], 2) for c in range(self.C)], 2)                 # [B, latents, classes]
@@ -64,13 +70,13 @@ class Truth:
             if t + 1 < n:
                 moved = torch.stack([torch.logsumexp(above[:, :, s] + weigh[t][:, :, c], 2) if len(s) else torch.full(above.shape[:2], -INF, dtype = torch.float64, device = DEV)
                                      for s, c in self.into], 2)
-                above = torch.logsumexp(moved[:, :, None] + self.W[t + 1][None, :, :, None], 1)
+                above = torch.logsumexp(moved[:, :, None] + self.W[t + 1][:, :, :, None], 1)
         return total, out
 
 
-def questions(dfa, n, B, how_many, seed, change = 0.3):
+def questions(dfa, n, B, how_many, seed, change = 0.3, others = True):
     """Questions as a caller's may come: ``(x, missing, targets)`` [B, n] each (``targets``: None for a marginal) -- positions observed one
-    by one or a few together, some taken back, some of other values, and now and then other samples, or another number of them."""
+    by one or a few together, some taken back, some of other values, and now and then other samples, or (``others``) another number of them."""
     g = torch.Generator().manual_seed(seed)
     rand = lambda *shape: torch.rand(shape, generator = g)
     x, missing = strings(dfa, B, n, seed), torch.ones(B, n, dtype = torch.bool)
@@ -84,7 +90,7 @@ def questions(dfa, n, B, how_many, seed, change = 0.3):
             p, y = int(torch.randint(1, n + 1, (), generator = g)), strings(dfa, x.size(0), n, 1000 * seed + k)
             x = torch.where(torch.arange(n)[None] < p, x, y)
         else:                                                                                                             # other samples
-            B = int(torch.randint(1, 2 * B + 1, (), generator = g))
+            B = int(torch.randint(1, 2 * B + 1, (), generator = g)) if others else B
             x, missing = strings(dfa, B, n, 2000 * seed + k), rand(B, n) < 0.7
         kind = float(rand())
         if kind < 0.2 or not missing.any():

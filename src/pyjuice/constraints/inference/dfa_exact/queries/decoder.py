@@ -205,14 +205,17 @@ class DFAExactDecoder(Decoder):
         """A query of a plain chain by kernels of its own (:mod:`.prefix`; ``targets``: None for a marginal; ``whole``: whether the log marginal is wanted), or None: the passes' to answer.
         About the token after every row's prefix, or the prefixes' own probability, where the passes left what stands below (:meth:`.prefix.Walk.ask`); about anything else, and where they have
         not come yet, under an automaton of few columns (:meth:`.prefix.Sweep.answer`)."""
-        be = self.cc.backend
-        if external is not None or be.no_prefixes or missing.dim() != 2 or data.shape != missing.shape or be.prefixes is None or \
-                candidates is not None and candidates.size(2) == 0:
+        be, gates = self.cc.backend, None
+        if be.no_prefixes or missing.dim() != 2 or data.shape != missing.shape or be.prefixes is None or candidates is not None and candidates.size(2) == 0:
             return None
         chain = be.prefixes
+        if external is not None:                                # (gates alone: sweeps under them)
+            gates = external.gates
+            if gates is None or external.layers or external.batch not in (1, data.size(0)) or chain.gated() is None:
+                return None
         if targets is not None and (targets.shape != missing.shape or targets.device.type != "cpu"):
             targets = torch.from_numpy(host_mask(targets, *missing.shape, "targets"))
-        p = None if self._previous is None else prefix.length_of(missing.numpy(), None if targets is None else targets.numpy(), candidates)
+        p = None if self._previous is None or gates is not None else prefix.length_of(missing.numpy(), None if targets is None else targets.numpy(), candidates)
         if p is None and chain.columns is None:
             return None
         check(be, data, precision, storage)
@@ -223,7 +226,7 @@ class DFAExactDecoder(Decoder):
             out = self._walk.ask(data, p, targets is not None, precision, candidates, whole)
         if out is None and chain.columns is not None:
             if self._sweep is None:
-                self._sweep = prefix.Sweep(be, chain, self._memory_budget)
+                self._sweep = prefix.Sweep(be, chain, self._memory_budget, gates)
             out = self._sweep.answer(data, missing, targets, precision, candidates, whole)
         self._passes = out is None
         return out

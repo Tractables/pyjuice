@@ -27,7 +27,7 @@ from pyjuice.constraints.inference.dfa_exact.queries.backend import forward as f
 from pyjuice.constraints.inference.dfa_exact.queries.backend import top_down as top_down_queries
 from pyjuice.nodes import inputs as input_nodes, multiply, summate
 
-pytestmark = pytest.mark.usefixtures("wide_sums")                                  # (whatever the columns: the light kernel is light_sum_test.py's)
+pytestmark = pytest.mark.usefixtures("wide_sums", "by_the_passes")                # (whatever the columns: the light kernel is light_sum_test.py's; and the passes' own, chains' too)
 
 V = 3
 N = 5
