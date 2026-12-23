@@ -81,6 +81,39 @@ def test_verbose_compile_shows_its_stages(capsys):
     assert torch.equal(loud.backend.layout.state_id, quiet.backend.layout.state_id)
 
 
+@pytest.mark.parametrize("kind", ["hmm", "tree"])
+def test_a_session_of_kernels_of_its_own_leaves_the_passes_tables_unmade(kind, monkeypatch):
+    """What the passes over the layers read of a constraint, on the device, is made when they first run: not by compiling, nor by a session whose kernels answer everything -- whose
+    answers are the passes'."""
+    from pyjuice.constraints.inference.dfa_exact.queries import prefix
+    if kind == "hmm":
+        root = juice.structures.HMM(seq_length = 8, num_latents = 8, num_emits = V)
+    else:
+        leaf = lambda t: inputs(t, num_node_blocks = 1, block_size = 8, dist = dists.Categorical(num_cats = V))
+        level = [leaf(t) for t in range(8)]
+        while len(level) > 1:
+            level = [summate(multiply(a, b), num_node_blocks = 1, block_size = 8 if len(level) > 2 else 1) for a, b in zip(level[::2], level[1::2])]
+        root, = level
+    torch.manual_seed(0)
+    root.init_parameters(perturbation = 2.0)
+    pc = juice.compile(root, verbose = False).to("cuda")
+    cc = jc.compile(jc.DFA.contains([[1, 2, 1]], vocab_size = V), pc)
+    made = lambda: ("on_device" in cc.backend.layout.__dict__, cc.backend._tables is not None, cc.backend._program is not None)
+    x, missing, targets = torch.randint(0, V, (2, 8)), torch.ones(2, 8, dtype = torch.bool), torch.tensor([5])
+    missing[:, [0, 3]] = False
+    assert made() == (False, False, False)
+    with cc.decoder(precision = "fp32") as decoder:
+        got = decoder.conditional(x, missing, targets = targets), decoder.marginal(x, missing), decoder.conditional(x, missing, targets = [1, 7])
+        assert not decoder._passes
+    assert made() == (False, False, False)
+    monkeypatch.setattr(prefix, "ENABLED", False)
+    with cc.decoder(precision = "fp32") as decoder:
+        want = decoder.conditional(x, missing, targets = targets), decoder.marginal(x, missing), decoder.conditional(x, missing, targets = [1, 7])
+        assert decoder._passes
+    assert made() == (True, True, True)
+    assert all(torch.allclose(a, b, atol = 1e-4, rtol = 1e-5) for a, b in zip(got, want))
+
+
 def test_1d_pd_compiles_with_interval_scopes():
     pc = juice.compile(juice.structures.PD(data_shape = (8,), num_latents = 4, split_intervals = 1,
                                            input_node_params = {"num_cats": V}), verbose = False)

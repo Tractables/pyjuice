@@ -262,13 +262,18 @@ struct Table : Columns {
         std::vector<int> size(W + 1), by(sets + 1), many(signs + 1), all_parts, part_steps, sign_first, sign_parts; std::vector<std::array<int, 2>> own;
         for (int t = 0; t < n; t++) {
             const int* const a = &first[0][(int64_t)t * (W + 1)]; int* const b = &first[1][(int64_t)t * (W + 1)]; const int e0 = a[0], e1 = a[W];
+            if (t && e0 == a[-(W + 1)] && e1 == a[-1]) {
+                std::copy(b - (W + 1), b, b); for (int k : {0, 1}) most[k][t] = most[k][t - 1];
+                part0.push_back(part0.back()); parts.push_back(parts.back()); signs0.push_back(signs0.back());
+                continue;
+            }
             std::fill(size.begin(), size.end(), 0);
             for (int e = e0; e < e1; e++) size[edges[0][e] >> 16]++;
             b[0] = e0;
             for (int q = 0; q < W; q++) { b[q + 1] = b[q] + size[q]; most[1][t] = std::max(most[1][t], size[q]); most[0][t] = std::max(most[0][t], a[q + 1] - a[q]); size[q] = b[q]; }
             for (int q = 0; q < W; q++) for (int e = a[q]; e < a[q + 1]; e++) edges[1][size[edges[0][e] >> 16]++] = q << 16 | (edges[0][e] & 0xffff);
-            if (t) {                                                     // (as the last variable's: most are)
-                const int* const z = a - (W + 1); bool same = e1 - e0 == a[0] - z[0] && std::equal(edges[0].begin() + e0, edges[0].begin() + e1, edges[0].begin() + z[0]);
+            if (t) {                                                     // (as the last variable's: most are; those may be its own steps: `..queries.automaton.column_steps`)
+                const int* const z = a - (W + 1); bool same = e0 != z[0] && e1 - e0 == a[0] - z[0] && std::equal(edges[0].begin() + e0, edges[0].begin() + e1, edges[0].begin() + z[0]);
                 for (int q = 0; same && q <= W; q++) same = a[q] - e0 == z[q] - z[0];
                 if (same) { part0.push_back(part0.back()); parts.push_back(parts.back()); signs0.push_back(signs0.back()); continue; }
             }
@@ -289,10 +294,10 @@ struct Table : Columns {
             sign_parts.resize(z0 + many[signs]);
             for (const auto& [p, k] : own) for (int i : of[k]) sign_parts[z0 + many[i]++] = p;
         }
-        auto put = [&](auto& v) { using T = typename std::decay_t<decltype(v)>::value_type; static_assert(sizeof(T) == 4); return torch::from_blob(v.data(), {(int64_t)v.size()}, torch::kInt).to(dev); };
-        for (int k : {0, 1}) { d_first[k] = put(first[k]); d_edges[k] = put(edges[k]); }
-        d_member = put(member); d_parts = put(all_parts); d_part_steps = put(part_steps); d_sign_first = put(sign_first); d_sign_parts = put(sign_parts);
-        d_sign = sign1.to(dev); d_ptr = ptr.to(dev); d_items = items.to(dev);
+        Parcel p;
+        for (int k : {0, 1}) { p.add(d_first[k], first[k]); p.add(d_edges[k], edges[k]); }
+        p.add(d_member, member); p.add(d_parts, all_parts); p.add(d_part_steps, part_steps); p.add(d_sign_first, sign_first); p.add(d_sign_parts, sign_parts); p.add(d_sign, sign1); p.add(d_ptr, ptr); p.add(d_items, items);
+        p.send(dev);
     }
     int next(int t, int sign, int q) const { return place[(int64_t)(t + 1) * S + after[(int64_t)sign * S + state[(int64_t)t * W + q]]]; }
 };

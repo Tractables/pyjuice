@@ -123,7 +123,8 @@ class TokenClasses:
     Classes of at most ``enumerate_max`` tokens are ENUMERATED: they have no column in any class-mass table -- wherever
     the mass of such a class is needed, its token's own probability is looked up instead (the backend's kernels read
     ``stored_class`` and write ``num_stored`` columns). The other classes, a class without a token among them, are
-    STORED, numbered by ``stored_of_class`` in class order. ``enumerate_max`` 0: every class stored, as plain tables.
+    STORED, numbered by ``stored_of_class`` in class order. ``enumerate_max`` 0: every class stored, as plain tables --
+    as it becomes when fewer than ``least`` of the classes would be enumerated (a share; with the classes on the ``host``).
 
     :ivar token_class: [V] int32, the class of every token, on the circuit's device
     :ivar num_classes: the number of classes
@@ -138,17 +139,18 @@ class TokenClasses:
     """
 
     def __init__(self, token_class: torch.Tensor, num_classes: int, enumerate_max: int = 0,
-                 host: Optional[np.ndarray] = None, device = None):
+                 host: Optional[np.ndarray] = None, device = None, least: float = 0.0):
         self.num_classes = int(num_classes)
         self.enumerate_max = int(enumerate_max)
         if self.enumerate_max > 1:
             raise NotImplementedError("Only classes of one token can be enumerated (`enumerate_max` is 0 or 1).")
+        self._host = None if host is None else host.astype(np.int32)    # (``host``: at hand, a wait for the device spared)
+        self._sizes = None                                              # how many tokens every class has, on the host
         if host is not None:
-            self._build_on_host(host.astype(np.int32), token_class.device if device is None else device)
+            self._build_on_host(token_class.device if device is None else device, least)
         else:
             self._build_on_device(token_class.to(torch.int32).contiguous())
         self._by_class = {}
-        self._host = None if host is None else host.astype(np.int32)    # (``host``: at hand, a wait for the device spared)
         self._class_tiles = {}
 
     def _build_on_device(self, token_class: torch.Tensor) -> None:
@@ -167,25 +169,22 @@ class TokenClasses:
         self.enumerated_token[self.token_class[single].long()] = single.to(torch.int32)
         self.enumerated_tokens = self.enumerated_token[self.enumerated_token >= 0].contiguous()   # in class order
 
-    def _build_on_host(self, token_class: np.ndarray, device) -> None:
-        """:meth:`_build_on_device`, the token classes at hand: the same tables, in two copies."""
+    def _build_on_host(self, device, least: float) -> None:
+        """:meth:`_build_on_device`, the token classes at hand: the same tables, in one copy the host does not wait for."""
         from ..inference.dfa_exact.kernels.common import one_copy
-        sizes = np.bincount(token_class, minlength = self.num_classes)
-        enumerated = (sizes > 0) & (sizes <= self.enumerate_max)
+        self._sizes, token = _tokens_of_classes(self._host, self.num_classes)
+        enumerated = (self._sizes > 0) & (self._sizes <= self.enumerate_max)
+        if np.count_nonzero(enumerated) < least * self.num_classes:
+            self.enumerate_max, enumerated = 0, np.zeros_like(enumerated)
         stored_of_class = np.where(enumerated, -1, np.cumsum(~enumerated) - 1).astype(np.int32)
         self.num_stored = int((~enumerated).sum())
         self.num_enumerated = self.num_classes - self.num_stored
-        class_of_stored = np.nonzero(~enumerated)[0]
-        stored_class = stored_of_class[token_class]
-        enumerated_token = np.full(self.num_classes, -1, dtype = np.int32)
-        single = np.nonzero(stored_class < 0)[0]
-        enumerated_token[token_class[single]] = single
-        enumerated_tokens = enumerated_token[enumerated_token >= 0]
+        enumerated_token = np.where(enumerated, token, -1).astype(np.int32)
         self.stored_host, self.enumerated_host = stored_of_class, enumerated_token
-        (self.token_class, self.stored_of_class, self.class_of_stored32, self.stored_class, self.enumerated_token,
-         self.enumerated_tokens) = one_copy([token_class, stored_of_class, class_of_stored.astype(np.int32), stored_class, enumerated_token,
-                                             enumerated_tokens], device)
-        self.class_of_stored = one_copy([class_of_stored.astype(np.int64)], device, np.int64)[0]
+        self.token_class, self.stored_of_class, self.class_of_stored32, self.enumerated_token, self.enumerated_tokens = one_copy(
+            [self._host, stored_of_class, np.nonzero(~enumerated)[0], enumerated_token, enumerated_token[enumerated]], device)
+        self.class_of_stored = self.class_of_stored32.long()
+        self.stored_class = self.stored_of_class.index_select(0, self.token_class)
 
     def to(self, device) -> "TokenClasses":
         """The same classes on ``device`` (a new object: nothing derived is carried over)."""
@@ -196,6 +195,14 @@ class TokenClasses:
         if self._host is None:
             self._host = self.token_class.cpu().numpy()
         return self._host
+
+    def items(self) -> np.ndarray:
+        """int32 [num_classes], on the host: where every class's mass is read -- its column of the class-mass tables, or ``-1 -`` its
+        token, an enumerated class's."""
+        stored, token = getattr(self, "stored_host", None), getattr(self, "enumerated_host", None)
+        if stored is None:
+            stored, token = self.stored_of_class.cpu().numpy(), self.enumerated_token.cpu().numpy()
+        return np.where(stored >= 0, stored, -1 - token)
 
     def by_class(self, chunk: int) -> "ByClass":
         """The tokens of the stored classes in class order, cut into chunks of ``chunk`` positions (built on first
@@ -213,18 +220,28 @@ class TokenClasses:
         found = self._class_tiles.get((width, stored))
         if found is None:
             dev = self.token_class.device
-            tokens, tile_class = _class_tiles(self.host(), self.num_classes, self.enumerate_max if stored else 0, width)
-            found = self._class_tiles[(width, stored)] = (torch.from_numpy(tokens).to(dev), torch.from_numpy(tile_class).to(dev))
+            if self._sizes is None:
+                self._sizes = _tokens_of_classes(self.host(), self.num_classes)[0]
+            tables = _class_tiles(self.host(), self._sizes, self.enumerate_max if stored else 0, width)
+            found = self._class_tiles[(width, stored)] = tuple(torch.from_numpy(a).to(dev, non_blocking = True) for a in tables)
         return found
 
 
 @njit(cache = True)
-def _class_tiles(token_class, num_classes, enumerated, width):
-    """:meth:`TokenClasses.class_tiles`: the tokens in class order (a counting sort: by id within a class), the classes of
+def _tokens_of_classes(token_class, num_classes):
+    """``(sizes, token)``, int64: how many tokens every class has, and the last of them (-1: none)."""
+    sizes, token = np.zeros(num_classes, dtype = np.int64), np.full(num_classes, -1, dtype = np.int64)
+    for v in range(token_class.shape[0]):
+        sizes[token_class[v]] += 1
+        token[token_class[v]] = v
+    return sizes, token
+
+
+@njit(cache = True)
+def _class_tiles(token_class, sizes, enumerated, width):
+    """:meth:`TokenClasses.class_tiles`: the tokens in class order (a counting sort: by id within a class; ``sizes``: how many a class has), the classes of
     at most ``enumerated`` tokens left out."""
-    counts = np.zeros(num_classes, dtype = np.int64)
-    for c in token_class:
-        counts[c] += 1
+    counts, num_classes = sizes.copy(), sizes.size
     place = np.empty(num_classes, dtype = np.int64)
     total = 0
     for c in range(num_classes):

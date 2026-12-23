@@ -20,7 +20,7 @@ OWN = {"test_automata_of_many_states", "test_in_every_order", "test_parameters_t
 def of_many_columns(monkeypatch, request):
     """No automaton is one of few columns, where the test is one of the sweeps'."""
     if request.node.originalname not in OWN:
-        monkeypatch.setattr(prefix, "_by_columns", lambda *args: None)
+        monkeypatch.setattr(prefix, "by_columns", lambda *args: None)
 
 
 @pytest.mark.parametrize("H, S, dead", [(16, 300, 0.0), (64, 700, 0.5), (16, 3000, 0.7), (300, 400, 0.6), (1024, 300, 0.8)])
@@ -93,7 +93,7 @@ def test_what_the_passes_answer(monkeypatch):
 def test_variables_alike_but_for_where_their_steps_begin(H, monkeypatch):
     """Two variables, one after the other, whose steps lead to the same columns by the same tokens in the same order, but from others: 0 -> 0, 1 and 1 -> 0, then 0 -> 0 and 1 -> 1, 0 (what is made of a variable's
     steps once is the next one's too, if these are the same)."""
-    monkeypatch.setattr(prefix, "_by_columns", lambda *args: None)
+    monkeypatch.setattr(prefix, "by_columns", lambda *args: None)
     S, a1, b1, a2, b2, a3, b3, end, dead = range(9)
     delta = torch.full((9, 3), dead)
     for state, *to in ((S, a1, b1, dead), (a1, a2, b2, dead), (b1, dead, dead, a2), (a2, a3, dead, dead), (b2, dead, b3, a3), (a3, end, end, dead), (b3, dead, end, end)):

@@ -209,16 +209,16 @@ class DFAExactDecoder(Decoder):
         if be.by_passes or missing.dim() != 2 or data.shape != missing.shape or candidates is not None and candidates.size(2) == 0:
             return None
         chain = be.prefixes or be.regions
-        if chain is None or chain.columns is None and not isinstance(chain, prefix.Chain):
+        if chain is None:
             return None
         if external is not None:                                # (gates alone: sweeps under them)
             gates = external.gates
-            if gates is None or external.layers or external.batch not in (1, data.size(0)) or chain.gated() is None:
+            if gates is None or external.layers or external.batch not in (1, data.size(0)):
                 return None
         if targets is not None and (targets.shape != missing.shape or targets.device.type != "cpu"):
             targets = torch.from_numpy(host_mask(targets, *missing.shape, "targets"))
         p = None if self._previous is None or gates is not None or not isinstance(chain, prefix.Chain) else prefix.length_of(missing.numpy(), None if targets is None else targets.numpy(), candidates)
-        if p is None and not chain.sweeps():
+        if p is None and not chain.sweeps(gates):
             return None
         check(be, data, precision, storage)
         out = None
@@ -226,7 +226,7 @@ class DFAExactDecoder(Decoder):
             if self._walk is None:
                 self._walk = prefix.Walk(be, chain)
             out = self._walk.ask(data, p, targets is not None, precision, candidates, whole)
-        if out is None and chain.sweeps():
+        if out is None and chain.sweeps(gates):
             if self._sweep is None:
                 self._sweep = prefix.Sweep(be, chain, self._memory_budget, gates)
             out = self._sweep.answer(data, missing, targets, precision, candidates, whole)

@@ -19,9 +19,12 @@ import torch
 
 from pyjuice.nodes.distributions import Categorical
 
-from ..kernels.score import score_tables
-from .chain import _first_places, _most_columns, _one_to_one, live_moves
-from .prefix import automaton_of, emission_of
+from ..compiled.circuit import circuit_rows
+from ..compiled.program import circuit_of
+from ..kernels.score import circuit_scores
+from . import automaton
+from .chain import _first_places, _one_to_one
+from .prefix import automaton_of, by_columns, emission_of
 
 #: These kernels serve where they can; off: the passes
 ENABLED = True
@@ -109,35 +112,40 @@ def regions_of(root) -> Optional[tuple]:
     return regions, terms
 
 
-class Circuit:
-    """A backend's circuit and automaton as the kernels read them."""
+class Shape:
+    """
+    A circuit as the kernels read it, whatever the automaton (:meth:`of`: kept with the circuit).
+
+    :ivar variables: per variable what the kernels' ``Level`` is told of its inputs
+    :ivar regions, terms: what the kernels' ``Circuit`` is told of :func:`regions_of`'s
+    :ivar score: the circuit's :class:`~..kernels.score.ScoreTables`
+    """
+
+    def __init__(self, variables: list, regions: list, terms: list, score):
+        self.variables, self.regions, self.terms, self.score = variables, regions, terms, score
 
     @staticmethod
-    def of(backend) -> Optional["Circuit"]:
-        """The backend's, or None where its circuit or its automaton is not one for the kernels."""
-        pc, layout = backend.pc, backend.layout
-        if backend.translation is not None or not backend.satisfiable or backend.device.type != "cuda" or pc.params.dtype != torch.float32 or pc.params.numel() >= 1 << 31 or \
-                layout.num_classes >= 1 << 15 or _most_columns(layout) > COLUMNS or pc.root_ns.num_nodes != 1 or not pc.root_ns.is_sum():
+    def of(backend, room: int) -> Optional["Shape"]:
+        """The backend's, or None where its circuit is not one for the kernels (of groups of at most ``room`` latents)."""
+        return backend.structure.kept("regions", backend.device, lambda: Shape._made(backend, room))
+
+    @staticmethod
+    def _made(backend, room: int) -> Optional["Shape"]:
+        pc, n, found = backend.pc, backend.n, None
+        if pc.root_ns.num_nodes == 1 and pc.root_ns.is_sum():
+            found = regions_of(pc.root_ns)
+        if found is None:
             return None
-        kept = backend.structure.__dict__                               # (the circuit's: one for all its constraints)
-        if "_regions" not in kept:
-            kept["_regions"] = regions_of(pc.root_ns)
-        if kept["_regions"] is None:
-            return None
-        from ..kernels.c import get_prefix_module
-        mod = get_prefix_module(circuits = True)
-        if mod is None:
-            return None
-        regions, terms = kept["_regions"]
-        prog = backend.program()
-        layers, score = list(pc.input_layer_group), score_tables(prog)
-        if any(layer.params.dtype != torch.float32 for layer in layers) or (score.group_of < 0).any():
+        circuit_rows(backend.structure, pc)                             # (its node groups' rows are this circuit's still)
+        circuit, layers = circuit_of(backend), list(pc.input_layer_group)
+        score = circuit_scores(circuit, backend.state.class_mass_rows()[2])
+        if (score.group_of < 0).any():
             return None
         none = torch.zeros(1, 1, dtype = torch.int32, device = backend.device)
-        variables, tables, told = [None] * layout.n, {}, []
-        for ns, kind, i, j, N, C, blocks in regions:
+        variables, tables, told = [None] * n, {}, []
+        for ns, kind, i, j, N, C, blocks in found[0]:
             if kind == LEAF:
-                emission = emission_of(ns, i, layers, score, prog, mod)
+                emission = emission_of(ns, i, layers, score, circuit.rows.input_range[0], room)
                 if emission is None or not emission[3] or variables[i] is not None:
                     return None
                 k, at, begin, even = emission
@@ -151,33 +159,43 @@ class Circuit:
                 told.append((i, j, N, C, kind, tables[key], of.block_size, of.ch_block_size, 0, 0, 0))
             else:
                 told.append((i, j, N, 0, kind, none, 1, 1, 0, 0, 0))
-        if any(v is None for v in variables):
-            return None
-        moves = live_moves(layout, backend.device)
-        return None if moves is None else Circuit(backend, mod, variables, told, terms, score, moves)
+        return None if any(v is None for v in variables) else Shape(variables, told, found[1], score)
 
-    def __init__(self, backend, mod, variables: list, regions: list, terms: list, score, moves: tuple):
-        layout = backend.layout
-        rest, tables = automaton_of(backend, moves, COLUMNS)
-        self.score, self.n, self.gates = score, layout.n, [None] * layout.n
+
+class Circuit:
+    """A backend's circuit (its :class:`Shape`) and automaton as the kernels read them."""
+
+    @staticmethod
+    def of(backend) -> Optional["Circuit"]:
+        """The backend's, or None where its circuit or its automaton is not one for the kernels."""
+        pc, layout = backend.pc, backend.layout
+        if backend.translation is not None or not backend.satisfiable or backend.device.type != "cuda" or pc.params.numel() >= 1 << 31 or layout.num_classes >= 1 << 15 or \
+                automaton.most_columns(layout) > COLUMNS or any(of.params.dtype != torch.float32 for of in (pc, *pc.input_layer_group)):
+            return None
+        from ..kernels.c import get_prefix_module
+        mod = get_prefix_module(circuits = True)
+        shape = None if mod is None else Shape.of(backend, mod.ROOM)
+        moves = None if shape is None else automaton.live_moves(layout, backend.device)
+        return None if moves is None else Circuit(backend, mod, shape, moves)
+
+    def __init__(self, backend, mod, shape: Shape, moves: tuple):
+        layout, rest, tables = backend.layout, automaton_of(backend, moves), by_columns(backend.layout, backend.token_classes, moves, COLUMNS)
+        self.score, self.n, self.gates = shape.score, layout.n, [None] * layout.n
         self.columns = None if tables is None else mod.Columns(*tables, backend.device)
         if self.columns is None:
             return
-        self.kernels = mod.Chain([mod.Level(*v) for v in variables], *rest)
+        self.kernels = mod.Chain([mod.Level(*v) for v in shape.variables], *rest)
         width = np.append(layout.width[:layout.n].numpy(), 1).tolist()
-        self.circuit = mod.Circuit(regions, terms, width, _most_columns(layout), self.columns, backend.device)
+        self.circuit = mod.Circuit(shape.regions, shape.terms, width, automaton.most_columns(layout), self.columns, backend.device)
 
     def session(self, gates = None):
         """The kernels' side of a session's questions."""
         return self.circuit.session(self.kernels, self.columns)
 
-    def large(self) -> int:
+    def large(self, gates = None) -> int:
         """From how large a question on it is the passes' to answer (:data:`LARGE`)."""
         return LARGE
 
-    def sweeps(self) -> bool:
-        """Whether a session's questions are these kernels' (:meth:`.prefix.Chain.sweeps`)."""
-        return self.columns is not None
-
-    def gated(self) -> None:
-        """No kernels under a session's gates (:meth:`.prefix.Chain.gated`)."""
+    def sweeps(self, gates = None) -> bool:
+        """Whether a session's questions are these kernels' (:meth:`.prefix.Chain.sweeps`): not under gates."""
+        return gates is None and self.columns is not None

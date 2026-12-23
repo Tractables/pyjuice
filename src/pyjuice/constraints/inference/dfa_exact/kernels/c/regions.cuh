@@ -248,10 +248,10 @@ struct Circuit {
             }
         }
         down0.push_back(sources.size());
-        const torch::Tensor h = torch::from_blob(sources.data(), {(int64_t)(sources.size() * sizeof(Source) / 8)}, torch::kLong); d_sources = h.to(dev);
+        const torch::Tensor h = torch::from_blob(sources.data(), {(int64_t)(sources.size() * sizeof(Source) / 8)}, torch::kLong);
         torch::Tensor sets = torch::full({(int64_t)n, (int64_t)W, (int64_t)W}, -1, torch::kShort); short* const m = sets.data_ptr<short>();
         for (int t = 0; t < n; t++) for (int q = 0; q < W; q++) for (int64_t e = a.at[(int64_t)t * (W + 1) + q]; e < a.at[(int64_t)t * (W + 1) + q + 1]; e++) m[((int64_t)t * W + q) * W + (a.out[e] >> 16)] = (short)(a.out[e] & 0xffff);
-        d_sets = sets.to(dev);
+        Parcel p; p.add(d_sources, h); p.add(d_sets, sets.reshape(-1)); p.send(dev);
     }
 };
 

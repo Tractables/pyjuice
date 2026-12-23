@@ -28,6 +28,7 @@ token a slot stands for may be the sample's own: ``soft_evidence_cat_ids`` (int 
 
 from __future__ import annotations
 
+import weakref
 from collections import defaultdict
 from copy import deepcopy
 from typing import Dict, List, Optional
@@ -92,17 +93,16 @@ def slot_nodes(structure) -> Dict:
 
 
 def translate(pc, structure) -> Optional["Translation"]:
-    """The :class:`Translation` of a PC, or None for one without low-rank sums."""
-    if not any(is_low_rank(info.ns) for info in structure.nodes):
-        return None
-    return Translation(pc, structure)
+    """The :class:`Translation` of a PC on its device, or None for one without low-rank sums: one for all of the PC's constraints
+    (``structure``: :func:`~pyjuice.constraints.structure.analyze_structure`'s, which keeps it)."""
+    return structure.kept("translation", pc.params.device, lambda: Translation(pc, structure) if any(is_low_rank(info.ns) for info in structure.nodes) else None)
 
 
 class Translation:
     """
-    A PC with low-rank sums as the backend runs it (see the module docstring).
+    A PC with low-rank sums as the backend runs it (see the module docstring), whatever the constraint.
 
-    :ivar source: the user's circuit
+    :ivar source: the user's circuit (which keeps the translation: held weakly here), and ``num_vars`` its variables
     :ivar pc: the translated one
     :ivar of: the user's node group -> its translated one (the ones the translation drops left out)
     :ivar gated: the low-rank sums that became gated ones (the user's node groups)
@@ -113,7 +113,7 @@ class Translation:
     """
 
     def __init__(self, pc, structure):
-        self.source, self.structure = pc, structure
+        self._source, self.num_vars = weakref.ref(pc), structure.num_vars
         self.of, sources = {}, {}
         needed, stack = set(), [pc.root_ns]
         while stack:                                                # what the translated circuit is made of: everything
@@ -143,7 +143,10 @@ class Translation:
         self._children, self.place = None, {}                       # ... and their children's values (`_child_rows`)
         self._fresh = False                                         # the parameters copied, and kept by an open scope
         self._log_theta, self._child_values = {}, None              # (kept with them)
-        self._plain = None                                          # (see `no_inputs`)
+
+    @property
+    def source(self):
+        return self._source()
 
     # ---------------------------------------------------------------------------------------------
     # The circuit
@@ -198,12 +201,6 @@ class Translation:
                     continue
             joined.append((src, a, dst, c, size))
         return joined
-
-    def to(self, device):
-        """The translated circuit to ``device`` (the user's moved already)."""
-        self.pc.to(device)
-        self._children = self._child_values = self._plain = None
-        self._theta, self._log_theta, self._fresh = {}, {}, False
 
     # ---------------------------------------------------------------------------------------------
     # The parameters
@@ -332,13 +329,6 @@ class Translation:
             scales = self._scales([ns for ns in self.tables if ns in given], given, batch)
             inputs["sample_tables"] = TokenTables(self, scales, batch if scales else 1, self._checked_ids(ids, vocab_size))
         return inputs
-
-    def no_inputs(self, make):
-        """The inputs of a query that has none (``make``: the backend's ``external_inputs``): every table under the
-        parameters alone."""
-        if self._plain is None:
-            self._plain = make({})
-        return self._plain
 
     def _given(self, value) -> tuple:
         """``({the user's node group: its tensors}, their batch)`` of a session's ``sum_external_params``, checked: every

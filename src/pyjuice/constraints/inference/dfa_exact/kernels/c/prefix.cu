@@ -438,7 +438,7 @@ struct Chain {
     std::vector<Level> levels;
     torch::Tensor token_class, tiles, tile_class;                        // on the device: int32
     std::vector<bool> stored;                                            // whether a class is one of the class masses' (else an enumerated one: of one token)
-    std::vector<int> kind, token; Automaton automaton;                   // on the host: a token's class, an enumerated class's token; the automaton
+    torch::Tensor kinds; const int* kind; std::vector<int> token; Automaton automaton;         // on the host: a token's class, an enumerated class's token (-1: none); the automaton
     int n, V, C, tile_count;
 };
 
@@ -668,16 +668,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("gate", [](Level& v, int64_t cell, int grid, int nodes, int children) { v.cell = cell; v.grid = grid; v.lgn = __builtin_ctz(nodes); v.lgc = __builtin_ctz(children); });
     py::class_<Walk>(m, "Walk", local()).def("bind", &Walk::bind).def("ask", &Walk::ask).def("forget", &Walk::forget).def_readonly("at", &Walk::at);
     py::class_<Chain, std::shared_ptr<Chain>>(m, "Chain", local())
-        .def(py::init([](std::vector<Level> levels, torch::Tensor token_class, torch::Tensor tiles, torch::Tensor tile_class, std::vector<torch::Tensor> automaton, std::vector<bool> stored) {
+        .def(py::init([](std::vector<Level> levels, torch::Tensor kinds, torch::Tensor token_class, torch::Tensor tiles, torch::Tensor tile_class, std::vector<torch::Tensor> automaton, torch::Tensor items) {
+            for (const torch::Tensor& t : {kinds, token_class, tiles, tile_class, items}) TORCH_CHECK(t.scalar_type() == torch::kInt && t.is_contiguous() && t.dim() == 1, "a chain's tables: int32");
+            TORCH_CHECK(kinds.device().is_cpu() && items.device().is_cpu() && token_class.device().is_cuda() && token_class.numel() == kinds.numel(), "a chain's tables: the tokens' classes, there and here");
             auto c = std::make_shared<Chain>();
-            const auto dev = levels[0].first.device();
-            c->levels = std::move(levels); c->n = c->levels.size(); c->V = token_class.numel(); c->stored = std::move(stored);
-            token_class = token_class.to(torch::kInt).contiguous();
-            c->kind.assign(token_class.data_ptr<int>(), token_class.data_ptr<int>() + token_class.numel());
-            c->automaton = Automaton(automaton); c->C = c->stored.size();
-            c->token.assign(c->C, -1);
-            for (int v = 0; v < c->V; v++) if (!c->stored[c->kind[v]]) c->token[c->kind[v]] = v;
-            c->token_class = token_class.to(dev); c->tiles = tiles; c->tile_class = tile_class; c->tile_count = tile_class.numel();
+            c->levels = std::move(levels); c->n = c->levels.size(); c->V = kinds.numel(); c->C = items.numel(); c->kinds = kinds; c->kind = kinds.const_data_ptr<int>();
+            const int* const item = items.const_data_ptr<int>();
+            for (int k = 0; k < c->C; k++) { c->stored.push_back(item[k] >= 0); c->token.push_back(item[k] >= 0 ? -1 : -1 - item[k]); }
+            c->automaton = Automaton(automaton);
+            c->token_class = token_class; c->tiles = tiles; c->tile_class = tile_class; c->tile_count = tile_class.numel();
             return c;
         }))
         .def("walk", [](std::shared_ptr<Chain> c) { Walk w; w.c = c; return w; })

@@ -647,10 +647,29 @@ inline bool meet(const Mask& a, const Mask& b) { for (int k = 0; k < WORDS; k++)
 template <class F> inline void each(const Mask& m, F f) { for (int k = 0; k < WORDS; k++) for (uint64_t x = m[k]; x; x &= x - 1) f(64 * k + __builtin_ctzll(x)); }
 inline void tell(int* to, const void* p) { const auto x = reinterpret_cast<uint64_t>(p); to[0] = (int)(uint32_t)x; to[1] = (int)(uint32_t)(x >> 32); }
 
-// An automaton of few columns, by the columns of its boundaries (`..queries.prefix._by_columns`)
+// Tables on their way to the device, in one copy the host does not wait for (its source, ordinary memory, is read before the call returns): each `add` names a tensor and what it is to hold, which stays
+// until `send`, 16 bytes into the copy
+struct Parcel {
+    std::vector<std::pair<torch::Tensor*, torch::Tensor>> parts;
+    void add(torch::Tensor& to, const torch::Tensor& from) { parts.emplace_back(&to, from.contiguous()); }
+    template <class T> void add(torch::Tensor& to, std::vector<T>& from) {
+        static_assert(sizeof(T) == 4 || sizeof(T) == 2); parts.emplace_back(&to, torch::from_blob(from.data(), {(int64_t)from.size()}, sizeof(T) == 4 ? torch::kInt : torch::kShort));
+    }
+    void send(torch::Device dev) {
+        int64_t size = 0; std::vector<int64_t> at;
+        for (const auto& [to, from] : parts) { at.push_back(size); size += ((int64_t)from.nbytes() + 15) & ~15ll; }
+        const torch::Tensor host = torch::empty({size}, torch::kByte);
+        for (size_t i = 0; i < parts.size(); i++) if (parts[i].second.nbytes()) std::memcpy(host.data_ptr<uint8_t>() + at[i], parts[i].second.const_data_ptr(), parts[i].second.nbytes());
+        const torch::Tensor there = host.to(dev, torch::kByte, true);
+        for (size_t i = 0; i < parts.size(); i++) *parts[i].first = there.narrow(0, at[i], parts[i].second.nbytes()).view(parts[i].second.scalar_type());
+        parts.clear();
+    }
+};
+
+// An automaton of few columns, by the columns of its boundaries (`..queries.prefix.by_columns`)
 struct Columns {
     int n, W, C, signs, sets;
-    std::vector<int64_t> at, back;                                       // the first step of every column of boundary t, and the first into every one of t + 1 [n][W + 1]
+    std::vector<int64_t> at, back;                                       // the first step of every column of boundary t, and the first into every one of t + 1 [n][W + 1]; a variable may share those of the one before
     std::vector<int> out, in;                                            // those: the other column << 16 | the set of classes that takes it
     std::vector<Mask> every, after;                                      // the columns of a boundary [n + 1]; the next ones of a column [n][W]
     std::vector<short> jump; std::vector<int> sign, set_ptr, set_items;  // the next column by a sign [n][signs][W] (-1: none); a class's sign [C]; the classes of the sets, then of the signs, as SETS reads them
@@ -672,6 +691,10 @@ struct Columns {
         for (int t = 0; t < n; t++) {
             std::fill(size.begin(), size.end(), 0);
             const int64_t* const a = at.data() + (int64_t)t * (W + 1); int64_t* const b = back.data() + (int64_t)t * (W + 1);
+            if (t && a[0] == a[-(W + 1)] && a[W] == a[-1]) {             // (the steps of the variable before: `..queries.automaton.column_steps`)
+                std::copy(b - (W + 1), b, b); std::copy(&after[(int64_t)(t - 1) * W], &after[(int64_t)t * W], &after[(int64_t)t * W]); every[t + 1] = every[t];
+                continue;
+            }
             for (int q = 0; q < W; q++) for (int64_t e = a[q]; e < a[q + 1]; e++) { const int to = out[e] >> 16; put(after[(int64_t)t * W + q], to); put(every[t + 1], to); size[to]++; }
             b[0] = from;
             for (int q = 0; q < W; q++) b[q + 1] = b[q] + size[q];
@@ -679,7 +702,7 @@ struct Columns {
             for (int q = 0; q < W; q++) for (int64_t e = a[q]; e < a[q + 1]; e++) in[size[out[e] >> 16]++] = q << 16 | (out[e] & 0xffff);
             from = b[W];
         }
-        d_jump = jumps.to(dev); d_sign = signs_of.to(dev); d_ptr = ptr.to(dev); d_items = items.to(dev);
+        Parcel p; p.add(d_jump, jumps.reshape(-1)); p.add(d_sign, signs_of); p.add(d_ptr, ptr); p.add(d_items, items); p.send(dev);
     }
 };
 

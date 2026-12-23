@@ -16,6 +16,7 @@ from . import external_params
 from ...language.base import Constraint
 from ...structure import PCStructure, _runs, analyze_structure
 from ..base import Backend
+from .compiled.circuit import circuit_rows
 from .compiled.layout import BoundaryLayout, build_layout
 from .compiled.tables import build_pc_tables, buffer_layout
 from .queries import chain as chains
@@ -71,10 +72,11 @@ class DFAExactBackend(Backend):
     exact = True
 
     def __init__(self, pc, constraint: Constraint, structure: PCStructure, automaton, layout: BoundaryLayout,
-                 tables: Dict[str, Any], token_classes: Optional[distributions.TokenClasses] = None, translation = None):
+                 token_classes: Optional[distributions.TokenClasses] = None, translation = None):
         self.pc = pc
         self.translation = translation
         self._chain = self._prefixes = self._regions = None     # (see `chain`, `prefixes`, `regions`)
+        self._no_inputs = None                      # what a query without inputs reads on a translated PC (see `no_inputs`)
         self.device = pc.params.device
         pc.free_activation_buffers()                # queries use buffers of their own
         self.constraint = constraint
@@ -82,20 +84,13 @@ class DFAExactBackend(Backend):
         self.automaton = automaton
         self.layout = layout
         if token_classes is None or token_classes.token_class.device != self.device:
-            sizes = np.bincount(layout.token_class.numpy(), minlength = automaton.num_classes)
-            small = int(((sizes > 0) & (sizes <= ENUMERATE_MAX_TOKENS)).sum())
-            enumerate_max = ENUMERATE_MAX_TOKENS if small >= ENUMERATE_MIN_FRACTION * automaton.num_classes else 0
-            if translation is not None and translation.tables:             # (a token's weight is a node's own there)
-                enumerate_max = 0
-            token_classes = distributions.TokenClasses(layout.token_class, automaton.num_classes, enumerate_max,
-                                                       host = layout.token_class.numpy(), device = self.device)
+            own = translation is not None and translation.tables           # (a token's weight is a node's own there: none enumerated)
+            token_classes = distributions.TokenClasses(layout.token_class, automaton.num_classes, 0 if own else ENUMERATE_MAX_TOKENS, host = layout.token_class.numpy(), device = self.device,
+                                                       least = ENUMERATE_MIN_FRACTION)
         self.token_classes = token_classes
-        self.columns_per_sample = tables["columns_per_sample"]
-        self.product_rows = tables["product_rows"]
-        self.input_range = tables["input_range"]
-        self.root_rows = tables["root_rows"]
-        self.sum_regions = tables["sum_regions"]
-        self.element_regions = tables["element_regions"]
+        rows = circuit_rows(structure, pc)          # (refuses a circuit whose node groups describe another by now)
+        self.input_range, self.root_rows = rows.input_range, rows.root_rows
+        self._tables = None                         # what the passes read of the circuit (see `tables`)
         self._program = None                        # the forward's tables (see `program`)
         self.state = State(self)
 
@@ -153,10 +148,10 @@ class DFAExactBackend(Backend):
         layout = build_layout(automaton, structure.num_vars, device = pc.device, report = report)
         if report is not None:
             report.stage("the PC's tables", 1)
-        tables = build_pc_tables(structure, layout, pc)
+        backend = cls(pc, constraint, structure, automaton, layout, translation = translation)
         if report is not None:
             report.advance()
-        return cls(pc, constraint, structure, automaton, layout, tables, translation = translation)
+        return backend
 
     def rebind(self, pc, structure: PCStructure) -> "DFAExactBackend":
         """The same constraint on another PC with the same structure: the automaton, its layout and token classes are
@@ -164,20 +159,35 @@ class DFAExactBackend(Backend):
         translation = external_params.low_rank.translate(pc, structure)
         if translation is not None:
             pc, structure = translation.pc, analyze_structure(translation.pc)
-        return DFAExactBackend(pc, self.constraint, structure, self.automaton, self.layout,
-                               build_pc_tables(structure, self.layout, pc), token_classes = self.token_classes,
-                               translation = translation)
+        return DFAExactBackend(pc, self.constraint, structure, self.automaton, self.layout, token_classes = self.token_classes, translation = translation)
 
     def to(self, device) -> None:
         device = torch.device(device)
-        self._chain = self._prefixes = self._regions = None
+        self._chain = self._prefixes = self._regions = self._no_inputs = None
+        user = self.pc if self.translation is None else self.translation.source              # (which has moved already)
+        if device != self.device:
+            analyze_structure(user).forget(self.device)
         if self.translation is not None:
-            self.translation.to(device)
-        self.product_rows = [tuple(t.to(device) for t in rows) for rows in self.product_rows]
+            self.translation = external_params.low_rank.translate(user, analyze_structure(user))
+            self.pc, self.structure = self.translation.pc, analyze_structure(self.translation.pc)
+        self._tables = None
         self.token_classes = self.token_classes.to(device)
         self.device = device
         self._program = None                        # the forward's tables built again there
         self.state = State(self)                    # and the buffers allocated again
+
+    @property
+    def tables(self) -> Dict[str, Any]:
+        """What the passes over the layers read of the circuit under the constraint's layout (:func:`~.compiled.tables.build_pc_tables`): made when they first ask, and again on another device. A session
+        whose kernels answer everything (:attr:`prefixes`, :attr:`regions`, :attr:`chain`) never does."""
+        if self._tables is None:
+            self._tables = build_pc_tables(self.structure, self.layout, self.pc)
+        return self._tables
+
+    columns_per_sample = property(lambda self: self.tables["columns_per_sample"])
+    product_rows = property(lambda self: self.tables["product_rows"])
+    sum_regions = property(lambda self: self.tables["sum_regions"])
+    element_regions = property(lambda self: self.tables["element_regions"])
 
     def program(self):
         """The lifted forward's tables (:class:`~.program.Program`), built on the first query and kept until the
@@ -359,9 +369,13 @@ class DFAExactBackend(Backend):
         if external is None and self.chain is not None and (session := self.chain.plain()) is not None:
             return session
         self.translation.refresh()
-        if external is None and self.translation.tables:
-            external = self.translation.no_inputs(self.general_inputs)
-        return external
+        return self.no_inputs() if external is None and self.translation.tables else external
+
+    def no_inputs(self) -> ExternalInputs:
+        """What a query without inputs reads on a translated PC that has tables of tokens: every table under the parameters alone."""
+        if self._no_inputs is None:
+            self._no_inputs = self.general_inputs({})
+        return self._no_inputs
 
     def marginal(self, data: torch.Tensor, missing_mask: Optional[torch.Tensor] = None,
                  precision: str = "fp32", storage: str = "auto",

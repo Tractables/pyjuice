@@ -1526,17 +1526,18 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     py::class_<Session, std::shared_ptr<Session>>(m, "Session").def("begin", &Session::begin).def("query", &Session::query).def("forget", &Session::forget)
         .def_property_readonly("batch", [](const Session& s) { return std::max<int64_t>(s.batch, s.own ? s.lists / s.c->s.nv : 1); });
     py::class_<Chain, std::shared_ptr<Chain>>(m, "Chain")
-        .def(py::init([](std::vector<Spec> levels, std::vector<Spec> tables, std::vector<torch::Tensor> t, std::vector<torch::Tensor> wide, int V, int K) {
+        .def(py::init([](std::vector<Spec> levels, std::vector<Spec> tables, std::vector<torch::Tensor> t, std::vector<torch::Tensor> wide, torch::Tensor token_class, int K) {
             auto c = std::make_shared<Chain>();
             Shape& s = c->s;
             c->levels = std::move(levels); c->tables = std::move(tables); c->NL = c->levels.size(); c->given_K = K;
-            s.nv = c->tables.size(); s.V = V; s.K = (K + 63) / 64 * 64;
+            const int V = token_class.numel(); s.nv = c->tables.size(); s.V = V; s.K = (K + 63) / 64 * 64;
             for (const auto* g : {&c->levels, &c->tables}) for (const Spec& x : *g) c->places = std::max(c->places, x.place + 1);
             torch::Tensor* const to[] = {&c->lv, &c->nxt, &c->eoff, &c->cptr, &c->clist, &c->fmove, &c->fcol, &c->token_class, &c->leaf};
             TORCH_CHECK(t.size() == std::size(to), "chain: its tables");
             const auto dev = c->levels[0].first.device();
-            for (auto& x : t) x = x.contiguous();                                                                                                 // (they come from the host)
-            for (size_t k = 0; k < t.size(); k++) *to[k] = t[k].to(dev);
+            for (auto& x : t) x = x.contiguous();                                                                                                 // (they come from the host; the tokens' classes are there already)
+            TORCH_CHECK(token_class.device() == dev && token_class.scalar_type() == torch::kInt && token_class.is_contiguous() && t[7].numel() == V, "chain: the tokens' classes");
+            for (size_t k = 0; k < t.size(); k++) *to[k] = k == 7 ? token_class : t[k].to(dev, t[k].scalar_type(), true);
             const Level* const lv = reinterpret_cast<const Level*>(t[0].data_ptr<int>()); const int* const o = t[2].data_ptr<int>();                // o [variables + 1][2]: the first move, the first of their classes
             for (int l = 0; l < c->NL; l++) { c->var_of.push_back(lv[l].var); if (lv[l].var >= 0) c->level_of.push_back(l); }
             c->kind.assign(t[7].data_ptr<int>(), t[7].data_ptr<int>() + t[7].numel());
@@ -1547,7 +1548,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
             c10::cuda::CUDAGuard guard(dev);
             if (c->wide) {                                               // the columns' first moves, the moves; the host's
                 TORCH_CHECK(wide.size() == 6, "chain: a wide automaton's tables");
-                c->columns = wide[0].contiguous().to(dev); c->steps = wide[1].contiguous().to(dev); c->cols = wide[0].size(1) - 1;
+                c->columns = wide[0].contiguous().to(dev, torch::kInt, true); c->steps = wide[1].contiguous().to(dev, torch::kInt, true); c->cols = wide[0].size(1) - 1;
                 c->automaton = Automaton({wide.begin() + 2, wide.end()});
             }
             for (int l = 0; l < c->NL; l++) c->boundary.push_back(lv[l].nc);

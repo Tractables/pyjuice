@@ -28,12 +28,12 @@ from typing import Optional
 
 import numpy as np
 import torch
-from numba import njit
 
 from pyjuice.utils.fast_inference import is_active, register_layer
 
-from ..compiled.layout import next_columns
+from ....structure import analyze_structure
 from ..external_params.low_rank import is_low_rank
+from . import automaton
 
 #: The kernels serve where they can; off: the general passes
 ENABLED = True
@@ -41,14 +41,10 @@ ENABLED = True
 #: The most latent states, slots, ranks of a sum's terms together, and automaton columns at a boundary, in a block of the
 #: device's; the most entries of the automaton's table (every column's next one by class, at every position)
 SMALL, SLOTS, RANK, COLUMNS, ENTRIES = 64, 1024, 128, 64, 1 << 25
-#: The most columns of a wider automaton (16 bits number them), and the most moves of its states (the pairs of a state and a class
-#: that leads on)
-WIDE, MOVES = (1 << 16) - 1, 1 << 25
+#: The most columns of a wider automaton (16 bits number them)
+WIDE = (1 << 16) - 1
 #: The share of the device's memory that what stands under the latents may take for a batch, every column of a wider automaton's
 SHARE = 1 / 8
-#: The entries of the automaton's table (a state's next one by class) that are looked through at once for its moves; the most
-#: states times boundaries whose columns the host keeps
-TABLE, PLACES = 1 << 24, 1 << 27
 LN2 = math.log(2.0)
 _READ = ("sum_external_params", "soft_evidence_cat_ids")            # (the inputs the kernels read)
 _NONE, _NOWHERE = torch.Tensor(), np.zeros((0, 0), dtype = bool)
@@ -84,7 +80,7 @@ def levels_of(translation) -> Optional[list]:
             var += 1
         out.append(Level(ns, table))
         if below is None:
-            return out if var == translation.structure.num_vars else None
+            return out if var == translation.num_vars else None
         ns = below
 
 
@@ -106,67 +102,41 @@ def _one_to_one(prod, k: int) -> bool:
         (not prod.is_block_sparse() or c.block_size == prod.block_size)
 
 
-class Chain:
+class Sums:
     """
-    A backend's chain on its device.
+    A chain's circuit as the kernels read it, whatever the automaton (:meth:`of`: kept with the circuit).
 
+    :ivar levels: its :class:`Level` s, from the root down
+    :ivar leaves: :func:`_slots`
     :ivar place: a node group that holds external tensors (every low-rank sum: its storage owner's) -> their number
+    :ivar up, emit: the levels' sums and those over the variables' slots, as the kernels are told them
+    :ivar sizes: int32 [levels, 12], what the kernels' table of the levels says of the sums (:func:`_level_table`)
     """
 
     @staticmethod
-    def of(backend) -> Optional["Chain"]:
-        """The backend's, or None where its circuit or its automaton is not one for the kernels."""
-        tr, layout, C = backend.translation, backend.layout, backend.automaton.num_classes
-        if tr is None or not tr.tables or not backend.satisfiable or backend.device.type != "cuda" or \
-                tr.source.params.dtype != torch.float32 or (W := _most_columns(layout)) > WIDE:
-            return None
-        levels, leaves = levels_of(tr), _slots(tr)
-        if levels is None or leaves is None:
-            return None
-        from ..kernels.c import get_chain_module
-        mod = get_chain_module()
-        if mod is None:
-            return None
-        reads = [level.table is not None for level in levels]
-        for wide in (False, True):
-            if not wide and (W > COLUMNS or layout.n * W * C > ENTRIES):
-                continue
-            moves = _wide_moves(layout, reads, backend.device) if wide else _moves(layout, reads, backend.device)
-            if moves is None:
-                continue
-            most = np.diff(moves["eoff"], axis = 0).max(axis = 0).tolist()                # a position's moves, their classes
-            with torch.cuda.device(backend.device):                                       # (their shared memory holds it all?)
-                if mod.fits(-(-tr.num_values // 64) * 64, layout.token_class.numel(), C, W, layout.n, *most, len(levels), RANK, wide):
-                    return Chain(backend, levels, leaves, moves, mod)
-        return None
+    def of(translation, device, mod) -> Optional["Sums"]:
+        """A translated circuit's, or None where it is no chain."""
+        def make():
+            levels, leaves = levels_of(translation), _slots(translation)
+            return None if levels is None or leaves is None else Sums(levels, leaves, device, mod)
+        return analyze_structure(translation.pc).kept("chain of latents", device, make)
 
-    def __init__(self, backend, levels: list, leaves: tuple, moves: dict, mod):
-        tr, self.dev = backend.translation, backend.device
-        self.translation, self.leaves, self.place, self._plain = weakref.proxy(tr), leaves[0], {}, None
-        i32 = lambda a: torch.from_numpy(np.ascontiguousarray(a, dtype = np.int32))
-        first = {}                                                  # (a set of parameters many sums read: its table once)
-        up, emit = [level.ns for level in levels], [level.table for level in levels if level.table is not None]
-        sums = [[self._sum(mod, ns, first) for ns in group] for group in (up, emit)]
-        lv = moves["levels"]
-        for l, ns in enumerate(up):
+    def __init__(self, levels: list, leaves: tuple, device, mod):
+        self.levels, self.leaves, self.place, first = levels, leaves, {}, {}                 # (first: a set of parameters many sums read: its table once)
+        self.up, self.emit = ([self._sum(mod, ns, first, device) for ns in group] for group in ([level.ns for level in levels], [level.table for level in levels if level.table is not None]))
+        self.sizes = np.zeros((len(levels), 12), dtype = np.int32)
+        for l, level in enumerate(levels):
+            ns = level.ns
             table = _first_places(ns.get_source_ns())
             fed = np.repeat((table >= 0).any(axis = 0), ns.ch_block_size)[:SMALL]           # the children that have a parent
-            lv[l, 3:5] = ns.num_nodes, ns.num_ch_nodes
-            lv[l, 8:10] = np.packbits(np.pad(fed, (0, SMALL - fed.size)), bitorder = "little").view(np.int32)
-        tables = [i32(lv), torch.from_numpy(moves["nxt"]), *(i32(moves[k]) for k in ("eoff", "cptr", "clist", "fmove", "fcol")),
-                  i32(backend.token_classes.host()), leaves[1]]
-        self.wide = "columns" in moves
-        wide = [i32(moves[k]) for k in ("columns", "steps")] + [torch.from_numpy(moves[k]) for k in ("first", "classes", "to", "place")] if self.wide else []
-        self.kernels = mod.Chain(*sums, tables, wide, backend.token_classes.token_class.numel(), tr.num_values)
-        self.backend = weakref.proxy(backend)
-        size = 4 * SMALL * _most_columns(backend.layout) * len(levels)                    # (bytes a sample)
-        self.most_batch = int(SHARE * torch.cuda.get_device_properties(self.dev).total_memory) // size if self.wide else None
+            self.sizes[l, 3:5] = ns.num_nodes, ns.num_ch_nodes
+            self.sizes[l, 8:10] = np.packbits(np.pad(fed, (0, SMALL - fed.size)), bitorder = "little").view(np.int32)
 
-    def _sum(self, mod, ns, first: dict):
+    def _sum(self, mod, ns, first: dict, device):
         """A sum as the kernels read it: where the user's circuit keeps the blocks of its weights, its low-rank terms."""
         owner, par = ns.get_source_ns(), getattr(ns, "parameterization", None)
         if owner not in first:
-            first[owner] = torch.from_numpy(_first_places(owner)).to(self.dev)
+            first[owner] = torch.from_numpy(_first_places(owner)).to(device)
         where = first[owner], owner.block_size, owner.ch_block_size
         if par is None:
             return mod.Sum(*where, [], False, ns.num_nodes, ns.num_ch_nodes, self.place.setdefault(ns, len(self.place)))
@@ -174,9 +144,52 @@ class Chain:
         for term in par.terms or (None,):
             shared = term is not None and term.child_columns is not None
             terms.append((par.rank if term is None else term.rank, ns.num_ch_nodes if term is None else term.width(ns.num_ch_nodes),
-                          term.columns_on(self.dev).to(torch.int32).contiguous() if shared else _NONE))
+                          term.columns_on(device).to(torch.int32).contiguous() if shared else _NONE))
         self.place[ns] = self.place.setdefault(holder, len(self.place))
         return mod.Sum(*where, terms, par.child_log_prior, ns.num_nodes, ns.num_ch_nodes, self.place[ns])
+
+
+class Chain:
+    """
+    A backend's chain on its device.
+
+    :ivar place: :attr:`Sums.place`
+    """
+
+    @staticmethod
+    def of(backend) -> Optional["Chain"]:
+        """The backend's, or None where its circuit or its automaton is not one for the kernels."""
+        tr, layout, C = backend.translation, backend.layout, backend.automaton.num_classes
+        if tr is None or not tr.tables or not backend.satisfiable or backend.device.type != "cuda" or \
+                tr.source.params.dtype != torch.float32 or (W := automaton.most_columns(layout)) > WIDE:
+            return None
+        from ..kernels.c import get_chain_module
+        mod = get_chain_module()
+        circuit = None if mod is None else Sums.of(tr, backend.device, mod)
+        if circuit is None:
+            return None
+        for wide in (False, True):
+            if not wide and (W > COLUMNS or layout.n * W * C > ENTRIES):
+                continue
+            moves = (_wide_moves if wide else _moves)(layout, circuit, backend.device)
+            if moves is None:
+                continue
+            most = np.diff(moves["eoff"], axis = 0).max(axis = 0).tolist()                # a position's moves, their classes
+            with torch.cuda.device(backend.device):                                       # (their shared memory holds it all?)
+                if mod.fits(-(-tr.num_values // 64) * 64, layout.token_class.numel(), C, W, layout.n, *most, len(circuit.levels), RANK, wide):
+                    return Chain(backend, circuit, moves, mod)
+        return None
+
+    def __init__(self, backend, circuit: Sums, moves: dict, mod):
+        tr, self.dev = backend.translation, backend.device
+        self.translation, self.leaves, self.place, self._plain = weakref.proxy(tr), circuit.leaves[0], circuit.place, None
+        tables = [torch.from_numpy(moves[k]) for k in ("levels", "nxt", "eoff", "cptr", "clist", "fmove", "fcol")] + [torch.from_numpy(backend.token_classes.host()), circuit.leaves[1]]
+        self.wide = "columns" in moves
+        wide = [torch.from_numpy(moves[k]) for k in ("columns", "steps", "first", "classes", "to", "place")] if self.wide else []
+        self.kernels = mod.Chain(circuit.up, circuit.emit, tables, wide, backend.token_classes.token_class, tr.num_values)
+        self.backend = weakref.proxy(backend)
+        size = 4 * SMALL * automaton.most_columns(backend.layout) * len(circuit.levels)           # (bytes a sample)
+        self.most_batch = int(SHARE * torch.cuda.get_device_properties(self.dev).total_memory) // size if self.wide else None
 
     def session(self, inputs: dict) -> Optional["Session"]:
         """The session of a decoder's ``inputs`` (keyword -> value), or None where the kernels cannot read them -- wrong ones
@@ -241,187 +254,56 @@ def _first_places(ns) -> np.ndarray:
     return out
 
 
-def _most_columns(layout) -> int:
-    """The most columns of a boundary before a variable: those at the end, all accepted, are one."""
-    return int(layout.width[:layout.n].max())
+def _level_table(circuit: Sums, width: np.ndarray, eoff: np.ndarray) -> np.ndarray:
+    """int32 [levels, 12], a level each: the variable (-1: none), the columns before and after it, its nodes and children, its variable's first move, their number (``eoff``), the boundary before it, its
+    children that have a parent (64 bits), 0."""
+    out, t = circuit.sizes.copy(), 0
+    for l, level in enumerate(circuit.levels):
+        out[l, :3], out[l, 7] = (-1, width[t], width[t]), t
+        if level.table is not None:
+            out[l, :3], out[l, 5:7] = (t, width[t], width[t + 1]), (eoff[t], eoff[t + 1] - eoff[t])
+            t += 1
+    return out
 
 
-def live_moves(layout, device) -> Optional[tuple]:
+def _moves(layout, circuit: Sums, device) -> Optional[dict]:
     """
-    The automaton of the states that a string can be in and still be accepted, at any boundary, on the host: ``(first int64
-    [states + 2], classes int32 [moves], to int32 [moves], place int32 [n + 1, states + 1], states int32 [n + 1, W])`` -- every
-    state's moves to such states, by class in order, from ``first`` on; its column at a boundary (-1: none); every column's
-    state --, the last state the dead one, which has no moves; or None: more than :data:`MOVES` or :data:`PLACES`. Read off the
-    device's tables, some states at a time (few of a large automaton's classes lead anywhere from a state: the host never has the
-    whole table).
+    The automaton between the levels of a chain, the columns after the last variable's as one.
+
+    :returns: :func:`~.automaton.moves_by_column`'s tables, and ``levels`` (:func:`_level_table`) -- or None: too large for :func:`~.automaton.live_moves`
     """
-    tr = layout.transitions(device)
-    at = (tr.col_of_state >= 0).any(dim = 0).nonzero()[:, 0]
-    S = at.numel()
-    if (layout.n + 1) * (S + 1) > PLACES:
+    n, W, width = layout.n, automaton.most_columns(layout), np.append(layout.width[:layout.n].numpy(), 1)
+    table = automaton.live_moves(layout, device)
+    if table is None:
         return None
-    number = torch.full((tr.K + 1,), S, dtype = torch.int32, device = device)         # (the last: a padded column's)
-    number[at] = torch.arange(S, dtype = torch.int32, device = device)
-    count, classes, to, total = [], [], [], 0
-    for some in at.split(max(1, TABLE // tr.C)):
-        nxt = number[tr.delta[some].long()]
-        q, c = (nxt < S).nonzero(as_tuple = True)
-        total += q.numel()
-        if total > MOVES:
-            return None
-        count.append(torch.bincount(q, minlength = some.numel()))
-        classes.append(c.to(torch.int32))
-        to.append(nxt[q, c])
-    first = torch.nn.functional.pad(torch.cat(count).cumsum(0), (1, 1), value = 0)
-    first[-1] = total
-    place = torch.nn.functional.pad(tr.col_of_state[:, at].to(torch.int32), (0, 1), value = -1)
-    return first.cpu(), torch.cat(classes).cpu(), torch.cat(to).cpu(), place.cpu(), number[tr.state_id.long()].cpu()
+    nxt, fmove, cptr, clist, eoff, fcol = automaton.moves_by_column(*(a.numpy() for a in table), width, W, layout.num_classes)
+    return dict(levels = _level_table(circuit, width, eoff[:, 0]), nxt = nxt, eoff = eoff, cptr = cptr, clist = clist, fmove = fmove, fcol = fcol)
 
 
-def _moves(layout, reads: list, device) -> dict:
-    """
-    The automaton between the levels of a chain (``reads``: whether a level reads a variable), the columns after the last one's
-    as one.
-
-    :returns: ``nxt`` int8 [n, W, C], the column every column leads to by class (-1: none); its MOVES, the (column, next column)
-        pairs some class leads along, a variable's by column: ``fmove`` both (``column << 8 | next``), ``cptr``, ``clist`` the
-        classes, ``fcol`` [n, W + 1] a column's first one, ``eoff`` [n + 1, 2] a variable's first one and the first of their
-        classes; and ``levels`` [levels, 12]: the variable (-1: none), the columns before and after it, its nodes and children (0
-        here), the first move, their number, the boundary before it, its children that have a parent (0 here), 0
-    """
-    n, W, C, L = layout.n, _most_columns(layout), layout.num_classes, len(reads)
-    out = {k: [] for k in ("fmove", "count", "clist")}
-    nxt, width = np.full((n, W, C), -1, dtype = np.int8), np.append(layout.width[:n].numpy(), 1)
-    eoff, fcol, lv, t = np.zeros(n + 1, dtype = np.int64), np.zeros((n, W + 1), dtype = np.int64), np.zeros((L, 12), dtype = np.int32), 0
-    tr = layout.transitions(device)
-    every = torch.stack([torch.nn.functional.pad(next_columns(tr.delta, tr.state_id.long(), tr.col_of_state, k, int(width[k])).to(torch.int16),
-                                                 (0, 0, 0, W - int(width[k])), value = -1) for k in range(n)]).cpu().numpy()    # (the device's tables)
-    for l in range(L):
-        lv[l, :3], lv[l, 7] = (-1, width[t], width[t]), t
-        if not reads[l]:
-            continue
-        nx = every[t, :width[t]].astype(np.int64)
-        nx = np.where(nx >= 0, 0, -1) if t + 1 == n else nx
-        nxt[t, :nx.shape[0]] = nx
-        q, c = np.nonzero(nx >= 0)
-        s = nx[q, c]
-        order = np.lexsort((c, s, q))
-        pair, count = np.unique(q[order] * W + s[order], return_counts = True)
-        eoff[t + 1] = eoff[t] + pair.size
-        lv[l, :7] = t, width[t], width[t + 1], 0, 0, eoff[t], pair.size
-        fcol[t, 1:] = np.cumsum(np.bincount(pair // W, minlength = W))
-        for k, v in dict(fmove = pair // W << 8 | pair % W, count = count, clist = c[order]).items():
-            out[k].append(v)
-        t += 1
-    out = {k: np.concatenate(v) for k, v in out.items()}
-    cptr = np.concatenate([[0], np.cumsum(out.pop("count"))])
-    return dict(nxt = nxt, eoff = np.stack([eoff, cptr[eoff]], axis = 1), fcol = fcol, levels = lv, cptr = cptr, **out)
-
-
-@njit(cache = True)
-def _steps(first, classes, to, salt):
-    """The distinct next states of every state, each by a set of classes: ``(ptr [states + 1], nxt [steps], sig [steps], count
-    [steps], step [moves])`` -- a state's steps from ``ptr`` on, ``sig`` the sum of its classes' numbers ``salt``, ``count`` how
-    many they are, ``step`` a move's."""
-    S, total = first.size - 1, 0
-    ptr, at, step = np.zeros(S + 1, dtype = np.int64), np.full(S, -1, dtype = np.int64), np.empty(to.size, dtype = np.int64)
-    for q in range(S):
-        for e in range(first[q], first[q + 1]):
-            s = to[e]
-            if at[s] < ptr[q]:                                      # (a state before's, or none)
-                at[s] = total
-                total += 1
-            step[e] = at[s]
-        ptr[q + 1] = total
-    nxt, sig, count = np.empty(total, dtype = np.int64), np.zeros(total, dtype = np.int64), np.zeros(total, dtype = np.int64)
-    for e in range(to.size):
-        k = step[e]
-        nxt[k] = to[e]
-        sig[k] += salt[classes[e]]
-        count[k] += 1
-    return ptr, nxt, sig, count, step
-
-
-@njit(cache = True)
-def _same_sets(classes, step, count, number, first, C):
-    """``(member [sets, C], whether every step's classes are those of its set)``: the sets' as their ``first`` step has them, the
-    others' compared one by one."""
-    member, size = np.zeros((first.size, C), dtype = np.bool_), np.zeros(first.size, dtype = np.int64)
-    for e in range(classes.size):
-        k = number[step[e]]
-        if first[k] == step[e]:
-            member[k, classes[e]] = True
-            size[k] += 1
-    for i in range(count.size):
-        if count[i] != size[number[i]]:
-            return member, False
-    for e in range(classes.size):
-        if not member[number[step[e]], classes[e]]:
-            return member, False
-    return member, True
-
-
-@njit(cache = True)
-def _column_steps(state_id, place, width, ptr, nxt, number, W):
-    """``(columns [n, W + 1], steps [..])``: every boundary's steps by column -- the next column (at the end: 0) ``<< 16 |`` the
-    number of the classes' set --, and every column's first one."""
-    n, total = state_id.shape[0] - 1, 0
-    columns = np.zeros((n, W + 1), dtype = np.int64)
-    for fill in (False, True):
-        steps, total = np.empty(total if fill else 0, dtype = np.int64), 0
-        for t in range(n):
-            for q in range(W):
-                columns[t, q] = total
-                if q >= width[t]:
-                    continue
-                st = state_id[t, q]
-                for e in range(ptr[st], ptr[st + 1]):
-                    c = place[t + 1, nxt[e]]
-                    if c >= 0:
-                        if fill:
-                            steps[total] = (0 if t + 1 == n else c) << 16 | number[e]
-                        total += 1
-            columns[t, W] = total
-    return columns, steps
-
-
-def _wide_moves(layout, reads: list, device) -> Optional[dict]:
+def _wide_moves(layout, circuit: Sums, device) -> Optional[dict]:
     """
     The automaton between the levels of a chain, as :func:`_moves` has it, for one of many columns. Most of its moves share
     their classes with others -- a string of one more character is one by the same tokens wherever it stands --, so the slots'
     masses are summed by the distinct SETS of classes: what :func:`_moves` says of a variable's moves is here said of the sets,
     the same ones for every variable (``fcol``: the sets' own numbers).
 
-    :returns: those tables, and ``columns``, ``steps`` (:func:`_column_steps`); on the host the automaton's ``first``,
-        ``classes``, ``to`` and ``place`` (:func:`live_moves`; at the end every state's column 0) -- or None: too large for them
+    :returns: those tables, and ``columns``, ``steps`` (:func:`~.automaton.column_steps`); on the host the automaton's ``first``,
+        ``classes``, ``to`` and ``place`` (:func:`~.automaton.live_moves`) -- or None: too large for them
     """
-    n, W, C, L = layout.n, _most_columns(layout), layout.num_classes, len(reads)
-    table = live_moves(layout, device)
+    n, W, C, width = layout.n, automaton.most_columns(layout), layout.num_classes, np.append(layout.width[:layout.n].numpy(), 1)
+    table = automaton.live_moves(layout, device)
     if table is None:
         return None
     first, classes, to, place, state_id = (a.numpy() for a in table)
-    ptr, nxt, sig, count, step = _steps(first, classes, to, np.random.default_rng(0).integers(1, 1 << 61, C, dtype = np.int64))
-    _, one, number = np.unique(sig, return_index = True, return_inverse = True)
-    if one.size >= 1 << 16:
+    ptr, nxt, number, ends, c, same = automaton.sets_of(first, classes, to)
+    S, P = ends.size - 1, c.size
+    if not same or S >= 1 << 16:                                    # (two sets of one sum: as good as impossible)
         return None
-    member, same = _same_sets(classes, step, count, number, one, C)
-    if not same:                                                    # (two sets of one sum: as good as impossible)
-        return None
-    S, (k, c) = one.size, np.nonzero(member)
-    P, ends = c.size, np.append(0, np.cumsum(np.bincount(k, minlength = S)))
-    width = np.append(layout.width[:n].numpy(), 1)
-    columns, steps = _column_steps(state_id, place, width, ptr, nxt, number, W)
-    lv, t = np.zeros((L, 12), dtype = np.int32), 0
-    for l in range(L):
-        lv[l, :3], lv[l, 7] = (-1, width[t], width[t]), t
-        if reads[l]:
-            lv[l, :7] = t, width[t], width[t + 1], 0, 0, t * S, S
-            t += 1
-    each, last = np.arange(n)[:, None], np.where(place[n] >= 0, 0, -1)[None]
-    return dict(nxt = np.zeros((1, 1, C), dtype = np.int8), eoff = np.arange(n + 1)[:, None] * np.array([S, P]), levels = lv,
-                cptr = np.append((ends[None, :-1] + each * P).ravel(), n * P), clist = np.tile(c, n), fmove = np.zeros(n * S, dtype = np.int64),
-                fcol = np.tile(np.arange(S + 1), n), columns = columns, steps = steps.astype(np.uint32).view(np.int32),
-                first = first, classes = classes, to = to, place = np.concatenate([place[:n], last]))
+    columns, steps = automaton.column_steps(state_id, place, width, ptr, nxt, number, W)
+    each, i32 = np.arange(n)[:, None], lambda a: a.astype(np.int32)
+    return dict(levels = _level_table(circuit, width, np.arange(n + 1) * S), nxt = np.zeros((1, 1, C), dtype = np.int8), eoff = i32(np.arange(n + 1)[:, None] * np.array([S, P])),
+                cptr = i32(np.append((ends[None, :-1] + each * P).ravel(), n * P)), clist = np.tile(c, n), fmove = np.zeros(n * S, dtype = np.int32),
+                fcol = i32(np.tile(np.arange(S + 1), n)), columns = i32(columns), steps = steps, first = first, classes = classes, to = to, place = place)
 
 
 class Session:
@@ -448,10 +330,10 @@ class Session:
 
     def general(self):
         """The session's inputs for the general passes (made at its first question that the kernels do not answer)."""
-        tr, make = self.chain.translation, self.chain.backend.general_inputs
-        tr.refresh()
+        backend = self.chain.backend
+        backend.translation.refresh()
         if self._general is None:
-            self._general = make(self.inputs) if self.inputs else tr.no_inputs(make)
+            self._general = backend.general_inputs(self.inputs) if self.inputs else backend.no_inputs()
         return self._general
 
     def begin(self):

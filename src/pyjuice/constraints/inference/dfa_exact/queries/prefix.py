@@ -16,11 +16,11 @@ wherever the values it reads are held.
 Any other question, and the first one (:class:`Sweep`): what is observed and what is asked for may be any variables, others for every row.
 What stands above and below the latents under a query's evidence is made by one launch that walks along the chain both ways, over the
 variables between what changed since the session's last question and what is asked for; the rest is kept, and what stands below with nothing
-observed for the session. Under an automaton of at most 256 states at any boundary a few CTAs make a step of it (``kernels/c/sweep.cuh``);
+observed for the session. Under an automaton of at most :data:`NARROW` states at any boundary a few CTAs make a step of it (``kernels/c/sweep.cuh``);
 under one of more, up to :data:`.wide.COLUMNS`, many do, each some states' (``kernels/c/wide.cuh``, :mod:`.wide`).
 
 A chain's sums may be gated (:class:`pyjuice.parameterizations.BlockScale`). A session without gates is a plain one; one with gates asks everything of sweeps (:meth:`Chain.gated`), whose
-steps weigh the sums' parameters by them. Gates of its own make what stands below a sample's alone, with nothing observed too.
+steps weigh the sums' parameters by them, a few CTAs' under an automaton of up to 256 states at any boundary. Gates of its own make what stands below a sample's alone, with nothing observed too.
 
 What neither takes is the passes'. The answers agree to float rounding: the token tables are the ones the passes score with (bfloat16 at
 their default precision), the rest is fp32. A row adds up to 1 as the passes' do, and a token that is the only one possible has all of it.
@@ -37,11 +37,13 @@ from pyjuice.nodes.distributions import Categorical
 from pyjuice.parameterizations import BlockScale
 from pyjuice.utils.fast_inference import param_copies_allowed
 
-from ..kernels.score import score_group, score_tables
+from ..compiled.circuit import circuit_rows
+from ..compiled.program import circuit_of
+from ..kernels.score import circuit_scores, score_group
 from ..kernels.transitions import enumerated_args
 from .backend.forward import PRECISIONS
-from . import wide
-from .chain import _column_steps, _first_places, _most_columns, _one_to_one, _same_sets, _steps, live_moves
+from . import automaton, wide
+from .chain import _first_places, _one_to_one
 
 #: The walks serve where they can; off: the passes
 ENABLED = True
@@ -57,6 +59,10 @@ SCORE_MOST = 1 << 27
 SWEEP_LARGE = 1 << 30
 #: ... and the most of all its sums together under an automaton of many columns (:mod:`.wide`)
 WIDE_LARGE = 1 << 37
+#: The most columns of an automaton whose sweeps a few CTAs make, a step after another; of more, many do (:mod:`.wide`): at a session's first question, which makes every level with nothing observed, they
+#: need less time by far, for a token after a prefix some 4 us more. MEASURED, 64 latents, a sample, a function call's schema (first question, a token left to right, one in any order, us): 73 columns 725, 73,
+#: 88 by the few against 467, 79, 100; 112 columns 2,439, 76, 138 against 650, 80, 162; 147 columns 3,081, 72, 631 against 559, 76, 188. 256 latents, 88 columns 1,034, 81, 124 against 673, 84, 120
+NARROW = 80
 #: The most entries of the tables of an automaton that a sweep steps by (a state's or a boundary's columns times classes), and the share of the device's memory
 #: that the values of its queries may take
 TABLES, SHARE = 1 << 25, 1 / 8
@@ -112,76 +118,104 @@ def _in_a_row(first: np.ndarray, size: int) -> int:
     return int(first[0, 0]) if first[0, 0] >= 0 and np.array_equal(first, at) else -1
 
 
-class Chain:
+class Levels:
     """
-    A backend's circuit and automaton as the kernels read them.
+    A plain chain's circuit as the kernels read it, whatever the automaton (:meth:`of`: kept with the circuit).
 
+    :ivar levels: per level what the kernels' ``Level`` is told
+    :ivar score: the circuit's :class:`~..kernels.score.ScoreTables`
     :ivar regions: every level's sum region (:attr:`~..backend.DFAExactBackend.sum_regions`; -1: the root's), whose values with
-        nothing observed the kernels read, and ``intervals`` its number among the sum intervals (what is held:
+        nothing observed the walk's kernels read, and ``intervals`` its number among the sum intervals (what is held:
         :meth:`~..state.State.prior_validity`)
     :ivar scattered: the most latents times latents of a sum that is no plain matrix
+    :ivar even: whether every variable's distributions lie evenly among the parameters, one a latent (what the sweeps need)
     :ivar gates: per level None, or of a gated sum the number of its layer among the gated ones, where its gates begin in a session's rows of them (:class:`~..external_params.block_scale.Cells`),
         how many a node gate has, and how many nodes and children one is for
     """
 
     @staticmethod
-    def of(backend) -> Optional["Chain"]:
-        """The backend's, or None where its circuit or its automaton is not one for the kernels."""
-        pc, layout = backend.pc, backend.layout
-        if backend.translation is not None or not backend.satisfiable or backend.device.type != "cuda" or \
-                pc.params.dtype != torch.float32 or pc.params.numel() >= 1 << 31 or layout.num_classes >= 1 << 15:
+    def of(backend, room: int) -> Optional["Levels"]:
+        """The backend's, or None where its circuit is not one for the kernels (of groups of at most ``room`` latents)."""
+        return backend.structure.kept("plain chain", backend.device, lambda: Levels._made(backend, room))
+
+    @staticmethod
+    def _made(backend, room: int) -> Optional["Levels"]:
+        pc, n = backend.pc, backend.n
+        found = levels_of(pc.root_ns, n)
+        if found is None or found[0][0].num_nodes != 1:
             return None
-        kept = backend.structure.__dict__                               # (the circuit's: one for all its constraints)
-        if "_plain_levels" not in kept:
-            kept["_plain_levels"] = levels_of(pc.root_ns, layout.n)
-        levels = kept["_plain_levels"]
-        if levels is None or levels[0][0].num_nodes != 1:
+        circuit, rows, layers = circuit_of(backend), circuit_rows(backend.structure, pc).sum_rows, list(pc.input_layer_group)
+        score = circuit_scores(circuit, backend.state.class_mass_rows()[2])
+        if (score.group_of < 0).any():
             return None
-        from ..kernels.c import get_prefix_module
-        mod = get_prefix_module()
-        if mod is None:
-            return None
-        prog = backend.program()
-        layers, score = list(pc.input_layer_group), score_tables(prog)
-        if any(layer.params.dtype != torch.float32 for layer in layers) or (score.group_of < 0).any():
-            return None
-        region = {first: r for r, (first, _, _) in enumerate(backend.sum_regions)}
-        found, tables = [], {}
-        for t, (ns, leaf) in enumerate(levels):
-            N, emission = leaf.num_nodes, emission_of(leaf, t, layers, score, prog, mod)
+        region, levels, tables = {first: r for r, first in enumerate(rows[:, 0].tolist())}, [], {}
+        for t, (ns, leaf) in enumerate(found):
+            N, emission = leaf.num_nodes, emission_of(leaf, t, layers, score, circuit.rows.input_range[0], room)
             if emission is None or ns.num_ch_nodes != N or t and min(ns.block_size, ns.ch_block_size) < 4:
                 return None                                             # (the kernels read four numbers at a time)
             r = region.get(ns._output_ind_range[0], -1) if t else -1
-            if t and (r < 0 or backend.sum_regions[r][1:] != (ns._output_ind_range[1], int(layout.width[t]))):
-                return None                                             # (a node's values: one a column of the boundary)
+            if t and (r < 0 or rows[r, 1] != ns._output_ind_range[1]):
+                return None
             (k, at, begin, even), of = emission, ns.get_source_ns()
             if of not in tables:
                 first = _first_places(of)
                 if t and (first[first >= 0] % 4).any():
                     return None
                 tables[of] = torch.from_numpy(first).to(backend.device), _in_a_row(first, of.block_size * of.ch_block_size)
-            found.append((tables[of][0], at, of.block_size, of.ch_block_size, ns.num_nodes, N, k, r, tables[of][1], begin, even))
-        moves = live_moves(layout, backend.device)
-        return None if moves is None else Chain(backend, mod, found, score, moves, [_gate_of(ns, prog.gate_cells) for ns, _ in levels])
+            levels.append((tables[of][0], at, of.block_size, of.ch_block_size, ns.num_nodes, N, k, r, tables[of][1], begin, even))
+        return Levels(circuit, levels, score, [_gate_of(ns, circuit.attrs["gate_cells"]) for ns, _ in found])
 
-    def __init__(self, backend, mod, levels: list, score, moves: tuple, gates: list):
-        layout, prog = backend.layout, backend.program()
-        self.regions = [level[7] for level in levels]
+    def __init__(self, circuit, levels: list, score, gates: list):
+        self.levels, self.score, self.gates, self.regions = levels, score, gates, [level[7] for level in levels]
+        self.intervals = [int(circuit.attrs["reg_iv_np"][r]) if r >= 0 else -1 for r in self.regions]
         self.scattered = max((level[4] * level[5] for level in levels[1:] if level[8] < 0), default = 0)
-        self.intervals = [int(prog.reg_iv_np[r]) if r >= 0 else -1 for r in self.regions]
-        self.score, self.n, self.gates = score, layout.n, gates
-        self._levels, self._device, self._gated = levels, backend.device, None
-        self._rest, self._tables = automaton_of(backend, moves, mod.COLUMNS if all(level[10] > 0 for level in levels) else 0)       # (a session's other questions: a sweep's, where the automaton is one for it)
-        self.kernels, self.columns = self._of(mod)
-        self._backend_of_wide, self._wide = (backend, moves) if self._tables is None and all(level[10] > 0 for level in levels) else None, None
+        self.even = all(level[10] > 0 for level in levels)
 
-    def _of(self, mod, plain: bool = True) -> tuple:
-        """The circuit and the automaton, and its columns (None: they are too many), as the kernels of ``mod`` hold them."""
+
+class Chain:
+    """A backend's circuit (its :class:`Levels`, whose attributes are this one's) and automaton as the kernels read them."""
+
+    @staticmethod
+    def of(backend) -> Optional["Chain"]:
+        """The backend's, or None where its circuit or its automaton is not one for the kernels."""
+        pc, layout = backend.pc, backend.layout
+        if backend.translation is not None or not backend.satisfiable or backend.device.type != "cuda" or pc.params.numel() >= 1 << 31 or layout.num_classes >= 1 << 15 or \
+                any(of.params.dtype != torch.float32 for of in (pc, *pc.input_layer_group)):
+            return None
+        from ..kernels.c import get_prefix_module
+        mod = get_prefix_module()
+        circuit = None if mod is None else Levels.of(backend, mod.ROOM)
+        moves = None if circuit is None else automaton.live_moves(layout, backend.device)
+        return None if moves is None else Chain(backend, mod, circuit, moves)
+
+    def __init__(self, backend, mod, circuit: Levels, moves: tuple):
+        self.score, self.regions, self.intervals, self.scattered, self.gates = circuit.score, circuit.regions, circuit.intervals, circuit.scattered, circuit.gates
+        self.n, self._levels, self._device, self._even = backend.n, circuit.levels, backend.device, circuit.even
+        self._automaton, self._rest = (backend.layout, backend.token_classes, moves), automaton_of(backend, moves)
+        self._module, self.kernels = mod, self._of(mod)
+        self._few = self._columns = self._wide = self._gated = None     # (each made when first asked for)
+
+    @property
+    def columns(self):
+        """The automaton by its columns, as the kernels of a plain session's sweeps read it that a few CTAs make, or None: those many do (:meth:`wide`), or none."""
+        if self._columns is None:
+            few = automaton.most_columns(self._automaton[0]) <= NARROW or self.wide() is None
+            self._columns = (self._by_columns(self._module) if few else None,)
+        return self._columns[0]
+
+    def _of(self, mod):
+        """The circuit and the automaton as the kernels of ``mod`` hold them."""
         levels = [mod.Level(*level) for level in self._levels]
         for level, gate in zip(levels, self.gates):
             if gate is not None:
                 level.gate(*gate[1:])
-        return mod.Chain(levels, *self._rest), None if self._tables is None or not plain else mod.Columns(*self._tables, self._device)
+        return mod.Chain(levels, *self._rest)
+
+    def _by_columns(self, mod):
+        """The automaton by its columns (:func:`by_columns`) as the kernels of ``mod`` hold it, or None: they are too many, or no such sweeps for the circuit."""
+        if self._few is None:
+            self._few = (by_columns(*self._automaton, self._module.COLUMNS) if self._even else None,)
+        return None if self._few[0] is None else mod.Columns(*self._few[0], self._device)
 
     def session(self, gates = None):
         """The kernels' side of a session's questions of any kind (``gates``: under a session's)."""
@@ -191,45 +225,41 @@ class Chain:
         kernels, columns = (self.kernels, self.columns) if gates is None else self.gated()
         return kernels.sweep(columns)
 
-    def large(self) -> int:
+    def large(self, gates = None) -> int:
         """From how large a question on it is the passes' to answer (:data:`SWEEP_LARGE`, :data:`WIDE_LARGE`)."""
-        return SWEEP_LARGE if self.columns is not None else WIDE_LARGE
+        return SWEEP_LARGE if gates is not None or self.columns is not None else WIDE_LARGE
 
-    def sweeps(self) -> bool:
-        """Whether a session's other questions than those of a prefix are a sweep's."""
-        return self.columns is not None or self.wide() is not None
+    def sweeps(self, gates = None) -> bool:
+        """Whether a session's other questions than those of a prefix are a sweep's (``gates``: under a session's)."""
+        return self.gated() is not None if gates is not None else self.columns is not None or self.wide() is not None
 
     def gated(self) -> Optional[tuple]:
-        """The same for sweeps under a session's gates, whose kernels are a module of their own (made at the first), or None: no such module, or no sweeps."""
+        """The kernels of sweeps under a session's gates, a module of their own (made at the first), and the automaton as they read it, or None: no such module, or no sweeps."""
         if self._gated is None:
             from ..kernels.c import get_prefix_module
-            mod = None if self._tables is None else get_prefix_module(gated = True)
-            self._gated = (None if mod is None else self._of(mod),)
+            mod = get_prefix_module(gated = True) if self._even and automaton.most_columns(self._automaton[0]) <= self._module.COLUMNS else None
+            columns = None if mod is None else self._by_columns(mod)
+            self._gated = (None if columns is None else (self._of(mod), columns),)
         return self._gated[0]
 
-
     def wide(self) -> Optional[tuple]:
-        """The kernels of sweeps under an automaton of more columns than :attr:`columns` may have, and the automaton as they read it (a module of their own; made at the first), or None."""
+        """The kernels of sweeps that many CTAs make, and the automaton as they read it (:mod:`.wide`; a module of their own, made at the first), or None: no such module, more columns than :data:`.wide.COLUMNS`,
+        or no sweeps."""
         if self._wide is None:
             from ..kernels.c import get_prefix_module
-            tables, mod = None, None
-            if self._backend_of_wide is not None and _most_columns(self._backend_of_wide[0].layout) <= wide.COLUMNS:
-                mod = get_prefix_module(wide = True)
-            if mod is not None:
-                backend, moves = self._backend_of_wide
-                tables = wide.tables_of(backend.layout, backend.token_classes, [a.numpy() for a in moves], mod.MANY)
-            self._wide = (None if tables is None else (self._of(mod, plain = False)[0], mod.Table(*tables, self._device)),)
-            self._backend_of_wide = None
+            mod = get_prefix_module(wide = True) if self._even and automaton.most_columns(self._automaton[0]) <= wide.COLUMNS else None
+            tables = None if mod is None else wide.tables_of(*self._automaton, mod.MANY)
+            self._wide = (None if tables is None else (self._of(mod), mod.Table(*tables, self._device)),)
         return self._wide[0]
 
 
-def emission_of(leaf, t: int, layers: list, score, prog, mod) -> Optional[tuple]:
+def emission_of(leaf, t: int, layers: list, score, input_start: int, room: int) -> Optional[tuple]:
     """An input node group's distributions as the kernels read them -- its layer's number, where each begins among the layer's parameters, where the first does and how far on
     the next one's (0: they do not lie evenly) --, or None: not a Categorical group of a multiple of four nodes whose distributions are variable ``t``'s token table, column by column."""
     N, k = leaf.num_nodes, next((k for k, layer in enumerate(layers) if leaf in layer.nodes), None)
-    if N % 4 or N > mod.ROOM or k is None:
+    if N % 4 or N > room or k is None:
         return None
-    nodes = score.nodes[score.group_of[t]][t] + prog.input_start - leaf._output_ind_range[0]        # a token table's column's
+    nodes = score.nodes[score.group_of[t]][t] + input_start - leaf._output_ind_range[0]        # a token table's column's
     if not np.array_equal(nodes, np.arange(N)):
         return None                                                     # (latents that share a distribution share a column)
     a = leaf._output_ind_range[0] - layers[k]._output_ind_range[0]
@@ -239,14 +269,10 @@ def emission_of(leaf, t: int, layers: list, score, prog, mod) -> Optional[tuple]
     return k, at, int(begins[0]), even
 
 
-def automaton_of(backend, moves: tuple, most: int) -> tuple:
-    """What the kernels' ``Chain`` is told of a backend's automaton after its levels (``moves``: :func:`~.chain.live_moves`'), and :func:`_by_columns`' tables, or None: more than ``most`` columns."""
+def automaton_of(backend, moves: tuple) -> tuple:
+    """What the kernels' ``Chain`` is told of a backend's automaton after its levels (``moves``: :func:`~.automaton.live_moves`')."""
     classes = backend.token_classes
-    *moves, states = moves
-    moves[3][-1] = torch.where(moves[3][-1] >= 0, 0, -1)                 # (at the end the states, accepted all, are one column)
-    tokens, tile_class = classes.class_tiles(32)
-    rest = torch.from_numpy(classes.host().copy()), tokens, tile_class, moves, (classes.stored_of_class >= 0).tolist()
-    return rest, None if not most else _by_columns(backend.layout, classes, [a.numpy() for a in (*moves, states)], most)
+    return torch.from_numpy(classes.host()), classes.token_class, *classes.class_tiles(32), list(moves[:4]), torch.from_numpy(classes.items())
 
 
 def _gate_of(ns, cells) -> Optional[tuple]:
@@ -257,60 +283,30 @@ def _gate_of(ns, cells) -> Optional[tuple]:
     return next(k for k, layer in enumerate(cells.layers) if ns in layer.nodes), cells.base[owner], cells.shape[owner][1], *ns.parameterization.gate_sizes(ns)
 
 
-def _one_step_at_the_end(columns: np.ndarray, steps: np.ndarray, member: np.ndarray) -> tuple:
-    """The steps (:func:`~.chain._column_steps`) with those of the last variable, which lead to one column, the accepted states', made one a column: by the classes of all of them together,
-    a set more (``member`` [sets, classes])."""
-    base, last, ends, more, known = int(columns[-1, 0]), columns[-1].copy(), [], [], {}
-    for q in range(last.size - 1):
-        columns[-1, q] = base + len(ends)
-        of = steps[last[q]:last[q + 1]] & 0xffff
-        if of.size > 1:
-            row = member[of].any(axis = 0)
-            k = known.setdefault(row.tobytes(), member.shape[0] + len(more))
-            if k == member.shape[0] + len(more):
-                more.append(row)
-            ends.append(k)
-        elif of.size:
-            ends.append(int(of[0]))
-    columns[-1, -1] = base + len(ends)
-    return columns, np.append(steps[:base], np.asarray(ends, dtype = steps.dtype)), np.concatenate([member, np.stack(more)]) if more else member
-
-
-def _by_columns(layout, classes, moves: list, most: int) -> Optional[tuple]:
+def by_columns(layout, classes, moves: tuple, most: int) -> Optional[tuple]:
     """
-    An automaton of at most ``most`` columns at any boundary as a sweep steps along it (``moves``: :func:`~.chain.live_moves`'), on the host, or None: too many of
-    them, or tables of more than :data:`TABLES` entries.
+    An automaton (its ``layout``, its token ``classes``), of at most ``most`` columns at any boundary, as a sweep steps along it (``moves``: :func:`~.automaton.live_moves`'), on the host, or None: too many of them, or tables of more than :data:`TABLES` entries.
 
-    :returns: ``columns`` int64 [n, W + 1] and ``steps`` int32 (:func:`~.chain._column_steps`: every column's next ones, each by a set of classes); ``jump`` int16
-        [n, signs, W], the next column of every one after a class of a SIGN (-1: none) -- the classes that lead on alike from every state --, and ``sign`` int16
-        [classes]; the classes of the sets, then of the signs, ``ptr`` int32 [sets + signs + 1] and ``items`` int32: a class's column of the class masses, or -1 - its only token
+    :returns: ``columns`` int64 [n, W + 1] and ``steps`` int32 (:func:`~.automaton.column_steps`: every column's next ones, each by a set of classes); ``jump`` int16 [n, signs, W], the next column of every
+        one after a class of a SIGN (:func:`~.automaton.signs_of`; -1: none), and ``sign`` int16 [classes]; the classes of the sets, then of the signs, ``ptr`` int32 [sets + signs + 1] and ``items`` int32
+        (:meth:`~pyjuice.constraints.distributions.TokenClasses.items`)
     """
-    first, kinds, to, place, states = moves
-    n, W, C, S = layout.n, _most_columns(layout), layout.num_classes, first.size - 1            # (the last state: the dead one)
-    if W > most or C >= 1 << 15 or max(S, n * W) * C > TABLES:
+    first, kinds, to, place, states = (a.numpy() for a in moves)
+    n, W, C, width = layout.n, automaton.most_columns(layout), layout.num_classes, np.append(layout.width[:layout.n].numpy(), 1)
+    if W > most or C >= 1 << 15:
         return None
-    after = np.full((S, C), S - 1, dtype = np.int64)
-    after[np.repeat(np.arange(S), np.diff(first)), kinds] = to
-    _, one, sign = np.unique(after, axis = 1, return_index = True, return_inverse = True)
-    jump = place[np.arange(1, n + 1)[:, None, None], after[states[:n, :W]][:, :, one]].transpose(0, 2, 1)
-    ptr, nxt, sig, count, step = _steps(first, kinds, to, np.random.default_rng(0).integers(1, 1 << 61, C, dtype = np.int64))
-    _, one, number = np.unique(sig, return_index = True, return_inverse = True)
-    if one.size >= (1 << 16) - 1:
+    sign, one, after, alike = automaton.signs_of(first, kinds, to, C, TABLES)
+    if n * W * one.size > TABLES:
         return None
-    member, same = _same_sets(kinds, step, count, number, one, C)
-    if not same:                                                         # (two sets of one sum: as good as impossible)
+    ptr, nxt, number, begin, members, same = automaton.sets_of(first, kinds, to)
+    if not (alike and same) or begin.size >= 1 << 16:                   # (too large a table, or two of one sum: as good as impossible)
         return None
-    columns, steps = _column_steps(states, place, np.append(layout.width[:n].numpy(), 1), ptr, nxt, number, W)
-    columns, steps, member = _one_step_at_the_end(columns, steps, member)
-    if member.shape[0] >= (1 << 16) - 1:
+    columns, steps = automaton.column_steps(states, place, width, ptr, nxt, number, W)
+    columns, steps, begin, members, same = automaton.one_step_at_the_end(columns, steps, states, place, first, kinds, to, begin, members)
+    if not same or begin.size >= 1 << 16:
         return None
-    k, c = np.nonzero(member)
-    sign, stored, token = sign.reshape(-1), classes.stored_of_class.cpu().numpy(), np.zeros(C, dtype = np.int64)
-    token[classes.host()] = np.arange(classes.host().size)
-    item, sizes = np.where(stored >= 0, stored, -1 - token), np.append(np.bincount(k, minlength = member.shape[0]), np.bincount(sign, minlength = jump.shape[1]))
-    tables = columns, steps.astype(np.int32), jump.astype(np.int16), sign.astype(np.int16), np.append(0, np.cumsum(sizes)).astype(np.int32), \
-        np.append(item[c], item[np.argsort(sign, kind = "stable")]).astype(np.int32)
-    return tuple(torch.from_numpy(np.ascontiguousarray(t)) for t in tables)
+    return tuple(torch.from_numpy(a) for a in (columns, steps, automaton.next_columns(after, states, place, width, W), sign.astype(np.int16),
+                                               *automaton.class_lists(begin, members, sign, one.size, classes.items())))
 
 
 class Sweep:
@@ -331,7 +327,7 @@ class Sweep:
     def _bind(self):
         score, pc = self.chain.score, self.backend.pc
         self.masses = self.backend.state.masses(None)
-        self.sweep.bind(pc.params, [layer.params for layer in pc.input_layer_group], self.masses.table, score.rows_t, score.group_of.tolist(), self.chain.large(), SCORE_MOST,
+        self.sweep.bind(pc.params, [layer.params for layer in pc.input_layer_group], self.masses.table, score.rows_t, score.group_of.tolist(), self.chain.large(self.gates), SCORE_MOST,
                         self.room)
         if self.gates is not None:
             self.sweep.gate(self.gates.values, [gate is not None and bool(self.gates.layers[gate[0]]) for gate in self.chain.gates])

@@ -126,6 +126,12 @@ def test_the_split():
     assert moved.enumerate_max == 1 and moved.num_stored == 2 and moved.stored_class.device.type == "cuda"
     with pytest.raises(NotImplementedError, match = "one token"):
         TokenClasses(tc, 6, enumerate_max = 2)
+    share = classes.num_enumerated / 6                                       # none enumerated where too few would be
+    for least, some in ((share, True), (share + 0.01, False)):
+        few = TokenClasses(tc, 6, enumerate_max = 1, host = tc.cpu().numpy(), device = tc.device, least = least)
+        want = classes if some else plain
+        assert few.enumerate_max == want.enumerate_max and few.num_stored == want.num_stored and few.stored_of_class.tolist() == want.stored_of_class.tolist()
+        assert few.items().tolist() == want.items().tolist() == [k if k >= 0 else -1 - v for k, v in zip(want.stored_of_class.tolist(), want.enumerated_token.tolist())]
 
 
 def test_enumeration_needs_enough_singletons(build_pc, monkeypatch):

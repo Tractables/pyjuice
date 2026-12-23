@@ -23,7 +23,7 @@ mass_k(c)``: the stored classes' terms from the class masses (no second pass ove
 """
 
 from . import tables, class_weight_kernels, class_rows, class_weights, group
-from .tables import ScoreTables, score_places, score_tables
+from .tables import ScoreTables, circuit_scores, score_places, score_tables
 from .class_weight_kernels import ClassWeightLaunch, class_weight_launch
 from .class_rows import ClassWeightRows, class_weight_rows
 from .class_weights import class_weight_walk, run_class_weights

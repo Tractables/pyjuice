@@ -925,6 +925,29 @@ def test_a_table_written_goes_to_a_device_as_it_is(monkeypatch):
     assert state.device.type == last and state.numel() > 0
 
 
+@pytest.mark.parametrize("part", range(4))
+def test_what_a_table_to_come_does_in_so_many_tokens(part):
+    """The layout read off the moves, a chain's copies among them, is the written table's, which stays to come; and past the most it may read, nothing."""
+    rng, some = random.Random(part), 0
+    for _ in range(12):
+        moves, row_at, row_len, first_at, first_moves, copies, K, T, C, pad = random_chains(rng)
+        order = token_lift._sparse_order(moves, row_at, row_len, first_at, first_moves, copies, K, T, C, pad)
+        accept = torch.tensor([rng.random() < 0.3 for _ in range(order.size)])
+        accept[np.flatnonzero(order == K)] = False                      # (the dead state's)
+        table = token_lift.TableToCome(moves, row_at, row_len, copies, order, first_moves, K, pad, T, C)
+        dense = token_lift.TableToCome(moves, row_at, row_len, copies, order, first_moves, K, pad, T, C).dense()
+        late, eager = (jc.DFA._of_classes(C, torch.arange(C), t, 0, accept) for t in (table, dense))
+        for n in (1, 2, 5, 11, 70):
+            a, b = layout._build(late, n), layout._build(eager, n)
+            assert a.satisfiable == b.satisfiable and torch.equal(a.width, b.width) and torch.equal(a.state_id, b.state_id)
+            assert all(torch.equal(x, y) for x, y in zip(a.moves, b.moves))
+            some += a.satisfiable
+            read = table.reached(0, n, 1 << 40)[2].size
+            assert table.reached(0, n, 2 * n * read + 1)[2].size == read and table.reached(0, n, read - 1)[0].size == 0
+        assert table.made is None
+    assert some > 20
+
+
 def test_a_token_past_every_copy():
     """A move on from any copy past the last, into the window, none staying among the copies (short chains so far leave out more copies than that). By hand: two copies
     of one state, a move three on; what would be a copy before the first is the padding's state, here with a place and a row of its own."""
@@ -968,7 +991,7 @@ def test_a_tree_circuit_on_a_table_to_come(monkeypatch):
     ns = juice.structures.PD(data_shape = (n,), num_latents = 4, split_intervals = 1, structure_type = "sum_dominated", input_dist = dists.Categorical(num_cats = vocabulary.size))
     ns.init_parameters(perturbation = 2.0)
     pc = juice.compile(ns, verbose = False).to("cuda")
-    monkeypatch.setattr(layout, "LAYOUT_HOST_ENTRIES", 0)
+    monkeypatch.setattr(layout, "HOST_READS", 0)
     monkeypatch.setattr(token_lift, "TABLE_TO_COME", 1 << 62)
     eager = jc.compile(jc.JSONSchema(schema, vocabulary), pc)
     dfa = eager.backend.automaton
@@ -984,9 +1007,10 @@ def test_a_tree_circuit_on_a_table_to_come(monkeypatch):
         assert torch.allclose(a, b, atol = 1e-4, rtol = 1e-4)
 
 
+@pytest.mark.parametrize("on_host", [False, True])
 @pytest.mark.parametrize("eos", [True, False])
-def test_a_compile_and_its_queries_leave_the_table_unwritten(eos, monkeypatch):
-    """On a device, the layout and every query read the device's: no host table for the largest automata. The answers are the eager table's."""
+def test_a_compile_and_its_queries_leave_the_table_unwritten(eos, on_host, monkeypatch):
+    """The layout reads the moves on the host, or for the largest automata the device's table, as every query does: no table on the host. The answers are the eager table's."""
     if not torch.cuda.is_available():
         pytest.skip("needs a device")
     vocabulary = vocabulary_of(random.Random(0), pieces = LONG_TOKENS)
@@ -996,7 +1020,9 @@ def test_a_compile_and_its_queries_leave_the_table_unwritten(eos, monkeypatch):
     ns = juice.structures.HMM(seq_length = n, num_latents = 8, num_emits = vocabulary.size)
     ns.init_parameters(perturbation = 2.0)
     pc = juice.compile(ns, verbose = False).to("cuda")
-    monkeypatch.setattr(layout, "LAYOUT_HOST_ENTRIES", 0)
+    monkeypatch.setattr(layout, "HOST_ENTRIES", 0)
+    if not on_host:
+        monkeypatch.setattr(layout, "HOST_READS", 0)
     monkeypatch.setattr(token_lift, "TABLE_TO_COME", 1 << 62)
     eager = jc.compile(jc.JSONSchema(schema, vocabulary, eos_padding = eos), pc)
 
@@ -1030,7 +1056,7 @@ def test_a_compile_and_its_queries_leave_the_table_unwritten(eos, monkeypatch):
     drawn = automaton.sample(weights, 3, generator = torch.Generator(device = "cuda").manual_seed(2))
     assert torch.equal(drawn, dfa.sample(weights, 3, generator = torch.Generator(device = "cuda").manual_seed(2)))
     built = late.backend.layout
-    assert (built.num_states, built.num_classes) == (dfa.num_states, dfa.num_classes)
+    assert (built.num_states, built.num_classes) == (dfa.num_states, dfa.num_classes) and (built.moves is not None) == on_host
     monkeypatch.setattr(token_lift.TableToCome, "dense", real)
     assert torch.equal(built.delta, dfa._delta)                         # (asked for: as the eager one, kept where the layout keeps it)
     assert built.delta is table.made and late.backend.automaton._table is table
