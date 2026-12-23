@@ -1302,6 +1302,7 @@ struct Session {
     int BW = 1, BT = 1, BF = 1, low = 0;                                 // F is made from level `low` on ..
     std::vector<int> base;                                               // .. under these tokens (-1: missing) of every sample (none: of nothing)
     bool own = false, begun = false;
+    std::vector<int> words_;                                             // what the last batch's kernels were told
 
     ChainArgs args() const {
         ChainArgs A{};
@@ -1384,8 +1385,9 @@ struct Session {
         for (int64_t i = 0; some && i < B * n; i++) M += ask[i];
         const int words = record_words(n, some ? NL : 0);
         const int64_t at = ((B + 1) * words + 3) & ~3ll;                 // (a record more: of nothing)
-        torch::Tensor host = at::empty({at + 4 * M + (h.wide ? M * s.C : 0)}, at::TensorOptions(at::kInt).pinned_memory(true));
-        int* const all = host.data_ptr<int>(); int* row = all + at;
+        const int64_t size = at + 4 * M + (h.wide ? M * s.C : 0);
+        words_.resize(size);
+        int* const all = words_.data(); int* row = all + at;
         int* next = all + at + 4 * M;                                    // (wide: the column after a target by its token's class)
         std::vector<int> seen_tokens(B * n);
         int need = NL;                                                   // the lowest level whose F is read
@@ -1432,7 +1434,8 @@ struct Session {
         std::fill(blank + RECORD, blank + RECORD + n, -1); std::fill(blank + RECORD + 2 * n + 1, blank + RECORD + 3 * n + 1, -2);
         c10::cuda::CUDAGuard guard(theta.device());
         const auto f = theta.options().dtype(torch::kFloat);
-        const torch::Tensor dev = host.to(theta.device(), torch::kInt, true);
+        const torch::Tensor dev = torch::empty({size}, theta.options().dtype(torch::kInt));
+        TORCH_CHECK(cudaMemcpyAsync(dev.data_ptr<int>(), all, 4 * size, cudaMemcpyHostToDevice, at::cuda::getCurrentCUDAStream()) == cudaSuccess, "chain: a batch's records");              // (from ordinary memory: as it is at the call)
         begin(theta);
         ChainArgs A = args();
         A.ask = rd<int>(dev); A.words = words; A.blank = B;
