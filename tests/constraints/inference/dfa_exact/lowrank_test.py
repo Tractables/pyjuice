@@ -67,6 +67,7 @@ def evidence(n, B, seed = 0, V = V):
 
 def assert_close(got, want, n):
     got, want = got.view(-1), want.view(-1)
+    assert not torch.isnan(want).any()                                     # (two that are no numbers would pass for equal)
     assert torch.equal(torch.isneginf(got), torch.isneginf(want)), (got, want)
     fin = torch.isfinite(want)
     assert torch.isfinite(got[fin]).all()
@@ -74,7 +75,7 @@ def assert_close(got, want, n):
 
 
 def assert_rows_close(got, want, n):
-    assert got.shape == want.shape
+    assert got.shape == want.shape and not torch.isnan(want).any()
     assert torch.equal(torch.isneginf(got), torch.isneginf(want))
     fin = torch.isfinite(want)
     assert ((got[fin] - want[fin]).abs() <= 1e-4 + n * 4e-6 + 1e-5 * want[fin].abs()).all(), \
@@ -385,10 +386,13 @@ def test_the_parameters_as_they_are_now():
                     table.div_(table.sum(1, keepdim = True))
             decoder.reset()
     assert_close(cc.marginal(data, missing), pc(data, missing_mask = missing), n)
+    before = pc(data, missing_mask = missing)
     with torch.no_grad():
-        pc.params.copy_(pc.params.flip(0))
+        pc.params.mul_(torch.exp(torch.randn(pc.params.shape, device = DEV, generator = torch.Generator(device = DEV).manual_seed(9))))
         pc._normalize_parameters(pc.params)
-    assert_close(cc.marginal(data, missing), pc(data, missing_mask = missing), n)
+    after = pc(data, missing_mask = missing)
+    assert not torch.allclose(before, after)
+    assert_close(cc.marginal(data, missing), after, n)
 
 
 def test_tensors_for_some_sums_and_other_kinds():

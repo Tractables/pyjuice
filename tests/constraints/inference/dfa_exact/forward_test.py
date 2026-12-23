@@ -370,6 +370,7 @@ def spy_dense_sums(monkeypatch):
     return calls, builds
 
 
+@pytest.mark.usefixtures("wide_sums")
 @pytest.mark.parametrize("dense_pruning", [False, True])
 @pytest.mark.parametrize("tied", [True, False])
 def test_stacked_dense_weights(tied, dense_pruning, reference, monkeypatch):
@@ -413,6 +414,7 @@ def test_stacked_dense_weights(tied, dense_pruning, reference, monkeypatch):
     assert len(builds) == (1 if tied else 0)
 
 
+@pytest.mark.usefixtures("wide_sums")
 @pytest.mark.parametrize("dense_pruning", [False, True])
 def test_wide_products_are_not_stacked(dense_pruning, reference, monkeypatch):
     """A product wider than STACK_MAX_COLUMNS (here every one) runs one product per block, inside a
@@ -432,6 +434,7 @@ def test_wide_products_are_not_stacked(dense_pruning, reference, monkeypatch):
     assert calls and not any(s for s, _ in calls) and not builds
 
 
+@pytest.mark.usefixtures("wide_sums")
 @pytest.mark.parametrize("dense_pruning", [False, True])
 def test_the_stacked_weights_are_what_is_multiplied(dense_pruning, monkeypatch):
     """Doubling every stacked copy (and nothing else) doubles the sums of every stacked run: every path of the HMM
@@ -449,6 +452,7 @@ def test_the_stacked_weights_are_what_is_multiplied(dense_pruning, monkeypatch):
     assert_close(cc.marginal(data, missing, storage = "dense"), want + runs * math.log(2), n)
 
 
+@pytest.mark.usefixtures("wide_sums")
 @pytest.mark.parametrize("stacked", [True, False])
 @pytest.mark.parametrize("tied", [True, False])
 def test_bf16_dense_products_multiply_bf16_weight_copies(tied, stacked, reference, monkeypatch):

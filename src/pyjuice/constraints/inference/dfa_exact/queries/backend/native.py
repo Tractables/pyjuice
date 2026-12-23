@@ -169,8 +169,8 @@ def forward_calls(prog, plan) -> Calls:
                 block_size, *modes = layer
                 for once, parts in zip((True, False), modes):
                     for runs, num_edges, fused in parts:
-                        if runs:
-                            out.add(("dense", prod_index, once, block_size, num_edges, runs), None)
+                        for run in runs:
+                            out.add(("dense", prod_index, once, block_size, num_edges, [run]), ("dense", id(run[2]), once), (1,))
                         if fused is not None:
                             _, sel, count, slots_at, _ = fused
                             out.add(("fused", prod_index, once, block_size, num_edges, fused), ("fused", slots_at), (count, int(sel is not None)),
@@ -188,8 +188,8 @@ def top_down_calls(prog, td) -> Calls:
             if kind == "sum":
                 block_size, dense_runs, fused_groups = layer
                 for once, runs, groups in zip((True, False), dense_runs, fused_groups):
-                    if runs:
-                        out.add(("dense", prod_index, once, block_size, runs), None)
+                    for run in runs:
+                        out.add(("dense", prod_index, once, block_size, [run]), ("dense down", id(run), once), (1,))
                     for cbs, tables, idx in groups:
                         t = None if idx is None else idx.tensor
                         out.add(("fused", prod_index, once, block_size, cbs, tables, idx), ("fused down", tables["number"], once),

@@ -862,6 +862,13 @@ def by_the_passes(monkeypatch):
     monkeypatch.setattr(prefix, "ENABLED", False)
 
 
+@pytest.fixture
+def wide_sums(monkeypatch):
+    """Every sum by the kernels for many columns, for tests of those: sums over few have one of their own, the light one (light_sum_test.py)."""
+    from pyjuice.constraints.inference.dfa_exact.kernels.sum import light
+    monkeypatch.setattr(light, "LIGHT_MOST", 0)
+
+
 @pytest.fixture(name = "build_pc")
 def build_pc_fixture():
     """:func:`build_pc`, for tests in this directory."""

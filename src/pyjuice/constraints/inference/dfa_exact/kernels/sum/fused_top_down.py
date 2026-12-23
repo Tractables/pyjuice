@@ -13,7 +13,7 @@ from pyjuice.utils.util import host_cdiv, host_next_power_of_2
 
 from ...external_params.block_scale import _add_gated_parent, _node_log_z, _row_gates, _tile_gates
 from ..common import _logaddexp_tile, _tf32_operand, grid_chunks
-from . import tile_rules
+from . import light, tile_rules
 from .fused_cuda import _cuda_td_plan, _cuda_top_down
 from .fused_forward import _frag_offsets, _frag_offsets_bf16
 from .steps import (_column_sample, _gate_tile, _lse_dot_step, _lse_dot_step_biased, _lse_dot_step_pre, _pre_chunk,
@@ -323,6 +323,9 @@ def fused_sum_top_down(element_flows: torch.Tensor, node_flows: torch.Tensor, pa
     :param count: None, or how many child blocks that is, as a launch site being recorded sees it (:class:`pyjuice.utils.launches.Count`)
     """
     num_blocks = count if count is not None else tables["cb_row"].numel() if idx is None else idx.numel()
+    if light.top_down(element_flows, node_flows, params, tables, regions, elem_first, elem_width, batch_size, block_size, cbs, max_cols, liveness, idx, num_blocks, gated,
+                      gate_launch(gated, tables["cb_row"])[3:]):
+        return
     tm, te, tb, warps, stages = _TILES[precision]
     TILE_C = min(tm, max(16, host_next_power_of_2(cbs)))
     TILE_I = min(te, max(16, host_next_power_of_2(block_size)))

@@ -94,6 +94,7 @@ struct Recording {
     std::unordered_map<int, int64_t> needs;                              // the bytes read or written of a scratch slot
     std::unordered_map<int64_t, Whose> passed;                           // the tensors of the extension's call underway, by address
     bool within = false;                                                 // (a call underway)
+    size_t of_call = 0;                                                  // the first launch of it
     int64_t made = 0;                                                    // the launches of Triton's taken down
     const std::thread::id thread = std::this_thread::get_id();           // (another thread's launches are not the site's)
     std::string failed;
@@ -175,6 +176,7 @@ void call(const py::object& args) {
     Recording& r = underway();
     r.passed.clear();
     r.within = !args.is_none();
+    r.of_call = r.launches.size();
     if (!r.within || !r.failed.empty()) return;
     for (const py::handle a : py::cast<py::tuple>(args)) {
         if (!THPVariable_Check(a.ptr())) continue;
@@ -184,6 +186,18 @@ void call(const py::object& args) {
         Whose w{-1, 0};
         if (!whose(r, at, (int64_t)t.nbytes(), t, a.ptr(), w)) return;
         if (at) r.passed.emplace(at, w);                                 // (one address of two names: one of them, the same under a key, see `Engine::pattern`)
+    }
+}
+
+// the launches of the extension's call underway: the grid's first axis is so many programs for each of `count`
+void counted_call(int64_t count) {
+    Recording& r = underway();
+    if (!r.failed.empty()) return;
+    if (count <= 0 || !r.within) { r.fail("a count that is none"); return; }
+    for (size_t i = r.of_call; i < r.launches.size(); i++) {
+        Launch& o = r.launches[i];
+        if (!o.f || o.grid[0] % count) { r.fail("an extension's launch that is not its count's"); return; }
+        o.each = (unsigned)(o.grid[0] / count);
     }
 }
 
@@ -330,6 +344,7 @@ struct Reading { int table; std::vector<int32_t> a, b; bool exact; };
 
 struct Kept {
     int64_t least = 0, most = 0;                                         // the counts (a step's first number) it is right for
+    bool bare = false;                                                   // nothing: the site is to be run under this key, whenever it comes
     std::vector<Launch> launches;
     std::vector<std::pair<int, int64_t>> needs;                          // the bytes it takes of a slot whose size no number of the key says
 };
@@ -394,7 +409,8 @@ class Engine {
     }
 
     // The site is done: its launches kept for the step's numbers and what it read of the run's tables (`asked`: (table, entries, entries or None, exact) each), if they can
-    // be; else why not. `launched`: how many Triton says it made; -1: the site raised, nothing is kept. `least` .. `most`: the counts (the first number) they are right for
+    // be; else why not. `launched`: how many Triton says it made; -1: the site raised, nothing is kept; -2: under this key it is to be run as it is from now on. `least` .. `most`: the
+    // counts (the first number) they are right for
     std::string end(int64_t site, const std::vector<int64_t>& numbers, const py::list& asked, const std::vector<Ints>& given_tables, int64_t launched,
                     int64_t least, int64_t most) {
         open = false;
@@ -403,9 +419,11 @@ class Engine {
         tables_known = nullptr;
         auto r = std::move(recording);
         if (!r) throw std::runtime_error("pyjuice launches: no recording is underway");
-        if (launched < 0) return "it raised";
-        if (r->made != launched) r->fail(std::to_string(launched) + " launches of Triton's, " + std::to_string(r->made) + " of them seen");
-        if (!r->failed.empty()) return r->failed;
+        const bool bare = launched == -2;
+        if (launched < 0 && !bare) return "it raised";
+        if (!bare && r->made != launched) r->fail(std::to_string(launched) + " launches of Triton's, " + std::to_string(r->made) + " of them seen");
+        if (!bare && !r->failed.empty()) return r->failed;
+        if (bare) { r->launches.clear(); r->needs.clear(); }
         std::vector<Reading> readings;
         for (const py::handle a : asked) {
             const py::tuple x = py::cast<py::tuple>(a);
@@ -428,7 +446,7 @@ class Engine {
         std::vector<Kept>& at = shape->kept[key_of(*shape, numbers.data(), numbers.size(), t)];
         const size_t before = at.size();
         at.erase(std::remove_if(at.begin(), at.end(), [&](const Kept& k) { return k.least <= c && c <= k.most; }), at.end());   // (it was there, but asked for more scratch)
-        at.push_back(Kept{least, most, std::move(r->launches), {r->needs.begin(), r->needs.end()}});
+        at.push_back(Kept{least, most, bare, std::move(r->launches), {r->needs.begin(), r->needs.end()}});
         count += at.size() - before;
         return "";
     }
@@ -455,9 +473,10 @@ class Engine {
         };
         for (int64_t i = first; i < S; i++) {
             const Kept* found = known(i);
-            if (!found) {
-                int64_t j = i;
-                while (j < S && (j == i || !known(j)) && !to_record(j)) j++;     // (the steps behind it that run in Python too)
+            if (!found || found->bare) {
+                if (!found && to_record(i)) return {i, i};
+                int64_t j = i + 1;                                           // (the steps behind it that run in Python too)
+                for (; j < S; j++) { const Kept* next = known(j); if (next ? !next->bare : to_record(j)) break; }
                 return {i, j};
             }
             for (int64_t j = 0; j < m; j++) address[n + j] = own.data()[i * m + j];
@@ -472,6 +491,7 @@ class Engine {
         static const std::vector<std::pair<const int64_t*, py::ssize_t>> none;
         const Kept* found = find(site, numbers.data(), numbers.size(), none);
         if (!found) return again(site, numbers.data(), numbers.size(), none) ? 0 : -1;
+        if (found->bare) return -1;
         const CUstream stream = at::cuda::getCurrentCUDAStream().stream();
         for (const Launch& o : found->launches) issue(const_cast<Launch&>(o), numbers.empty() ? 0 : numbers[0], stream);
         return 1;
@@ -483,7 +503,7 @@ class Engine {
         std::vector<std::pair<const int64_t*, py::ssize_t>> t;
         for (const Ints& a : tables) t.emplace_back(a.data(), a.size());
         const Kept* found = find(site, numbers.data(), numbers.size(), t);
-        if (!found) return py::none();
+        if (!found || found->bare) return py::none();
         address.resize(n);
         address.insert(address.end(), own.begin(), own.end());
         py::list out;
@@ -727,6 +747,7 @@ class Readback {
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("fail", &fail, "the recording underway cannot be kept");
     m.def("call", &call, "the arguments of an extension's call about to be made, or None: it is over");
+    m.def("counted", &counted_call, "the launches of the extension's call underway: their first axis is so many programs for each of a count");
     m.def("triton", [](const py::object& kernel, const py::tuple& grid, const py::tuple& values) {
         PyObject* const* const v = &PyTuple_GET_ITEM(values.ptr(), 0);
         triton(kernel.ptr(), grid.ptr(), v, v, PyTuple_GET_SIZE(values.ptr()));

@@ -166,13 +166,19 @@ class Recording:
     """A launch site being recorded (:meth:`Sites.record`): the C++ side takes its launches down as they are made -- Triton's told by the fast launcher, an extension's by
     its ``PJ_NOTE`` calls once :meth:`extension` said which tensors the site passes it."""
 
-    __slots__ = ("thread", "launched", "count")
+    __slots__ = ("thread", "launched", "count", "left")
 
     def __init__(self, count: Optional["Count"] = None):
-        self.thread, self.launched, self.count = threading.get_ident(), 0, count   # (Triton's launches, as its own launcher says)
+        self.thread, self.launched, self.count, self.left = threading.get_ident(), 0, count, False   # (Triton's launches, as its own launcher says)
 
     def fail(self, why: str) -> None:
         core().fail(why)
+
+    def leave(self) -> None:
+        """The site says that what it launches here cannot be kept, by its nature: it is run as it is whenever its key comes, not recorded again. (What it went by up to here must be
+        in its key, as ever.)"""
+        self.left = True
+        core().fail("left as it is")
 
     def triton(self, launcher, grid: tuple, args: tuple, kwargs: dict) -> None:
         """A launch of Triton's just made in Python (a kernel's first, or where the fast launcher has no C++ side)."""
@@ -185,13 +191,18 @@ class Recording:
 
     def extension(self, function: Callable, args: tuple):
         """A call of an extension's function that launches."""
-        c = core()
+        c, first = core(), args[0] if args else None
         c.call(args)
-        if self.count is not None:                                       # (it may go by its tensors' sizes too)
+        counted = getattr(function, "counted", False) and type(first) is Count and not any(type(a) is Count for a in args[1:])
+        if self.count is not None and not counted:                       # (it may go by its tensors' sizes too)
             self.count.pin()
             args = tuple(a.pin() if type(a) is Count else a for a in args)
         try:
-            return function(*args)
+            if not counted:
+                return function.function(*args)
+            out = function.function(int.__int__(first), *args[1:])               # (its launches: so many programs on the first axis for each)
+            c.counted(int.__int__(first) // first.unit)
+            return out
         finally:
             c.call(None)
 
@@ -257,22 +268,27 @@ def on_device(arrays: Sequence[np.ndarray], device: torch.device) -> List[torch.
     return [up[s:s + a.nbytes].view(torch.from_numpy(np.empty(0, dtype = a.dtype)).dtype).view(a.shape) for a, s in zip(arrays, starts.tolist())]
 
 
-def seen(module, *names: str):
+def seen(module, *names: str, counted: Sequence[str] = ()):
     """An extension's ``module`` with its functions ``names``, those that launch, seen by a recording; the module notes their launches (``launch_note.cuh``: it
-    exports ``set_note``)."""
+    exports ``set_note``). ``counted``: those of them whose first argument is how many of something they launch, a grid's first axis so many programs for each and nothing else
+    of a launch going by it: kept for every count (:class:`Count`)."""
     if module is None:
         return None
     out = types.SimpleNamespace(**{k: getattr(module, k) for k in dir(module) if not k.startswith("__")})
     if core() is not None:
         module.set_note(*core().note_address())
 
-    def of(function):
-        def call(*args):
+    class Of:                                                            # (a function with an attribute: an extension's own takes none)
+        __slots__ = ("function", "counted")
+
+        def __init__(self, function, counted):
+            self.function, self.counted = function, counted
+
+        def __call__(self, *args):
             r = kernel_launcher.RECORDING
-            return function(*args) if r is None or r.thread != threading.get_ident() else r.extension(function, args)
-        return call
+            return self.function(*args) if r is None or r.thread != threading.get_ident() else r.extension(self, args)
     for name in names:
-        setattr(out, name, of(getattr(module, name)))
+        setattr(out, name, Of(getattr(module, name), name in counted))
     return out
 
 
@@ -339,7 +355,7 @@ class Sites:
         counter = kernel_launcher.count_launches(r)
         try:
             make(asked)
-            launched = r.launched
+            launched = -2 if r.left else r.launched
         finally:
             counter.remove()
             kernel_launcher.RECORDING = None
