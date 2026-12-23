@@ -693,10 +693,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
             for (const auto& k : terms) t.push_back({k[0], k[1], k[2], k[3], k[4]});
             return std::make_shared<Circuit>(std::move(r), std::move(t), std::move(width), W, *a, dev);
         }))
-        .def("session", [](std::shared_ptr<Circuit> k, std::shared_ptr<Chain> c, std::shared_ptr<Columns> a) { Regions w; w.c = c; w.a = a; w.k = k; return w; })
-        .def_readonly("in_size", &Circuit::in_size).def_readonly("out_size", &Circuit::out_size);
+        .def("session", [](std::shared_ptr<Circuit> k, std::shared_ptr<Chain> c, std::shared_ptr<Columns> a) { Regions w; w.c = c; w.a = a; w.k = k; return w; });
     py::class_<Regions>(m, "Regions", local()).def("bind", [](Regions& r, torch::Tensor a, std::vector<torch::Tensor> b, torch::Tensor c, std::vector<torch::Tensor> d, std::vector<int> e, double f, double g, double h) { r.bind(a, b, c, d, e, f, g, h); })
-        .def("answer", &Regions::answer).def("forget", &Regions::forget).def_readonly("levels", &Regions::levels).def_readonly("steps", &Regions::steps).def_readonly("work", &Regions::work).def_property_readonly("launched", [](const Regions& r) { return r.launched; });
+        .def("answer", &Regions::answer).def("forget", &Regions::forget).def_readonly("levels", &Regions::levels).def_readonly("steps", &Regions::steps).def_readonly("work", &Regions::work).def_property_readonly("launched", [](const Regions& r) { return r.launched; })
+        .def_property_readonly("units", [](const Regions& r) { return std::array<int64_t, 3>{r.rooms.taken, r.rooms.waste, r.values.defined() ? r.values.numel() / UNIT : 0}; });       // (as Wide's)
 #endif
 #if PJ_WIDE
     m.attr("MANY") = (int)MANY;
@@ -704,6 +704,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def(py::init<const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, torch::Device>())
         .def("session", [](std::shared_ptr<Table> t, std::shared_ptr<Chain> c) { Wide w; w.c = c; w.a = t; w.t = t; return w; });
     py::class_<Wide>(m, "Wide", local()).def("bind", [](Wide& w, torch::Tensor a, std::vector<torch::Tensor> b, torch::Tensor c, std::vector<torch::Tensor> d, std::vector<int> e, double f, double g, double h) { w.bind(a, b, c, d, e, f, g, h); })
-        .def("answer", &Wide::answer).def("forget", &Wide::forget).def_readonly("levels", &Wide::levels).def_readonly("steps", &Wide::steps).def_readonly("work", &Wide::work).def_property_readonly("launched", [](const Wide& w) { return w.launched; });
+        .def("answer", &Wide::answer).def("forget", &Wide::forget).def_readonly("levels", &Wide::levels).def_readonly("steps", &Wide::steps).def_readonly("work", &Wide::work).def_property_readonly("launched", [](const Wide& w) { return w.launched; })
+        .def_property_readonly("units", [](const Wide& w) { return std::array<int64_t, 3>{w.rooms.taken, w.rooms.waste, w.values.defined() ? w.values.numel() / UNIT : 0}; });          // (of 64 bytes: taken, of these nobody's any more, all there are)
 #endif
 }

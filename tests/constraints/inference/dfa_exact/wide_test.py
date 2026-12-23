@@ -13,7 +13,7 @@ from .sweep_test import (Truth, ask, questions, test_a_few_latents_have_it_all, 
                          test_exact_zeros, test_improbable_evidence, test_longer_than_a_launch, test_many_columns, test_many_samples, test_random_questions, test_ways_far_apart)
 
 
-OWN = {"test_automata_of_many_states", "test_in_every_order", "test_parameters_that_change", "test_what_the_passes_answer", "test_variables_alike_but_for_where_their_steps_begin"}
+OWN = {"test_automata_of_many_states", "test_in_every_order", "test_parameters_that_change", "test_what_the_passes_answer", "test_variables_alike_but_for_where_their_steps_begin", "test_what_is_kept_of_a_sample", "test_what_nobody_has_any_more"}
 
 
 @pytest.fixture(autouse = True)
@@ -50,6 +50,47 @@ def test_in_every_order():
                 assert not d._passes
                 missing[:, p] = False
             ask(d, truth, x, missing, None)
+
+
+@pytest.mark.parametrize("H", [16, 72])
+def test_what_is_kept_of_a_sample(H):
+    """The values of the columns it can be at: few in a session that decodes, whatever the automaton. Made again of no more columns they go where they were; of more elsewhere, and what is there goes along
+    where that takes a larger block."""
+    chain, B = Plain([H] * 10, 40, seed = 2, block = 8), 3
+    dfa = random_automaton(40, 500, 16, 3, dead = 0.3)
+    truth, n, cc = Truth(chain, dfa), chain.n, jc.compile(dfa, chain.pc)
+    x, row = strings(dfa, B, n, 1), (4 * H + 63) // 64                  # (units of 64 bytes)
+    with cc.decoder(precision = "fp32") as d:
+        for p in range(n):
+            ask(d, truth, x, (torch.arange(n) >= p)[None].expand(B, n), (torch.arange(n) == p)[None].expand(B, n))
+            taken, waste, _ = d._sweep.sweep.units
+            assert not d._passes and waste == 0 and taken <= p * B * row
+    moved, left = False, False
+    for seed in range(3):
+        with cc.decoder(precision = "fp32") as d:
+            last = (0, 0, 0)
+            for x, missing, targets in questions(dfa, n, B, 30, seed, change = 0.1, others = False):
+                ask(d, truth, x, missing, targets)
+                now = d._sweep.sweep.units
+                assert not d._passes and now[1] <= now[0] <= now[2]
+                moved, left, last = moved or last[0] > 0 and now[2] > last[2], left or now[1] > 0, now
+    assert moved and left
+
+
+def test_what_nobody_has_any_more(monkeypatch):
+    """Evidence taken back a variable at a time, a column more for every level each time: what the values leave behind is let go of, all of it, when it is half of what was taken."""
+    monkeypatch.setattr(prefix, "by_columns", lambda *args: None)
+    n = 30                                                              # (a string's state: how many of its tokens are 1)
+    delta = torch.stack([torch.arange(n + 1), (torch.arange(n + 1) + 1).clamp(max = n)], 1)
+    dfa, chain = jc.DFA(2, torch.arange(2), delta, 0, list(range(0, n + 1, 3))), Plain([16] * n, 2, seed = 3, block = 8)
+    truth, x, last, anew = Truth(chain, dfa), torch.randint(0, 2, (2, n), generator = torch.Generator().manual_seed(0)), 0, 0
+    with jc.compile(dfa, chain.pc).decoder(precision = "fp32") as d:
+        for p in range(n - 1, -1, -1):
+            ask(d, truth, x, (torch.arange(n) >= p)[None].expand(2, n), (torch.arange(n) == n - 1)[None].expand(2, n))
+            taken, waste, there = d._sweep.sweep.units
+            assert not d._passes and taken <= there
+            anew, last = anew + (taken < last), taken
+    assert anew
 
 
 def test_parameters_that_change():

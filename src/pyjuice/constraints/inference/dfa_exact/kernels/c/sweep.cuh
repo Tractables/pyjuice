@@ -401,7 +401,7 @@ template <bool SOLO, int J> struct Walker {
 };
 
 // What a CTA tells of target r's latents k0 .. k0 + A.wide, for its ways g0 .. g0 + A.share: their vectors, and what they are of p(evidence, constraint). PAIRS (`regions.cuh`): what stands beside them is
-// told of every pair of columns, at once: {where [..][below][..]}, {the columns below there are, the floats of a pair's}
+// told of pairs of columns, at once: {where [..][below][..]}, {the rows below there are, the floats of a pair's}; and with every column its row there, << 16
 template <bool PAIRS> struct Answer_ {
     const SweepArgs& A; const int r, part, tid, lane, w, k0, k, g0;
     float* sW; int* sP; float* sA; float* sB; short* sJ; short* sR;      // the warps' shares; what is told; the rows above and below [..][wide]; where a sign leads a column above [signs][na]; a column's row below (-1: none) [W]
@@ -426,12 +426,12 @@ template <bool PAIRS> struct Answer_ {
         sA = raw + WARPS + A.aseg; sB = sA + na * A.wide; sJ = reinterpret_cast<short*>(sB + nb * A.wide); sR = sJ + (ways1 - min(ways1, g0)) * na;
         t0 = mass(address<const float>(c.x, c.y), c.z, g0 + w); t1 = mass(address<const float>(c.x, c.y), c.z, g0 + w + WARPS);      // (a warp a way)
         const short* const jump = A.jump + (long)d.w * A.signs * A.W + (token >= 0 ? (long)c.w * A.W : 0);
-        for (int g = g0 + w; g < ways1; g += WARPS) for (int j = lane; j < na; j += 32) sJ[(g - g0) * na + j] = __ldg(jump + (long)(own ? own[g] : g) * A.W + ca[j]);
+        for (int g = g0 + w; g < ways1; g += WARPS) for (int j = lane; j < na; j += 32) sJ[(g - g0) * na + j] = __ldg(jump + (long)(own ? own[g] : g) * A.W + (PAIRS ? ca[j] & 0xffff : ca[j]));
         for (int q = tid; q < A.W; q += NT) sR[q] = -1;
         __syncthreads();
-        if (tid < nb) sR[cb[tid]] = tid;
+        if (tid < nb) sR[PAIRS ? cb[tid] & 0xffff : cb[tid]] = tid;
     }
-    __device__ __forceinline__ float4 pair(int a, int c) const { return load4(above + ((long)a * width + c) * each + k); }
+    __device__ __forceinline__ float4 pair(int a, int c) const { return load4(above + ((long)(a >> 16) * width + (c >> 16)) * each + k); }
     __device__ __forceinline__ void make() {
         if (n <= 0) return;
         const int quads = A.wide >> 2, lq = __ffs(quads) - 1, rows = na + nb; const int* const ca = sP + HEAD; const int* const cb = ca + na;
@@ -458,7 +458,7 @@ template <bool PAIRS> struct Answer_ {
 #pragma unroll
                 for (int u = 0; u < 4; u++) { q[u] = j + u < na ? sJ[(g - g0) * na + j + u] : -1; o[u] = q[u] < 0 ? -1 : sR[q[u]]; }
 #pragma unroll
-                for (int u = 0; u < 4; u++) x[u] = o[u] < 0 ? all4(NEG) : PAIRS ? pair(ca[j + u], q[u]) : add4(load4(sA + (j + u) * A.wide + k), load4(sB + o[u] * A.wide + k));
+                for (int u = 0; u < 4; u++) x[u] = o[u] < 0 ? all4(NEG) : PAIRS ? pair(ca[j + u], cb[o[u]]) : add4(load4(sA + (j + u) * A.wide + k), load4(sB + o[u] * A.wide + k));
                 v.add(x);
             }
             const float4 y = k < n ? v.log() : all4(NEG);
@@ -827,6 +827,7 @@ struct Question {
     virtual std::pair<int, int> room(bool solo, int J, int smem) const { return room_for(reinterpret_cast<const void*>(sweep_kernel(solo, J)), smem); }
     virtual bool all_columns() const { return false; }                   // whether it reads what is live at every boundary
     // what stands beside the target variable l of sample b, as a target is told it
+    virtual void tell_columns(std::vector<int>&, int, int, int64_t, int) const {}                 // (of a target's columns, those above and all, what its CTAs are told besides)
     virtual void beside(std::array<int, HEAD>& d, int64_t b, int l) {
         tell(&d[4], l ? above_at + l * level + b * level1 : root_of(b)); tell(&d[6], l + 1 == n ? nullptr : l + 1 < end ? below_at + (l + 1) * level + b * level1 : free_at + (l + 1) * level1);
     }
@@ -1097,6 +1098,7 @@ struct Question {
         } else if (entry >= 0) map_of.push_back(0);
         tell(&d[12], reinterpret_cast<const void*>(to)); d[14] = (int)entry; d[15] = l; d[16] = row; d[17] = ways; d[18] = edges;
         most_columns = std::max(most_columns, nc); most_told = std::max<int>(most_told, q.size()); most_ways = std::max(most_ways, ways);
+        tell_columns(q, na, nc, b, l);
         heads.push_back(d); columns.push_back(std::move(q));
         return ways;
     }

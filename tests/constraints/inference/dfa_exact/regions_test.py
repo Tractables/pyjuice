@@ -235,6 +235,31 @@ def test_what_is_made_again():
         assert asked(some, only(4)) == 6                                # (inside x7, [7, 8), [6, 8), and beside [4, 8) at once; then beside [4, 6), [4, 5), x4)
 
 
+def test_what_is_kept_of_a_sample():
+    """The values of the pairs of columns it can be at: a few in a session that decodes, whatever the automaton, beside those with nothing observed, every sample's; of more pairs than there was room for they
+    go elsewhere, and what is there goes along where that takes a larger block."""
+    pc, dfa = halves(8, 16, 30), random_automaton(30, 40, 12, 3, dead = 0.0)
+    ref, cc, taken = Float64Reference(pc, dfa, 8), jc.compile(dfa, pc), []
+    x = strings(dfa, 40, 8, 1)
+    for B in (1, 40):
+        with cc.decoder(precision = "fp32") as d:
+            for p in range(8):
+                ask(d, ref, x[:B], (torch.arange(8) >= p)[None].expand(B, 8), (torch.arange(8) == p)[None].expand(B, 8))
+                assert not d._passes
+            taken.append(d._sweep.sweep.units[0])
+    assert (taken[1] - taken[0]) / 39 < 15 * 2 * 40 ** 2 / 100           # (a hundredth of all pairs, 40 by 40 of a unit each, inside 15 regions and beside them)
+    moved = left = False
+    for seed in range(3):
+        with cc.decoder(precision = "fp32") as d:
+            last = (0, 0, 0)
+            for x, missing, targets in questions(dfa, 8, 5, 25, seed, change = 0.1, others = False):
+                ask(d, ref, x, missing, targets)
+                now = d._sweep.sweep.units
+                assert not d._passes and now[1] <= now[0] <= now[2]
+                moved, left, last = moved or last[0] > 0 and now[2] > last[2], left or now[1] > 0, now
+    assert moved and left
+
+
 def test_many_samples():
     """More rows and targets than there are blocks for them."""
     pc = halves(6, 16, 30)

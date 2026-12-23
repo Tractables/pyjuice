@@ -462,13 +462,15 @@ def _build_on_host(dfa: DFA, n: int, dev: torch.device, report, reads: int, step
 
     def on_device(layout) -> tuple:
         dfa, K = of(), layout.num_states
-        table = dfa._tables_on(dev)[1] if dfa is not None else layout.table.to(dev) if isinstance(layout.table, torch.Tensor) else layout.table.on_device(dev)
+        table = dfa._tables_on(dev)[1] if dfa is not None else layout.table.to(dev, torch.int32) if isinstance(layout.table, torch.Tensor) else layout.table.on_device(dev)
+        if table.numel() <= HOST_ENTRIES:                               # (a small one as the tables made on the host are: int64; a large one is one copy, the kernels')
+            table = table.long()
         sid = layout.state_id.to(dev)
         place = torch.full((n + 1, K + 1), -1, dtype = torch.long, device = dev)       # (the last: the padded columns')
         place.scatter_(1, torch.where(sid >= 0, sid, K), torch.arange(sid.size(1), device = dev).expand_as(sid))
         every = np.ones(K, dtype = bool)                                # (the states no string is in come after the others)
         every[states] = False
-        return dev, table.long(), sid, place[:, :K].contiguous(), torch.from_numpy(np.concatenate([states[order], np.nonzero(every)[0]])).to(dev)
+        return dev, table, sid, place[:, :K].contiguous(), torch.from_numpy(np.concatenate([states[order], np.nonzero(every)[0]])).to(dev)
     layout = BoundaryLayout(n = n, token_class = dfa._token_class, width = torch.from_numpy(width), table = dfa._table, satisfiable = bool(width[0] > 0), num_states = dfa.num_states,
                             num_classes = dfa.num_classes, max_width = state_id.shape[1], device = dev, made = on_device, moves = tuple(torch.from_numpy(a) for a in moves))
     layout.__dict__["state_id"] = torch.from_numpy(state_id)

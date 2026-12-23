@@ -182,8 +182,10 @@ class DFA(Constraint):
         device = torch.device(device)
         if device not in self._device_tables:
             table = self._table
-            if isinstance(table, torch.Tensor) or device.type == "cpu":
-                table = self._delta.to(device)
+            if device.type == "cpu":
+                table = self._delta
+            elif isinstance(table, torch.Tensor):
+                table = table.to(device, torch.int32)           # (what the kernels read)
             else:
                 table = table.on_device(device)                 # (made there, in int32: the host's is written if something asks for it)
             self._device_tables[device] = (self._token_class.to(device), table, self._accept.to(device))
