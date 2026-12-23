@@ -990,7 +990,7 @@ def test_input_values_are_the_observed_tokens_against_float64(kind, evidence_kin
 @pytest.mark.parametrize("kind, n", [(k, None) for k in KINDS] +
                          [(k, 12) for k in ("hmm", "hmm_untied", "pd", "pd_prod_dominated", "left_linear")] +
                          [("hmm", 16), ("pd", 16)])
-def test_queries_compute_the_inputs_their_launches_read(kind, n, evidence_kind, storage, build_pc, monkeypatch):
+def test_queries_compute_the_inputs_their_launches_read(kind, n, evidence_kind, storage, build_pc, by_the_passes, monkeypatch):
     """A query computes the input values of the positions its launches read alone (``QueryPlan.input_reads``): with
     the input rows poisoned (NaN, or a finite value) before every query's layer writes them, a decoder session's
     conditionals -- prefix decoding, any order, rows moved -- and marginals are the bits of the queries that compute

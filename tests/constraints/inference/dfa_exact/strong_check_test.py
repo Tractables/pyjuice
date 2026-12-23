@@ -808,11 +808,13 @@ def small_case(kind, seed = 0):
 @pytest.mark.parametrize("precision", ["fp32", "tf32", "bf16"])
 @pytest.mark.parametrize("storage", ["dense", "compact"])
 @pytest.mark.parametrize("mode", ["diffusion", "l2r"])
-@pytest.mark.parametrize("kind", ["codpula", "pd", "hmm"])
-def test_a_session_against_float64(kind, mode, storage, precision):
+@pytest.mark.parametrize("kind", ["codpula", "pd", "hmm", "hmm by its own kernels"])
+def test_a_session_against_float64(kind, mode, storage, precision, request):
     """Every call of a decoder session -- marginals, log marginals, every missing token's conditional -- against the
     float64 reference (to :data:`TOLERANCE`; -inf exactly where it has it)."""
-    pc, dfa, data, inputs = small_case(kind)
+    if kind == "hmm":
+        request.getfixturevalue("by_the_passes")
+    pc, dfa, data, inputs = small_case(kind.split()[0])
     cc = jc.compile(dfa, pc)
     ref = Float64Reference(pc, dfa, data.size(1))
     masks = schedule(mode, data.size(0), data.size(1))
@@ -822,7 +824,7 @@ def test_a_session_against_float64(kind, mode, storage, precision):
 @pytest.mark.parametrize("precision", ["fp32", "tf32", "bf16"])
 @pytest.mark.parametrize("storage", ["dense", "compact"])
 @pytest.mark.parametrize("mode", ["diffusion", "l2r"])
-def test_unstacked_dense_products_against_float64(mode, storage, precision, monkeypatch):
+def test_unstacked_dense_products_against_float64(mode, storage, precision, by_the_passes, monkeypatch):
     """:func:`test_a_session_against_float64` on an HMM of two 64-node blocks a transition whose products run block by
     block (no stacked weights, as for a product wider than ``STACK_MAX_COLUMNS``): a run's later blocks log-add their
     children's top-down values to the first's."""

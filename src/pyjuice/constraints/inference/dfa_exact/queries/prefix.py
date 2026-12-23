@@ -1,8 +1,9 @@
 """
-Decoding along prefixes of a PLAIN chain in a few launches a token (:class:`Chain`): a circuit of sums one under the other, each
-over the products of a variable's Categorical input with the next sum, the variables in order from the root down -- an HMM, of any
+The questions of a decoder's session about a PLAIN chain in a few launches each (:class:`Chain`): a circuit of sums one under the other,
+each over the products of a variable's Categorical input with the next sum, the variables in order from the root down -- an HMM, of any
 number of latents, its sums dense or of some blocks alone.
 
+Along prefixes (:class:`Walk`), under any automaton.
 What stands below a sum with nothing observed is the same for every sample and every query, and a decoder's session keeps it
 (:mod:`.backend.plans`): its first query, by the passes over the layers, makes it. A sample that has a prefix and nothing after it
 then needs the outsides of the next latents alone, which follow from the last token's (a :class:`Walk` keeps them), and its next
@@ -10,9 +11,15 @@ token's probabilities from those and what stands below. The kernels (``kernels/c
 probability; the host plans nothing but which states of the automaton the samples are in.
 
 A walk answers a session's conditionals of the token after every row's prefix, and the marginals of prefixes, all of one length,
-wherever the values it reads are held; every other question, and the first one, is the passes'. The answers agree to float
-rounding: the token tables are the ones the passes score with (bfloat16 at their default precision), the rest is fp32. A row adds
-up to 1 as the passes' do, and a token that is the only one possible has all of it.
+wherever the values it reads are held.
+
+Any other question, and the first one (:class:`Sweep`), under an automaton of at most 256 states at any boundary: what is observed and what
+is asked for may be any variables, others for every row. What stands above and below the latents under a query's evidence is made by one
+launch that walks along the chain both ways, over the variables between what changed since the session's last question and what is asked
+for; the rest is kept, and what stands below with nothing observed for the session.
+
+What neither takes is the passes'. The answers agree to float rounding: the token tables are the ones the passes score with (bfloat16 at
+their default precision), the rest is fp32. A row adds up to 1 as the passes' do, and a token that is the only one possible has all of it.
 """
 
 from __future__ import annotations
@@ -24,11 +31,12 @@ import numpy as np
 import torch
 
 from pyjuice.nodes.distributions import Categorical
+from pyjuice.utils.fast_inference import param_copies_allowed
 
 from ..kernels.score import score_group, score_tables
 from ..kernels.transitions import enumerated_args
 from .backend.forward import PRECISIONS
-from .chain import _first_places, _one_to_one, live_moves
+from .chain import _column_steps, _first_places, _most_columns, _one_to_one, _same_sets, _steps, live_moves
 
 #: The walks serve where they can; off: the passes
 ENABLED = True
@@ -39,6 +47,12 @@ LARGE = 1 << 27
 #: The most numbers of a token table that the walk's own scoring kernel reads again, after once for its first eight samples (fewer,
 #: of many latents): more, and the passes' scoring kernel, on tensor cores, does it, for the launches around it
 SCORE_MOST = 1 << 27
+#: The most latents times latents times rows (a sample's columns) of a sum that a sweep makes: of more the passes' kernels, which read a sum's
+#: parameters once for more rows, are as fast
+SWEEP_LARGE = 1 << 30
+#: The most entries of the tables of an automaton that a sweep steps by (a state's or a boundary's columns times classes), and the share of the device's memory
+#: that the values of its queries may take
+TABLES, SHARE = 1 << 25, 1 / 8
 LN2 = math.log(2.0)
 _NONE = torch.Tensor()
 
@@ -136,18 +150,21 @@ class Chain:
             if not np.array_equal(nodes, np.arange(N)):
                 return None                                             # (latents that share a distribution share a column)
             of, a = ns.get_source_ns(), leaf._output_ind_range[0] - layers[k]._output_ind_range[0]
+            at = layers[k].s_pids[a:a + N].contiguous()
+            begins = at.cpu().numpy()
+            even = int(begins[1] - begins[0]) if N > 1 and np.array_equal(begins, begins[0] + (begins[1] - begins[0]) * np.arange(N)) else 0
             if of not in tables:
                 first = _first_places(of)
                 if t and (first[first >= 0] % 4).any():
                     return None
                 tables[of] = torch.from_numpy(first).to(backend.device), _in_a_row(first, of.block_size * of.ch_block_size)
-            found.append((tables[of][0], layers[k].s_pids[a:a + N].contiguous(), of.block_size, of.ch_block_size, ns.num_nodes, N, k, r,
-                          tables[of][1]))
+            found.append((tables[of][0], at, of.block_size, of.ch_block_size, ns.num_nodes, N, k, r, tables[of][1], int(begins[0]), even))
         moves = live_moves(layout, backend.device)
-        return None if moves is None else Chain(backend, mod, found, score, moves[:4])
+        return None if moves is None else Chain(backend, mod, found, score, moves)
 
     def __init__(self, backend, mod, levels: list, score, moves: tuple):
         layout, classes, prog = backend.layout, backend.token_classes, backend.program()
+        *moves, states = moves
         moves[3][-1] = torch.where(moves[3][-1] >= 0, 0, -1)             # (at the end the states, accepted all, are one column)
         tokens, tile_class = classes.class_tiles(32)
         self.regions = [level[7] for level in levels]
@@ -156,6 +173,96 @@ class Chain:
         self.score, self.n = score, layout.n
         self.kernels = mod.Chain([mod.Level(*level) for level in levels], torch.from_numpy(classes.host().copy()),
                                  tokens, tile_class, moves, (classes.stored_of_class >= 0).tolist())
+        self.columns = None
+        if all(level[10] > 0 for level in levels):                       # (a session's other questions: a sweep's, where the automaton is one for it)
+            tables = _by_columns(layout, classes, [a.numpy() for a in (*moves, states)], mod.COLUMNS)
+            self.columns = None if tables is None else mod.Columns(*tables, backend.device)
+
+
+def _by_columns(layout, classes, moves: list, most: int) -> Optional[tuple]:
+    """
+    An automaton of at most ``most`` columns at any boundary as a sweep steps along it (``moves``: :func:`~.chain.live_moves`'), on the host, or None: too many of
+    them, or tables of more than :data:`TABLES` entries.
+
+    :returns: ``columns`` int64 [n, W + 1] and ``steps`` int32 (:func:`~.chain._column_steps`: every column's next ones, each by a set of classes); ``jump`` int16
+        [n, signs, W], the next column of every one after a class of a SIGN (-1: none) -- the classes that lead on alike from every state --, and ``sign`` int16
+        [classes]; the classes of the sets, then of the signs, ``ptr`` int32 [sets + signs + 1] and ``items`` int32: a class's column of the class masses, or -1 - its only token
+    """
+    first, kinds, to, place, states = moves
+    n, W, C, S = layout.n, _most_columns(layout), layout.num_classes, first.size - 1            # (the last state: the dead one)
+    if W > most or C >= 1 << 15 or max(S, n * W) * C > TABLES:
+        return None
+    after = np.full((S, C), S - 1, dtype = np.int64)
+    after[np.repeat(np.arange(S), np.diff(first)), kinds] = to
+    _, one, sign = np.unique(after, axis = 1, return_index = True, return_inverse = True)
+    jump = place[np.arange(1, n + 1)[:, None, None], after[states[:n, :W]][:, :, one]].transpose(0, 2, 1)
+    ptr, nxt, sig, count, step = _steps(first, kinds, to, np.random.default_rng(0).integers(1, 1 << 61, C, dtype = np.int64))
+    _, one, number = np.unique(sig, return_index = True, return_inverse = True)
+    if one.size >= (1 << 16) - 1:
+        return None
+    member, same = _same_sets(kinds, step, count, number, one, C)
+    if not same:                                                         # (two sets of one sum: as good as impossible)
+        return None
+    columns, steps = _column_steps(states, place, np.append(layout.width[:n].numpy(), 1), ptr, nxt, number, W)
+    k, c = np.nonzero(member)
+    sign, stored, token = sign.reshape(-1), classes.stored_of_class.cpu().numpy(), np.zeros(C, dtype = np.int64)
+    token[classes.host()] = np.arange(classes.host().size)
+    item, sizes = np.where(stored >= 0, stored, -1 - token), np.append(np.bincount(k, minlength = one.size), np.bincount(sign, minlength = jump.shape[1]))
+    tables = columns, steps.astype(np.int32), jump.astype(np.int16), sign.astype(np.int16), np.append(0, np.cumsum(sizes)).astype(np.int32), \
+        np.append(item[c], item[np.argsort(sign, kind = "stable")]).astype(np.int32)
+    return tuple(torch.from_numpy(np.ascontiguousarray(t)) for t in tables)
+
+
+class Sweep:
+    """A decoder session's questions of any kind, and what is kept of the last one's values (``budget``: the bytes it may take, or None)."""
+
+    def __init__(self, backend, chain: Chain, budget: Optional[int] = None):
+        self.backend, self.chain, self.sweep = backend, chain, chain.kernels.sweep(chain.columns)
+        self.room = SHARE * torch.cuda.get_device_properties(backend.device).total_memory
+        self.room = self.room if budget is None else min(self.room, budget)
+        self.groups, self.masses, self.tables = len(chain.score.rows), None, {}         # tables: the token tables made, by precision and group
+
+    def forget(self):
+        """Drop what was made with the parameters as they were."""
+        self.sweep.forget()
+        self.masses, self.tables = None, {}
+
+    def _bind(self):
+        score, pc = self.chain.score, self.backend.pc
+        self.masses = self.backend.state.masses(None)
+        self.sweep.bind(pc.params, [layer.params for layer in pc.input_layer_group], self.masses.table, score.rows_t, score.group_of.tolist(), SWEEP_LARGE, SCORE_MOST,
+                        self.room)
+
+    def _tables(self, asked: torch.Tensor, precision: str) -> list:
+        """The token tables of the groups of variables that are asked for (:data:`_NONE`: another's); a session that keeps its tables builds one once."""
+        tables = self.tables.get(precision)
+        if tables is None or not param_copies_allowed():
+            tables = self.tables[precision] = [_NONE] * self.groups
+        if any(t is _NONE for t in tables):
+            score = self.chain.score
+            for g in np.unique(score.group_of[asked.numpy().any(axis = 0)]).tolist():
+                if tables[g] is _NONE:
+                    tables[g] = self.backend.state.token_table(g, score.rows[g], precision)
+        return tables
+
+    def answer(self, data: torch.Tensor, missing: torch.Tensor, asked: Optional[torch.Tensor], precision: str, candidates: Optional[torch.Tensor] = None, whole: bool = True) -> Optional[tuple]:
+        """``(log p(evidence, constraint) by row, the natural logs of the tokens of every variable that is asked for)`` (``missing``, ``asked``: bool [batch, n], on the host, or None for a
+        marginal: a row a sample, and no logs; ``whole``: whether the first is wanted), or None: too large a question, or one about what is observed."""
+        if self.masses is None:
+            self._bind()
+        tables = [] if asked is None else self._tables(asked, precision)
+        out = self.sweep.answer(data, missing, _NONE if asked is None else asked, tables, _NONE if candidates is None else candidates, whole)
+        if out is None:
+            return None
+        total, rows, of = out
+        if of is not None:                                              # (`rows`: the vectors by the classes' signs, `of`: which a class of a row has)
+            score, dev, at = self.chain.score, self.backend.device, np.nonzero(asked.numpy())[1]
+            R, g = of.size(1), int(score.group_of[at[0]])
+            out = torch.empty(R, tables[g].size(0), device = dev)
+            score_group(out, tables[g], rows, of[0], score.rows_t[g], self.masses.table, torch.arange(R, device = dev), self.backend.token_classes, PRECISIONS[precision],
+                        torch.from_numpy(at).to(dev), enumerated_args(self.backend.program(), self.masses), rep = of[1])
+            rows = out
+        return total, rows
 
 
 class Walk:

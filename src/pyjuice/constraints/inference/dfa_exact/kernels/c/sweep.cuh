@@ -1,0 +1,987 @@
+// Any question about a plain chain (prefix.cu, which this is a part of): what is missing, what is observed and what is asked for may be any of the variables,
+// others for every sample. It needs, at every column of the automaton that some string of a sample's evidence reaches and can still be accepted from,
+//
+//   above[l][q][j]   what stands above the latent j of variable l: the strings of the variables before it that lead the automaton to column q
+//   below[l][q][i]   what stands below the latent i of variable l - 1: those of variable l on, from column q
+//
+// A level's follow from the next one's in a STEP: a MOVE across the variable between, by its token or by the masses of the class sets the automaton's steps take,
+// and a SUM over the latents. Most of a query's values are the last one's still: above up to the first variable whose evidence changed, below from the last such
+// one on; and with nothing observed from a variable on they are every sample's and every query's (`free`).
+//
+//   MATRIX   once a session: a sum's parameters by [what is summed][what for], where the circuit does not keep them so
+//   SETS     once a session: the masses of the sets of classes under the latents
+//   SWEEP    one launch for the rest, mostly. A TEAM of CTAs makes the steps of a few samples in one direction, a CTA J of the latents, at all their columns: a MOVE
+//            stays within a CTA, and a team waits for itself once a step (`grid.sync`, 0.7 us, where a launch of its own is 5) -- a team of one CTA (SOLO) never.
+//            Then, of every variable asked for, the vectors its tokens' probabilities are multiplied with, one for every distinct way (SIGN) in which classes
+//            lead the automaton on, and p(evidence, constraint)
+//
+// and then the scores, as along prefixes. Everything is log2.
+#pragma once
+#include <cooperative_groups.h>
+
+namespace {
+
+constexpr int WORDS = 4, COLUMNS = 64 * WORDS;                           // the most columns of a boundary
+constexpr int ALONE = 64;                // the most latents, and rows, of a team of one CTA
+constexpr int INPUTS = 1 << 14;          // floats of the inputs' exponentials that a CTA has at once, at most: [latents][rows]
+constexpr int WIDE = 128;                // the most latents of the answers a CTA makes: four a lane
+constexpr int PROGRAM = 4096;            // ints of a team's program from which on another launch goes on
+constexpr int RECORD = 16;               // ints of a step in it
+constexpr int HEAD = 20;                 // ints of a target before its columns
+
+// told: a team's program {its steps, the rows of the values its first step starts from, these values (none: they are all 0)}; the steps' records {inputs, outputs, rows,
+// weights}, {the sum's matrix, the level's values, which it makes}, {the probabilities of the tokens under the first latent, the sets' masses}, {how far on the next latent's
+// are, its tables: weights, rows, edges}; the tables, first of the places of the rows it starts from. A weight: a set of classes, or -1 - a token; a row: its place among the
+// level's, its first edge | their number << 16; an edge: the row at the other end, of the step before | its weight << 16
+// asked: a target's {columns above, columns below, latents, the token there (-1: missing)}, {what stands above, below (none: all 0)}, {the signs' masses, or the token's
+// probabilities; how far on the next latent's is, the token's sign}, {its first vector's float, its first entry (-1: p(evidence, constraint) alone), the variable}, {its row of `ln`}, the columns
+struct SweepArgs {
+    const int* told; int* tops; float* moved; const int* asked; const short* jump;       // what a team's CTAs tell one another of a step's inputs, in turns: a row's largest, `ordered` [3][teams][R]; their logs [2][teams][R / 4][K][4]
+    float* logs; float* vec; float* top; int* peak; float* part; float* total; float* ln; // the vectors, their exponentials, their largest (peak: `ordered`, while several CTAs find it); [targets][blocks]; p(evidence, constraint) by target, and by row, in natural logs (or none)
+    int K, W, T, teams, seg, steps, R, Q, weights, signs, targets, wide, blocks, aseg, entries, G;                    // R: the most rows of a step; Q: those of the exponentials; weights: the most of a step; wide: latents of the answers a CTA makes
+};
+__device__ __forceinline__ float4 load4(const float* p) { return *reinterpret_cast<const float4*>(p); }                  // (what the launch itself writes: never by __ldg)
+__device__ __forceinline__ void store4(float* p, float4 x) { *reinterpret_cast<float4*>(p) = x; }
+__device__ __forceinline__ float4 ask4(const float* p) { return __ldg(reinterpret_cast<const float4*>(p)); }
+template <class T> __device__ __forceinline__ T* address(int lo, int hi) { return reinterpret_cast<T*>((unsigned long long)(unsigned)lo | (unsigned long long)(unsigned)hi << 32); }
+__device__ __forceinline__ float unordered(int i) { return __int_as_float(i ^ (i >> 31 & 0x7fffffff)); }
+__device__ __forceinline__ float max4(float4 a) { return fmaxf(fmaxf(a.x, a.y), fmaxf(a.z, a.w)); }
+__device__ __forceinline__ float4 logp4(float4 a) { return make_float4(logp(a.x), logp(a.y), logp(a.z), logp(a.w)); }
+__device__ __forceinline__ float amount0(float x, float m) { return m <= LOW ? 0.f : amount(x, m); }
+__device__ __forceinline__ float4 amount4(float4 a, float m) { return make_float4(amount0(a.x, m), amount0(a.y, m), amount0(a.z, m), amount0(a.w, m)); }
+// four numbers of a latent `stride` apart, for four latents
+__device__ __forceinline__ float4 across4(const float* p, int stride) { const float x = __ldg(p), y = __ldg(p + stride), z = __ldg(p + 2 * (long)stride), w = __ldg(p + 3 * (long)stride); return make_float4(x, y, z, w); }
+// n ints (a multiple of four), a CTA's to its shared memory
+__device__ __forceinline__ void fetch(const int* from, int n, int tid, int* to) {
+    for (int k = tid; k < n >> 2; k += 4 * NT) {
+        int4 x[4];
+#pragma unroll
+        for (int u = 0; u < 4; u++) x[u] = k + u * NT < n >> 2 ? __ldg(reinterpret_cast<const int4*>(from) + k + u * NT) : make_int4(0, 0, 0, 0);
+#pragma unroll
+        for (int u = 0; u < 4; u++) if (k + u * NT < n >> 2) reinterpret_cast<int4*>(to)[k + u * NT] = x[u];
+    }
+}
+// four rows' sums for four latents (a: a row's after another's) over the F lanes that differ in the bits from `shift` on, whose number among them is p: that one has the 4 / F rows from row 4 / F p on then
+template <int F> __device__ __forceinline__ void fold(float (&a)[16], int p, int shift) {
+#pragma unroll
+    for (int d = F >> 1, m = 8; d; d >>= 1, m >>= 1) {
+        const bool up = p & d;
+#pragma unroll
+        for (int i = 0; i < m; i++) { const float give = up ? a[i] : a[i + m], keep = up ? a[i + m] : a[i]; a[i] = keep + shx(give, d << shift); }
+    }
+}
+// log2 of the sum over k < n of 2^x[by k] c[M k], in logs
+__device__ __noinline__ float exact_sum(const float* x, int by, const float* c, int M, int n) {
+    Acc e; e.clear();
+    for (int k = 0; k < n; k += 8) {
+        float a[8], t[8];
+#pragma unroll
+        for (int u = 0; u < 8; u++) { a[u] = k + u < n ? x[(long)(k + u) * by] : NEG; t[u] = k + u < n ? __ldg(c + (long)(k + u) * M) : 0.f; }
+#pragma unroll
+        for (int u = 0; u < 8; u++) e.add(a[u] + logp(t[u]));
+    }
+    return e.log();
+}
+// four terms at once to four running sums
+__device__ __forceinline__ void add_four(Acc& s, float a, float b, float c, float d) {
+    const float m = fmaxf(s.m, fmaxf(fmaxf(a, b), fmaxf(c, d)));
+    s.a = fmaf(s.a, ex2(s.m - m), (ex2(a - m) + ex2(b - m)) + (ex2(c - m) + ex2(d - m))); s.m = m;
+}
+
+struct Acc4 {
+    Acc x, y, z, w;
+    __device__ __forceinline__ void clear() { x.clear(); y.clear(); z.clear(); w.clear(); }
+    __device__ __forceinline__ void add(const float4 (&a)[4]) { add_four(x, a[0].x, a[1].x, a[2].x, a[3].x); add_four(y, a[0].y, a[1].y, a[2].y, a[3].y); add_four(z, a[0].z, a[1].z, a[2].z, a[3].z); add_four(w, a[0].w, a[1].w, a[2].w, a[3].w); }
+    __device__ __forceinline__ float4 log() const { return make_float4(x.log(), y.log(), z.log(), w.log()); }
+};
+
+// A CTA of a team, latents k0 .. k0 + J its own; a SOLO is all of its team
+template <bool SOLO, int J> struct Walker {
+    static constexpr int quads = J / 4, across = J == 64 ? 4 : J == 32 ? 3 : 2, F = 32 / quads;        // fours of its latents, 2^across; the lanes of a warp for each
+    static constexpr int FOLD = F < 4 ? F : 4, PARTS = WARPS * F / FOLD, ROWS4 = 4;                    // the parts of a sum that meet in shared memory; fours of rows at a time, at most
+    const SweepArgs& A;
+    const int tid, lane, w, team, block, k0;
+    float* sE; float* sX; float* sO; float* sW; float* sV; float* sM; int* sP;
+    // the inputs' exponentials [Q / 4][K][4]; a SOLO's logs [R][J]; the logs of the last step's sums [R][J]; the weights of the next moves [weights][J]; parts of sums [PARTS][4 ROWS4][J]; the rows' largest inputs [R]; the program
+
+    static constexpr int own(int R, int weights) { return ((SOLO ? 2 : 1) * R + weights + PARTS * 4 * ROWS4) * J + R; }          // floats of these, but for sE and sP
+    __device__ Walker(const SweepArgs& A, float* raw, int tid, int team, int block) : A(A), tid(tid), lane(tid & 31), w(tid >> 5), team(team), block(block), k0(block * J) {
+        sE = raw; sX = sE + A.K * A.Q; sO = SOLO ? sX + A.R * J : sX; sW = sO + A.R * J; sV = sW + A.weights * J; sM = sV + PARTS * 4 * ROWS4 * J; sP = reinterpret_cast<int*>(sM + A.R);
+    }
+    struct Step { int N, M, rows, weights; const float* matrix; float* to; const float* probs; const float* masses; int stride; const int* weight; const int2* row; const int* edge; };
+    __device__ __forceinline__ Step step(int s) const {
+        const int4* const h = reinterpret_cast<const int4*>(sP + 4 + RECORD * s); const int* const tables = sP + 4 + RECORD * sP[0];
+        const int4 a = h[0], b = h[1], c = h[2], d = h[3];
+        return {a.x, a.y, a.z, a.w, address<const float>(b.x, b.y), address<float>(b.z, b.w), address<const float>(c.x, c.y), address<const float>(c.z, c.w), d.x, tables + d.y, reinterpret_cast<const int2*>(tables + d.z), tables + d.w};
+    }
+    __device__ __forceinline__ float* moved(int s) const { return A.moved + (long)((s & 1) * A.teams + team) * A.R * A.K; }
+    __device__ __forceinline__ int* tops(int s) const { return A.tops + (s % 3 * A.teams + team) * A.R; }
+
+    // the values the first step starts from: of N latents, where a level has fewer than K
+    __device__ __forceinline__ void begin(int N) {
+        const float* const from = address<const float>(sP[2], sP[3]); const int* const places = sP + 4 + RECORD * sP[0]; const int n = sP[1] << across;
+        for (int i = tid; i < n; i += 4 * NT) {
+            float4 x[4];
+#pragma unroll
+            for (int u = 0; u < 4; u++) { const int j = i + u * NT, k = k0 + 4 * (j & (quads - 1)); x[u] = j < n && from && k < N ? load4(from + (long)places[j >> across] * A.K + k) : all4(0.f); }
+#pragma unroll
+            for (int u = 0; u < 4; u++) if (i + u * NT < n) store4(sO + 4 * (i + u * NT), x[u]);
+        }
+    }
+
+    // What a step's moves weigh with, by fours (i: of [weights][J]): asked for long before it is kept
+    __device__ __forceinline__ float4 weight(const Step& d, int i) const {
+        const int k = k0 + 4 * (i & (quads - 1));
+        if (i >> across >= d.weights || k >= d.N) return all4(0.f);
+        const int z = d.weight[i >> across]; const bool set = z >= 0; // (the same loads for both: the registers of one that is on its way are not to be moved)
+        return across4(set ? d.masses + (long)z * d.N + k : d.probs - 1 - z + (long)k * d.stride, set ? 1 : d.stride);
+    }
+    __device__ __forceinline__ void keep(const Step& d, float4 x0, float4 x1) {
+        for (int i = tid, n = 0; i >> across < d.weights; i += NT, n++) {
+            const float4 y = n == 0 ? x0 : n == 1 ? x1 : weight(d, i);
+            store4(sW + 4 * i, d.weight[i >> across] >= 0 ? y : logp4(y));
+        }
+    }
+
+    // The inputs of step s's sum, those of its own latents: over the edges into a row, the values at their other ends times what the variable between weighs
+    __device__ __forceinline__ void move(const Step& d, int s) {
+        const int n = ((d.rows + 3) & ~3) << across;                     // (to whole fours of rows)
+        float* const to = SOLO ? nullptr : moved(s); int* const top = SOLO ? nullptr : tops(s);
+        for (int i = tid; i < n; i += NT) {
+            const int r = i >> across, k = 4 * (i & (quads - 1));
+            float4 y = all4(NEG);
+            if (r < d.rows && k0 + k < d.N) {
+                const int e = d.row[r].y, many = (unsigned)e >> 16; const int* const g = d.edge + (e & 0xffff);
+                const float* const o = sO + k; const float* const p = sW + k;
+                if (many == 1) y = add4(load4(o + (g[0] & 0xffff) * J), load4(p + ((unsigned)g[0] >> 16) * J));
+                else {
+                    Acc4 v; v.clear();
+                    for (int j = 0; j < many; j += 4) {
+                        float4 a[4], b[4];
+#pragma unroll
+                        for (int u = 0; u < 4; u++) { const int z = g[j + u < many ? j + u : j]; a[u] = load4(o + (z & 0xffff) * J); b[u] = load4(p + ((unsigned)z >> 16) * J); }
+#pragma unroll
+                        for (int u = 0; u < 4; u++) a[u] = j + u < many ? add4(a[u], b[u]) : all4(NEG);
+                        v.add(a);
+                    }
+                    y = v.log();
+                }
+            }
+            const int h = __reduce_max_sync(((1u << quads) - 1) << (lane & ~(quads - 1)), ordered(max4(y)));                                          // (over a row's lanes, at most half a warp)
+            const bool one = !(lane & (quads - 1)) && r < d.rows;
+            const int at = 4 * ((r >> 2) * A.K + k0 + k) + (r & 3);
+            if constexpr (SOLO) {
+                const float m = fmaxf(unordered(h), LOW);
+                if (one) sM[r] = m;
+                store4(sX + r * J + k, y);
+                if (k < A.K) { sE[at] = amount0(y.x, m); sE[at + 4] = amount0(y.y, m); sE[at + 8] = amount0(y.z, m); sE[at + 12] = amount0(y.w, m); }
+            } else {
+                if (one) atomicMax(top + r, h);
+                if (k0 + k < A.K) { to[at] = y.x; to[at + 4] = y.y; to[at + 8] = y.z; to[at + 12] = y.w; }
+            }
+        }
+    }
+
+    // The exponentials of fours of rows from r0 on, `groups` of them, of step s's inputs, which the team's CTAs moved
+    __device__ __forceinline__ void gather(int s, int r0, int groups) {
+        const float* const from = moved(s) + (long)r0 * A.K; const int* const top = tops(s) + r0;
+        const int each = (A.K + 4 * NT - 1) / (4 * NT), n = groups * each;               // (a group's inputs, by 4 NT)
+        float4 x[4][4]; int4 h[4]; int g[4], k[4];                       // (sixteen loads at once: all there are, of INPUTS numbers)
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            const bool on = i < n;
+            g[i] = each == 1 ? i : i / each; k[i] = on ? 4 * NT * (i - g[i] * each) + tid : A.K;
+            h[i] = on ? *reinterpret_cast<const int4*>(top + 4 * g[i]) : make_int4(0, 0, 0, 0);
+#pragma unroll
+            for (int u = 0; u < 4; u++) x[i][u] = k[i] + u * NT < A.K ? load4(from + 4 * (g[i] * A.K + k[i] + u * NT)) : all4(NEG);
+        }
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            if (i >= n) break;
+            const float4 m = make_float4(fmaxf(unordered(h[i].x), LOW), fmaxf(unordered(h[i].y), LOW), fmaxf(unordered(h[i].z), LOW), fmaxf(unordered(h[i].w), LOW));
+            if (tid == 0) store4(sM + r0 + 4 * g[i], m);
+#pragma unroll
+            for (int u = 0; u < 4; u++) if (k[i] + u * NT < A.K) store4(sE + 4 * (g[i] * A.K + k[i] + u * NT), make_float4(amount0(x[i][u].x, m.x), amount0(x[i][u].y, m.y), amount0(x[i][u].z, m.z), amount0(x[i][u].w, m.w)));
+        }
+    }
+
+    // The sums over the inputs, for its own latents and fours of rows, `groups` of them, whose exponentials begin at `e`. A thread makes four latents' over some of the inputs; a warp reads whole lines of
+    // the matrix, once for all rows
+    __device__ __forceinline__ void products(const Step& d, const float* e, int groups) {
+        constexpr int parts = WARPS * F, U = SOLO ? ALONE / parts : 16;  // U: inputs of a thread at once
+        const int q = lane & (quads - 1), p = lane >> across, first = p + F * w, part = w + WARPS * (p / FOLD), row = 4 / FOLD * (p & (FOLD - 1));
+        const float* const matrix = d.matrix + k0 + 4 * q; const bool mine = k0 + 4 * q < d.M;
+        for (int k = first, i0 = 0; i0 < d.N; k += U * parts, i0 += U * parts) {
+            float4 t[U];
+#pragma unroll
+            for (int u = 0; u < U; u++) t[u] = mine && k + u * parts < d.N ? ask4(matrix + (k + u * parts) * d.M) : all4(0.f);
+            for (int g = 0; g < groups; g++) {
+                float v[16]; float4 x[U];
+#pragma unroll
+                for (int u = 0; u < U; u++) x[u] = k + u * parts < d.N ? load4(e + 4 * (g * A.K + k + u * parts)) : all4(0.f);
+#pragma unroll
+                for (int i = 0; i < 16; i++) v[i] = 0.f;
+#pragma unroll
+                for (int u = 0; u < U; u++) {
+                    const float r[4] = {x[u].x, x[u].y, x[u].z, x[u].w};
+#pragma unroll
+                    for (int i = 0; i < 4; i++) { v[4 * i] = fmaf(t[u].x, r[i], v[4 * i]); v[4 * i + 1] = fmaf(t[u].y, r[i], v[4 * i + 1]); v[4 * i + 2] = fmaf(t[u].z, r[i], v[4 * i + 2]); v[4 * i + 3] = fmaf(t[u].w, r[i], v[4 * i + 3]); }
+                }
+                fold<FOLD>(v, p & (FOLD - 1), across);
+#pragma unroll
+                for (int i = 0; i < 4 / FOLD; i++) {
+                    float* const to = sV + ((part * ROWS4 + g) * 4 + row + i) * J + 4 * q; const float4 y = make_float4(v[4 * i], v[4 * i + 1], v[4 * i + 2], v[4 * i + 3]);
+                    store4(to, !SOLO && i0 ? add4(load4(to), y) : y);
+                }
+            }
+        }
+    }
+    // ... and the parts together, as logs
+    __device__ __forceinline__ void sums(const Step& d, int s, int r0, int nq) {
+        for (int i = tid; i < nq << across; i += NT) {
+            const int r = i >> across, k = 4 * (i & (quads - 1)), at = k0 + k, row = r0 + r;
+            if (at >= d.M) continue;
+            float4 x[PARTS];
+#pragma unroll
+            for (int p = 0; p < PARTS; p++) x[p] = load4(sV + (p * 4 * ROWS4 + r) * J + k);
+#pragma unroll
+            for (int n = PARTS >> 1; n; n >>= 1) {
+#pragma unroll
+                for (int p = 0; p < n; p++) x[p] = add4(x[p], x[p + n]);
+            }
+            const float m = sM[row];
+            float y[4] = {x[0].x, x[0].y, x[0].z, x[0].w}; unsigned small = 0;       // (too small to be sure of, or of no term: in logs)
+#pragma unroll
+            for (int j = 0; j < 4; j++) { if (y[j] < SURE1 && m > LOW) small |= 1u << j; y[j] = m <= LOW ? NEG : lg(y[j]) - UP1 + m; }
+            for (; __builtin_expect(small != 0, 0); small &= small - 1) {
+                const int j = __ffs(small) - 1;
+                const float z = exact_sum(SOLO ? sX + row * J : moved(s) + (long)4 * A.K * (row >> 2) + (row & 3), SOLO ? 1 : 4, d.matrix + at + j, d.M, d.N);
+#pragma unroll
+                for (int i = 0; i < 4; i++) if (i == j) y[i] = z;
+            }
+            const float4 z = make_float4(y[0], y[1], y[2], y[3]);
+            store4(sO + row * J + k, z);
+            store4(d.to + (long)d.row[row].x * A.K + at, z);
+        }
+    }
+
+    // Its steps; the grid waits for all of its CTAs before every one, where a team has several
+    template <class Grid> __device__ __forceinline__ void walk(Grid& grid) {
+        const int steps = sP[0];
+        Step d = step(0);
+        float4 x0 = weight(d, tid), x1 = weight(d, tid + NT);
+        begin(d.N);
+        keep(d, x0, x1);
+        __syncthreads();
+        move(d, 0);
+        for (int i = 0;; i++) {
+            if constexpr (SOLO) __syncthreads();
+            else { grid.sync(); if (block == 0 && tid < A.R) tops(i + 2)[tid] = ordered(LOW); }
+            const bool more = i + 1 < steps;
+            const Step next = more ? step(i + 1) : d;
+            if (more) { x0 = weight(next, tid); x1 = weight(next, tid + NT); }
+            for (int r = 0; r < d.rows; r += SOLO ? 4 * ROWS4 : A.Q) {
+                const int nq = min(SOLO ? 4 * ROWS4 : A.Q, d.rows - r); const float* const e = SOLO ? sE + r * A.K : sE;
+                if constexpr (!SOLO) { gather(i, r, (nq + 3) >> 2); __syncthreads(); }
+                products(d, e, (nq + 3) >> 2);
+                if (r == 0 && more) keep(next, x0, x1);
+                __syncthreads();
+                sums(d, i, r, nq);
+                __syncthreads();
+            }
+            if (!more) return;
+            d = next;
+            move(d, i + 1);
+        }
+    }
+};
+
+// What a CTA tells of target r's latents A.wide part ..: its signs' vectors, and their share of p(evidence, constraint)
+struct Answer_ {
+    const SweepArgs& A; const int r, part, tid, lane, w, k0, k;
+    float* sW; int* sP; float* sA; float* sB; short* sJ; short* sR;      // the warps' shares; what is told; the rows above and below [..][wide]; where a sign leads a column above [signs][na]; a column's row below (-1: none) [W]
+    int na, nb, N, token, n, signs; const float* above; const float* below; long to; int entry; float4 t0, t1;
+
+    __device__ __forceinline__ float4 mass(const float* weigh, int stride, int g) const { return k >= n || g >= signs ? all4(0.f) : token >= 0 ? across4(weigh + (long)(k0 + k) * stride, stride) : ask4(weigh + (long)g * N + k0 + k); }
+
+    // ... which needs nothing of what the walks make
+    __device__ __forceinline__ Answer_(const SweepArgs& A, float* raw, int r, int part, int tid) : A(A), r(r), part(part), tid(tid), lane(tid & 31), w(tid >> 5), k0(part * A.wide), k(4 * (tid & 31)) {
+        sW = raw; sP = reinterpret_cast<int*>(raw + WARPS);
+        fetch(A.asked + (long)r * A.aseg, A.aseg, tid, sP);
+        __syncthreads();
+        const int4* const h = reinterpret_cast<const int4*>(sP);
+        const int4 a = h[0], b = h[1], c = h[2], d = h[3];
+        na = a.x; nb = a.y; N = a.z; token = a.w; n = min(A.wide, N - k0); signs = token >= 0 ? 1 : A.signs;
+        above = address<const float>(b.x, b.y) + k0; below = b.z | b.w ? address<const float>(b.z, b.w) + k0 : nullptr;
+        to = (long)((unsigned long long)(unsigned)d.x | (unsigned long long)(unsigned)d.y << 32) + k0 + k; entry = d.z;
+        const int* const ca = sP + HEAD; const int* const cb = ca + na;
+        sA = raw + WARPS + A.aseg; sB = sA + na * A.wide; sJ = reinterpret_cast<short*>(sB + nb * A.wide); sR = sJ + signs * na;
+        t0 = mass(address<const float>(c.x, c.y), c.z, w); t1 = mass(address<const float>(c.x, c.y), c.z, w + WARPS);                // (a warp a sign)
+        const short* const jump = A.jump + (long)d.w * A.signs * A.W + (token >= 0 ? (long)c.w * A.W : 0);
+        for (int g = w; g < signs; g += WARPS) for (int j = lane; j < na; j += 32) sJ[g * na + j] = __ldg(jump + (long)g * A.W + ca[j]);
+        for (int q = tid; q < A.W; q += NT) sR[q] = -1;
+        __syncthreads();
+        if (tid < nb) sR[cb[tid]] = tid;
+    }
+    __device__ __forceinline__ void make() {
+        if (n <= 0) return;
+        const int quads = A.wide >> 2, lq = __ffs(quads) - 1, rows = na + nb; const int* const ca = sP + HEAD;
+        for (int i = tid; i < rows << lq; i += 4 * NT) {
+            float4 x[4];
+#pragma unroll
+            for (int u = 0; u < 4; u++) {
+                const int j = (i + u * NT) >> lq, q = 4 * ((i + u * NT) & (quads - 1));
+                x[u] = j >= rows || q >= n ? all4(NEG) : j < na ? load4(above + (long)ca[j] * A.K + q) : below ? load4(below + (long)ca[j] * A.K + q) : all4(0.f);
+            }
+#pragma unroll
+            for (int u = 0; u < 4; u++) if (i + u * NT < rows << lq) store4(sA + 4 * (i + u * NT), x[u]);
+        }
+        __syncthreads();
+        Acc all; all.clear();
+        const float* const weigh = address<const float>(sP[8], sP[9]);
+        for (int g = w, i = 0; g < signs; g += WARPS, i++) {
+            Acc4 v; v.clear();
+            if (k < n) for (int j = 0; j < na; j += 4) {
+                float4 x[4]; int o[4];
+#pragma unroll
+                for (int u = 0; u < 4; u++) { const int q = j + u < na ? sJ[g * na + j + u] : -1; o[u] = q < 0 ? -1 : sR[q]; }
+#pragma unroll
+                for (int u = 0; u < 4; u++) x[u] = o[u] < 0 ? all4(NEG) : add4(load4(sA + (j + u) * A.wide + k), load4(sB + o[u] * A.wide + k));
+                v.add(x);
+            }
+            const float4 y = k < n ? v.log() : all4(NEG), z = add4(y, token >= 0 ? logp4(t0) : i == 0 ? t0 : i == 1 ? t1 : mass(weigh, sP[10], g));
+            all.add(z.x); all.add(z.y); all.add(z.z); all.add(z.w);
+            if (entry < 0) continue;
+            const float top = wmax(fmaxf(max4(y), LOW));
+            if (k < n) store4(A.logs + to + (long)g * N, y);
+            if (A.blocks == 1) {
+                if (k < n) store4(A.vec + to + (long)g * N, amount4(y, top));
+                if (lane == 0) A.top[entry + g] = top;
+            } else if (lane == 0) atomicMax(A.peak + entry + g, ordered(top));
+        }
+        const float x = lanes_log(all);
+        if (lane == 0) sW[w] = x;
+        __syncthreads();
+        if (w) return;
+        Acc s; s.clear(); s.add(lane < WARPS ? sW[lane] : NEG);
+        const float y = lanes_log(s);
+        if (lane == 0) { if (A.blocks == 1) { A.total[r] = y; if (A.ln) A.ln[sP[16]] = y * LN2; } else A.part[(long)r * A.blocks + part] = y; }
+    }
+};
+// ... and where they were several: the vectors' exponentials, and the shares' sum
+__device__ __forceinline__ void close(const SweepArgs& A, int r, int part, int tid) {
+    const int lane = tid & 31, w = tid >> 5, k0 = part * A.wide, k = 4 * lane;
+    const int4* const h = reinterpret_cast<const int4*>(A.asked + (long)r * A.aseg);
+    const int4 a = __ldg(h), d = __ldg(h + 3);
+    const int N = a.z, n = min(A.wide, N - k0);
+    if (n <= 0) return;
+    if (d.z >= 0) {
+        const long at = (long)((unsigned long long)(unsigned)d.x | (unsigned long long)(unsigned)d.y << 32) + k0 + k;
+        for (int g = w; g < A.signs; g += WARPS) {
+            const float4 x = k < n ? load4(A.logs + at + (long)g * N) : all4(NEG);
+            const float top = unordered(*const_cast<const volatile int*>(A.peak + d.z + g));
+            if (k < n) store4(A.vec + at + (long)g * N, amount4(x, top));
+            if (part + lane == 0) A.top[d.z + g] = top;
+        }
+    }
+    if (part || w) return;
+    Acc s; s.clear();
+    for (int i = lane; i < A.blocks; i += 32) if (i * A.wide < N) s.add(*const_cast<const volatile float*>(A.part + (long)r * A.blocks + i));
+    const float y = lanes_log(s);
+    if (lane == 0) { A.total[r] = y; if (A.ln) A.ln[__ldg(h + 4).x] = y * LN2; }
+}
+
+template <bool SOLO, int J> __global__ void __launch_bounds__(NT) pf_sweep_kernel(const SweepArgs A) {         // CTA: a team's, then of the targets, which all take turns with
+    extern __shared__ __align__(16) float raw[];
+    auto grid = cooperative_groups::this_grid();
+    const int tid = threadIdx.x, me = blockIdx.x;
+    if (A.blocks > 1) for (long e = (long)me * NT + tid; e < A.entries; e += (long)A.G * NT) A.peak[e] = ordered(LOW);
+    int waits = SOLO ? 0 : A.steps;                                      // (the grid's, which every CTA takes part in)
+    for (int c = me; c < A.teams * A.T; c += A.G) {                      // (of teams of one there may be more than CTAs)
+        Walker<SOLO, J> s(A, raw, tid, c / A.T, c % A.T);
+        fetch(A.told + (long)s.team * A.seg, A.seg, tid, s.sP);
+        __syncthreads();
+        s.walk(grid);
+        if constexpr (!SOLO) { waits -= s.sP[0]; break; }
+        __syncthreads();
+    }
+    for (; waits > 0; waits--) grid.sync();
+    if (!A.targets) return;
+    __syncthreads();
+    bool wait = A.teams || A.blocks > 1;
+    const int turn = me - A.teams * A.T % A.G, mine = turn < 0 ? turn + A.G : turn;                                // (those that walk after the others, which are ready before them)
+    for (int k = mine; wait || k < A.targets * A.blocks; k += A.G) {
+        if (k >= A.targets * A.blocks) { grid.sync(); break; }
+        Answer_ a(A, raw, k / A.blocks, k % A.blocks, tid);
+        if (wait) grid.sync(); else __syncthreads();
+        wait = false;
+        a.make();
+        __syncthreads();
+    }
+    if (A.blocks == 1) return;
+    grid.sync();
+    for (int k = mine; k < A.targets * A.blocks; k += A.G) close(A, k / A.blocks, k % A.blocks, tid);
+}
+
+// A sum's parameters as a matrix [children][nodes] (`up`), or [nodes][children], or their logs; 0 where there is no edge
+struct MatrixArgs { const float* theta; const int* first; float* out; int blocks, lb, lc, M, N; bool up, logs; };
+__global__ void __launch_bounds__(NT) pf_matrix_kernel(const MatrixArgs A) {                                   // CTA (NT of the second, eight of the first)
+    const int in = A.up ? A.N : A.M, out = A.up ? A.M : A.N, o = NT * blockIdx.x + threadIdx.x;
+    if (o >= out) return;
+    for (int k = 8 * blockIdx.y; k < min(in, 8 * (int)blockIdx.y + 8); k++) {
+        const int i = A.up ? o : k, j = A.up ? k : o, f = __ldg(A.first + (long)(i >> A.lb) * A.blocks + (j >> A.lc));
+        const float x = f < 0 ? 0.f : __ldg(A.theta + f + ((long)(j & ((1 << A.lc) - 1)) << A.lb) + (i & ((1 << A.lb) - 1)));
+        A.out[(long)k * out + o] = A.logs ? logp(x) : x;
+    }
+}
+
+// The masses of sets k of classes under the latents: `items` [ptr[k] .. ptr[k + 1]) its classes, a column of the class masses, natural logs, or -1 - an only token
+struct SetsArgs { const float* table; const long long* rows; const int* ptr; const int* items; const float* probs; float* out; long long pid, step; int N, columns; };
+__global__ void __launch_bounds__(NT) pf_sets_kernel(const SetsArgs A) {                                       // CTA (NT latents, set)
+    const int j = NT * blockIdx.x + threadIdx.x, k = blockIdx.y;
+    if (j >= A.N) return;
+    const long long row = __ldg(A.rows + j) * A.columns, at = A.pid + j * A.step;
+    const int e0 = __ldg(A.ptr + k), e1 = __ldg(A.ptr + k + 1);
+    Acc a; a.clear();
+    for (int e = e0; e < e1; e += 8) {
+        int x[8]; float v[8];
+#pragma unroll
+        for (int u = 0; u < 8; u++) x[u] = e + u < e1 ? __ldg(A.items + e + u) : 0;
+#pragma unroll
+        for (int u = 0; u < 8; u++) v[u] = e + u < e1 ? x[u] >= 0 ? __ldg(A.table + row + x[u]) : __ldg(A.probs + at - 1 - x[u]) : 0.f;
+#pragma unroll
+        for (int u = 0; u < 8; u++) if (e + u < e1) a.add(x[u] >= 0 ? v[u] * LOG2E : logp(v[u]));
+    }
+    A.out[(long)k * A.N + j] = a.log();
+}
+
+// -------------------------------------------------------------------------------------------------
+
+using Mask = std::array<uint64_t, WORDS>;                                // a set of columns
+inline bool holds(const Mask& m, int q) { return m[q >> 6] >> (q & 63) & 1; }
+inline void put(Mask& m, int q) { m[q >> 6] |= 1ull << (q & 63); }
+inline int count(const Mask& m) { int k = 0; for (uint64_t x : m) k += __builtin_popcountll(x); return k; }
+inline int before(const Mask& m, int q) { int k = __builtin_popcountll(m[q >> 6] & ((1ull << (q & 63)) - 1)); for (int i = 0; i < q >> 6; i++) k += __builtin_popcountll(m[i]); return k; }
+inline bool within(const Mask& a, const Mask& b) { for (int k = 0; k < WORDS; k++) if (a[k] & ~b[k]) return false; return true; }
+inline bool meet(const Mask& a, const Mask& b) { for (int k = 0; k < WORDS; k++) if (a[k] & b[k]) return true; return false; }
+template <class F> inline void each(const Mask& m, F f) { for (int k = 0; k < WORDS; k++) for (uint64_t x = m[k]; x; x &= x - 1) f(64 * k + __builtin_ctzll(x)); }
+inline void tell(int* to, const void* p) { const auto x = reinterpret_cast<uint64_t>(p); to[0] = (int)(uint32_t)x; to[1] = (int)(uint32_t)(x >> 32); }
+
+// An automaton of few columns, by the columns of its boundaries (`..queries.prefix._by_columns`)
+struct Columns {
+    int n, W, C, signs, sets;
+    std::vector<int64_t> at, back;                                       // the first step of every column of boundary t, and the first into every one of t + 1 [n][W + 1]
+    std::vector<int> out, in;                                            // those: the other column << 16 | the set of classes that takes it
+    std::vector<Mask> every, after;                                      // the columns of a boundary [n + 1]; the next ones of a column [n][W]
+    std::vector<short> jump; std::vector<int> sign, set_ptr, set_items;  // the next column by a sign [n][signs][W] (-1: none); a class's sign [C]; the classes of the sets, then of the signs, as SETS reads them
+    torch::Tensor d_jump, d_sign, d_ptr, d_items;                        // on the device
+    const short* leads(int t, int k) const { return jump.data() + ((int64_t)t * signs + sign[k]) * W; }
+
+    // columns int64 [n][W + 1], steps int32, jump int16 [n][signs][W], sign int16 [C], ptr int32 [sets + signs + 1], items int32; on the host
+    Columns(const torch::Tensor& columns, const torch::Tensor& steps, const torch::Tensor& jumps, const torch::Tensor& signs_of, const torch::Tensor& ptr, const torch::Tensor& items, torch::Device dev)
+        : n(columns.size(0)), W(columns.size(1) - 1), C(signs_of.numel()), signs(jumps.size(1)), sets(ptr.numel() - 1 - signs) {
+        auto copy = [](auto& to, const torch::Tensor& t) { using T = typename std::decay_t<decltype(to)>::value_type; to.assign(t.data_ptr<T>(), t.data_ptr<T>() + t.numel()); };
+        copy(at, columns); copy(out, steps); copy(jump, jumps); copy(set_ptr, ptr); copy(set_items, items);
+        const short* const g = signs_of.data_ptr<short>(); sign.assign(g, g + C);
+        every.assign(n + 1, Mask{}); after.assign((int64_t)n * W, Mask{});
+        back.assign((int64_t)n * (W + 1), 0); in.resize(out.size());
+        put(every[0], 0);
+        std::vector<int64_t> size(W + 1);
+        int64_t from = 0;
+        for (int t = 0; t < n; t++) {
+            std::fill(size.begin(), size.end(), 0);
+            const int64_t* const a = at.data() + (int64_t)t * (W + 1); int64_t* const b = back.data() + (int64_t)t * (W + 1);
+            for (int q = 0; q < W; q++) for (int64_t e = a[q]; e < a[q + 1]; e++) { const int to = out[e] >> 16; put(after[(int64_t)t * W + q], to); put(every[t + 1], to); size[to]++; }
+            b[0] = from;
+            for (int q = 0; q < W; q++) b[q + 1] = b[q] + size[q];
+            std::copy(b, b + W + 1, size.begin());
+            for (int q = 0; q < W; q++) for (int64_t e = a[q]; e < a[q + 1]; e++) in[size[out[e] >> 16]++] = q << 16 | (out[e] & 0xffff);
+            from = b[W];
+        }
+        d_jump = jumps.to(dev); d_sign = signs_of.to(dev); d_ptr = ptr.to(dev); d_items = items.to(dev);
+    }
+};
+
+// A session's questions of any kind: what stands above and below the latents under the last one's evidence
+struct Sweep {
+    std::shared_ptr<const Chain> c; std::shared_ptr<const Columns> a;
+    torch::Tensor above, below, free, root;
+    std::map<std::array<int64_t, 3>, torch::Tensor> sets;                // a layer's distributions from one on, of so many latents: their sets' masses
+    std::map<std::pair<const int*, bool>, torch::Tensor> matrices;       // a sum's parameters, up or down
+    std::vector<int64_t> held; std::vector<Mask> over, under;            // the tokens [B][n] (-1: missing) the values are of; the columns they are there for [n][B]
+    int64_t B = 0; int high = 0, low = 0, freed = 0;                     // above: up to level `high`; below: from `low` on, as far as something is observed; free: from `freed` on
+    std::vector<int> words;                                              // what the last question's kernels were told
+    // the session's: the parameters, those of the input layers, the class masses, natural logs; by group of variables (`group`) their latents' rows of these; the most numbers a level's sum may
+    // multiply, the bytes a question's values may take, and what `Walk::ask` says of `most`
+    torch::Tensor theta; std::vector<torch::Tensor> probs; torch::Tensor masses; std::vector<torch::Tensor> rows_of; std::vector<int> group; double large = 0, most = 0, room = 0;
+    void bind(torch::Tensor theta1, std::vector<torch::Tensor> probs1, torch::Tensor masses1, std::vector<torch::Tensor> rows1, std::vector<int> group1, double large1, double most1, double room1) {
+        theta = std::move(theta1); probs = std::move(probs1); masses = std::move(masses1); rows_of = std::move(rows1); group = std::move(group1); large = large1; most = most1; room = room1;
+    }
+    void limit(double large1, double room1) { large = large1; room = room1; }
+    void forget() { above = below = free = root = torch::Tensor(); theta = masses = torch::Tensor(); probs.clear(); rows_of.clear(); sets.clear(); matrices.clear(); held.clear(); B = 0; }
+
+    // Of samples [B][n] (int64), which of their variables are missing, and which are asked for (bool; undefined: only p(evidence, constraint)); on the host: (p(evidence, constraint) by sample,
+    // or by row, natural logs, if `whole`; natural log conditionals of the tokens of every variable asked for [rows][V], a sample's after another's, or of `cand` [B][n][k] there; what
+    // `Walk::ask` says comes in place of them), or none, where it is too large, or asks for what is observed. tokens: the tokens' probabilities by group [V][N]
+    using Answer = std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>;
+    std::optional<Answer> answer(const torch::Tensor& data, const torch::Tensor& missing, const torch::Tensor& asked, const std::vector<torch::Tensor>& tokens, torch::Tensor cand, bool whole);
+
+    at::TensorOptions f32() const { return theta.options().dtype(torch::kFloat); }
+    torch::Tensor matrix_of(int l, bool up, bool logs) const {
+        const Level& v = c->levels[l]; const int in = up ? v.N : v.M, out = up ? v.M : v.N;
+        const torch::Tensor m = torch::empty({(int64_t)in, (int64_t)out}, f32());
+        launch(pf_matrix_kernel, 0, dim3((out + NT - 1) / NT, (in + 7) / 8), MatrixArgs{rd<float>(theta), rd<int>(v.first), m.data_ptr<float>(), (int)v.first.size(1), __builtin_ctz(v.block), __builtin_ctz(v.ch_block), v.M, v.N, up, logs});
+        return m;
+    }
+    // level l's parameters by [what is summed][what for]
+    const float* matrix(int l, bool up) {
+        const Level& v = c->levels[l];
+        if (up && v.first.numel() == 1) return rd<float>(theta) + v.start;                           // (as they are)
+        torch::Tensor& m = matrices[{rd<int>(v.first), up}];
+        if (!m.defined()) m = matrix_of(l, up, false);
+        return rd<float>(m);
+    }
+    // the masses of the class sets, and of the signs, under the latents of variable t [sets + signs][N]
+    const float* masses_of(int t) {
+        const Level& v = c->levels[t]; const int many = a->sets + a->signs;
+        torch::Tensor& m = sets[{v.layer, v.at, v.N}];
+        if (!m.defined()) {
+            m = torch::empty({(int64_t)many, (int64_t)v.N}, f32());
+            launch(pf_sets_kernel, 0, dim3((v.N + NT - 1) / NT, many), SetsArgs{rd<float>(masses), reinterpret_cast<const long long*>(rd<int64_t>(rows_of[group[t]])), rd<int>(a->d_ptr), rd<int>(a->d_items),
+                                                                                rd<float>(probs[v.layer]), m.data_ptr<float>(), v.at, v.step, v.N, (int)masses.size(1)});
+        }
+        return rd<float>(m);
+    }
+};
+
+using SweepKernel = void (*)(SweepArgs);
+SweepKernel sweep_kernel(bool solo, int J) { return solo ? pf_sweep_kernel<true, ALONE> : J == 16 ? pf_sweep_kernel<false, 16> : J == 32 ? pf_sweep_kernel<false, 32> : pf_sweep_kernel<false, 64>; }
+int own_of(bool solo, int J, int R, int weights) { return solo ? Walker<true, ALONE>::own(R, weights) : J == 16 ? Walker<false, 16>::own(R, weights) : J == 32 ? Walker<false, 32>::own(R, weights) : Walker<false, 64>::own(R, weights); }
+// the most CTAs of so much shared memory that run together (0: more than a CTA can have, or a device that does not run them so), the device's SMs
+std::pair<int, int> room_for(bool solo, int J, int smem) {
+    static std::map<std::array<int, 4>, std::pair<int, int>> known;
+    int device = 0; cudaGetDevice(&device);
+    auto [i, fresh] = known.emplace(std::array<int, 4>{device, solo, J, smem}, std::pair<int, int>{});
+    if (fresh) {
+        int each = 0, sms = 0, most = 0, together = 0;
+        cudaDeviceGetAttribute(&together, cudaDevAttrCooperativeLaunch, device); cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device); cudaDeviceGetAttribute(&most, cudaDevAttrMaxSharedMemoryPerBlockOptin, device);
+        if (together && smem <= most) {
+            TORCH_CHECK(cudaFuncSetAttribute(sweep_kernel(solo, J), cudaFuncAttributeMaxDynamicSharedMemorySize, most) == cudaSuccess, "a sweep's shared memory");
+            TORCH_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&each, sweep_kernel(solo, J), NT, smem) == cudaSuccess, "how many CTAs of a sweep fit");
+        }
+        i->second = {each * sms, sms};
+    }
+    return i->second;
+}
+int whole_kb(int bytes) { return (bytes + 1023) & ~1023; }
+
+// One question of a session, from what it says to the kernels' launches
+struct Question {
+    Sweep& s; const Chain& h; const Columns& f; const int n, W; int K = 4;           // K: the most latents beside a variable
+    int64_t B = 0, level = 0, level1 = 0;                                // the samples; the floats of a level's values, of one sample's
+    std::vector<int64_t> x;                                              // their tokens [B][n], -1: missing
+    std::vector<Mask> live;                                              // the columns that some string of a sample's evidence reaches and can still be accepted from [n + 1][B]
+    int end = 0;                                                         // past the last variable any sample observes
+    bool fits = false; int high = 0, low = 0, freed = 0;                 // what is there still: above up to level `high`, below from `low` on, free from `freed` on
+    struct Target { int64_t b; int t, row; };                            // a sample, a variable, the row of the answer
+    std::map<int, std::vector<Target>> targets; int R = 0, first = 0, last = 0;                      // by the group of their tokens' probabilities; how many, the first variable of them and the last
+    int bottom = 0, need = 0;                                            // below is read from level `bottom` on, free from `need`
+    float *above_at = nullptr, *below_at = nullptr, *free_at = nullptr;
+
+    Question(Sweep& s) : s(s), h(*s.c), f(*s.a), n(s.c->n), W(s.a->W) { for (const Level& v : h.levels) K = std::max(K, v.N); }
+    Mask& at(int l, int64_t b) { return live[l * B + b]; }
+
+    // ---- what it says; false: it asks for nothing, or for what is observed
+    bool read(const torch::Tensor& data, const torch::Tensor& missing, const torch::Tensor& asked) {
+        B = data.size(0);
+        auto host = [&](const torch::Tensor& t, at::ScalarType type) { TORCH_CHECK(t.device().is_cpu() && t.dim() == 2 && t.size(0) == B && t.size(1) == n, "a sweep's evidence"); return t.to(type).contiguous(); };
+        const torch::Tensor data1 = host(data, torch::kLong), missing1 = host(missing, torch::kBool), asked1 = has(asked) ? host(asked, torch::kBool) : torch::Tensor();
+        const int64_t* const tokens = data1.const_data_ptr<int64_t>(); const bool* const lacks = missing1.const_data_ptr<bool>();
+        first = n; last = -1;
+        if (has(asked)) {
+            const bool* const asks = asked1.const_data_ptr<bool>();
+            for (int64_t b = 0; b < B; b++) for (int t = 0; t < n; t++) if (asks[b * n + t]) {
+                if (!lacks[b * n + t]) return false;
+                targets[s.group[t]].push_back({b, t, R++}); first = std::min(first, t); last = std::max(last, t);
+            }
+            if (!R) return false;
+        }
+        x.resize(B * n);
+        for (int64_t k = 0; k < B * n; k++) {
+            if (lacks[k]) { x[k] = -1; continue; }
+            const int64_t v = tokens[k];
+            if (v < -h.V || v >= h.V) throw pybind11::index_error("Token " + std::to_string(v) + " is not in the vocabulary of " + std::to_string(h.V) + " tokens.");
+            x[k] = v < 0 ? v + h.V : v;                                  // (a negative one counts from the end, as an index does)
+        }
+        return true;
+    }
+    void reach() {
+        live.assign((n + 1) * B, Mask{});
+        for (int64_t b = 0; b < B; b++) {
+            const int64_t* const y = x.data() + b * n;
+            at(0, b) = f.every[0];
+            for (int t = 0; t < n; t++) {
+                Mask& to = at(t + 1, b);
+                if (y[t] >= 0) { end = std::max(end, t + 1); const short* const j = f.leads(t, h.kind[y[t]]); each(at(t, b), [&](int q) { if (j[q] >= 0) put(to, j[q]); }); }
+                else each(at(t, b), [&](int q) { const Mask& m = f.after[(int64_t)t * W + q]; for (int k = 0; k < WORDS; k++) to[k] |= m[k]; });
+            }
+            for (int t = n - 1; t >= 0; t--) {
+                const Mask& to = at(t + 1, b); Mask m{};
+                const short* const j = y[t] >= 0 ? f.leads(t, h.kind[y[t]]) : nullptr;
+                each(at(t, b), [&](int q) { if (j ? j[q] >= 0 && holds(to, j[q]) : meet(f.after[(int64_t)t * W + q], to)) put(m, q); });
+                at(t, b) = m;
+            }
+        }
+    }
+    // ---- the values of the evidence that did not change, at the columns that are asked for now; then what is to be made
+    void reuse() {
+        fits = B == s.B && s.above.defined(); high = fits ? s.high : 0; low = fits ? s.low : end; freed = s.free.defined() ? s.freed : n;
+        if (fits) {
+            int one = n, other = -1;                                     // the first variable that changed, and the last
+            for (int64_t b = 0; b < B; b++) for (int t = 0; t < n; t++) if (x[b * n + t] != s.held[b * n + t]) { one = std::min(one, t); other = std::max(other, t); }
+            high = std::min(high, one); low = std::max(low, other + 1);
+            for (int l = 1; l <= high; l++) for (int64_t b = 0; b < B; b++) if (!within(at(l, b), s.over[l * B + b])) { high = l - 1; break; }
+            for (int l = std::min(end, n) - 1; l >= low; l--) for (int64_t b = 0; b < B; b++) if (!within(at(l, b), s.under[l * B + b])) { low = l + 1; break; }
+            low = std::min(low, end);
+        }
+        if (!R) {                                                        // (p(evidence, constraint) alone: across the variable that takes the fewest steps)
+            int best = 1 << 30;
+            for (int l = 0; l < n; l++) {
+                const int steps = std::max(l - high, std::max(freed - std::max(end, l + 1), 0) + std::max(low - (l + 1), 0));
+                if (steps < best) { best = steps; first = last = l; }
+            }
+        }
+        bottom = first + 1; need = std::max(end, bottom); level1 = (int64_t)W * K; level = B * level1;
+    }
+    bool small_enough() {
+        double size = 8. * n * level + 4. * n * level1;
+        std::map<const int*, double> sums;
+        for (int l = 1; l < n; l++) sums[rd<int>(h.levels[l].first)] = 8. * h.levels[l].M * h.levels[l].N;
+        for (const auto& [k, bytes] : sums) size += bytes;
+        for (const auto& [g, ts] : targets) size += 8. * ts.size() * f.signs * h.levels[ts[0].t].N;
+        if (size > s.room || 4 * K > INPUTS) return false;
+        const auto ok = [&](int l, bool alone) {
+            int64_t rows = 0;
+            if (alone) rows = count(f.every[l]); else for (int64_t b = 0; b < B; b++) rows += count(at(l, b));
+            return (double)rows * h.levels[l].M * h.levels[l].N <= s.large;
+        };
+        for (int l = high + 1; l <= last; l++) if (!ok(l, false)) return false;
+        for (int l = bottom; l < low; l++) if (!ok(l, false)) return false;
+        for (int l = need; l < freed; l++) if (!ok(l, true)) return false;
+        return true;
+    }
+    void allocate() {
+        s.B = 0;                                                         // (what is kept counts again when this question is answered)
+        if (!fits) {
+            s.above = s.below = torch::Tensor();
+            s.above = torch::empty({(int64_t)n, B, (int64_t)W, (int64_t)K}, s.f32()); s.below = torch::empty_like(s.above);
+        }
+        if (!s.free.defined()) { s.free = torch::empty({(int64_t)n, (int64_t)W, (int64_t)K}, s.f32()); s.freed = n; }
+        if (!s.root.defined()) s.root = s.matrix_of(0, false, true)[0];
+        above_at = s.above.data_ptr<float>(); below_at = s.below.data_ptr<float>(); free_at = s.free.data_ptr<float>();
+    }
+
+    // ---- the steps
+    // some samples' in one direction, as the CTAs of a team are told them (`SweepArgs::told`); in a launch after those of lower ranks
+    struct Team {
+        int rank = 0, first = 0, rows = 0, weights = 0; const float* from = nullptr;                 // first: the rows of the values it starts from; the most of a step
+        std::vector<int> records, tables;
+        int steps() const { return records.size() / RECORD; }
+        int size() const { return 4 + records.size() + tables.size(); }
+        void write(int* to) const { to[0] = steps(); to[1] = first; tell(to + 2, from); std::copy(tables.begin(), tables.end(), std::copy(records.begin(), records.end(), to + 4)); }
+    };
+    std::vector<Team> teams;
+    std::vector<int> slot, weights, lines, edges;                        // a set's place among a step's weights (-1: none); a step's tables
+
+    // Those of samples `of` (none: with nothing observed) from level l0 to l1, down or up, which start from the values `from` of the level before; the last one's rank
+    int walk(int rank, const std::vector<int64_t>& of, bool down, int l0, int l1, const float* from, bool by_sample) {
+        const bool alone = of.empty(); const size_t samples = alone ? 1 : of.size();
+        float* const values = alone ? free_at : down ? above_at : below_at; const int64_t each_level = alone ? level1 : level;
+        auto here = [&](int l, size_t i) -> const Mask& { return alone ? f.every[l] : at(l, of[i]); };
+        std::vector<int> prev(samples), now(samples);                    // the samples' first rows of a step
+        Team m;
+        auto open = [&](int other, const float* start) {                 // (a program that starts from boundary `other`)
+            m = Team{}; m.rank = rank; m.from = start;
+            for (size_t i = 0; i < samples; i++) { prev[i] = m.first; each(here(other, i), [&](int q) { m.tables.push_back((int)((by_sample ? of[i] * W : 0) + q)); m.first++; }); }
+            m.rows = m.first;
+        };
+        open(down ? l0 - 1 : l0 + 1, from);
+        for (int l = l0; down ? l <= l1 : l >= l1; l += down ? 1 : -1) {
+            const int t = down ? l - 1 : l, other = down ? l - 1 : l + 1; const Level& v = h.levels[l]; const Level& u = h.levels[t];
+            auto make = [&] {                                            // the step's rows, a sample's columns after another's
+                edges.clear(); weights.clear(); lines.clear();
+                for (size_t i = 0; i < samples; i++) {
+                    const int64_t b = alone ? 0 : of[i], y = alone ? -1 : x[b * n + t];
+                    const Mask& there = here(other, i);
+                    const short* const j = y >= 0 ? f.leads(t, h.kind[y]) : nullptr;
+                    const int own = weights.size();
+                    if (j) weights.push_back(-1 - (int)y);
+                    now[i] = lines.size() / 2;
+                    each(here(l, i), [&](int q) {
+                        const int e0 = edges.size();
+                        auto edge = [&](int q1, int set) {
+                            int w = own;
+                            if (!j) { if (slot[set] < 0) { slot[set] = weights.size(); weights.push_back(set); } w = slot[set]; }
+                            edges.push_back((prev[i] + before(there, q1)) | w << 16);
+                        };
+                        if (down && j) each(there, [&](int q1) { if (j[q1] == q) edge(q1, 0); });
+                        else if (j) { if (j[q] >= 0 && holds(there, j[q])) edge(j[q], 0); }
+                        else {
+                            const std::vector<int64_t>& starts = down ? f.back : f.at; const std::vector<int>& steps = down ? f.in : f.out; const int64_t k = (int64_t)t * (W + 1) + q;
+                            for (int64_t e = starts[k]; e < starts[k + 1]; e++) if (holds(there, steps[e] >> 16)) edge(steps[e] >> 16, steps[e] & 0xffff);
+                        }
+                        lines.push_back((int)(b * W + q)); lines.push_back(e0 | ((int)edges.size() - e0) << 16);
+                    });
+                }
+                for (int z : weights) if (z >= 0) slot[z] = -1;
+            };
+            make();
+            if (m.steps() && m.size() + (int)(weights.size() + lines.size() + edges.size()) + RECORD + 4 > PROGRAM) {        // (another launch goes on, from the values of the last step)
+                teams.push_back(std::move(m));
+                rank++; by_sample = !alone;
+                open(other, values + other * each_level);
+                make();
+            }
+            m.tables.resize((m.tables.size() + 1) & ~size_t(1));         // (a row is two ints)
+            const int rows = lines.size() / 2, a_rows = m.tables.size(), a_weights = a_rows + lines.size(), a_edges = a_weights + weights.size();
+            int r[RECORD] = {down ? v.M : v.N, down ? v.N : v.M, rows, (int)weights.size()};
+            tell(r + 4, s.matrix(l, !down)); tell(r + 6, values + l * each_level); tell(r + 8, rd<float>(s.probs[u.layer]) + u.at); tell(r + 10, s.masses_of(t));
+            r[12] = (int)u.step; r[13] = a_weights; r[14] = a_rows; r[15] = a_edges;
+            for (const std::vector<int>* t : {&lines, &weights, &edges}) m.tables.insert(m.tables.end(), t->begin(), t->end());
+            m.records.insert(m.records.end(), r, r + RECORD); m.rows = std::max(m.rows, rows); m.weights = std::max<int>(m.weights, weights.size());
+            std::swap(prev, now);
+        }
+        teams.push_back(std::move(m));
+        return rank;
+    }
+    int at_once() const { int k = 16; while (k > 4 && K * k > INPUTS) k /= 2; return k; }            // rows whose inputs a CTA has room for
+    // the samples, by the teams that walk levels l0 .. l1: of many latents as many as a CTA takes at once, of few one, unless there are more samples than CTAs for them
+    std::vector<std::vector<int64_t>> by_team(int l0, int l1) {
+        std::vector<std::vector<int64_t>> g; int used = 1 << 30; const int most = K > ALONE ? at_once() : B > 64 ? 16 : 0;
+        for (int64_t b = 0; b < B; b++) {
+            int k = 0;
+            for (int l = l0; l <= l1; l++) k = std::max(k, count(at(l, b)));
+            if (used + k > most) { g.emplace_back(); used = 0; }
+            g.back().push_back(b); used += k;
+        }
+        return g;
+    }
+    void walks() {
+        slot.assign(f.sets, -1);
+        int rank = 0;
+        if (high < last) for (const auto& of : by_team(high + 1, last)) walk(0, of, true, high + 1, last, high ? above_at + high * level : rd<float>(s.root), high > 0);
+        if (need < freed) rank = walk(0, {}, false, freed - 1, need, freed < n ? free_at + freed * level1 : nullptr, false) + 1;
+        if (bottom < low) for (const auto& of : by_team(bottom, low - 1)) walk(rank, of, false, low - 1, bottom, low == n ? nullptr : low == end ? free_at + low * level1 : below_at + low * level, low < end);
+        std::stable_sort(teams.begin(), teams.end(), [](const Team& p, const Team& q) { return p.rank < q.rank; });
+    }
+
+    // ---- the targets, as their CTAs are told them (`SweepArgs::asked`), by group; without any, every sample's p(evidence, constraint)
+    struct Group { int64_t entry, to; int first, count, N; };            // where their vectors' largest numbers begin, their vectors, their targets
+    std::vector<std::pair<int, Group>> groups;
+    std::vector<int> place; int64_t entries = 0, floats = 0;             // the rows of the answer, in the groups' order; the vectors, their numbers
+    std::vector<std::array<int, HEAD>> heads; std::vector<std::vector<int>> columns; int most_columns = 0, tables = 0;       // the columns above and below; the most of a target, the bytes of its tables
+    int wide = WIDE, blocks = 1, aseg = 0;
+    void target(int64_t b, int l, int64_t entry, int64_t to, int row) {
+        const Level& v = h.levels[l]; const int64_t y = x[b * n + l];
+        std::vector<int> q;
+        each(at(l, b), [&](int k) { q.push_back(k); });
+        const int na = q.size();
+        each(at(l + 1, b), [&](int k) { q.push_back(k); });
+        std::array<int, HEAD> d{na, (int)q.size() - na, v.N, (int)y};
+        tell(&d[4], l ? above_at + l * level + b * level1 : rd<float>(s.root)); tell(&d[6], l + 1 == n ? nullptr : l + 1 < end ? below_at + (l + 1) * level + b * level1 : free_at + (l + 1) * level1);
+        if (y >= 0) { tell(&d[8], rd<float>(s.probs[v.layer]) + v.at + y); d[10] = (int)v.step; d[11] = f.sign[h.kind[y]]; } else tell(&d[8], s.masses_of(l) + (int64_t)f.sets * v.N);
+        tell(&d[12], reinterpret_cast<const void*>(to)); d[14] = (int)entry; d[15] = l; d[16] = row;
+        most_columns = std::max<int>(most_columns, q.size()); tables = std::max<int>(tables, 2 * ((y >= 0 ? 1 : f.signs) * na + W));
+        heads.push_back(d); columns.push_back(std::move(q));
+    }
+    int answers() const { return 4 * (WARPS + aseg + most_columns * wide) + tables; }                // the shared memory of one
+    void ask() {
+        if (!R) for (int64_t b = 0; b < B; b++) target(b, first, -1, 0, (int)b);
+        for (auto& [g, ts] : targets) {
+            const Group now{entries, floats, (int)place.size(), (int)ts.size(), h.levels[ts[0].t].N};
+            for (const Target& o : ts) { target(o.b, o.t, entries, floats, o.row); entries += f.signs; floats += (int64_t)f.signs * now.N; place.push_back(o.row); }
+            groups.push_back({g, now});
+        }
+        aseg = (HEAD + most_columns + 3) & ~3;
+        while (wide > 32 && (wide / 2 >= K || !room_for(true, ALONE, whole_kb(answers())).first)) wide /= 2;                   // (many columns, fewer latents a CTA)
+        blocks = (K + wide - 1) / wide;
+    }
+
+    // ---- the launches: some teams of a rank each, the last one with the targets; false: a CTA has no room for them
+    struct Part { size_t from, to; int J, T, seg, steps, R, Q, weights, smem, G; bool solo; int64_t told, tops; };
+    std::vector<Part> parts;
+    bool share() {
+        const int all = heads.size() * blocks;
+        for (size_t i = 0; i < teams.size() || parts.empty();) {
+            size_t j = i; int seg = 0, steps = 0, rows = 4, weights = 1;
+            for (; j < teams.size() && teams[j].rank == teams[i].rank; j++) {
+                const Team& m = teams[j];
+                seg = std::max(seg, (m.size() + 3) & ~3); steps = std::max(steps, m.steps()); rows = std::max(rows, (m.rows + 3) & ~3); weights = std::max(weights, m.weights);
+            }
+            auto plan = [&](bool solo, int J) {
+                Part p{i, j, J, solo ? 1 : (K + J - 1) / J, seg, steps, rows, solo ? rows : std::min(at_once(), rows), weights, 0, 0, solo, 0, 0};
+                p.smem = whole_kb(std::max(i < teams.size() ? 4 * (K * p.Q + own_of(solo, J, rows, weights) + seg) : 0, answers()));
+                return p;
+            };
+            Part p{}; int fit = 0, sms = 0;                              // (alone, if a CTA can take it; else the fewest latents each for which every CTA has an SM)
+            if (K <= ALONE && rows <= ALONE) { p = plan(true, ALONE); std::tie(fit, sms) = room_for(true, ALONE, p.smem); }
+            if (!fit) for (int J : {64, 32, 16}) {
+                const Part o = plan(false, J); const auto [f1, s1] = room_for(false, J, o.smem);
+                if (f1 && (!fit || (int)(j - i) * o.T <= s1)) { p = o; fit = f1; sms = s1; }
+            }
+            if (!fit) return false;
+            if (!p.solo) p.to = std::min(p.to, i + std::max(1, fit / p.T));
+            const bool final = p.to >= teams.size(); const int walkers = (int)(p.to - i) * p.T;
+            p.G = std::max(std::min({walkers + (final ? all : 0), sms, fit}), p.solo ? 1 : walkers);
+            if (p.G > fit) return false;
+            parts.push_back(p);
+            i = p.to;
+            if (final) break;
+        }
+        return true;
+    }
+
+    // ---- all of it in one copy, with what the scores are told; one block for that and for all that the kernels leave one another
+    torch::Tensor block, ln, cand; int64_t a_few = 0, a_row = 0, a_place = 0, a_from = 0; bool in_order = true, any_few = false; int* told = nullptr; float *total = nullptr, *logs = nullptr, *vec = nullptr, *top = nullptr, *sums = nullptr;
+    // the tokens that can come at every target, where each has a class of its own and they are FEWEST at most (else -2)
+    std::vector<int> few() {
+        std::vector<int> out;
+        for (auto& [g, ts] : targets) for (const Target& o : ts) {
+            int may[FEWEST], many = 0;
+            each(at(o.t, o.b), [&](int q) {
+                for (int64_t e = f.at[(int64_t)o.t * (W + 1) + q]; e < f.at[(int64_t)o.t * (W + 1) + q + 1] && many >= 0; e++) if (holds(at(o.t + 1, o.b), f.out[e] >> 16)) {
+                    const int k = f.out[e] & 0xffff;
+                    for (int i = f.set_ptr[k]; i < f.set_ptr[k + 1] && many >= 0; i++) {
+                        const int v = -1 - f.set_items[i];
+                        if (v < 0) { many = -1; break; }
+                        if (std::find(may, may + many, v) != may + many) continue;
+                        if (many == FEWEST) many = -1; else may[many++] = v;
+                    }
+                }
+            });
+            std::fill(may + std::max(many, 0), may + FEWEST, -1);
+            if (many < 0) may[0] = -2;
+            out.insert(out.end(), may, may + FEWEST); any_few |= many >= 0;
+        }
+        return out;
+    }
+    void launches(torch::Tensor candidates, bool whole) {
+        for (int r = 0; r < R; r++) in_order = in_order && place[r] == r;
+        std::vector<int> only; std::vector<int64_t> from;                // where a row's candidates begin
+        if (R && has(candidates)) {
+            cand = candidates.scalar_type() == torch::kInt || candidates.scalar_type() == torch::kLong ? candidates : candidates.to(torch::kInt);
+            cand = cand.to(s.theta.device());
+            only = few();
+            for (const auto& [g, ts] : targets) for (const Target& o : ts) from.push_back(o.b * cand.stride(0) + o.t * cand.stride(1));
+        }
+        const int count_of = heads.size();
+        int64_t ints = 0, hold = 0;
+        for (Part& p : parts) { p.told = ints; ints += (int64_t)(p.to - p.from) * p.seg; }
+        for (Part& p : parts) if (!p.solo) { p.tops = ints; ints += 3ll * (p.to - p.from) * p.R; hold = std::max<int64_t>(hold, 2ll * (p.to - p.from) * K * p.R); }
+        const int64_t a_asked = ints;
+        a_few = a_asked + (int64_t)count_of * aseg; a_row = a_few + (any_few ? (int64_t)only.size() : 0); a_place = a_row + 2 * R; a_from = (a_place + R + 1) & ~1ll;
+        ints = a_from + 2 * (int64_t)from.size();
+        s.words.resize(ints);
+        int* const w = s.words.data();
+        const int none = [] { const float y = LOW; int i; std::memcpy(&i, &y, 4); return i ^ (i >> 31 & 0x7fffffff); }();             // `ordered` (LOW)
+        for (const Part& p : parts) {
+            for (size_t k = p.from; k < p.to; k++) teams[k].write(w + p.told + (int64_t)(k - p.from) * p.seg);
+            if (!p.solo) std::fill_n(w + p.tops, 3ll * (p.to - p.from) * p.R, none);
+        }
+        for (int r = 0; r < count_of; r++) std::copy(columns[r].begin(), columns[r].end(), std::copy(heads[r].begin(), heads[r].end(), w + a_asked + (int64_t)r * aseg));
+        if (any_few) std::copy(only.begin(), only.end(), w + a_few);
+        for (const auto& [g, now] : groups) for (int r = 0; r < now.count; r++) { w[a_row + 2 * (now.first + r)] = 0; w[a_row + 2 * (now.first + r) + 1] = r * f.signs; }
+        std::copy(place.begin(), place.end(), w + a_place);
+        std::memcpy(w + a_from, from.data(), 8 * from.size());
+
+        int64_t used = 0;
+        auto take = [&](int64_t size) { const int64_t at = used; used += (size + 63) & ~63ll; return at; };
+        const int64_t b_ints = take(ints), b_total = take(count_of), b_logs = take(floats), b_vec = take(floats), b_top = take(entries), b_part = take(blocks > 1 ? (int64_t)count_of * blocks + entries : 0), b_moved = take(hold),
+                      b_sums = take(has(cand) ? R : (int64_t)R * h.tile_count);
+        block = torch::empty({used}, s.f32()); ln = whole ? torch::empty({(int64_t)count_of}, s.f32()) : torch::Tensor();
+        float* const o = block.data_ptr<float>();
+        told = reinterpret_cast<int*>(o + b_ints); total = o + b_total; logs = o + b_logs; vec = o + b_vec; top = o + b_top; sums = o + b_sums;
+        float* const part = o + b_part;
+        const auto stream = at::cuda::getCurrentCUDAStream();
+        TORCH_CHECK(cudaMemcpyAsync(told, w, 4 * ints, cudaMemcpyHostToDevice, stream) == cudaSuccess, "a sweep's tables");         // (from ordinary memory: as it is at the call)
+        for (const Part& p : parts) {
+            const bool final = p.to >= teams.size();
+            SweepArgs S{told + p.told, told + p.tops, o + b_moved, told + a_asked, rd<short>(f.d_jump), logs, vec, top, reinterpret_cast<int*>(part + (int64_t)count_of * blocks), part, total, whole ? ln.data_ptr<float>() : nullptr,
+                        K, W, p.T, (int)(p.to - p.from), p.seg, p.steps, p.R, p.Q, p.weights, f.signs, final ? count_of : 0, wide, blocks, aseg, final ? (int)entries : 0, p.G};
+            void* args[] = {&S};
+            const cudaError_t e = cudaLaunchCooperativeKernel(reinterpret_cast<const void*>(sweep_kernel(p.solo, p.J)), dim3(p.G), dim3(NT), args, p.smem, stream);
+            TORCH_CHECK(e == cudaSuccess, "a sweep's launch: ", cudaGetErrorString(e));
+        }
+    }
+    void keep() {
+        if (!fits) { s.over.assign(n * B, Mask{}); s.under.assign(n * B, Mask{}); }
+        for (int l = high + 1; l <= last; l++) std::copy_n(&at(l, 0), B, &s.over[l * B]);
+        for (int l = low - 1; l >= bottom; l--) std::copy_n(&at(l, 0), B, &s.under[l * B]);
+        s.held = std::move(x); s.B = B; s.high = std::max(high, last); s.low = std::min(low, bottom); s.freed = std::min(freed, need);
+    }
+
+    // ---- the scores
+    template <class T> void scores(const T* table, const Group& now, const torch::Tensor& out) {
+        ScoreArgs<T> P{};
+        P.table = table; P.token_class = rd<int>(h.token_class); P.map = rd<short>(f.d_sign); P.row = told + a_row + 2 * now.first; P.place = in_order ? nullptr : told + a_place + now.first;
+        P.vec = vec + now.to; P.logs = logs + now.to; P.top = top + now.entry; P.total = total + now.first; P.part = sums + (has(cand) ? now.first : (int64_t)now.first * h.tile_count);
+        P.V = h.V; P.N = now.N; P.C = h.C; P.B = now.count; P.out = out.data_ptr<float>() + (in_order ? now.first * out.size(1) : 0);
+        if (has(cand)) {
+            P.KC = cand.size(2); P.stride = cand.stride(2); P.from = reinterpret_cast<const long long*>(told + a_from) + now.first;
+            if (cand.scalar_type() == torch::kLong) P.wide = reinterpret_cast<const long long*>(rd<int64_t>(cand)); else P.tokens = rd<int>(cand);
+            if (any_few) {
+                ScoreArgs<T> F = P; F.few = told + a_few + (int64_t)now.first * FEWEST; F.out = P.part; F.place = nullptr;
+                launch(pf_few_kernel<T>, 4 * FEWEST, dim3(now.count), F);
+                P.total = F.out;
+            }
+            launch(pf_pick_kernel<T>, 0, dim3((P.KC + TILE - 1) / TILE, now.count), P);
+        } else {
+            P.tokens = rd<int>(h.tiles); P.tile_class = rd<int>(h.tile_class); P.Q = samples_at_once(now); P.tiles = h.tile_count;
+            launch(pf_score_kernel<T>, 4 * (P.Q * now.N + WARPS * EIGHT), dim3((now.count + P.Q - 1) / P.Q, h.tile_count), P);
+            launch(pf_even_kernel, 4 * WARPS, dim3((h.V + ROW - 1) / ROW, now.count), EvenArgs{P.part, P.out, P.place, h.V, h.tile_count});
+        }
+    }
+    static int samples_at_once(const Group& now) { return std::max(1, std::min(std::min(now.count, EIGHT), ROOM / now.N)); }
+    // the vectors, natural logs, and which of them a class of a row has, for another's scoring kernel; a class of one token is its own
+    Sweep::Answer vectors(const Group& now) {
+        const int C = h.C, S = f.signs;
+        const torch::Tensor of = at::empty({2, (int64_t)R, (int64_t)C}, at::TensorOptions(at::kInt).pinned_memory(true));
+        int* const w = of.data_ptr<int>();
+        std::vector<int> first(S, -1); bool alone = false;
+        for (int k = 0; k < C; k++) if (h.stored[k] && first[f.sign[k]] < 0) first[f.sign[k]] = k;
+        for (int64_t r = 0; r < R; r++) for (int k = 0; k < C; k++) {
+            const bool stored = h.stored[k];
+            w[r * C + k] = (stored ? 0 : R * S) + (int)r * S + f.sign[k]; w[(R + r) * C + k] = stored ? first[f.sign[k]] : k;
+            alone |= !stored;
+        }
+        const torch::Tensor v = block.narrow(0, logs - block.data_ptr<float>(), floats).mul(LN2).view({(int64_t)R * S, (int64_t)now.N});
+        return {ln, alone ? torch::cat({v, v}) : v, of.to(s.theta.device(), torch::kInt, true)};
+    }
+    Sweep::Answer score(const std::vector<torch::Tensor>& tokens) {
+        if (!R) return {ln, {}, {}};
+        if (!has(cand) && groups.size() == 1) {
+            const Group& now = groups[0].second; const int Q = samples_at_once(now);
+            if ((double)h.V * now.N * ((now.count + Q - 1) / Q - 1) > s.most) return vectors(now);
+        }
+        const torch::Tensor out = torch::empty({(int64_t)R, has(cand) ? cand.size(2) : (int64_t)h.V}, s.f32());
+        for (const auto& [g, now] : groups) {
+            const torch::Tensor& table = tokens[g];
+            if (table.scalar_type() == torch::kBFloat16) scores(reinterpret_cast<const u16*>(table.const_data_ptr()), now, out); else scores(rd<float>(table), now, out);
+        }
+        return {ln, out, {}};
+    }
+};
+
+std::optional<Sweep::Answer> Sweep::answer(const torch::Tensor& data, const torch::Tensor& missing, const torch::Tensor& asked, const std::vector<torch::Tensor>& tokens, torch::Tensor cand, bool whole) {
+    Question q(*this);
+    if (!q.read(data, missing, asked)) return std::nullopt;
+    q.reach(); q.reuse();
+    if (!q.small_enough()) return std::nullopt;
+    c10::cuda::CUDAGuard guard(theta.device());
+    q.allocate(); q.walks(); q.ask();
+    if (!q.share()) return std::nullopt;
+    q.launches(std::move(cand), whole); q.keep();
+    return q.score(tokens);
+}
+
+}  // namespace

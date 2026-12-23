@@ -17,6 +17,8 @@ from pyjuice.constraints.inference.dfa_exact import backend as BE
 from pyjuice.constraints.inference.dfa_exact.kernels.transitions import host as H
 from pyjuice.constraints.inference.dfa_exact.kernels.transitions import signatures as TS
 
+pytestmark = pytest.mark.usefixtures("by_the_passes")               # (the passes' own kernels: a plain chain's sessions have others)
+
 _spec = importlib.util.spec_from_file_location("strong_check_test", os.path.join(os.path.dirname(__file__), "strong_check_test.py"))
 strong = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(strong)

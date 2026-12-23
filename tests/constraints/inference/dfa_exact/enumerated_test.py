@@ -28,6 +28,8 @@ from pyjuice.constraints.distributions import TokenClasses, categorical, softevi
 from pyjuice.constraints.inference.dfa_exact.kernels import live, prod_top_down
 from pyjuice.constraints.inference.dfa_exact.kernels.c import get_module
 
+pytestmark = pytest.mark.usefixtures("by_the_passes")               # (the passes' own kernels: a plain chain's sessions have others)
+
 V = 12
 KINDS = {"hmm": 6, "hmm_untied": 6, "left_linear": 6, "pd": 6, "hand_left": 5, "hand_permuted": 5}
 DEV = torch.device("cuda:0")

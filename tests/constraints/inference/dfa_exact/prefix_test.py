@@ -21,6 +21,12 @@ DEV = torch.device("cuda:0")
 INF = float("inf")
 
 
+@pytest.fixture(autouse = True)
+def by_the_walks(monkeypatch):
+    """(The sweeps, which answer any question under an automaton of few states, have tests of their own: ``sweep_test``.)"""
+    monkeypatch.setattr(prefix, "TABLES", 0)
+
+
 # -------------------------------------------------------------------------------------------------
 # Chains, automata, the truth
 # -------------------------------------------------------------------------------------------------

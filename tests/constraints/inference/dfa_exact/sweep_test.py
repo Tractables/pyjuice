@@ -1,0 +1,468 @@
+"""
+Any question about a plain chain by kernels of its own (``Sweep`` of
+:mod:`pyjuice.constraints.inference.dfa_exact.queries.prefix`): sessions of random questions -- what is observed, what is asked for
+and how many samples there are change from one to the next -- about chains of any latents under random automata, against float64 sums
+over latents and automaton states made here from the definitions; marginals, candidates; values hundreds of bits apart; chains longer
+and automata wider than one launch takes at once; questions refused on the way; parameters that change; the passes' own answers.
+"""
+import math
+
+import pytest
+import torch
+
+import pyjuice.constraints as jc
+from pyjuice.constraints.inference.dfa_exact.queries import prefix
+
+from .conftest import categorical_probs, sum_weights
+from .prefix_test import CIRCUITS, DEV, INF, Plain, close, random_automaton, strings
+
+
+# -------------------------------------------------------------------------------------------------
+# The truth, and sessions
+# -------------------------------------------------------------------------------------------------
+
+class Truth:
+    """``log p(evidence, accepted)`` and the conditionals of every variable, in float64 logs: a pass each way over latents and automaton
+    states, a class of tokens at a time."""
+
+    def __init__(self, chain, dfa):
+        self.chain, self.n, self.dfa = chain, chain.n, dfa
+        self.delta, self.cls, self.accept = dfa.delta.to(DEV).long(), dfa.token_class.to(DEV).long(), dfa.accept.to(DEV)      # [states, classes], [V], [states]
+        self.S, self.C = self.delta.shape
+        self.W = [torch.log(sum_weights(chain.pc, ns).double()) for ns in chain.sums]                                     # [nodes, children]
+        self.P = [torch.log(categorical_probs(chain.pc, leaf).double()) for leaf in chain.leaves]                         # [latents, V]
+        self.mass = [torch.stack([torch.logsumexp(p[:, self.cls == c], 1) if (self.cls == c).any() else p.new_full((p.size(0),), -INF)
+                                  for c in range(self.C)], 1) for p in self.P]                                            # [latents, classes]
+        self.into = [(self.delta == s).nonzero(as_tuple = True) for s in range(self.S)]                                   # the (state, class) pairs that lead to a state
+
+    def __call__(self, x, missing, ts = None):
+        """``([B], {t: [B, V]})`` for evidence ``x``, ``missing`` [B, n] (``ts``: the variables, every one)."""
+        x, missing, B, n = x.to(DEV).long(), missing.to(DEV), x.size(0), self.n
+        # what a variable's tokens weigh, by class: the token's own alone where it is observed [B, latents, classes]
+        weigh = []
+        for t in range(n):
+            tok = torch.where(missing[:, t], 0, x[:, t])
+            own = torch.full((B, self.P[t].size(0), self.C), -INF, dtype = torch.float64, device = DEV)
+            own.scatter_(2, self.cls[tok][:, None, None].expand(-1, own.size(1), 1), self.P[t][:, tok].t()[:, :, None])
+            weigh.append(torch.where(missing[:, t][:, None, None], self.mass[t][None], own))
+        ends = torch.where(self.accept, 0.0, -INF).double()
+        below = [None] * n + [ends[None, None].expand(B, self.P[-1].size(0), self.S)]                                      # below[t]: [B, latents of t - 1, states]
+        for t in range(n - 1, 0, -1):
+            here = torch.stack([torch.logsumexp(weigh[t] + below[t + 1][:, :, self.delta[s]], 2) for s in range(self.S)], 2)
+            below[t] = torch.logsumexp(self.W[t][None, :, :, None] + here[:, None], 2)
+        above = torch.full((B, self.P[0].size(0), self.S), -INF, dtype = torch.float64, device = DEV)
+        above[:, :, self.dfa.initial] = self.W[0][0]
+        total, out = None, {}
+        for t in range(n):
+            by_class = torch.stack([torch.logsumexp(above + below[t + 1][:, :, self.delta[:, c]], 2) for c in range(self.C)], 2)                 # [B, latents, classes]
+            if total is None:
+                total = torch.logsumexp((by_class + weigh[t]).flatten(1), 1)
+            if ts is None or t in ts:
+                scores = torch.logsumexp(self.P[t][None] + by_class[:, :, self.cls], 1)
+                whole = torch.logsumexp(scores, 1)
+                out[t] = torch.where(torch.isfinite(whole)[:, None], scores - whole[:, None], -INF)
+            if t + 1 < n:
+                moved = torch.stack([torch.logsumexp(above[:, :, s] + weigh[t][:, :, c], 2) if len(s) else torch.full(above.shape[:2], -INF, dtype = torch.float64, device = DEV)
+                                     for s, c in self.into], 2)
+                above = torch.logsumexp(moved[:, :, None] + self.W[t + 1][None, :, :, None], 1)
+        return total, out
+
+
+def questions(dfa, n, B, how_many, seed, change = 0.3):
+    """Questions as a caller's may come: ``(x, missing, targets)`` [B, n] each (``targets``: None for a marginal) -- positions observed one
+    by one or a few together, some taken back, some of other values, and now and then other samples, or another number of them."""
+    g = torch.Generator().manual_seed(seed)
+    rand = lambda *shape: torch.rand(shape, generator = g)
+    x, missing = strings(dfa, B, n, seed), torch.ones(B, n, dtype = torch.bool)
+    for k in range(how_many):
+        turn = float(rand())
+        if k == 0 or turn < 0.55:                                                                                         # some more of them observed
+            missing &= rand(x.size(0), n) < (0.95 if k == 0 else 1 - 1.5 / n)
+        elif turn < 0.7:                                                                                                  # some fewer
+            missing |= rand(x.size(0), n) < 1.5 / n
+        elif turn < 0.7 + change:                                                                                         # other strings, up to somewhere
+            p, y = int(torch.randint(1, n + 1, (), generator = g)), strings(dfa, x.size(0), n, 1000 * seed + k)
+            x = torch.where(torch.arange(n)[None] < p, x, y)
+        else:                                                                                                             # other samples
+            B = int(torch.randint(1, 2 * B + 1, (), generator = g))
+            x, missing = strings(dfa, B, n, 2000 * seed + k), rand(B, n) < 0.7
+        kind = float(rand())
+        if kind < 0.2 or not missing.any():
+            targets = None
+        elif kind < 0.5:                                                                                                  # one a sample
+            targets = torch.zeros_like(missing)
+            for b in range(x.size(0)):
+                left = missing[b].nonzero()[:, 0]
+                if len(left):
+                    targets[b, left[int(torch.randint(len(left), (), generator = g))]] = True
+        elif kind < 0.75:                                                                                                 # any
+            targets = missing & (rand(x.size(0), n) < 0.5)
+        else:
+            targets = missing.clone()
+        if targets is not None and not targets.any():
+            targets = None
+        yield x.clone(), missing.clone(), targets
+
+
+def ask(d, truth, x, missing, targets, tol = 2e-5, far = False, few = None):
+    """One question of a session against the truth: the rows, the log marginal, and those of ``few`` candidates."""
+    at = [] if targets is None else sorted(set(targets.nonzero()[:, 1].tolist()))
+    total, want = truth(x, missing, at)
+    if targets is None:
+        close(d.marginal(x, missing), total, tol)
+        return
+    rows, logz = d.conditional(x, missing, targets = targets, return_log_marginal = True)
+    of = targets.nonzero().tolist()
+    want = torch.stack([want[t][b] for b, t in of])
+    size = total[[b for b, _ in of]].abs().clamp(max = 1e4)[:, None]
+    close(rows, want, tol, size = size)
+    close(logz, total[[b for b, _ in of]] if logz.numel() == len(of) else total, tol)
+    if few is not None:
+        some, V = d.conditional(x, missing, targets = targets, candidates = few), rows.size(1)
+        pick = torch.stack([few.expand(x.size(0), few.size(-1))[b] if few.dim() < 3 else few[b, t] for b, t in of]).to(DEV).long()
+        pick = torch.where((pick >= 0) & (pick < V), pick, -1)
+        close(some, torch.where(pick < 0, -INF, want.gather(1, pick.clamp(min = 0))), tol, size = size)
+
+
+# -------------------------------------------------------------------------------------------------
+# The answers
+# -------------------------------------------------------------------------------------------------
+
+SWEEPS = {
+    **{k: CIRCUITS[k] for k in ("tied", "untied", "sizes", "small blocks", "blocks", "one variable")},
+    "one block": lambda s: Plain([32] * 6, 30, block = 32, seed = s),
+    "more than a CTA's": lambda s: Plain([72] * 6, 30, seed = s),
+    "a team's block": lambda s: Plain([256] * 4, 30, block = 256, tied = False, seed = s),
+    "a team's": lambda s: Plain([256, 192, 264, 256, 100], 30, tied = False, seed = s),
+    "a team's blocks": lambda s: Plain([96, 128, 96, 64], 30, block = 32, tied = False, seed = s, edges = lambda t, a, b: torch.tensor(
+        [[[0, 0, 0], [0, 1, 2]], [[0, 0, 1, 2, 2], [0, 3, 1, 2, 0]], [[0, 1, 1, 2, 3], [2, 0, 1, 1, 2]], [[0, 1, 2, 2], [1, 0, 0, 1]]][t])),
+    "many": lambda s: Plain([1024, 2048, 520, 1024], 30, block = 8, tied = False, seed = s),
+}
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2, 3])
+@pytest.mark.parametrize("circuit", list(SWEEPS))
+def test_random_questions(circuit, seed, monkeypatch):
+    """A session of random questions: the exact answers, all of them the sweeps' -- the tokens scored by their own kernel (``seed`` 0, 1, 2) or
+    by the passes'."""
+    monkeypatch.setattr(prefix, "SCORE_MOST", -1 if seed == 3 else 1 << 60)
+    chain = SWEEPS[circuit](seed)
+    dfa = random_automaton(chain.V, [5, 12, 30, 20][seed], [4, 9, 16, 30][seed], [17, 11, 12, 13][seed], dead = [0.3, 0.1, 0.4, 0.2][seed], initial = [0, 3, 0, 1][seed])
+    truth, g, cc = Truth(chain, dfa), torch.Generator().manual_seed(seed), jc.compile(dfa, chain.pc)
+    assert cc.backend.prefixes.columns is not None
+    with cc.decoder(precision = "fp32") as d:
+        for k, (x, missing, targets) in enumerate(questions(dfa, chain.n, [1, 4, 7, 3][seed] if circuit != "many" else 1, 16, seed)):
+            few = torch.randint(-1, chain.V + 3, [(11,), (x.size(0), 5), (x.size(0), chain.n, 37)][k % 3], generator = g, device = "cpu", dtype = torch.long if k % 2 else torch.int32)
+            ask(d, truth, x, missing, targets, few = few.to(DEV) if k % 4 == 1 else few)
+            assert not d._passes
+
+
+@pytest.mark.parametrize("precision", ["bf16", "tf32", "fp32"])
+def test_as_the_passes(precision, monkeypatch):
+    """At every precision, the passes' own answers to it."""
+    chain = Plain([64] * 7, 200, block = 32, seed = 4)
+    dfa = random_automaton(200, 20, 40, 1, dead = 0.1)
+    asked, out = list(questions(dfa, chain.n, 5, 14, 3)), []
+    for on in (True, False):
+        monkeypatch.setattr(prefix, "ENABLED", on)
+        with jc.compile(dfa, chain.pc).decoder(precision = precision) as d:
+            out.append([d.marginal(x, m).view(-1) if t is None else d.conditional(x, m, targets = t) for x, m, t in asked])
+            assert d._passes == (not on)
+    for a, b in zip(*out):
+        assert torch.equal(torch.isneginf(a), torch.isneginf(b))
+        f = torch.isfinite(a)
+        if a.dim() == 1:
+            assert not f.any() or float((a - b)[f].abs().max()) < 1e-4 + 1e-6 * float(b[f].abs().max())
+        else:
+            assert float((a[f].exp() - b[f].exp()).abs().max()) < (1e-5 if precision == "fp32" else 3e-3)
+
+
+@pytest.mark.parametrize("sizes, block, states", [([16] * 6, 4, 6), ([64] * 6, 8, 6), ([256] * 5, 16, 6), ([96] * 5, 8, 45), ([32] * 5, 8, 45)])
+@pytest.mark.parametrize("gap", [30.0, 60.0, 120.0])
+def test_ways_far_apart(sizes, block, states, gap):
+    """Two kinds of latents that never turn into each other, the odd ones behind by ``gap`` bits at the root and by 40 more a token: in one
+    half of the samples a token that the others lack comes at the end, or in the middle, and what the odd ones alone make is all there is."""
+    chain = Plain(sizes, 8, block = block, tied = False, seed = 3, perturbation = 1.0)
+    n, V = chain.n, chain.V
+    dfa = random_automaton(V, states, 5, 2, dead = 0.0)
+    with torch.no_grad():
+        for t, ns in enumerate(chain.sums):
+            a, b = ns._param_range
+            w = chain.pc.params[a:b].view(-1, ns.ch_block_size, ns.block_size)                                            # [blocks, children, nodes]
+            if t == 0:
+                w[:, 1::2] *= 2.0 ** -gap
+            else:
+                w[:, ::2, 1::2] = 0.0
+                w[:, 1::2, ::2] = 0.0
+        for t, leaf in enumerate(chain.leaves):
+            for layer in chain.pc.input_layer_group:
+                if leaf in layer.nodes:
+                    a, b = leaf._param_range
+                    p = layer.params[a:b].view(-1, V)
+                    p[1::2] *= 2.0 ** -40
+                    p[::2, 7] = 0.0
+    truth = Truth(chain, dfa)
+    x = torch.randint(0, 7, (6, n), generator = torch.Generator().manual_seed(0))
+    x[0, -1] = x[1, n // 2] = x[2, 0] = 7
+    with jc.compile(dfa, chain.pc).decoder(precision = "fp32") as d:
+        for order in (range(n), reversed(range(n)), torch.randperm(n, generator = torch.Generator().manual_seed(1)).tolist()):
+            missing = torch.ones(6, n, dtype = torch.bool)
+            for p in order:
+                ask(d, truth, x, missing, missing.clone())
+                assert not d._passes
+                missing[:, p] = False
+            ask(d, truth, x, missing, None)
+            total, _ = truth(x, missing, [])
+            assert float(total[:3].max()) < -gap / 1.5 and torch.isfinite(total[:3]).any()
+
+
+@pytest.mark.parametrize("H, where", [(256, slice(200, 256)), (256, slice(0, 12)), (512, slice(300, 316)), (64, slice(60, 64))])
+def test_a_few_latents_have_it_all(H, where):
+    """Every token is all but impossible under all latents but a few that lie together, and so are these latents: what the few weigh is
+    what the others' numbers are relative to, wherever they are."""
+    chain = Plain([H] * 5, 12, seed = 9, block = 4)
+    with torch.no_grad():
+        layer = next(iter(chain.pc.input_layer_group))
+        others = torch.ones(H, dtype = torch.bool, device = DEV)
+        others[where] = False
+        layer.params.view(-1, chain.V)[others] *= 2.0 ** -70
+        for ns in {ns.get_source_ns() for ns in chain.sums}:
+            a, b = ns._param_range
+            child = torch.arange(H // 4, device = DEV).repeat(ns.num_node_blocks)[:, None] * 4 + torch.arange(4, device = DEV)                 # [blocks, children]
+            chain.pc.params[a:b].view(-1, 4, ns.block_size)[others[child]] *= 2.0 ** -40
+    dfa = random_automaton(chain.V, 8, 6, 9, dead = 0.1)
+    truth, cc = Truth(chain, dfa), jc.compile(dfa, chain.pc)
+    with cc.decoder(precision = "fp32") as d:
+        for x, missing, targets in questions(dfa, chain.n, 3, 12, 7):
+            ask(d, truth, x, missing, targets)
+            assert not d._passes
+
+
+def test_improbable_evidence():
+    """Samples whose evidence is hundreds of bits apart in probability, side by side, in one team."""
+    chain = Plain([64] * 9, 8, seed = 13, perturbation = 1.0)
+    n, V, B = chain.n, chain.V, 9
+    with torch.no_grad():
+        next(iter(chain.pc.input_layer_group)).params.view(-1, V)[:, 0] *= 2.0 ** -90
+    dfa = random_automaton(V, 9, 6, 13, dead = 0.0)
+    truth, x = Truth(chain, dfa), torch.randint(1, V, (B, n), generator = torch.Generator().manual_seed(1))
+    for b in range(B):
+        x[b, torch.randperm(n, generator = torch.Generator().manual_seed(b))[:b]] = 0                                     # (so many improbable tokens)
+    with jc.compile(dfa, chain.pc).decoder(precision = "fp32") as d:
+        for s in range(3):
+            missing = torch.ones(B, n, dtype = torch.bool)
+            for p in torch.randperm(n, generator = torch.Generator().manual_seed(s)).tolist():
+                ask(d, truth, x, missing, missing.clone())
+                missing[:, p] = False
+        total, _ = truth(x, missing, [])
+        assert float(total.max() - total.min()) > 400 and not d._passes
+
+
+@pytest.mark.parametrize("H", [16, 80])
+def test_longer_than_a_launch(H):
+    """A chain whose steps are told in several launches, each from the last one's values, both ways."""
+    chain = Plain([H] * 150, 12, seed = 2)
+    dfa = random_automaton(12, 14, 9, 4, dead = 0.05)
+    truth, x = Truth(chain, dfa), strings(dfa, 3, chain.n, 1)
+    x[-1] = x[0]
+    g = torch.Generator().manual_seed(0)
+    with jc.compile(dfa, chain.pc).decoder(precision = "fp32") as d:
+        missing = torch.ones(3, chain.n, dtype = torch.bool)
+        for k in range(5):
+            targets = missing & (torch.rand(3, chain.n, generator = g) < 0.03)
+            targets[:, 0] |= missing[:, 0]
+            targets[:, -1] |= missing[:, -1]
+            ask(d, truth, x, missing, targets if targets.any() else None, tol = 1e-4)
+            ask(d, truth, x, missing, None, tol = 1e-4)
+            assert not d._passes
+            missing &= torch.rand(3, chain.n, generator = g) < 0.8
+
+
+@pytest.mark.parametrize("dead", [0.1, 0.65, 0.97])
+def test_candidates_of_an_automaton_that_tells_every_token(dead):
+    """Every token has a class of its own: a handful can come, or thirty, or all of them; the candidates' probabilities are out of all that
+    can, whichever are asked for."""
+    chain, V = Plain([32] * 5, 80, seed = 3, block = 8), 80
+    g, S = torch.Generator().manual_seed(2), 7
+    delta = torch.randint(0, S, (S + 1, V), generator = g)
+    delta[torch.rand(S + 1, V, generator = g) < dead] = S
+    delta[torch.arange(S), torch.randint(0, V, (S,), generator = g)] = torch.arange(1, S + 1) % S                         # (every state goes on somewhere)
+    delta[S] = S
+    dfa = jc.DFA(V, torch.arange(V), delta, 0, list(range(S)))
+    truth = Truth(chain, dfa)
+    with jc.compile(dfa, chain.pc).decoder(precision = "fp32") as d:
+        for k, (x, missing, targets) in enumerate(questions(dfa, chain.n, 4, 10, 8)):
+            ask(d, truth, x, missing, targets, few = torch.randint(0, V, (x.size(0), 40), generator = g))
+            assert not d._passes
+
+
+@pytest.mark.parametrize("H, S", [(16, 60), (32, 130), (64, 250), (72, 90), (256, 40)])
+def test_many_columns(H, S):
+    """Automata of up to hundreds of states, every one of them reached: more rows than a team of one CTA takes, or an answer's."""
+    chain = Plain([H] * 6, 60, seed = 5, block = 8)
+    dfa = random_automaton(60, S, 24, 6, dead = 0.02)
+    truth = Truth(chain, dfa)
+    cc = jc.compile(dfa, chain.pc)
+    assert cc.backend.prefixes.columns is not None
+    with cc.decoder(precision = "fp32") as d:
+        for x, missing, targets in questions(dfa, chain.n, 2, 7, 4):
+            ask(d, truth, x, missing, targets)
+            assert not d._passes
+
+
+@pytest.mark.parametrize("H, B", [(16, 130), (64, 70), (256, 25)])
+def test_many_samples(H, B):
+    """More samples than the device's SMs have teams for: some to a CTA, or in launches one after another."""
+    chain = Plain([H] * 6, 40, seed = 6, block = 8)
+    dfa = random_automaton(40, 9, 8, 7, dead = 0.1)
+    truth = Truth(chain, dfa)
+    with jc.compile(dfa, chain.pc).decoder(precision = "fp32") as d:
+        for x, missing, targets in questions(dfa, chain.n, B, 8, 2):
+            ask(d, truth, x, missing, targets)
+            assert not d._passes
+
+
+# -------------------------------------------------------------------------------------------------
+# What is kept, and what the sweeps leave to the passes
+# -------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("H", [16, 80])
+@pytest.mark.parametrize("seed", [0, 1])
+def test_evidence_taken_back(H, seed):
+    """The same variables observed in every sample, first the last ones and then fewer: what stood below them under the evidence is not what
+    stands there without it."""
+    chain = Plain([H] * 8, 20, seed = 6, block = 8)
+    dfa = random_automaton(20, 10, 8, [6, 7][seed], dead = 0.1)
+    truth, x, n = Truth(chain, dfa), strings(dfa, 3, chain.n, seed), chain.n
+    g, inside, every = torch.Generator().manual_seed(seed), [], lambda at: ~torch.tensor([t in at for t in range(n)])[None].expand(3, n)
+    for k in range(6):                                                                                                    # (some of them seen, then the last of those not)
+        seen = sorted(torch.randperm(n - 1, generator = g)[:4].tolist())
+        inside += [seen, seen[:-1], seen[:-2], seen[1:], seen[:1]]
+    with jc.compile(dfa, chain.pc).decoder(precision = "fp32") as d:
+        for k, seen in enumerate(inside):
+            missing = every(seen)
+            targets = missing & (torch.arange(n) == [t for t in range(n) if t not in seen][k % 3])
+            ask(d, truth, x, missing, [targets, None, missing.clone()][k % 3])
+            assert not d._passes
+
+
+def test_too_many_class_sets(monkeypatch):
+    """An automaton with thousands of different sets of classes a step: with nothing observed no CTA has room for them, and the passes answer;
+    where little is missing the sweeps do. What a refused question did not get made, of as many samples or of fewer, is not there for the next."""
+    chain, S, C = Plain([64] * 5, 400, seed = 4, block = 8), 110, 400
+    g = torch.Generator().manual_seed(4)
+    delta = torch.randint(0, S, (S, C), generator = g)
+    dfa = jc.DFA(400, torch.arange(400), delta, 0, list(range(0, S, 2)))
+    truth, x, n, passes = Truth(chain, dfa), strings(dfa, 2, chain.n, 4), chain.n, []
+    with jc.compile(dfa, chain.pc).decoder(precision = "fp32") as d:
+        for seen, asked, B in (((), 2, 2), ((0, 1, 2, 4), 3, 2), ((), 0, 1), ((0, 1, 2, 4), 3, 2), ((0, 1, 3, 4), 2, 2), ((0, 1, 2), 3, 2), ((0, 1, 2, 3), 4, 2), ((0,), 1, 2), ((1, 2, 3, 4), 0, 1),
+                               ((), 4, 2), ((1, 2, 3, 4), 0, 1)):
+            missing = ~torch.tensor([t in seen for t in range(n)])[None].expand(B, n)
+            ask(d, truth, x[:B], missing, missing & (torch.arange(n) == asked))
+            passes.append(d._passes)
+    assert passes[0] and passes[2] and not passes[1] and not passes[3] and not passes[-1], passes
+
+
+@pytest.mark.parametrize("H", [16, 256])
+def test_refused_on_the_way(H, monkeypatch):
+    """Questions that are too large for the sweeps at that moment, the passes' then: the next ones are right, whichever answers."""
+    chain = Plain([H] * 7, 30, seed = 8, block = 8)
+    dfa = random_automaton(30, 10, 8, 8, dead = 0.1)
+    truth, passes = Truth(chain, dfa), []
+    with jc.compile(dfa, chain.pc).decoder(precision = "fp32") as d:
+        for k, (x, missing, targets) in enumerate(questions(dfa, chain.n, 3, 24, 5)):
+            if d._sweep is not None and d._sweep.masses is not None:                                                      # (what a question may take: nothing, a little, all)
+                s, inf = d._sweep, float("inf")
+                s.sweep.limit([0.0, inf, 3.0 * H * H, inf, inf][k % 5], [inf, inf, inf, 0.0, inf][k % 5])
+            ask(d, truth, x, missing, targets)
+            passes.append(d._passes)
+    assert any(passes) and not all(passes)
+
+
+def test_a_small_budget():
+    """What the sweeps keep takes no more than the session's budget: else the passes answer."""
+    chain = CIRCUITS["tied"](4)
+    dfa = random_automaton(chain.V, 9, 6, 4, dead = 0.1)
+    truth, cc = Truth(chain, dfa), jc.compile(dfa, chain.pc)
+    for budget, kept in ((1 << 26, True), (1 << 13, False)):
+        with cc.decoder(precision = "fp32", memory_budget = budget) as d:
+            for x, missing, targets in questions(dfa, chain.n, 2, 6, 1):
+                ask(d, truth, x, missing, targets)
+                assert d._passes == (not kept)
+
+
+def test_parameters_of_a_session():
+    """A session's answers are of the parameters at its first question until it is reset."""
+    chain = CIRCUITS["tied"](8)
+    dfa = random_automaton(chain.V, 9, 6, 8, dead = 0.1)
+    cc = jc.compile(dfa, chain.pc)
+    with cc.decoder(precision = "fp32") as d:
+        for turn in range(3):
+            truth = Truth(chain, dfa)
+            for x, missing, targets in questions(dfa, chain.n, 3, 6, turn):
+                ask(d, truth, x, missing, targets)
+                assert not d._passes
+            with torch.no_grad():
+                chain.pc.params.mul_(torch.exp(torch.randn(chain.pc.params.shape, device = DEV, generator = torch.Generator(device = DEV).manual_seed(turn))))
+                chain.pc._normalize_parameters(chain.pc.params)
+                for layer in chain.pc.input_layer_group:
+                    layer.params.mul_(torch.exp(torch.randn(layer.params.shape, device = DEV, generator = torch.Generator(device = DEV).manual_seed(turn + 9))))
+                    layer._normalize_parameters(layer.params) if hasattr(layer, "_normalize_parameters") else None
+            d.reset()
+
+
+def test_sums_that_do_not_add_up():
+    """Parameters nobody normalized: what the circuit computes, as it is."""
+    chain = CIRCUITS["untied"](3)
+    with torch.no_grad():
+        chain.pc.params.mul_(7.0)
+        chain.pc.params[::3] *= 40.0
+    dfa = random_automaton(chain.V, 8, 6, 3, dead = 0.1)
+    truth = Truth(chain, dfa)
+    with jc.compile(dfa, chain.pc).decoder(precision = "fp32") as d:
+        for x, missing, targets in questions(dfa, chain.n, 4, 10, 6):
+            ask(d, truth, x, missing, targets)
+            assert not d._passes
+
+
+def test_masks_and_errors():
+    """Masks for every sample or for all, on either device, positions, prefixes; what is observed cannot be asked for, and a token is one of
+    the vocabulary's."""
+    chain = CIRCUITS["tied"](1)
+    n, V = chain.n, chain.V
+    dfa = random_automaton(V, 8, 6, 1, dead = 0.0)
+    truth, x = Truth(chain, dfa), strings(dfa, 3, n, 1)
+    missing = torch.tensor([t in (1, 3, 4) for t in range(n)])
+    total, want = truth(x, missing.expand(3, n))
+    with jc.compile(dfa, chain.pc).decoder(precision = "fp32") as d:
+        for m in (missing, missing.to(DEV), missing.expand(3, n), missing.to(DEV).expand(3, n)):
+            for y in (x, x.to(DEV), x.int()):
+                close(d.conditional(y, m, targets = [3]), want[3])
+                close(d.conditional(y, m, targets = m).view(3, 3, V), torch.stack([want[1], want[3], want[4]], 1))
+                close(d.conditional(y, m).view(3, 3, V)[:, 1], want[3])
+                close(d.marginal(y, m), total)
+                assert not d._passes
+        close(d.conditional(torch.where(x < V - 1, x - V, x), missing, targets = [3]), want[3])                           # (from the end, as indices; -1: missing)
+        close(d.conditional(x[:, :2], targets = [4]), truth(x, torch.arange(n)[None].expand(3, n) >= 2, [4])[1][4])       # (a prefix, the rest missing)
+        assert not d._passes
+        with pytest.raises(ValueError):
+            d.conditional(x, missing, targets = [2])
+        y = x.clone()
+        y[1, 0] = V
+        with pytest.raises(IndexError):
+            d.conditional(y, missing, targets = [3])
+        close(d.conditional(x, missing, targets = [3]), want[3])
+
+
+def test_which_automata(monkeypatch):
+    """The sweeps take automata of at most 256 states at any boundary; the passes begin a session under wider ones, the walks go on."""
+    chain = CIRCUITS["tied"](2)
+    of = lambda dfa: jc.compile(dfa, chain.pc).backend.prefixes
+    assert of(random_automaton(chain.V, 8, 6, 1)).columns is not None
+    wide = random_automaton(chain.V, 1500, 30, 1, dead = 0.0)
+    assert of(wide) is not None and of(wide).columns is None
+    x, n = strings(wide, 2, chain.n, 0), chain.n
+    with jc.compile(wide, chain.pc).decoder(precision = "fp32") as d:
+        for p in range(n):
+            close(d.conditional(x, (torch.arange(n) >= p)[None].expand(2, n), targets = [p]), chain.exact(wide, x.to(DEV), p)[1])
+            assert d._passes == (p == 0)

@@ -24,6 +24,8 @@ import pyjuice.constraints.inference.dfa_exact.queries.marginal as M
 import pyjuice.constraints.inference.dfa_exact.compiled.program as P
 from pyjuice.constraints.inference.dfa_exact.kernels.live import liveness, sample_successors
 
+pytestmark = pytest.mark.usefixtures("by_the_passes")               # (the passes' own kernels: a plain chain's sessions have others)
+
 V = 3
 KINDS = {"hmm": 6, "hmm_untied": 6, "hmm_block_sparse": 6, "left_linear": 6, "pd": 8, "pd_prod_dominated": 8,
          "pd_blockified": 8, "hand": 5, "hand_permuted": 5, "hand_unit": 4, "hand_left": 5}         # see conftest.py
