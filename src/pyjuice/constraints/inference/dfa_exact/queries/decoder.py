@@ -220,7 +220,7 @@ class DFAExactDecoder(Decoder):
         if p is not None:
             if self._walk is None:
                 self._walk = prefix.Walk(be, chain)
-            out = self._walk.ask(data, p, targets is not None, precision, candidates)
+            out = self._walk.ask(data, p, targets is not None, precision, candidates, whole)
         if out is None and chain.columns is not None:
             if self._sweep is None:
                 self._sweep = prefix.Sweep(be, chain, self._memory_budget)

@@ -24,7 +24,6 @@ their default precision), the rest is fp32. A row adds up to 1 as the passes' do
 
 from __future__ import annotations
 
-import math
 from typing import Optional
 
 import numpy as np
@@ -53,7 +52,6 @@ SWEEP_LARGE = 1 << 30
 #: The most entries of the tables of an automaton that a sweep steps by (a state's or a boundary's columns times classes), and the share of the device's memory
 #: that the values of its queries may take
 TABLES, SHARE = 1 << 25, 1 / 8
-LN2 = math.log(2.0)
 _NONE = torch.Tensor()
 
 
@@ -269,16 +267,17 @@ class Walk:
     """A decoder session's prefixes as far as its queries have come."""
 
     def __init__(self, backend, chain: Chain):
-        self.backend, self.chain, self.walk = backend, chain, chain.kernels.walk()
+        self.backend, self.chain, self.walk, self.bound = backend, chain, chain.kernels.walk(), False
 
     def forget(self):
         """Drop what was made with the parameters as they were."""
         self.walk.forget()
+        self.bound = False
 
-    def ask(self, data: torch.Tensor, p: int, score: bool, precision: str, candidates: Optional[torch.Tensor] = None) -> Optional[tuple]:
+    def ask(self, data: torch.Tensor, p: int, score: bool, precision: str, candidates: Optional[torch.Tensor] = None, whole: bool = True) -> Optional[tuple]:
         """
         ``(log p(evidence, constraint) [batch], the next token's natural logs)`` under the first ``p`` tokens of the rows ``data``
-        (on the host; not ``score``: a marginal, no logs), or None where what stands below is not held.
+        (on the host; not ``score``: a marginal, no logs; ``whole``: whether the first is wanted), or None where what stands below is not held.
         """
         chain, state, n = self.chain, self.backend.state, self.chain.n
         if not state._prior_kept or state._prior_valid is None or data.size(0) * chain.scattered > LARGE:
@@ -289,13 +288,16 @@ class Walk:
             return None
         g = int(chain.score.group_of[p]) if score else None
         pc, dev = self.backend.pc, self.backend.device
+        if not self.bound:
+            self.walk.bind(pc.params, [layer.params for layer in pc.input_layer_group])
+            self.bound = True
         tokens = _NONE if g is None else state.token_table(g, chain.score.rows[g], precision)
-        total, rows, of = self.walk.ask(pc.params, [layer.params for layer in pc.input_layer_group], data.numpy(), p, table["mars"],
-                                        table["offset"], table["width"], tokens, _NONE if candidates is None else candidates, LARGE, SCORE_MOST)
+        total, rows, of = self.walk.ask(data.numpy(), p, table["mars"], table["offset"], table["width"], tokens, _NONE if candidates is None else candidates, LARGE,
+                                        SCORE_MOST, whole)
         if of is not None:                                              # (`rows`: the class weights, `of`: which a class of a sample has)
             B, prog, masses = of.size(1), self.backend.program(), state.masses(None)
             out = torch.empty(B, tokens.size(0), device = dev)
             score_group(out, tokens, rows, of[0], chain.score.rows_t[g], masses.table, torch.arange(B, device = dev), self.backend.token_classes,
                         PRECISIONS[precision], torch.tensor([p], device = dev), enumerated_args(prog, masses), rep = of[1])
             rows = out
-        return total * LN2, rows
+        return total, rows
