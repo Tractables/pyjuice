@@ -17,7 +17,7 @@ import pyjuice.nodes.distributions as dists
 from pyjuice.constraints.inference.dfa_exact.kernels import sum as lifted_sum
 from pyjuice.nodes import inputs, multiply, summate
 
-pytestmark = pytest.mark.usefixtures("wide_sums")                                  # (whatever the columns: the light kernel is light_sum_test.py's)
+pytestmark = pytest.mark.usefixtures("wide_sums", "by_the_passes")                                  # (whatever the columns: the light kernel is light_sum_test.py's)
 
 V = 3
 DEV = torch.device("cuda:0")

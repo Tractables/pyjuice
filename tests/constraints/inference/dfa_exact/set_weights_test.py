@@ -20,6 +20,8 @@ from pyjuice.constraints.inference.dfa_exact.kernels.transitions import host as 
 from pyjuice.constraints.inference.dfa_exact.kernels.transitions import tables as TT
 from pyjuice.constraints.inference.dfa_exact.queries import conditional as CO
 
+pytestmark = pytest.mark.usefixtures("by_the_passes")               # (the passes' own kernels: a plain chain's sessions have others)
+
 
 def _load(name):
     spec = importlib.util.spec_from_file_location(name, os.path.join(os.path.dirname(__file__), name + ".py"))

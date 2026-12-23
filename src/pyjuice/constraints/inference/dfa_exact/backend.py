@@ -20,6 +20,7 @@ from .compiled.layout import BoundaryLayout, build_layout
 from .compiled.tables import build_pc_tables, buffer_layout
 from .queries import chain as chains
 from .queries import prefix as prefixes
+from .queries import regions
 from .state import ExternalInputs, State
 
 
@@ -73,7 +74,7 @@ class DFAExactBackend(Backend):
                  tables: Dict[str, Any], token_classes: Optional[distributions.TokenClasses] = None, translation = None):
         self.pc = pc
         self.translation = translation
-        self._chain = self._prefixes = None         # (see `chain`, `prefixes`)
+        self._chain = self._prefixes = self._regions = None     # (see `chain`, `prefixes`, `regions`)
         self.device = pc.params.device
         pc.free_activation_buffers()                # queries use buffers of their own
         self.constraint = constraint
@@ -169,7 +170,7 @@ class DFAExactBackend(Backend):
 
     def to(self, device) -> None:
         device = torch.device(device)
-        self._chain = self._prefixes = None
+        self._chain = self._prefixes = self._regions = None
         if self.translation is not None:
             self.translation.to(device)
         self.product_rows = [tuple(t.to(device) for t in rows) for rows in self.product_rows]
@@ -335,9 +336,19 @@ class DFAExactBackend(Backend):
         return self._prefixes[0]
 
     @property
-    def no_prefixes(self) -> bool:
-        """Whether :attr:`prefixes` was found to be None."""
-        return self._prefixes is not None and self._prefixes[0] is None
+    def regions(self) -> Optional[regions.Circuit]:
+        """The circuit and the automaton as regions, whose values a session's questions make in a few launches (:mod:`.queries.regions`), or None where they are a plain chain
+        (:attr:`prefixes`) or not for these kernels (found out once, and again on another device)."""
+        if not (prefixes.ENABLED and regions.ENABLED) or self.prefixes is not None:
+            return None
+        if self._regions is None:
+            self._regions = (regions.Circuit.of(self),)
+        return self._regions[0]
+
+    @property
+    def by_passes(self) -> bool:
+        """Whether :attr:`prefixes` and :attr:`regions` were found to be None: every query is the passes'."""
+        return self._prefixes is not None and self._prefixes[0] is None and self._regions is not None and self._regions[0] is None
 
     def query_inputs(self, external: Optional[ExternalInputs]) -> Optional[ExternalInputs]:
         """What a query under a session's ``external`` inputs (or None) reads: those -- and on a translated PC the

@@ -1,0 +1,109 @@
+"""
+Any question about a plain chain under an automaton of many columns (``kernels/c/wide.cuh``, :mod:`pyjuice.constraints.inference.dfa_exact.queries.wide`): the sweeps' own tests, whose automata are taken
+for such ones here; then automata that are, of hundreds to thousands of states, against the same float64 sums.
+"""
+import pytest
+import torch
+
+import pyjuice.constraints as jc
+from pyjuice.constraints.inference.dfa_exact.queries import prefix
+
+from .prefix_test import DEV, Plain, random_automaton, strings
+from .sweep_test import (Truth, ask, questions, test_a_few_latents_have_it_all, test_a_part_far_behind, test_as_the_passes, test_candidates_of_an_automaton_that_tells_every_token, test_evidence_taken_back,  # noqa: F401
+                         test_exact_zeros, test_improbable_evidence, test_longer_than_a_launch, test_many_columns, test_many_samples, test_random_questions, test_ways_far_apart)
+
+
+OWN = {"test_automata_of_many_states", "test_in_every_order", "test_parameters_that_change", "test_what_the_passes_answer", "test_variables_alike_but_for_where_their_steps_begin"}
+
+
+@pytest.fixture(autouse = True)
+def of_many_columns(monkeypatch, request):
+    """No automaton is one of few columns, where the test is one of the sweeps'."""
+    if request.node.originalname not in OWN:
+        monkeypatch.setattr(prefix, "_by_columns", lambda *args: None)
+
+
+@pytest.mark.parametrize("H, S, dead", [(16, 300, 0.0), (64, 700, 0.5), (16, 3000, 0.7), (300, 400, 0.6), (1024, 300, 0.8)])
+def test_automata_of_many_states(H, S, dead):
+    """Hundreds to thousands of columns, most of them reached: levels of more steps than there are CTAs, samples at all columns and at a few of them side by side."""
+    chain = Plain([H] * 6, 60, seed = 5, block = 4)
+    dfa = random_automaton(60, S, 24, 6, dead = dead)
+    truth, cc = Truth(chain, dfa), jc.compile(dfa, chain.pc)
+    assert cc.backend.prefixes.columns is None and cc.backend.prefixes.sweeps()
+    g = torch.Generator().manual_seed(S)
+    with cc.decoder(precision = "fp32") as d:
+        for x, missing, targets in questions(dfa, chain.n, 2, 9, 4):
+            ask(d, truth, x, missing, targets, few = torch.randint(0, 60, (x.size(0), 20), generator = g))
+            assert not d._passes
+
+
+def test_in_every_order():
+    """Token by token from the left, from the right and in any order, one position asked for at a time: what is kept from the last question is what the next one needs."""
+    chain = Plain([32] * 8, 40, seed = 2, block = 8)
+    dfa = random_automaton(40, 500, 16, 3, dead = 0.3)
+    truth, n, x = Truth(chain, dfa), chain.n, strings(dfa, 3, chain.n, 1)
+    with jc.compile(dfa, chain.pc).decoder(precision = "fp32") as d:
+        for order in (list(range(n)), list(range(n))[::-1], [3, 4, 0, 7, 5, 1, 6, 2]):
+            missing = torch.ones(3, n, dtype = torch.bool)
+            for p in order:
+                ask(d, truth, x, missing, (torch.arange(n) == p)[None].expand(3, n))
+                assert not d._passes
+                missing[:, p] = False
+            ask(d, truth, x, missing, None)
+
+
+def test_parameters_that_change():
+    """New parameters, and ``reset``: nothing made with the old ones is read."""
+    chain = Plain([32] * 5, 40, seed = 2, block = 8)
+    dfa = random_automaton(40, 400, 16, 3, dead = 0.3)
+    x, cc = strings(dfa, 2, chain.n, 1), jc.compile(dfa, chain.pc)
+    missing = torch.arange(chain.n)[None].expand(2, -1) != 2
+    with cc.decoder(precision = "fp32") as d:
+        for seed in range(3):
+            g = torch.Generator(device = DEV).manual_seed(seed)
+            with torch.no_grad():
+                for p in [chain.pc.params] + [layer.params for layer in chain.pc.input_layer_group]:
+                    p.mul_(torch.rand(p.shape, device = DEV, generator = g) + 0.1)
+            d.reset()
+            ask(d, Truth(chain, dfa), x, missing, missing.clone())
+            assert not d._passes
+
+
+def test_what_the_passes_answer(monkeypatch):
+    """Questions of too many columns, too much memory or too much work, and those under gates, are the passes'."""
+    chain = Plain([16] * 6, 60, seed = 5)
+    x = torch.randint(0, 60, (2, 6), generator = torch.Generator().manual_seed(0))
+    missing = torch.arange(6)[None].expand(2, -1) != 3
+    more = jc.compile(random_automaton(60, 5000, 24, 6, dead = 0.0), chain.pc)
+    assert not more.backend.prefixes.sweeps()
+    dfa = random_automaton(60, 400, 24, 6, dead = 0.0)
+    truth, cc = Truth(chain, dfa), jc.compile(dfa, chain.pc)
+    for cc1, options, large in ((more, {}, None), (cc, dict(memory_budget = 1 << 16), None), (cc, {}, 1.0), (cc, {}, None)):
+        with monkeypatch.context() as m, cc1.decoder(precision = "fp32", **options) as d:
+            if large is not None:
+                m.setattr(prefix, "WIDE_LARGE", large)
+            if cc1 is cc:
+                ask(d, truth, x, missing, missing.clone())
+            else:
+                d.conditional(x, missing, targets = missing)
+            assert d._passes == (cc1 is more or bool(options) or large is not None)
+
+
+@pytest.mark.parametrize("H", [16, 64])
+def test_variables_alike_but_for_where_their_steps_begin(H, monkeypatch):
+    """Two variables, one after the other, whose steps lead to the same columns by the same tokens in the same order, but from others: 0 -> 0, 1 and 1 -> 0, then 0 -> 0 and 1 -> 1, 0 (what is made of a variable's
+    steps once is the next one's too, if these are the same)."""
+    monkeypatch.setattr(prefix, "_by_columns", lambda *args: None)
+    S, a1, b1, a2, b2, a3, b3, end, dead = range(9)
+    delta = torch.full((9, 3), dead)
+    for state, *to in ((S, a1, b1, dead), (a1, a2, b2, dead), (b1, dead, dead, a2), (a2, a3, dead, dead), (b2, dead, b3, a3), (a3, end, end, dead), (b3, dead, end, end)):
+        delta[state] = torch.tensor(to)
+    dfa, chain = jc.DFA(3, torch.arange(3), delta, S, [end]), Plain([H] * 4, 3, seed = 3, block = 8)
+    truth, x = Truth(chain, dfa), torch.cartesian_prod(*[torch.arange(3)] * 4)
+    with jc.compile(dfa, chain.pc).decoder(precision = "fp32") as d:
+        for k in range(15, -1, -1):
+            missing = torch.tensor([[bool(k >> t & 1) for t in range(4)]]).expand(len(x), 4)
+            ask(d, truth, x, missing, None)
+            if k:
+                ask(d, truth, x, missing, missing.clone())
+            assert not d._passes

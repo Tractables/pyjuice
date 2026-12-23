@@ -1,0 +1,307 @@
+"""
+Any circuit's questions region by region (``queries/regions.py``, ``kernels/c/regions.cuh``): against exact float64 sums and the passes over the layers, for
+trees of intervals of any shape, sessions of questions of any kind, values far apart or 0, and what the kernels leave to the passes.
+"""
+
+import pytest
+import torch
+
+import pyjuice as juice
+import pyjuice.constraints as jc
+import pyjuice.nodes.distributions as dists
+from pyjuice.constraints.inference.dfa_exact.queries import prefix, regions
+from pyjuice.nodes import inputs, multiply, summate
+
+from .prefix_test import DEV, INF, close, random_automaton, strings
+from .strong_check_test import Float64Reference
+from .sweep_test import questions
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason = "the kernels run on a GPU")
+
+
+# -------------------------------------------------------------------------------------------------
+# Circuits
+# -------------------------------------------------------------------------------------------------
+
+def compiled(root, seed, perturbation = 3.0):
+    torch.manual_seed(seed)
+    root.init_parameters(perturbation = perturbation)
+    return juice.compile(root, verbose = False, precision = "fp32").to(DEV)
+
+
+def leaf(t, H, V, block):
+    return inputs(t, num_node_blocks = H // block, dist = dists.Categorical(num_cats = V))
+
+
+def halves(n, H, V, block = 4, seed = 0, over = True, sizes = None):
+    """A binary tree: a sum over every interval, over the product of its halves' (``over``: over a variable's input too). ``sizes(i, j)``: an interval's latents (``H``)."""
+    of = sizes or (lambda i, j: H)
+    with juice.set_block_size(block):
+        def node(i, j, N):
+            if j == i + 1:
+                x = leaf(i, N, V, block)
+                return summate(multiply(x), num_node_blocks = N // block) if over else x
+            m, K = (i + j) // 2, of(i, j)
+            return summate(multiply(node(i, m, K), node(m, j, K)), num_node_blocks = N // block)
+        m, K = n // 2, of(0, n)
+        root = summate(multiply(node(0, m, K), node(m, n, K)), num_node_blocks = 1, block_size = 1)
+    return compiled(root, seed)
+
+
+def around(n, H, V, block = 4, seed = 0):
+    """A tree of products of up to three: a variable in the middle of every interval, and the sums over what is left and right of it."""
+    with juice.set_block_size(block):
+        def node(i, j, top = False):
+            m, parts = (i + j) // 2, []
+            parts = ([node(i, m)] if m > i else []) + [leaf(m, H, V, block)] + ([node(m + 1, j)] if j > m + 1 else [])
+            return summate(multiply(*parts), num_node_blocks = 1 if top else H // block, **(dict(block_size = 1) if top else {}))
+        root = node(0, n, True)
+    return compiled(root, seed)
+
+
+def four(H, V, block = 4, seed = 0):
+    """Products of four and of three children, listed out of order, that share what they fold."""
+    with juice.set_block_size(block):
+        x = [leaf(t, H, V, block) for t in range(6)]
+        s = lambda *of: summate(multiply(*of), num_node_blocks = H // block)
+        a, b = s(x[0], x[1]), s(x[3], x[4])
+        root = summate(multiply(b, a, x[5], x[2]), multiply(x[2], a, s(x[4], x[3], x[5])), multiply(s(x[2], b), a, x[5]), num_node_blocks = 1, block_size = 1)
+    return compiled(root, seed)
+
+
+def pd(n, H, V, seed = 0, **options):
+    torch.manual_seed(seed)
+    return compiled(juice.structures.PD(data_shape = (n,), num_latents = H, split_intervals = 1, input_node_params = {"num_cats": V}, **options), seed)
+
+
+def left_to_right(n, H, V, seed = 0):
+    """A sum over every prefix, each over the last one's times the next variable: a chain the other way round."""
+    with juice.set_block_size(4):
+        pre = summate(multiply(leaf(0, H, V, 4)), num_node_blocks = H // 4)
+        for t in range(1, n):
+            here = multiply(pre, leaf(t, H, V, 4))
+            pre = summate(here, num_node_blocks = H // 4) if t < n - 1 else summate(here, num_node_blocks = 1, block_size = 1)
+    return compiled(pre, seed)
+
+
+CIRCUITS = {
+    "halves": lambda s: halves(8, 16, 30, seed = s),
+    "halves of inputs": lambda s: halves(7, 32, 30, block = 8, seed = s, over = False),
+    "sizes": lambda s: halves(9, 0, 30, seed = s, sizes = lambda i, j: [4, 24, 8, 12, 64][(3 * i + j) % 5]),
+    "around": lambda s: around(9, 16, 30, seed = s),
+    "four": lambda s: four(8, 30, seed = s),
+    "intervals": lambda s: pd(7, 16, 30, seed = s),
+    "many intervals": lambda s: pd(10, 8, 30, seed = s, block_size = 4),
+    "shared products": lambda s: pd(6, 8, 30, seed = s, block_size = 2, structure_type = "prod_dominated", max_prod_block_conns = 2),
+    "left to right": lambda s: left_to_right(7, 16, 30, seed = s),
+    "two": lambda s: halves(2, 8, 30, seed = s),
+    "wide": lambda s: halves(5, 256, 30, block = 32, seed = s),
+}
+
+
+def ask(d, ref, x, missing, targets, tol = 2e-5, few = None):
+    """One question of a session against the reference: the rows, the log marginal, and those of ``few`` candidates."""
+    if targets is None:
+        close(d.marginal(x, missing), ref.inside(x.to(DEV), missing.to(DEV)).view(-1), tol)
+        return
+    total, all_rows = ref.conditionals(x.to(DEV), missing)
+    want = all_rows[targets[missing].to(all_rows.device)]
+    rows, logz = d.conditional(x, missing, targets = targets, return_log_marginal = True)
+    of = targets.nonzero().tolist()
+    each = total[[b for b, _ in of]]
+    size = each.abs().clamp(max = 1e4)[:, None]
+    close(rows, want, tol, size = size)
+    close(logz, each if logz.numel() == len(of) else total, tol)
+    if few is not None:
+        some, V = d.conditional(x, missing, targets = targets, candidates = few), rows.size(1)
+        pick = torch.stack([few.expand(x.size(0), few.size(-1))[b] if few.dim() < 3 else few[b, t] for b, t in of]).to(DEV).long()
+        pick = torch.where((pick >= 0) & (pick < V), pick, -1)
+        close(some, torch.where(pick < 0, -INF, want.gather(1, pick.clamp(min = 0))), tol, size = size)
+
+
+# -------------------------------------------------------------------------------------------------
+# The answers
+# -------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("seed", [0, 1, 2, 3])
+@pytest.mark.parametrize("circuit", list(CIRCUITS))
+def test_random_questions(circuit, seed, monkeypatch):
+    """Sessions of questions of every kind, the samples' evidence and targets their own."""
+    monkeypatch.setattr(prefix, "SCORE_MOST", -1 if seed == 3 else 1 << 60)
+    pc = CIRCUITS[circuit](seed)
+    n, V = pc.num_vars, 30
+    dfa = random_automaton(V, [5, 9, 12, 20][seed], [4, 9, 16, 30][seed], [17, 11, 12, 13][seed], dead = [0.3, 0.1, 0.4, 0.2][seed], initial = [0, 3, 0, 5][seed])
+    ref, g = Float64Reference(pc, dfa, n), torch.Generator().manual_seed(seed)
+    with jc.compile(dfa, pc).decoder(precision = "fp32") as d:
+        for q, (x, missing, targets) in enumerate(questions(dfa, n, [1, 4, 7, 3][seed], 14, seed + 10)):
+            few = torch.randint(-1, V + 3, [(11,), (x.size(0), 5), (x.size(0), n, 37)][q % 3], generator = g)
+            ask(d, ref, x, missing, targets, few = few)
+            assert not d._passes
+
+
+@pytest.mark.parametrize("circuit", ["halves", "sizes", "around", "four", "intervals", "wide"])
+@pytest.mark.parametrize("zeros, far", [(0.6, False), (0.9, False), (0.7, True)])
+def test_exact_zeros(circuit, zeros, far):
+    """Parameters and probabilities of tokens that are 0, most of them: what no way leads to is impossible, not improbable -- also beside numbers a hundred bits under the others (``far``)."""
+    pc, g = CIRCUITS[circuit](5), torch.Generator(device = DEV).manual_seed(5)
+    with torch.no_grad():
+        for p, small in [(pc.params, 60.0)] + [(layer.params, 70.0) for layer in pc.input_layer_group]:
+            p[torch.rand(p.shape, device = DEV, generator = g) < zeros] = 0.0
+            p[torch.rand(p.shape, device = DEV, generator = g) < (0.3 if far else 0.0)] *= 2.0 ** -small
+    dfa = random_automaton(30, 8, 6, 9, dead = 0.1)
+    ref = Float64Reference(pc, dfa, pc.num_vars)
+    with jc.compile(dfa, pc).decoder(precision = "fp32") as d:
+        for x, missing, targets in questions(dfa, pc.num_vars, 4, 12, 11):
+            ask(d, ref, x, missing, targets)
+            assert not d._passes
+
+
+@pytest.mark.parametrize("circuit", ["halves", "halves of inputs", "around", "four", "intervals", "wide"])
+@pytest.mark.parametrize("gap", [40.0, 75.0, 100.0])
+def test_kinds_far_apart(circuit, gap):
+    """Nodes of two kinds, side by side, that never meet but at the root, those of odd numbers behind by ``gap`` bits a token: far under the numbers beside them, and all there is where a token comes that the
+    others lack."""
+    pc = CIRCUITS[circuit](3)
+    with torch.no_grad():
+        for ns in {ns.get_source_ns() for ns in pc.root_ns if ns.is_sum() and ns.num_nodes > 1}:
+            a, b = ns._param_range
+            child, node = (torch.arange(k, device = DEV) % 2 for k in (ns.ch_block_size, ns.block_size))
+            pc.params[a:b].view(-1, ns.ch_block_size, ns.block_size).mul_(child[:, None] == node)
+        for layer in pc.input_layer_group:
+            for ns in layer.nodes:
+                a, b = ns._param_range
+                p = layer.params[a:b].view(-1, 30)
+                p[1::2] *= 2.0 ** -gap
+                p[::2, 7] = 0.0
+    n, dfa = pc.num_vars, random_automaton(30, 6, 5, 2, dead = 0.0)
+    ref, g = Float64Reference(pc, dfa, n), torch.Generator().manual_seed(0)
+    x = torch.randint(0, 7, (5, n), generator = g)
+    x[0, -1] = x[1, n // 2] = x[2, 0] = 7
+    with jc.compile(dfa, pc).decoder(precision = "fp32") as d:
+        for order in (range(n), torch.randperm(n, generator = g).tolist()):
+            missing = torch.ones(5, n, dtype = torch.bool)
+            for p in order:
+                ask(d, ref, x, missing, missing.clone())
+                assert not d._passes
+                missing[:, p] = False
+            ask(d, ref, x, missing, None)
+            total = ref.inside(x.to(DEV), missing.to(DEV)).view(-1)
+            assert float(total[:3].max()) < -gap / 1.5 and torch.isfinite(total[:3]).any()
+
+
+@pytest.mark.parametrize("precision", ["bf16", "tf32", "fp32"])
+@pytest.mark.parametrize("circuit", [lambda: pd(9, 32, 200), lambda: halves(12, 64, 200, block = 16), lambda: around(13, 32, 200, block = 8)])
+def test_as_the_passes(circuit, precision, monkeypatch):
+    """What the passes over the layers say, whichever answers."""
+    pc = circuit()
+    n, V = pc.num_vars, 200
+    dfa = random_automaton(V, 20, 12, 3)
+    cc, asked, out = jc.compile(dfa, pc), list(questions(dfa, n, 6, 16, 5)), []
+    for on in (True, False):
+        monkeypatch.setattr(regions, "ENABLED", on)
+        with cc.decoder(precision = precision) as d:
+            out.append([d.marginal(x, m) if t is None else d.conditional(x, m, targets = t, return_log_marginal = True) for x, m, t in asked])
+            assert d._passes != on
+    for a, b in zip(*out):
+        for u, v in zip(*[(w,) if torch.is_tensor(w) else w for w in (a, b)]):
+            assert torch.equal(torch.isfinite(u), torch.isfinite(v))
+            on = torch.isfinite(u)
+            assert float((u[on] - v[on]).abs().max()) < (1e-4 if precision == "fp32" else 6e-3)
+
+
+def test_what_is_made_again():
+    """A question asked again makes nothing, one whose evidence changed in one variable what stands inside the regions over it and beside the others, and what nothing is observed of, inside a region
+    or beside it, is made once a session."""
+    pc = halves(8, 16, 30)
+    dfa = random_automaton(30, 6, 5, 2, dead = 0.0)
+    ref, x = Float64Reference(pc, dfa, 8), strings(dfa, 1, 8, 3)
+    with jc.compile(dfa, pc).decoder(precision = "fp32") as d:
+        def asked(missing, targets):
+            ask(d, ref, x, missing, targets)
+            return d._sweep.sweep.levels
+        none = torch.ones(1, 8, dtype = torch.bool)
+        only = lambda t: (torch.arange(8) == t)[None]
+        assert asked(none, only(0)) > 0
+        assert asked(none, only(0)) == 0
+        some = none.clone()
+        some[0, 7] = False
+        assert asked(some, only(0)) == 8                                # (inside x7, [7, 8), [6, 8), [4, 8), then beside [0, 4), [0, 2), [0, 1), x0)
+        assert asked(some, only(0)) == 0
+        assert asked(some, only(1)) == 4                                # (inside x0, [0, 1), which nothing took yet; beside [1, 2), x1)
+        assert asked(some, only(0)) == asked(some, only(1)) == 0
+        assert asked(none, only(0)) == 0                                # (what stands beside a region with nothing observed there is made once a session, too)
+        assert asked(none, only(7)) == 6                                # (inside [0, 2), [0, 4), which nothing took yet; beside [4, 8), [6, 8), [7, 8), x7)
+        assert asked(none, only(7)) == 0
+        assert asked(some, only(4)) == 6                                # (inside x7, [7, 8), [6, 8), and beside [4, 8) at once; then beside [4, 6), [4, 5), x4)
+
+
+def test_many_samples():
+    """More rows and targets than there are blocks for them."""
+    pc = halves(6, 16, 30)
+    dfa = random_automaton(30, 14, 12, 5, dead = 0.1)
+    ref = Float64Reference(pc, dfa, 6)
+    with jc.compile(dfa, pc).decoder(precision = "fp32") as d:
+        for x, missing, targets in questions(dfa, 6, 120, 5, 3, others = False):
+            ask(d, ref, x, missing, targets)
+            assert not d._passes
+
+
+def test_what_the_passes_answer(monkeypatch):
+    """A question that takes more memory than the session may, or more work than the kernels are for, is the passes'; and either may answer the next one of a session."""
+    pc = halves(6, 32, 30)
+    dfa = random_automaton(30, 9, 8, 5, dead = 0.1)
+    ref, asked = Float64Reference(pc, dfa, 6), list(questions(dfa, 6, 3, 10, 3))
+    cc = jc.compile(dfa, pc)
+    def session(by, turn = lambda k: None, **options):
+        with cc.decoder(precision = "fp32", **options) as d:
+            for k, q in enumerate(asked):
+                turn(k)
+                ask(d, ref, *q)
+                assert d._passes == by(k)
+            return d
+    session(lambda k: True, memory_budget = 1 << 16)
+    most = []
+    session(lambda k: False)
+    with cc.decoder(precision = "fp32") as d:
+        for q in asked:
+            ask(d, ref, *q)
+            most.append(d._sweep.sweep.work)
+    for large in (max(most), 1):
+        with monkeypatch.context() as m:
+            m.setattr(regions, "LARGE", large)
+            session(lambda k: large == 1)
+    session(lambda k: k % 3 == 1, lambda k: monkeypatch.setattr(regions, "ENABLED", k % 3 != 1))
+
+
+def test_parameters_that_change():
+    """After ``reset`` a session's answers are of the parameters as they are."""
+    pc = around(7, 16, 30)
+    dfa = random_automaton(30, 9, 8, 3, dead = 0.1)
+    cc, asked = jc.compile(dfa, pc), list(questions(dfa, 7, 2, 5, 6))
+    with cc.decoder(precision = "fp32") as d:
+        for k in range(2):
+            ref = Float64Reference(pc, dfa, 7)
+            for q in asked:
+                ask(d, ref, *q)
+                assert not d._passes
+            with torch.no_grad():
+                pc.params[torch.rand(pc.params.shape, device = DEV) < 0.5] *= 3.0
+                for layer in pc.input_layer_group:
+                    layer.params[torch.rand(layer.params.shape, device = DEV) < 0.5] *= 0.5
+            d.reset()
+
+
+def test_which_circuits(monkeypatch):
+    """A tree of products of a node of every child; not a chain, one of soft evidence, latents that are no fours, or of a variable's inputs in two groups, nor an automaton of many columns."""
+    any_ = lambda pc, V = 30: jc.compile(jc.DFA.anything(V), pc).backend.regions
+    assert any_(halves(4, 8, 30)) is not None and any_(pd(4, 8, 30)) is not None
+    assert any_(juice.compile(juice.structures.HMM(seq_length = 5, num_latents = 8, num_emits = 30), verbose = False, precision = "fp32").to(DEV)) is None
+    with juice.set_block_size(2):
+        odd = summate(multiply(*[summate(multiply(leaf(t, 6, 30, 2)), num_node_blocks = 3) for t in range(3)]), num_node_blocks = 1, block_size = 1)
+        two = summate(multiply(*[summate(multiply(leaf(t, 4, 30, 2)), num_node_blocks = 2) for t in (0, 1)]), multiply(*[leaf(t, 4, 30, 2) for t in (0, 1)]), num_node_blocks = 1, block_size = 1)
+        x = [inputs(t, num_node_blocks = 2, dist = dists.SoftEvidenceCategorical(num_cats = 30)) for t in range(3)]
+        soft = summate(multiply(summate(multiply(x[0], x[1]), num_node_blocks = 2), x[2]), num_node_blocks = 1, block_size = 1)
+    for root in (odd, two, soft):
+        assert any_(compiled(root, 0)) is None
+    monkeypatch.setattr(regions, "COLUMNS", 8)
+    assert jc.compile(random_automaton(30, 40, 20, 1, dead = 0.0), halves(6, 8, 30)).backend.regions is None

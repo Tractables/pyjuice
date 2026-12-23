@@ -11,7 +11,7 @@ import torch
 import pyjuice as juice
 import pyjuice.constraints as jc
 import pyjuice.nodes.distributions as dists
-from pyjuice.constraints.inference.dfa_exact.queries import prefix
+from pyjuice.constraints.inference.dfa_exact.queries import prefix, wide
 from pyjuice.nodes import inputs, multiply, summate
 from pyjuice.parameterizations import BlockScale
 
@@ -21,15 +21,23 @@ DEV = torch.device("cuda:0")
 INF = float("inf")
 
 
+@pytest.fixture(autouse = True)
+def by_the_walks(monkeypatch):
+    """(The sweeps, which answer any question, have tests of their own: ``sweep_test``, ``wide_test``.)"""
+    monkeypatch.setattr(prefix, "TABLES", 0)
+    monkeypatch.setattr(wide, "COLUMNS", 0)
+
+
 # -------------------------------------------------------------------------------------------------
 # Chains, automata, the truth
 # -------------------------------------------------------------------------------------------------
 
 class Plain:
     """``sizes[t]`` latents beside variable ``t`` of ``V`` values; ``sums[t]``, ``leaves[t]``: the sum over them (the root's for
-    ``t = 0``) and their input nodes. ``edges(t, node blocks, child blocks)``: the blocks a sum connects (all of them)."""
+    ``t = 0``) and their input nodes. ``edges(t, node blocks, child blocks)``: the blocks a sum connects (all of them); ``gate(t)``: how one is
+    gated (None: not at all)."""
 
-    def __init__(self, sizes, V, block = 4, tied = True, seed = 0, edges = None, first = "leaf", perturbation = 3.0, ends = "product"):
+    def __init__(self, sizes, V, block = 4, tied = True, seed = 0, edges = None, first = "leaf", perturbation = 3.0, ends = "product", gate = lambda t: None):
         torch.manual_seed(seed)
         self.n, self.V, self.sums, self.leaves = len(sizes), V, [], []
         below, leaf0, sum0 = None, None, None
@@ -47,6 +55,8 @@ class Plain:
                     here = multiply(leaf, below) if first == "leaf" else multiply(below, leaf)
                 blocks = sizes[t - 1] // block if t else 1
                 some = {} if edges is None else dict(edge_ids = edges(t, blocks, H // block))
+                if gate(t) is not None:
+                    some["parameterization"] = gate(t)
                 if t and tied and edges is None and sum0 is not None and (sum0.num_nodes, sum0.num_ch_nodes) == (sizes[t - 1], H):
                     below = sum0.duplicate(here, tie_params = True)
                 else:
@@ -431,7 +441,7 @@ def test_many_rows_and_a_wide_automaton():
 def test_which_circuits():
     any_ = lambda pc, V: jc.compile(jc.DFA.anything(V), pc).backend.prefixes
     assert any_(juice.compile(juice.structures.HMM(seq_length = 5, num_latents = 8, num_emits = 6), verbose = False, precision = "fp32").to(DEV), 6) is not None
-    with juice.set_block_size(4):                                                                       # gates, soft evidence, a tree, latents three by three
+    with juice.set_block_size(4):                                                                       # gated sums; soft evidence, a tree, latents three by three
         leaf = inputs(1, num_node_blocks = 2, dist = dists.Categorical(num_cats = 6))
         below = summate(multiply(leaf), num_node_blocks = 2, parameterization = BlockScale(ch_block_size = 2))
         gated = summate(multiply(leaf.duplicate(0), below), num_node_blocks = 1, block_size = 1)
@@ -440,7 +450,7 @@ def test_which_circuits():
     pd = juice.structures.PD(data_shape = (4,), num_latents = 4, split_intervals = 1, input_node_params = {"num_cats": 6})
     for root in (gated, soft, pd):
         root.init_parameters()
-        assert any_(juice.compile(root, verbose = False, precision = "fp32").to(DEV), 6) is None
+        assert (any_(juice.compile(root, verbose = False, precision = "fp32").to(DEV), 6) is not None) == (root is gated)
     assert any_(Plain([4, 4], 6, block = 2).pc, 6) is None
 
 

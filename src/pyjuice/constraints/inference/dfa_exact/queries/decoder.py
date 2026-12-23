@@ -35,9 +35,10 @@ decoding left to right, the call at ``t`` reads the block after ``t`` alone of t
 is moved once instead of by every call.
 
 Two kinds of circuit have shorter ways, by kernels of their own, for the calls they answer; what the passes left for the next
-call then stays as it is. A chain of latents over a sample's slots (the Codpular HMM: :mod:`.chain`) needs no pass at all. Along
-the prefixes of a plain chain (an HMM: :mod:`.prefix`) every call after the first needs what the first one kept once, and a few
-launches.
+call then stays as it is. A chain of latents over a sample's slots (the Codpular HMM: :mod:`.chain`) needs no pass at all. Nor does
+a plain chain (an HMM: :mod:`.prefix`) under an automaton of few states, whatever is observed and asked for: a call walks along it
+once, over the variables between what changed since the last one and what it asks for. Under any other automaton a call about the token
+after a prefix needs what the first one, by the passes, kept once, and a few launches.
 """
 
 from __future__ import annotations
@@ -147,7 +148,8 @@ class DFAExactDecoder(Decoder):
     free device memory, else :data:`~pyjuice.constraints.inference.dfa_exact.prior_pool.PRIOR_MEMORY_SHARE` of that
     memory. Below their total, the values a call reads are kept and the others evicted and
     computed again when read: left to right, every segment of the suffixes is computed once as decoding enters it
-    (about one forward pass more a session) -- the answers the same, bit for bit.
+    (about one forward pass more a session) -- the answers the same, bit for bit. A plain chain's values, where they would take more
+    than the budget, are not kept by its own kernels: the passes answer.
     """
 
     remembers = True
@@ -165,7 +167,8 @@ class DFAExactDecoder(Decoder):
         self._regions = None                        # see `_region_tables`
         self._layouts = {}                          # batch size -> (sum offsets, sum widths) as int64 arrays
         self._aranges = {}                          # batch size -> its rows' identity parents (see `_identity`)
-        self._walk = None                           # a plain chain's prefixes, as far as its queries came (`_along_prefixes`)
+        self._walk = None                           # a plain chain's prefixes, as far as its queries came (`_along_chain`)
+        self._sweep = None                          # ... and what is kept for its other questions
         self._passes = True                         # whether the passes over the layers answered the last call
 
     def __enter__(self) -> "DFAExactDecoder":
@@ -190,25 +193,43 @@ class DFAExactDecoder(Decoder):
             self._external.forget()
         if self._walk:
             self._walk.forget()
+        if self._sweep:
+            self._sweep.forget()
 
     def _remember(self, data: torch.Tensor, missing: torch.Tensor):
         if self._passes:                                        # (what kernels of their own answered is no call to continue)
             super()._remember(data, missing)
 
-    def _along_prefixes(self, data: torch.Tensor, missing: torch.Tensor, targets: Optional[torch.Tensor], precision: str,
-                        storage: str, external, candidates: Optional[torch.Tensor] = None) -> Optional[tuple]:
-        """A query of a plain chain about the token after every row's prefix, or a marginal of prefixes (``targets``: None), by
-        kernels of their own (:meth:`.prefix.Walk.ask`), or None: the passes' to answer -- as the first query is, which leaves
-        what the kernels read."""
-        if external is not None or self._previous is None or self.cc.backend.no_prefixes or missing.dim() != 2 or data.shape != missing.shape:
+    def _along_chain(self, data: torch.Tensor, missing: torch.Tensor, targets: Optional[torch.Tensor], precision: str, storage: str, external,
+                     candidates: Optional[torch.Tensor] = None, whole: bool = True) -> Optional[tuple]:
+        """A query of a plain chain, or of a circuit of few latents, by kernels of its own (:mod:`.prefix`, :mod:`.regions`; ``targets``: None for a marginal; ``whole``: whether the log marginal is wanted), or None: the passes' to answer.
+        About the token after every row's prefix, or the prefixes' own probability, where the passes left what stands below (:meth:`.prefix.Walk.ask`); about anything else, and where they have
+        not come yet, a sweep (:meth:`.prefix.Sweep.answer`)."""
+        be, gates = self.cc.backend, None
+        if be.by_passes or missing.dim() != 2 or data.shape != missing.shape or candidates is not None and candidates.size(2) == 0:
             return None
-        p = prefix.length_of(missing.numpy(), None if targets is None else host_mask(targets, *missing.shape, "targets"), candidates)
-        if p is None or self._walk is None and self.cc.backend.prefixes is None:
+        chain = be.prefixes or be.regions
+        if chain is None or chain.columns is None and not isinstance(chain, prefix.Chain):
             return None
-        check(self.cc.backend, data, precision, storage)
-        if self._walk is None:
-            self._walk = prefix.Walk(self.cc.backend, self.cc.backend.prefixes)
-        out = self._walk.ask(data, p, targets is not None, precision, candidates)
+        if external is not None:                                # (gates alone: sweeps under them)
+            gates = external.gates
+            if gates is None or external.layers or external.batch not in (1, data.size(0)) or chain.gated() is None:
+                return None
+        if targets is not None and (targets.shape != missing.shape or targets.device.type != "cpu"):
+            targets = torch.from_numpy(host_mask(targets, *missing.shape, "targets"))
+        p = None if self._previous is None or gates is not None or not isinstance(chain, prefix.Chain) else prefix.length_of(missing.numpy(), None if targets is None else targets.numpy(), candidates)
+        if p is None and not chain.sweeps():
+            return None
+        check(be, data, precision, storage)
+        out = None
+        if p is not None:
+            if self._walk is None:
+                self._walk = prefix.Walk(be, chain)
+            out = self._walk.ask(data, p, targets is not None, precision, candidates, whole)
+        if out is None and chain.sweeps():
+            if self._sweep is None:
+                self._sweep = prefix.Sweep(be, chain, self._memory_budget, gates)
+            out = self._sweep.answer(data, missing, targets, precision, candidates, whole)
         self._passes = out is None
         return out
 
@@ -231,7 +252,7 @@ class DFAExactDecoder(Decoder):
         session, external = self._chain(external, missing, None)
         if session is not None:
             return marginal(be, data, missing, precision, storage = storage, external = session)
-        found = self._along_prefixes(data, missing, None, precision, storage, external)
+        found = self._along_chain(data, missing, None, precision, storage, external)
         if found is not None:
             return found[0][:, None]
         held, keep, compact, carry = self._reuse(data, missing, None, precision, storage, marginal = True,
@@ -253,7 +274,7 @@ class DFAExactDecoder(Decoder):
         if session is not None:
             return conditional(be, data, missing, targets, precision, return_log_marginal = return_log_marginal,
                                candidates = candidates, storage = storage, external = session)
-        found = self._along_prefixes(data, missing, missing if targets is None else targets, precision, storage, external, candidates)
+        found = self._along_chain(data, missing, missing if targets is None else targets, precision, storage, external, candidates, return_log_marginal)
         if found is not None:
             return (found[1], found[0]) if return_log_marginal else found[1]
         held, keep, compact, carry = self._reuse(data, missing, targets, precision, storage, marginal = False,

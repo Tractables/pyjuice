@@ -41,12 +41,14 @@ class Cells:
     :ivar shape: storage owner -> ``(node gates, child gates)``
     :ivar size: the cells of a row
     :ivar layers: the gated sum layers, by gated layer index (the PC's order)
+    :ivar scopes: per layer, the intervals ``(a, b)`` (boundaries) of its node groups' scopes, each once
     """
 
     base: dict
     shape: dict
     size: int
     layers: list
+    scopes: list
 
 
 def cells(pc) -> Cells:
@@ -63,7 +65,8 @@ def cells(pc) -> Cells:
                     _, Nk, Ck = ns.parameterization.tensor_shapes(owner, 1)[0]
                     base[owner], shape[owner] = size, (Nk, Ck)
                     size += Nk * Ck
-    return Cells(base, shape, size, layers)
+    ends = [[ns.scope.to_list() for ns in layer.nodes] for layer in layers]
+    return Cells(base, shape, size, layers, [list({(min(vs), max(vs) + 1): None for vs in of}) for of in ends])
 
 
 def edge_tables(layout: Cells, layer, nids: torch.Tensor, cids: torch.Tensor, elem_first: int, dev) -> dict:
@@ -273,21 +276,24 @@ def session_inputs(pc, layout: Cells, value) -> SessionGates:
         raise ValueError(f"`sum_external_params`' values must be tensors [batch, node gates, child gates], got "
                          f"{type(first).__name__}.")
     batch = int(first.size(0))
-    given = checked_gates(pc, value, batch)
+    given = checked_gates(pc, value, batch, layout)
     return session_gates(pc, layout, {ns.parameterization.storage_owner(ns): t for ns, t in given.items()}, batch)
 
 
-def checked_gates(pc, value: dict, batch: int) -> dict:
-    """``{node group: its log gates}`` of ``sum_external_params``, checked against the PC, registered groups expanded."""
+def checked_gates(pc, value: dict, batch: int, layout: Optional[Cells] = None) -> dict:
+    """``{node group: its log gates}`` of ``sum_external_params``, checked against the PC, registered groups expanded (``layout``: the PC's cells, if at hand: a tensor
+    that is as they say is taken as it is)."""
     from pyjuice.layer.parameterized_sum_layer import validate_external_tensors
+    known, device = set(pc.external_params_nodes), pc.params.device
+    shapes = {} if layout is None else {owner: (batch, *shape) for owner, shape in layout.shape.items()}
     try:
         for key in value:
-            if not isinstance(key, str) and key not in pc.external_params_nodes:
+            if not isinstance(key, str) and key not in known:
                 raise AssertionError(f"`sum_external_params` names a node group with no external parameters in this "
                                      f"PC: {key}.")
         given = pc._expand_external_params_groups(dict(value), batch)
-        given = {ns: validate_external_tensors(ns, ns.parameterization, t, batch, pc.params.device,
-                                               require_contiguous = False)[0] for ns, t in given.items()}
+        given = {ns: t if type(t) is torch.Tensor and t.dtype is torch.float32 and t.shape == shapes.get(ns.parameterization.storage_owner(ns)) and t.device == device else
+                 validate_external_tensors(ns, ns.parameterization, t, batch, device, require_contiguous = False)[0] for ns, t in given.items()}
     except AssertionError as e:
         raise ValueError(str(e)) from None
     return given
@@ -297,23 +303,33 @@ def session_gates(pc, layout: Cells, owners: dict, batch: int, runs: tuple = ())
     """The gates of ``owners`` (storage owner -> its log gates [batch, node gates, child gates]; None where they are in
     ``runs``: ``(first cell, [batch, cells])``, those of several owners one after the other)."""
     layers = np.zeros(len(layout.layers), dtype = bool)
-    gated = []
+    gated, scopes = [], {}
     for k, layer in enumerate(layout.layers):
         on = [ns.parameterization.storage_owner(ns) in owners for ns in layer.nodes]
         if any(on) and not all(on):
             raise NotImplementedError(f"`sum_external_params` gates {sum(on)} of the {len(on)} gated node groups of a "
                                       f"sum layer: as in the library, a layer's nodes are gated all or none.")
         layers[k] = all(on)
-        gated += list(layer.nodes) if layers[k] else []
-    values = torch.zeros(batch, max(1, layout.size), dtype = torch.float32, device = pc.params.device)
-    for owner, t in owners.items():
-        if t is not None:
-            b0 = layout.base[owner]
-            values[:, b0:b0 + t[0].numel()] = t.reshape(batch, -1)
-    for b0, t in runs:
-        values[:, b0:b0 + t.size(1)] = t
-    scopes = sorted({(min(ns.scope.to_list()), max(ns.scope.to_list()) + 1) for ns in gated})
-    return SessionGates(values = values, batch = batch, layers = layers, scopes = scopes, nodes = gated)
+        if layers[k]:
+            gated += layer.nodes
+            scopes.update(dict.fromkeys(layout.scopes[k]))
+    if not runs and layout.base and all(owners.get(owner) is not None for owner in layout.base):
+        values = _in_one(batch, [owners[owner] for owner in layout.base])       # (all of them, in the order of their cells)
+    else:
+        values = torch.zeros(batch, max(1, layout.size), dtype = torch.float32, device = pc.params.device)
+        for owner, t in owners.items():
+            if t is not None:
+                b0 = layout.base[owner]
+                values[:, b0:b0 + t[0].numel()] = t.reshape(batch, -1)
+        for b0, t in runs:
+            values[:, b0:b0 + t.size(1)] = t
+    return SessionGates(values = values, batch = batch, layers = layers, scopes = sorted(scopes), nodes = gated)
+
+
+def _in_one(batch: int, gates: list) -> torch.Tensor:
+    """Log gates ``[batch, node gates, child gates]`` of several node groups, a new fp32 tensor [batch, cells]: one copy for them all."""
+    same = all(t.size(2) == gates[0].size(2) for t in gates)                    # (rows of one length: as they lie)
+    return torch.cat(gates if same else [t.reshape(batch, 1, -1) for t in gates], 1 if same else 2).to(torch.float32).reshape(batch, -1)
 
 
 def log_normalizers(pc, layout: Cells, gates: SessionGates) -> torch.Tensor:
