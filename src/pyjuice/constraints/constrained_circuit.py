@@ -275,9 +275,9 @@ class ConstrainedCircuit:
 
         **Per-sample inputs** -- the keyword arguments ``pc(x, ...)`` takes for the PC's layers: the soft evidence of
         ``SoftEvidenceCategorical`` input nodes (``categorical_evidence_logp``, with ``soft_evidence_cat_ids`` and
-        ``soft_evidence_value_mask``) and the gates of ``BlockScale`` sum nodes (``sum_external_params``) --
-        hold for the whole session: the decoder takes them, and every query in it runs under them, as ``pc(x, ...)``
-        would::
+        ``soft_evidence_value_mask``) and the external tensors of ``BlockScale`` and ``LowRank`` sum nodes
+        (``sum_external_params``) -- hold for the whole session: the decoder takes them, and every query in it runs
+        under them, as ``pc(x, ...)`` would::
 
             with cc.decoder(categorical_evidence_logp = E) as decoder:     # E: [B or 1, n, V] log-weights
                 logp = decoder.marginal(x, missing)                        # log p(C, x_observed) under E
@@ -286,6 +286,14 @@ class ConstrainedCircuit:
         position with soft evidence takes the evidence's weights too: the constraint sees the same per-position
         distribution ``q(v) = p(v) w(v) / Z`` an observed token's value comes from; where a value mask is False, the
         position is marginalized under ``p(v) w(v)`` whatever ``x`` holds there (the library's ``log Z``).
+
+        Low-rank sums over ONE variable's input nodes may range over slots for a sample's candidates (as the token codes
+        of a Codpular HMM do) instead of tokens: ``soft_evidence_cat_ids`` [B or 1, variables, K] then says which token
+        every slot stands for (-1: none, impossible under the constraint) -- the constraint, ``x``, ``candidates`` and
+        the results are over tokens, however many slots the PC has::
+
+            with cc.decoder(sum_external_params = given, soft_evidence_cat_ids = ids) as decoder:    # given[ns] = (A, B)
+                logp = decoder.conditional(x[:, :t], targets = [t], candidates = ids)           # of x_t's K tokens
 
         :param options: ``allow_param_copy``, ``allow_bf16_params`` and ``allow_cudagraph`` for the
             :func:`pyjuice.fast_inference` scope; the per-sample inputs above; any other keyword (e.g. ``mask_id``,

@@ -14,6 +14,8 @@ import torch
 import pyjuice.constraints as jc
 from pyjuice.constraints.inference.dfa_exact import state as S
 
+pytestmark = pytest.mark.usefixtures("by_the_passes")               # (what a session reuses, to the bit)
+
 V = 3
 
 

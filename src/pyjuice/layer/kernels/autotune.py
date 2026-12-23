@@ -39,6 +39,8 @@ import triton
 from triton.runtime.errors import OutOfResources
 from typing import Optional
 
+from pyjuice.utils import kernel_launcher
+
 
 # Master switch, settable in code with `pyjuice.set_autotune(...)` or via PYJUICE_AUTOTUNE=0. When
 # off, every site uses its heuristic default and nothing is ever benchmarked -- the behaviour from
@@ -143,6 +145,16 @@ def best_of(candidates: list, warmup: int = 3, reps: int = 7, margin: Optional[f
     ``margin`` replaces `MARGIN` for this choice: 1.0 where the candidates compute the same bits -- nothing to keep
     reproducible -- and the faster is to be taken.
     """
+    recording, kernel_launcher.RECORDING = kernel_launcher.RECORDING, None      # (a launch site's: what is measured is not what it launches)
+    if recording is not None:
+        recording.fail("the tuner measured")
+    try:
+        return _best_of(candidates, warmup, reps, margin)
+    finally:
+        kernel_launcher.RECORDING = recording
+
+
+def _best_of(candidates: list, warmup: int, reps: int, margin: Optional[float]):
     first = [_median_time(run, 1, 1) for _, run in candidates]
     if all(t is None for t in first):
         return None

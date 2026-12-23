@@ -27,6 +27,7 @@ from ...kernels.prod import run_products as products
 from ...external_params import block_scale
 from ...kernels.compact import fresh_counts, fresh_order
 from ...kernels.sum import dense_sum, fused_sum, query_weights, stacked_weights
+from . import native
 from .plans import kept_plan
 
 
@@ -186,35 +187,72 @@ def run_forward(backend, bufs: dict, plan, x: torch.Tensor, missing: torch.Tenso
             layer(x.permute(1, 0), bufs["input_mars"], missing_mask = missing)
     prog.transitions(masses)
     stacks, kept = backend.state.weight_stacks()
+    bf16 = precision == "bf16"
+    params = query_weights(pc.params, stacks)                          # fp32 (a kept copy where stored below fp32)
+    frags = stacks if kept or bf16 else None
+    calls = plan.calls
+    if calls is None:
+        calls = plan.calls = native.forward_calls(prog, plan)
+    widths = scratch_widths(calls.temps, prog, B, compact)
+    temp = node_mars                                                   # no scratch rows: never read
+    if widths:
+        temp = backend.state.storage_view("product_scratch", max(num * widths[no] for no, num, _ in calls.temps))
+    G, elem_widths = len(backend.element_regions), lay["element_widths"]
 
-    for si in range(len(plan.steps)) if plan.busy is None else plan.busy:      # (the others run nothing)
-        kind, prod_index, layers = plan.steps[si]
-        elem_first = backend.element_regions[prod_index][0]
-        elem_width = lay["element_widths"][prod_index]
-        if kind == "prod":
-            for prior_stages, sample_stages, num_temps, temp_no in layers:
-                temp, temp_width = node_mars, 0                      # no scratch rows: never read
-                if num_temps > 0:
-                    temp_width = scratch_width(B, prog.temp_slots[temp_no], sample_stages, compact)
-                    temp = backend.state.storage_view("product_scratch", num_temps * temp_width)
-                if prior_stages:                                     # nothing observed in their scopes
-                    products(prior_stages, (temp, temp_width), prog, regions, element_mars, node_mars, masses,
-                             prog.no_evidence, None, elem_first, elem_width, 1, srcs, exact = True, sizes = plan.sizes)
-                if sample_stages:
-                    products(sample_stages, (temp, temp_width), prog, regions, element_mars, node_mars, masses,
-                             obs_class, live, elem_first, elem_width, B, srcs, exact = liveness is not None,
-                             compact = compact, succ_lists = succ_lists,
-                             hold = None if hold is None else hold["counts"], sizes = plan.sizes)
+    def launch(call, asked, count):
+        """One call of the pass (:class:`~.native.Calls`); ``asked``: None, or where a site being recorded says what it asks of the query's sizes; ``count``: None, or how many of
+        its items the call runs, as such a site is to see it."""
+        kind, prod_index, once_, *what = call
+        elem_first, elem_width, layout, lists = backend.element_regions[prod_index][0], elem_widths[prod_index], compact, succ_lists
+        if asked is not None:
+            asked.append((native.WIDTHS, [prod_index], None))
+            layout = None if compact is None else native.Asked(compact, asked)
+            lists = None if succ_lists is None else lambda: native.AskedLists(succ_lists(), asked)
+        if kind == "product":
+            la, cut, temp_no = what
+            cut = cut if count is None else cut.counted(count)
+            width = 0
+            if temp_no is not None:
+                width = widths[temp_no]
+                if asked is not None:
+                    asked.append((native.WIDTHS, [2 * G + temp_no], None))
+            if once_:                                                  # nothing observed in its scope
+                products([[(la, cut)]], (temp, width), prog, regions, element_mars, node_mars, masses, prog.no_evidence, None, elem_first, elem_width, 1, srcs, exact = True,
+                         sizes = plan.sizes)
+            else:
+                products([[(la, cut)]], (temp, width), prog, regions, element_mars, node_mars, masses, obs_class, live, elem_first, elem_width, B, srcs,
+                         exact = liveness is not None, compact = layout, succ_lists = lists, hold = None if hold is None else hold["counts"], sizes = plan.sizes)
+            return
+        block_size, num_edges, part = what
+        if count is not None:
+            part = (*part[:2], count, *part[3:])
+        if kind == "dense":
+            if once_:
+                _dense(backend, part, num_edges, block_size, prior["mars"], element_mars, params, prior["offset"], prior["width"], elem_first, elem_width, 1, None, stacks, kept,
+                       precision)
+            else:
+                _dense(backend, part, num_edges, block_size, node_mars, element_mars, params, lay["sum_offsets"], lay["sum_widths"], elem_first, elem_width, B, liveness, stacks, kept,
+                       precision, compact, hold if compact is not None else None)
+        elif once_:
+            _fused(prog, part, prior["mars"], element_mars, params, once, elem_first, elem_width, 1, None, block_size, dot, frags, bf16, plan.part_slots, None, gates, True)
         else:
-            for block_size, prior_parts, sample_parts in layers:
-                if prior_parts:
-                    _sums(backend, prior_parts, block_size, prior["mars"], element_mars, once, prior["offset"],
-                          prior["width"], elem_first, elem_width, 1, None, stacks, kept, precision, gates = gates,
-                          once = True, part_slots = plan.part_slots)
-                if sample_parts:
-                    _sums(backend, sample_parts, block_size, node_mars, element_mars, regions, lay["sum_offsets"],
-                          lay["sum_widths"], elem_first, elem_width, B, liveness, stacks, kept, precision, compact,
-                          gates = gates, hold = hold if compact is not None else None, part_slots = plan.part_slots)
+            _fused(prog, part, node_mars, element_mars, params, regions, elem_first, elem_width, B, liveness, block_size, dot, frags, bf16, plan.part_slots, layout, gates, False,
+                   hold if compact is not None else None)
+
+    sites = None if hold is not None else native.sites_for(prog, native.flags("up", prog, precision, frags, compact, masses, gates))
+    tables = sl = None
+    if sites is not None:
+        sl = succ_lists() if succ_lists is not None and calls.walks else None
+        tables = native.sizes(compact, native.widths(G, len(prog.temp_slots), elem_widths, None, widths, None), None, sl)
+
+    def given():
+        """The tensors of :data:`~.native.SLOTS`."""
+        lanes = liveness.lanes if liveness is not None and compact is None else None
+        return (node_mars, element_mars, temp, regions["offset"], regions["width"], None if compact is None else regions["slots"], None, None, None, None, None, None,
+                 srcs["mars"], srcs["offset"], srcs["width"], srcs["reg_prior"], None, None, None, None, obs_class, live,
+                 *((None,) * 3 if lanes is None else (lanes.perm, lanes.reg_first, lanes.reg_live)), *native.layout_slots(compact), None, *native.list_slots(sl), *native.mass_slots(prog, masses), *native.gate_slots(gates), params, *native.copies(stacks), None, None, None, None, None, None,
+                 *native.scratch_slots(prog))
+    native.run(sites, calls, compact, tables, given, launch)
     return masses
 
 
@@ -249,70 +287,62 @@ def kept_values(backend, plan, replan, forward, valid: torch.Tensor):
     return plan
 
 
-def scratch_width(B: int, temp_slots: int, sample_stages, compact) -> int:
-    """The width of a product layer's scratch rows (floats): a batch's blocks of ``temp_slots`` -- or ``compact`` (a
-    :class:`~...kernels.compact.CompactLayout`), the compact values of the folds ``sample_stages`` (lists of ``(launch,
-    cut)``, see :mod:`...kernels.prod`) compute per sample, or one sample's block kept once."""
-    if compact is None:
-        return _align(B * temp_slots)
-    ivs = [launch.out_ivs for launches in sample_stages for launch, _ in launches if launch.out_temp]
-    return compact.row_width(np.concatenate(ivs) if ivs else np.zeros(0, dtype = np.int64), temp_slots)
+def scratch_widths(temps, prog, B: int, compact) -> dict:
+    """The width of every product layer's scratch rows (floats), by the layer's number among those that have some (``temps``: :attr:`~.native.Calls.temps`): a batch's blocks of its
+    slots -- or ``compact`` (a :class:`~...kernels.compact.CompactLayout`), the compact values of the intervals it keeps per sample there, or one sample's block kept once."""
+    return {no: _align(B * prog.temp_slots[no]) if compact is None else compact.row_width(ivs, prog.temp_slots[no]) for no, _, ivs in temps}
 
 
-def _sums(backend, parts, block_size: int, nodes: torch.Tensor, element_mars: torch.Tensor, regions: dict, offsets,
-          widths, elem_first: int, elem_width: int, B: int, liveness, stacks: dict, kept: bool, precision: str,
-          compact = None, gates: Optional[dict] = None, once: bool = False, hold: Optional[dict] = None,
-          part_slots = ()):
-    """A sum layer's parts a query plan runs (``(dense runs, num_edges, fused)``: the runs ``(region, c0, blocks,
-    key)``, and None or ``(fused part, index list of its node blocks or None for all, count, where its most slots are
-    in ``part_slots``, intervals)``, see :func:`~.plans.query_plan`) into ``nodes`` -- ``node_mars``, or ``prior_mars`` with ``B`` 1 and no pruning
-    (``once``) -- whose sum regions ``regions`` (device tensors) and ``offsets`` / ``widths`` (host, a value per
-    region) describe. ``compact``: the query's :class:`~...kernels.compact.CompactLayout`, by which the rows are
-    compact -- a batch of one whose slots are the lanes (``regions``' ``slots``), every lane computed. ``gates``,
-    ``hold``: see :func:`run_forward`."""
-    prog, pc = backend.program(), backend.pc
-    params = query_weights(pc.params, stacks)       # fp32 (a kept copy where stored below fp32)
-    dot = PRECISIONS[precision]
-    for runs, num_edges, fused in parts:
-        for r, c0, blocks, key in runs:
-            region = (int(offsets[r]), int(widths[r]), prog.firsts[r])
-            ncols = B * prog.slots[r]
-            cols = None                                                  # every column live
-            keep = False
-            if compact is not None:                                      # a compact row's lanes, in order
-                ncols = int(compact.total[prog.reg_iv_all[r]])
-                if ncols == 0:
-                    continue
-                ident = compact.identity(ncols)
-                cols = (ident, ident, ncols)
-                fresh = hold["order"]().dense(int(prog.reg_iv_all[r]), ncols) \
-                    if hold is not None and hold["regions"][r] else None   # the lanes of the rows computing theirs
-                if fresh is not None:
-                    if fresh[2] == 0:
-                        continue
-                    cols, keep = fresh, True
-            elif liveness is not None and prune_dense(ncols, liveness.lanes.num_live(prog.reg_iv_host[r])):
-                cols = liveness.lanes.segment(prog.reg_iv_host[r], ncols)
-            stacked = None                                  # stacked if narrow enough and the copy is kept or reused
-            width = cols[2] if cols is not None else ncols                                # the product's columns
-            if key is not None and width <= STACK_MAX_COLUMNS[precision] and (kept or prog.stack_uses[key] > 1):
-                if key not in stacks:
-                    stacks[key] = stacked_weights(params, key[2], num_edges, block_size)
-                stacked = {c0: stacks[key]}
-            dense_sum(nodes, element_mars, params, {c0: blocks}, num_edges, block_size, region, elem_first,
-                      elem_width, ncols, dot, live = cols, stacked = stacked, bf16 = precision == "bf16",
-                      copies = stacks, keep = keep)
-        if fused is not None:
-            (nids, cids, pids, nb_reg, _, aliased, gate), sel, count, slots_at, ivs = fused
-            max_cols = B * part_slots[slots_at] if compact is None else compact.lanes(ivs)  # (its regions' most)
-            if max_cols == 0:
+def _dense(backend, runs, num_edges: int, block_size: int, nodes: torch.Tensor, element_mars: torch.Tensor, params: torch.Tensor, offsets, widths, elem_first: int, elem_width: int,
+           B: int, liveness, stacks: dict, kept: bool, precision: str, compact = None, hold: Optional[dict] = None):
+    """The dense ``runs`` (``(region, c0, blocks, key)``) of a sum layer's part a query plan runs (:func:`~.plans.query_plan`) into ``nodes`` -- ``node_mars``, or ``prior_mars`` with
+    ``B`` 1 and no pruning -- whose sum regions' rows are at ``offsets``, ``widths`` wide (host, a value per region). ``compact``: the query's
+    :class:`~...kernels.compact.CompactLayout`, by which the rows are compact -- every lane computed. ``hold``: see :func:`run_forward`."""
+    prog, dot = backend.program(), PRECISIONS[precision]
+    for r, c0, blocks, key in runs:
+        region = (int(offsets[r]), int(widths[r]), prog.firsts[r])
+        ncols = B * prog.slots[r]
+        cols = None                                                  # every column live
+        keep = False
+        if compact is not None:                                      # a compact row's lanes, in order
+            ncols = int(compact.total[prog.reg_iv_all[r]])
+            if ncols == 0:
                 continue
-            order = None                                # (some rows hold their values: their lanes left as they are)
-            if hold is not None and any(iv in hold["ivset"] for iv in ivs.tolist()):   # (a part's few intervals)
-                order = hold["order"]()
-            fused_sum(nodes, element_mars, params, nids, cids, pids, nb_reg,
-                      regions if order is None else dict(regions, slots = order.slots), elem_first, elem_width,
-                      B if compact is None else 1, block_size, max_cols = max_cols, precision = dot, aliased = aliased,
-                      liveness = liveness if compact is None else order, sel = None if sel is None else sel.tensor,
-                      count = count, gated = part_gates(gates, gate, compact, prog, once),
-                      frags = stacks if kept or precision == "bf16" else None, bf16 = precision == "bf16")
+            ident = compact.identity(ncols)
+            cols = (ident, ident, ncols)
+            fresh = hold["order"]().dense(int(prog.reg_iv_all[r]), ncols) \
+                if hold is not None and hold["regions"][r] else None   # the lanes of the rows computing theirs
+            if fresh is not None:
+                if fresh[2] == 0:
+                    continue
+                cols, keep = fresh, True
+        elif liveness is not None and prune_dense(ncols, liveness.lanes.num_live(prog.reg_iv_host[r])):
+            cols = liveness.lanes.segment(prog.reg_iv_host[r], ncols)
+        stacked = None                                  # stacked if narrow enough and the copy is kept or reused
+        width = cols[2] if cols is not None else ncols                                # the product's columns
+        if key is not None and width <= STACK_MAX_COLUMNS[precision] and (kept or prog.stack_uses[key] > 1):
+            if key not in stacks:
+                stacks[key] = stacked_weights(params, key[2], num_edges, block_size)
+            stacked = {c0: stacks[key]}
+        dense_sum(nodes, element_mars, params, {c0: blocks}, num_edges, block_size, region, elem_first,
+                  elem_width, ncols, dot, live = cols, stacked = stacked, bf16 = precision == "bf16",
+                  copies = stacks, keep = keep)
+
+
+def _fused(prog, part, nodes: torch.Tensor, element_mars: torch.Tensor, params: torch.Tensor, regions: dict, elem_first: int, elem_width: int, B: int, liveness, block_size: int, dot: str,
+           frags: Optional[dict], bf16: bool, part_slots, compact, gates: Optional[dict], once: bool, hold: Optional[dict] = None):
+    """The fused node blocks of a sum layer's part a query plan runs -- ``part``: ``(fused part, index list of its node blocks or None for all, count, where its most slots are in
+    ``part_slots``, intervals)`` -- into ``nodes`` (:func:`_dense`'s), whose sum regions ``regions`` (device tensors) describes. ``compact``: the query's layout, or None: the rows are a
+    batch of one whose slots are the lanes (``regions``' ``slots``). ``once``: the values kept once, for a batch of one."""
+    (nids, cids, pids, nb_reg, _, aliased, gate), sel, count, slots_at, ivs = part
+    max_cols = B * part_slots[slots_at] if compact is None else compact.lanes(ivs)  # (its regions' most)
+    if max_cols == 0:
+        return
+    order = None                                        # (some rows hold their values: their lanes left as they are)
+    if hold is not None and any(iv in hold["ivset"] for iv in ivs.tolist()):   # (a part's few intervals)
+        order = hold["order"]()
+    fused_sum(nodes, element_mars, params, nids, cids, pids, nb_reg,
+              regions if order is None else dict(regions, slots = order.slots), elem_first, elem_width,
+              B if compact is None else 1, block_size, max_cols = max_cols, precision = dot, aliased = aliased,
+              liveness = liveness if compact is None else order, sel = None if sel is None else sel.tensor,
+              count = count, gated = part_gates(gates, gate, compact, prog, once), frags = frags, bf16 = bf16)

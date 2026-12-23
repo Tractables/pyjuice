@@ -11,7 +11,7 @@ namespace tri {
 
 struct WIdx {              // an index table of either width
     const void* p;
-    int wide;
+    int wide, none;        // (`none`: 0, where there would be padding)
     __device__ __forceinline__ long long operator[](long long i) const {
         return wide ? reinterpret_cast<const long long*>(p)[i] : (long long)reinterpret_cast<const int*>(p)[i];
     }
@@ -19,7 +19,7 @@ struct WIdx {              // an index table of either width
 
 inline WIdx widx(const torch::Tensor& t) {
     TORCH_CHECK(t.scalar_type() == torch::kInt64 || t.scalar_type() == torch::kInt32, "index tables: int32 or int64");
-    return WIdx{t.data_ptr(), t.scalar_type() == torch::kInt64 ? 1 : 0};
+    return WIdx{t.data_ptr(), t.scalar_type() == torch::kInt64 ? 1 : 0, 0};
 }
 
 inline const int* i32(const torch::Tensor& t, const char* name) {

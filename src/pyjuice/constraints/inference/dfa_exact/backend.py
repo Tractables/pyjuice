@@ -14,10 +14,12 @@ import torch
 from ... import distributions
 from . import external_params
 from ...language.base import Constraint
-from ...structure import PCStructure, _runs
+from ...structure import PCStructure, _runs, analyze_structure
 from ..base import Backend
 from .compiled.layout import BoundaryLayout, build_layout
 from .compiled.tables import build_pc_tables, buffer_layout
+from .queries import chain as chains
+from .queries import prefix as prefixes
 from .state import ExternalInputs, State
 
 
@@ -41,7 +43,9 @@ class DFAExactBackend(Backend):
     (:meth:`TensorCircuit.free_activation_buffers`; its parameter flows are kept): its queries run in buffers of
     their own (:class:`~.state.State`). The PC allocates them again on its next own pass.
 
-    :ivar pc: the PC queries run on
+    :ivar pc: the PC queries run on: the user's, or its translation
+    :ivar translation: None, or how the user's PC, which has low-rank sums, became :attr:`pc`
+        (:class:`~.external_params.low_rank.Translation`)
     :ivar constraint: the constraint
     :ivar structure: the PC's :class:`~pyjuice.constraints.structure.PCStructure`
     :ivar automaton: the constraint's automaton
@@ -66,8 +70,10 @@ class DFAExactBackend(Backend):
     exact = True
 
     def __init__(self, pc, constraint: Constraint, structure: PCStructure, automaton, layout: BoundaryLayout,
-                 tables: Dict[str, Any], token_classes: Optional[distributions.TokenClasses] = None):
+                 tables: Dict[str, Any], token_classes: Optional[distributions.TokenClasses] = None, translation = None):
         self.pc = pc
+        self.translation = translation
+        self._chain = self._prefixes = None         # (see `chain`, `prefixes`)
         self.device = pc.params.device
         pc.free_activation_buffers()                # queries use buffers of their own
         self.constraint = constraint
@@ -78,6 +84,8 @@ class DFAExactBackend(Backend):
             sizes = np.bincount(layout.token_class.numpy(), minlength = automaton.num_classes)
             small = int(((sizes > 0) & (sizes <= ENUMERATE_MAX_TOKENS)).sum())
             enumerate_max = ENUMERATE_MAX_TOKENS if small >= ENUMERATE_MIN_FRACTION * automaton.num_classes else 0
+            if translation is not None and translation.tables:             # (a token's weight is a node's own there)
+                enumerate_max = 0
             token_classes = distributions.TokenClasses(layout.token_class, automaton.num_classes, enumerate_max,
                                                        host = layout.token_class.numpy(), device = self.device)
         self.token_classes = token_classes
@@ -138,22 +146,32 @@ class DFAExactBackend(Backend):
     @classmethod
     def build(cls, constraint: Constraint, pc, structure: PCStructure, report = None) -> "DFAExactBackend":
         automaton = constraint.automaton()
+        translation = external_params.low_rank.translate(pc, structure)
+        if translation is not None:
+            pc, structure = translation.pc, analyze_structure(translation.pc)
         layout = build_layout(automaton, structure.num_vars, device = pc.device, report = report)
         if report is not None:
             report.stage("the PC's tables", 1)
         tables = build_pc_tables(structure, layout, pc)
         if report is not None:
             report.advance()
-        return cls(pc, constraint, structure, automaton, layout, tables)
+        return cls(pc, constraint, structure, automaton, layout, tables, translation = translation)
 
     def rebind(self, pc, structure: PCStructure) -> "DFAExactBackend":
         """The same constraint on another PC with the same structure: the automaton, its layout and token classes are
         reused; only the PC's rows are read again (nothing guarantees that two circuits number their nodes alike)."""
+        translation = external_params.low_rank.translate(pc, structure)
+        if translation is not None:
+            pc, structure = translation.pc, analyze_structure(translation.pc)
         return DFAExactBackend(pc, self.constraint, structure, self.automaton, self.layout,
-                               build_pc_tables(structure, self.layout, pc), token_classes = self.token_classes)
+                               build_pc_tables(structure, self.layout, pc), token_classes = self.token_classes,
+                               translation = translation)
 
     def to(self, device) -> None:
         device = torch.device(device)
+        self._chain = self._prefixes = None
+        if self.translation is not None:
+            self.translation.to(device)
         self.product_rows = [tuple(t.to(device) for t in rows) for rows in self.product_rows]
         self.token_classes = self.token_classes.to(device)
         self.device = device
@@ -249,12 +267,20 @@ class DFAExactBackend(Backend):
     def external_inputs(self, inputs: Dict[str, Any]) -> ExternalInputs:
         """A decoder session's per-sample inputs (see :meth:`~pyjuice.constraints.ConstrainedCircuit.decoder`),
         checked against the PC by the input distributions that read them (their modules' ``check_inputs``), and the
-        gates of its gated sum nodes (``sum_external_params``, see :mod:`.external_params`)."""
-        inputs = dict(inputs)
+        gates of its gated sum nodes (``sum_external_params``, see :mod:`.external_params`) -- or, of a chain of latents,
+        the :class:`~.queries.chain.Session` whose kernels read them."""
+        session = None if self.chain is None else self.chain.session(inputs)
+        return self.general_inputs(inputs) if session is None else session
+
+    def general_inputs(self, inputs: Dict[str, Any]) -> ExternalInputs:
+        """:meth:`external_inputs` as the passes over the circuit's layers read them."""
+        inputs = dict(inputs) if self.translation is None else \
+            self.translation.session_inputs(inputs, self.token_classes.token_class.numel())
         gates = None
         if inputs.get("sum_external_params") is not None:
-            gates = external_params.block_scale.session_inputs(self.pc, self.program().gate_cells,
-                                                               inputs.pop("sum_external_params"))
+            given = inputs.pop("sum_external_params")
+            gates = given.gates(self.program().gate_cells) if isinstance(given, external_params.low_rank.Gates) else \
+                external_params.block_scale.session_inputs(self.pc, self.program().gate_cells, given)
         batches, layers, read, frees = set(), [], set(), []
         variables = np.zeros(self.n, dtype = bool)
         for k, layer in enumerate(self.pc.input_layer_group):
@@ -287,6 +313,44 @@ class DFAExactBackend(Backend):
         return ExternalInputs(inputs, max(evidence_batch, gate_batch), tuple(layers), variables, free = free,
                               free_host = None if free is None else free.cpu().numpy(), gates = gates,
                               observed = observed, scopes = scopes, evidence_batch = evidence_batch)
+
+    @property
+    def chain(self) -> Optional[chains.Chain]:
+        """The circuit and the automaton as a chain of latents, whose queries take a few launches (:mod:`.queries.chain`), or
+        None where they are none (found out once, and again on another device)."""
+        if self.translation is None or not chains.ENABLED:
+            return None
+        if self._chain is None:
+            self._chain = (chains.Chain.of(self),)
+        return self._chain[0]
+
+    @property
+    def prefixes(self) -> Optional[prefixes.Chain]:
+        """The circuit and the automaton as a plain chain, along whose prefixes a session decodes in a few launches
+        (:mod:`.queries.prefix`), or None where they are none (found out once, and again on another device)."""
+        if not prefixes.ENABLED:
+            return None
+        if self._prefixes is None:
+            self._prefixes = (prefixes.Chain.of(self),)
+        return self._prefixes[0]
+
+    @property
+    def no_prefixes(self) -> bool:
+        """Whether :attr:`prefixes` was found to be None."""
+        return self._prefixes is not None and self._prefixes[0] is None
+
+    def query_inputs(self, external: Optional[ExternalInputs]) -> Optional[ExternalInputs]:
+        """What a query under a session's ``external`` inputs (or None) reads: those -- and on a translated PC the
+        parameters the user's has now, with inputs of its own where the query has none (its low-rank sums'
+        distributions under their own parameters)."""
+        if self.translation is None or isinstance(external, chains.Session):
+            return external
+        if external is None and self.chain is not None and (session := self.chain.plain()) is not None:
+            return session
+        self.translation.refresh()
+        if external is None and self.translation.tables:
+            external = self.translation.no_inputs(self.general_inputs)
+        return external
 
     def marginal(self, data: torch.Tensor, missing_mask: Optional[torch.Tensor] = None,
                  precision: str = "fp32", storage: str = "auto",
@@ -342,11 +406,12 @@ def _structure_refusals(structure: PCStructure):
     kept = structure.__dict__.get("_dfa_exact_refusals")
     if kept is None:
         by_reason, vars_by_values = defaultdict(list), defaultdict(list)
+        slots = external_params.low_rank.slot_nodes(structure)          # (values that may stand for any tokens)
         for info in structure.nodes:
             why = _unsupported_reason(info.ns, info.kind)
             if why is not None:
                 by_reason[why].append(info.ns)
-            module = distributions.lookup(info.ns.dist) if info.kind == "input" else None
+            module = distributions.lookup(info.ns.dist) if info.kind == "input" and info.ns not in slots else None
             if module is not None:
                 key = (type(info.ns.dist).__name__, module.num_values(info.ns.dist))
                 vars_by_values[key].extend(info.ns.scope.to_list())

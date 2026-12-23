@@ -61,6 +61,7 @@ from pyjuice.constraints.inference.dfa_exact.kernels import sum as _lifted_sum
 from pyjuice.nodes import inputs, multiply, summate
 from pyjuice.nodes.distributions import Categorical, SoftEvidenceCategorical
 from pyjuice.nodes.methods.edge_constructors import block_sparse_rnd_blk_edge_constructor
+from pyjuice.parameterizations import LowRank
 
 
 DTYPE = torch.float32
@@ -133,11 +134,25 @@ def log_weighted_sum(Wt, X):
     return torch.log(out).reshape(Wt.size(0), *X.shape[1:]) + s
 
 
+def low_rank_scale(par, tensors) -> torch.Tensor:
+    """The log-scale [batch, nodes, children] of a :class:`~pyjuice.parameterizations.LowRank`'s external tensors, from
+    its definition, in float64."""
+    ts = [t.double() for t in tensors]
+    if par.form == "sum_exp":
+        S = torch.logsumexp(ts[0][:, :, None] + ts[1].transpose(1, 2)[:, None], dim = 3)
+    else:
+        S = 0.0
+        for k, term in enumerate(par.terms or (None,)):
+            cols = slice(None) if term is None or term.child_columns is None else list(term.child_columns)
+            S = S + ts[2 * k] @ ts[2 * k + 1][:, :, cols]
+    return S + ts[-1][:, None] if par.child_log_prior else S
+
+
 def node_weights(cc, ns, inputs, B):
-    """A sum node group's weights [num_nodes, num_ch_nodes] -- or, a gated one under ``sum_external_params``
+    """A sum node group's weights [num_nodes, num_ch_nodes] -- or, one with external parameters under ``sum_external_params``
     (``inputs``, as ``pc(x, ...)`` takes them), every sample's [B, num_nodes, num_ch_nodes]: ``theta[n, c] phi_b[n //
     node gate size, c // child gate size] / Z_b[n]``, from the gate tensor of the node group (or of its storage owner,
-    under tied gates)."""
+    under tied gates), or a low-rank one's ``theta[n, c] exp(S_b[n, c]) / Z_b[n]`` (:func:`low_rank_scale`)."""
     W = sum_weights(cc.pc, ns)
     gates = None if inputs is None else inputs.get("sum_external_params")
     ext = getattr(ns, "parameterization", None)
@@ -149,6 +164,9 @@ def node_weights(cc, ns, inputs, B):
     lphi = gates.get(ns, gates.get(ext.storage_owner(ns)))
     if lphi is None:
         return W
+    if isinstance(ext, LowRank):
+        Wb = torch.log(W.double())[None] + low_rank_scale(ext, lphi).expand(B, -1, -1)
+        return torch.nan_to_num(torch.softmax(Wb, dim = 2), nan = 0.0).to(DTYPE)       # (0: a node of no child left)
     lphi = (lphi[0] if isinstance(lphi, (tuple, list)) else lphi).double()
     gbs, gcbs = ext.gate_sizes(ns)
     rows = torch.arange(ns.num_nodes, device = W.device) // gbs
@@ -691,10 +709,10 @@ PC_KINDS = {
 
 
 def gate_sums(root, child_gate = lambda ns: ns.ch_block_size, tie_external = False, which = lambda ns: True,
-              node_gate = lambda ns: ns.block_size):
+              node_gate = lambda ns: ns.block_size, make = None):
     """Every sum node group of the circuit under ``root`` that ``which`` picks made gated, before it is compiled: a
     :class:`BlockScale` with ``node_gate(ns)`` nodes per node gate (default: one per node block) and
-    ``child_gate(ns)`` children per child gate."""
+    ``child_gate(ns)`` children per child gate -- or given the parameterization ``make(ns)``."""
     from pyjuice.parameterizations import BlockScale
     from pyjuice.nodes.parameterized_sum_nodes import ParameterizedSumNodes
     for ns in root:
@@ -702,7 +720,8 @@ def gate_sums(root, child_gate = lambda ns: ns.ch_block_size, tie_external = Fal
             ns.__class__ = ParameterizedSumNodes
             node = node_gate(ns)
             ns.parameterization = BlockScale(block_size = None if node == ns.block_size else node,
-                                             ch_block_size = child_gate(ns), tie_external = tie_external)
+                                             ch_block_size = child_gate(ns), tie_external = tie_external) \
+                if make is None else make(ns)
             ns.parameterization.validate_ns(ns)
     return root
 
@@ -833,6 +852,14 @@ def _build_pc(kind, n, V, seed, device, perturbation, input_dist, gates, **compi
         gate_sums(ns, **gates)
     ns.init_parameters(perturbation = perturbation)
     return juice.compile(ns, verbose = False, **compile_kwargs).to(device)
+
+
+@pytest.fixture
+def by_the_passes(monkeypatch):
+    """Every query by the passes over the layers, a plain chain's prefixes too (they have kernels of their own, whose answers
+    agree to float rounding: prefix_test.py)."""
+    from pyjuice.constraints.inference.dfa_exact.queries import prefix
+    monkeypatch.setattr(prefix, "ENABLED", False)
 
 
 @pytest.fixture(name = "build_pc")

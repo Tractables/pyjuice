@@ -11,6 +11,8 @@ import warnings
 
 import torch
 
+from pyjuice.utils.launches import seen
+
 ENABLE_CUDA_KERNELS = os.environ.get("PYJUICE_DISABLE_CUDA_KERNELS", "0") != "1"
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -34,11 +36,11 @@ def get_module():
         return None
     from pyjuice.utils.cuda_ext import jit_load
     try:
-        _module = jit_load("pyjuice_dfa_exact_cuda", sources = [os.path.join(_THIS_DIR, "fused_sum.cu"),
-                                                                os.path.join(_THIS_DIR, "liveness.cu"),
-                                                                os.path.join(_THIS_DIR, "walk.cu")],
-                           extra_cuda_cflags = ["-O3", f"-arch=sm_{cc[0]}{cc[1]}", "--use_fast_math", "-DNDEBUG"],
-                           verbose = False)
+        _module = seen(jit_load("pyjuice_dfa_exact_cuda", sources = [os.path.join(_THIS_DIR, "fused_sum.cu"),
+                                                                     os.path.join(_THIS_DIR, "liveness.cu"),
+                                                                     os.path.join(_THIS_DIR, "walk.cu")],
+                                extra_cuda_cflags = ["-O3", f"-arch=sm_{cc[0]}{cc[1]}", "--use_fast_math", "-DNDEBUG"],
+                                verbose = False), "fused_sum_cuda", "liveness_cuda", "liveness_wide_cuda", "ibtd_cuda")
     except Exception as e:
         warnings.warn(f"pyjuice CUDA kernel 'pyjuice_dfa_exact_cuda' failed to compile ({type(e).__name__}: {e}). "
                       f"The dfa_exact backend runs its Triton sum kernels instead.", RuntimeWarning)
@@ -65,10 +67,10 @@ def get_class_weights_module():
         return None
     from pyjuice.utils.cuda_ext import jit_load
     try:
-        _cw_module = jit_load("pyjuice_dfa_exact_class_weights_cuda",
-                              sources = [os.path.join(_THIS_DIR, "class_weights.cu")],
-                              extra_cuda_cflags = ["-O3", f"-arch=sm_{cc[0]}{cc[1]}", "--use_fast_math", "-DNDEBUG"],
-                              verbose = False)
+        _cw_module = seen(jit_load("pyjuice_dfa_exact_class_weights_cuda",
+                                   sources = [os.path.join(_THIS_DIR, "class_weights.cu")],
+                                   extra_cuda_cflags = ["-O3", f"-arch=sm_{cc[0]}{cc[1]}", "--use_fast_math", "-DNDEBUG"],
+                                   verbose = False), "cw_class_cuda")
     except Exception as e:
         warnings.warn(f"pyjuice CUDA kernel 'pyjuice_dfa_exact_class_weights_cuda' failed to compile "
                       f"({type(e).__name__}: {e}). The class weights run their Triton kernel instead.", RuntimeWarning)
@@ -141,3 +143,59 @@ def dense_live_arms(M: int, K: int, L: int):
             arms.append(c | (sp << 8))
     _dl_arms_cache[key] = arms
     return arms
+
+
+_ch_module = None
+_ch_attempted = False
+
+
+def get_chain_module():
+    """The queries of a constrained chain (``chain.cu``), its own extension, or None if it is unavailable (warns once): the
+    chain's queries then run as every other circuit's."""
+    global _ch_module, _ch_attempted
+    if _ch_attempted:
+        return _ch_module
+    _ch_attempted = True
+    if not ENABLE_CUDA_KERNELS or not torch.cuda.is_available():
+        return None
+    from torch.utils.cpp_extension import CUDA_HOME
+    cc = torch.cuda.get_device_capability()
+    if CUDA_HOME is None or cc < (8, 0):
+        return None
+    from pyjuice.utils.cuda_ext import jit_load
+    try:
+        _ch_module = jit_load("pyjuice_dfa_exact_chain_cuda", sources = [os.path.join(_THIS_DIR, "chain.cu")],
+                              extra_cuda_cflags = ["-O3", f"-arch=sm_{cc[0]}{cc[1]}", "-DNDEBUG"], verbose = False)
+    except Exception as e:
+        warnings.warn(f"pyjuice CUDA kernel 'pyjuice_dfa_exact_chain_cuda' failed to compile ({type(e).__name__}: {e}). "
+                      f"The dfa_exact backend runs a chain's queries as every other circuit's.", RuntimeWarning)
+        _ch_module = None
+    return _ch_module
+
+
+_px_module = None
+_px_attempted = False
+
+
+def get_prefix_module():
+    """Decoding along the prefixes of a plain chain (``prefix.cu``), its own extension, or None if it is unavailable (warns
+    once): those queries then run as every other."""
+    global _px_module, _px_attempted
+    if _px_attempted:
+        return _px_module
+    _px_attempted = True
+    if not ENABLE_CUDA_KERNELS or not torch.cuda.is_available():
+        return None
+    from torch.utils.cpp_extension import CUDA_HOME
+    cc = torch.cuda.get_device_capability()
+    if CUDA_HOME is None or cc < (8, 0):
+        return None
+    from pyjuice.utils.cuda_ext import jit_load
+    try:
+        _px_module = jit_load("pyjuice_dfa_exact_prefix_cuda", sources = [os.path.join(_THIS_DIR, "prefix.cu")],
+                              extra_cuda_cflags = ["-O3", f"-arch=sm_{cc[0]}{cc[1]}", "-DNDEBUG"], verbose = False)
+    except Exception as e:
+        warnings.warn(f"pyjuice CUDA kernel 'pyjuice_dfa_exact_prefix_cuda' failed to compile ({type(e).__name__}: {e}). "
+                      f"The dfa_exact backend decodes along prefixes as it answers every other query.", RuntimeWarning)
+        _px_module = None
+    return _px_module

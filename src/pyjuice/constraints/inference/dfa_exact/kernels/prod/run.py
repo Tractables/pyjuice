@@ -32,6 +32,15 @@ def _tile(cols: int) -> int:
     return min(256, max(16, host_next_power_of_2(cols)))
 
 
+def block_split(tiles: int, pairs: int, sms: int) -> tuple:
+    """``(split, group)`` of a ``block @ block`` launch of ``pairs`` (step, sample) pairs whose outputs have at most ``tiles`` tiles: over how many programs a pair's are
+    spread (:data:`BLOCK_BLOCK_PROGRAMS_PER_SM`), and how many each of them computes -- no group past the widest step's tiles."""
+    want = BLOCK_BLOCK_PROGRAMS_PER_SM * sms
+    split = 1 if tiles == 1 or pairs >= want else min(tiles, host_cdiv(want, pairs))
+    group = host_cdiv(tiles, max(1, split))
+    return host_cdiv(tiles, group), group
+
+
 def _flat_tile(lanes: int) -> int:
     """Lanes per program of a step whose output is flattened (sample, entry column, exit column)."""
     return min(512, max(128, host_next_power_of_2(lanes) // 8))
@@ -122,11 +131,11 @@ def run_products(stages, bufs, prog, regions, element_mars, node_mars, masses, o
         if succ_lists is None:
             return no_lists
         sl = succ_lists()
-        taken = sl.boundaries[launch.input_boundaries]
-        if not taken.any():
+        taken = sl.taken(launch.input_boundaries)
+        if taken == 0:
             return no_lists
         return dict(succ_start = sl.start, succ_count = sl.count, succ_use = sl.use, succ_entries = sl.entries,
-                    E = sl.num_entries, SUCC_LISTS = 2 if taken.all() else 1)
+                    E = sl.num_entries, SUCC_LISTS = taken)
     for launches in stages:
         for launch, cut in launches:
             form, kinds = launch.form, launch.kinds
@@ -208,12 +217,10 @@ def run_products(stages, bufs, prog, regions, element_mars, node_mars, masses, o
                 l_kind, r_kind, out_temp = kinds
                 steps, sel = launch.steps[0], cut.chunks[0][3]
                 ends = prog.iv_ends_np[launch.out_ivs]
-                rmax, cmax = int(compact.max_count[ends[:, 0]].max()), int(compact.max_count[ends[:, 1]].max())
+                rmax, cmax = compact.most(ends[:, 0]), compact.most(ends[:, 1])
                 TM, TN, TK, warps = compact_tiles(rmax, cmax)
                 tiles = host_cdiv(rmax, TM) * host_cdiv(cmax, TN)
-                split = min(tiles, host_cdiv(BLOCK_BLOCK_PROGRAMS_PER_SM * prog.num_sms, S * B))
-                group = host_cdiv(tiles, max(1, split))
-                split = host_cdiv(tiles, group)
+                split, group = block_split(tiles, S * B, prog.num_sms)
                 for first, size in grid_chunks(S * B * split, 0):
                     _block_block_compact_kernel[(size,)](
                         element_mars, node_mars, temp, prog.width_t, ivs.of, ivs.info, ivs.table, compact.off,
@@ -232,9 +239,7 @@ def run_products(stages, bufs, prog, regions, element_mars, node_mars, masses, o
                     TM, TN, TK, warps = cfg
                     assert TK == skip.tk and TM % skip.tm == 0 and TN % skip.tn == 0
                     tiles = host_cdiv(E_max, TM) * host_cdiv(X_max, TN)
-                    split = min(tiles, host_cdiv(BLOCK_BLOCK_PROGRAMS_PER_SM * prog.num_sms, S * B))
-                    group = host_cdiv(tiles, max(1, split))
-                    split = host_cdiv(tiles, group)                     # no group past the widest step's tiles
+                    split, group = block_split(tiles, S * B, prog.num_sms)
                     for first, size in grid_chunks(S * B * split, 0):
                         _block_block_kernel[(size,)](
                             element_mars, node_mars, temp, prog.width_t, ivs.of, ivs.info, ivs.table, live, steps,

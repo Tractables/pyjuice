@@ -25,6 +25,8 @@ def grid_chunks(count: int, axis: int):
     """``(first, size)`` of every launch that ``count`` programs along grid ``axis`` take: one launch, unless the
     count passes CUDA's limit there (each kernel adds ``first`` to its program id on that axis)."""
     limit = MAX_GRID[axis]
+    if count <= limit:
+        return [(0, count)] if count > 0 else []
     return [(first, min(limit, count - first)) for first in range(0, count, limit)]
 
 
@@ -333,6 +335,16 @@ def _logaddexp_tile(a, b):
 
 
 _PDL = {}
+
+
+def scratch(prog, name: str, size: int, zeros: bool = False) -> torch.Tensor:
+    """Int32 scratch of at least ``size`` on ``prog``'s device, kept as ``prog``'s ``name`` for the next launch (launches on one stream use it one after the other) and grown
+    as needed; ``zeros``: zeros when made, which every launch leaves zero."""
+    kept = getattr(prog, name, None)
+    if kept is None or kept.numel() < size:
+        kept = (torch.zeros if zeros else torch.empty)(max(size, 1 << 12), dtype = torch.int32, device = prog.dev)
+        setattr(prog, name, kept)
+    return kept
 
 
 def pdl_launch(dev: torch.device) -> bool:

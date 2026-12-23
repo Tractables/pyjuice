@@ -27,6 +27,8 @@ from pyjuice.constraints.inference.dfa_exact.kernels.live import liveness
 from pyjuice.constraints.inference.dfa_exact.queries import decoder as QD
 from pyjuice.utils.fast_inference import is_active
 
+pytestmark = pytest.mark.usefixtures("by_the_passes")               # (what a session reuses, to the bit)
+
 V = 3
 KINDS = {"hmm": 6, "pd": 8, "hand_left": 5, "left_linear": 6}                  # see conftest.py
 

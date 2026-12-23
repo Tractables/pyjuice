@@ -307,7 +307,7 @@ def fused_sum(node_mars: torch.Tensor, element_mars: torch.Tensor, params: torch
         ``(rows, regions, pids)``, each [num node blocks, num aliased] int32 (``rows`` within the region, ``-1`` for
         padding; ``pids`` as for ``cids``)
     :param liveness: None, or the query's :class:`~.live.Liveness` (its lane order covers the regions computed)
-    :param sel, count: None for every node block, or a query plan's int32 index list of them and its length
+    :param sel, count: None for every node block, or a query plan's int32 index list of them, and how many they are (None: every one)
     :param gated: None, or the gates of a gated layer's node blocks (:func:`~..queries.backend.forward.part_gates`):
         ``idx`` / ``a_idx`` (the edges' cells, as ``cids`` / the aliased children), the session's gates and normalizers
     :param frags: None, or where the CUDA kernel's fragment-ordered weights are kept (:func:`_cuda_fragments`)
@@ -315,7 +315,7 @@ def fused_sum(node_mars: torch.Tensor, element_mars: torch.Tensor, params: torch
         ``frags`` given)
     """
     num_blocks, num_edges = cids.shape
-    if sel is not None:
+    if count is not None:
         num_blocks = count
     tm, te, tb, warps, stages = _TILES[precision]
     TILE_M = min(tm, max(16, host_next_power_of_2(block_size)))

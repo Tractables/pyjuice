@@ -20,6 +20,7 @@
 #include <cooperative_groups.h>
 #include <c10/cuda/CUDAStream.h>
 #include <c10/cuda/CUDAException.h>
+#include "../../../../../utils/c/launch_note.cuh"
 
 #define LT 1024            // threads per CTA of the sweeps in global memory
 
@@ -40,7 +41,7 @@ struct LiveArgs {
     const int* ptr;        // [n, W + 1] per sample, ps apart (0: every sample's)
     const int* succ;       // ss apart
     const int* width;      // [n + 1]
-    int n, W, C, K, smax;
+    int n, W, C, K, smax, none;   // (`none`: 0, where there would be padding)
     long long ps, ss;
 };
 
@@ -267,7 +268,7 @@ void liveness_cuda(torch::Tensor live, torch::Tensor back, torch::Tensor obs_cla
     LiveArgs a{live.data_ptr<signed char>(), obs_class.data_ptr<int>(),
                homogeneous ? nullptr : next_col.data_ptr<int>(), delta.data_ptr<int>(),
                state_id.data_ptr<int>(), col_of_state.data_ptr<int>(), entry_ptr.data_ptr<int>(),
-               entry_succ.data_ptr<int>(), width.data_ptr<int>(), (int)n, (int)W, (int)C, (int)K, (int)smax,
+               entry_succ.data_ptr<int>(), width.data_ptr<int>(), (int)n, (int)W, (int)C, (int)K, (int)smax, 0,
                (long long)ps, (long long)ss};
     size_t smem = liveness_smem((int)n, (int)W, (int)smax);
     static size_t allowed[64] = {0};                    // per device, the largest dynamic shared memory set
@@ -278,8 +279,11 @@ void liveness_cuda(torch::Tensor live, torch::Tensor back, torch::Tensor obs_cla
         allowed[dev % 64] = smem;
     }
     auto stream = at::cuda::getCurrentCUDAStream();
+    PJ_NOTE(liveness_kernel, dim3(B, 2), dim3(LST), smem, false, a, back.data_ptr<signed char>());
     liveness_kernel<<<dim3(B, 2), LST, smem, stream>>>(a, back.data_ptr<signed char>());
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+    PJ_NOTE(liveness_and_kernel, dim3(B, (unsigned)n), dim3(256), 0, false, live.data_ptr<signed char>(), back.data_ptr<signed char>(),
+            width.data_ptr<int>(), (int)n, (int)W);
     liveness_and_kernel<<<dim3(B, (unsigned)n), 256, 0, stream>>>(live.data_ptr<signed char>(),
                                                                     back.data_ptr<signed char>(),
                                                                     width.data_ptr<int>(), (int)n, (int)W);
@@ -731,7 +735,7 @@ void liveness_wide_cuda(torch::Tensor live, torch::Tensor back, torch::Tensor ob
     LiveArgs a{live.data_ptr<signed char>(), obs_class.data_ptr<int>(),
                homogeneous ? nullptr : next_col.data_ptr<int>(), delta.data_ptr<int>(),
                state_id.data_ptr<int>(), col_of_state.data_ptr<int>(), entry_ptr.data_ptr<int>(),
-               entry_succ.data_ptr<int>(), width.data_ptr<int>(), (int)n, (int)W, (int)C, (int)K, 0,
+               entry_succ.data_ptr<int>(), width.data_ptr<int>(), (int)n, (int)W, (int)C, (int)K, 0, 0,
                (long long)ps, (long long)ss};
     auto stream = at::cuda::getCurrentCUDAStream();
     const int G = coop_ctas_per_sample(B);
@@ -742,6 +746,7 @@ void liveness_wide_cuda(torch::Tensor live, torch::Tensor back, torch::Tensor ob
         int ec = every_class ? 1 : 0;
         signed char* back_ptr = back.data_ptr<signed char>();
         void* fargs[] = {&a, &ec, &dense_from, &done};
+        PJ_NOTE_UNSEEN();
         C10_CUDA_CHECK(cudaLaunchCooperativeKernel((void*)liveness_coop_forward_kernel, dim3(G, B), dim3(LT), fargs, 0,
                                                    stream));
         const int* df = dense_from;
@@ -749,11 +754,15 @@ void liveness_wide_cuda(torch::Tensor live, torch::Tensor back, torch::Tensor ob
         C10_CUDA_CHECK(cudaLaunchCooperativeKernel((void*)liveness_coop_backward_kernel, dim3(G, B), dim3(LT), bargs, 0,
                                                    stream));
     } else {
+        PJ_NOTE(liveness_wide_forward_kernel, dim3(B), dim3(LT), 0, false, a, every_class ? 1 : 0);
         liveness_wide_forward_kernel<<<B, LT, 0, stream>>>(a, every_class ? 1 : 0);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
+        PJ_NOTE(liveness_wide_backward_kernel, dim3(B), dim3(LT), 0, false, a, back.data_ptr<signed char>(), every_class ? 1 : 0);
         liveness_wide_backward_kernel<<<B, LT, 0, stream>>>(a, back.data_ptr<signed char>(), every_class ? 1 : 0);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
+    PJ_NOTE(liveness_and_kernel, dim3(B, (unsigned)n), dim3(256), 0, false, live.data_ptr<signed char>(), back.data_ptr<signed char>(),
+            width.data_ptr<int>(), (int)n, (int)W);
     liveness_and_kernel<<<dim3(B, (unsigned)n), 256, 0, stream>>>(live.data_ptr<signed char>(),
                                                                     back.data_ptr<signed char>(),
                                                                     width.data_ptr<int>(), (int)n, (int)W);

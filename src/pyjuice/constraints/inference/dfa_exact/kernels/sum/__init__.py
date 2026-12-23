@@ -27,7 +27,7 @@ paths:
 from . import tile_rules, steps, fused_cuda, fused_forward, dense_common, dense_live, dense, fused_top_down, dense_top_down
 from .steps import gate_launch
 from .fused_forward import fused_sum
-from .dense_common import query_weights, sample_spans, stacked_weights
+from .dense_common import narrow, query_weights, sample_spans, stacked_weights
 from .dense import dense_groups, dense_sum
 from .fused_top_down import fused_sum_top_down
 from .dense_top_down import dense_sum_top_down, fill_dead_rows, per_sample_dense_sum_top_down

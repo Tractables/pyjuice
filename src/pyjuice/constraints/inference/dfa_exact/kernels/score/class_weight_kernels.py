@@ -18,7 +18,7 @@ from triton.language.extra.cuda import gdc_wait
 from pyjuice.utils.kernel_launcher import triton_jit
 from pyjuice.utils.util import host_cdiv
 
-from ..common import (pack_aligned, _block_ptr, _exit_width, _interval, _next_col, _logaddexp_tile, _slot, _tile_rows,
+from ..common import (pack_aligned, scratch, _block_ptr, _exit_width, _interval, _next_col, _logaddexp_tile, _slot, _tile_rows,
                       node_groups, node_tiles)
 from ..prod.launches import _lse_step_one_exp
 from ..prod_top_down.launches import _once, _out_flows_ptr, _parent_base, _parent_lane
@@ -385,8 +385,7 @@ def _long_walk(la, rows) -> bool:
     bounds = la.host["walk"].get("bounds")
     if bounds is None:
         bounds = la.host["walk"]["bounds"] = sorted(set(la.host["dests"][:, 0].tolist()))
-    walk = rows.walk
-    return max(walk[t] for t in bounds) >= CLASS_WEIGHT_CUDA_WALK
+    return rows.longest(bounds) >= CLASS_WEIGHT_CUDA_WALK
 
 
 def _class_weight_boundaries(prog) -> None:
@@ -448,8 +447,9 @@ def _class_weight_cuda(mod, la, tiles, height, cw, rows, prog, bufs, element_flo
     TN = fits[0]
     temp, once_iv = bufs
     count, start, columns = liveness.lists()
-    tab = torch.empty(st["T"] * B * lanes * longest, dtype = torch.int32, device = prog.dev)
-    cnt = torch.empty(st["T"] * B * lanes, dtype = torch.int32, device = prog.dev)
+    size, counts = st["T"] * B * lanes * longest, st["T"] * B * lanes
+    space = scratch(prog, "class_space", size + counts)
+    tab, cnt = space[:size], space[size:size + counts]
     mod.cw_class_cuda(cw["buf"], cw["col"], cw["K"], rows.count, rows.cls, rows.off, element_flows, temp_flows,
                       node_mars, prior["mars"], temp, prog.width_t, prog.intervals.of, prog.intervals.info,
                       prog.intervals.table, once_iv, *prog.class_lists(),

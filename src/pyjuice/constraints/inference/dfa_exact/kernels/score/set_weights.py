@@ -232,7 +232,7 @@ def set_weight_rows(prog, sw: SetWeights, liveness, col_pos: torch.Tensor, col_K
     if rep is not None:                                                      # (a class's row is its representative's)
         row = torch.where(on, row.gather(1, rep.clamp(min = 0)), -1)
         rep = rep.to(torch.int32).contiguous()
-    return ClassWeightRows(count = count.to(torch.int32), cls = cls, off = off, row = row.contiguous(), _host = None, _done = None, _groups = group_first.numel() - 1,
+    return ClassWeightRows(count = count.to(torch.int32), cls = cls, off = off, row = row.contiguous(), _wait = None, _groups = group_first.numel() - 1,
                            rep = rep, _read = (off.index_select(0, group_first).tolist(), int(count.max())))
 
 

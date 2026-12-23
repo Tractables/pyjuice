@@ -75,7 +75,7 @@ class SampleInputs:
     :ivar logz: [batch, rows] fp32, every row's ``log Z``: its masses are ``log sum_{v in c} p(v) w(v) - log Z`` (0
         where nothing weighs, the masses -inf -- or where they are unnormalized: a token there weighs ``p(v) w(v)``)
     :ivar token_logw: [batch, weight rows, K] fp32, ``log w`` of the first ``K`` tokens, or of ``token_ids``' (the
-        others weigh nothing)
+        others weigh nothing); None where a token's weight is a node's own (its module scores them, from ``data``)
     :ivar token_rows: int64 [nodes of the layer], every node's row of ``token_logw``
     :ivar batch: the inputs' batch size
     :ivar variables: int64, the PC's variables whose input nodes read them
@@ -295,12 +295,14 @@ class ByClass:
                        num_chunks = num_chunks, num_segments = ends.numel() + num_chunks)
 
 
-from . import categorical, softevi_categorical                                 # noqa: E402 (uses TokenClasses)
+from . import categorical, sample_categorical, softevi_categorical             # noqa: E402 (uses TokenClasses)
 
 #: the module of every supported input distribution, by exact type
 SUPPORTED = {Categorical: categorical, SoftEvidenceCategorical: softevi_categorical}
+#: ... and of those only a backend's own circuits have (:mod:`.sample_categorical`)
+INTERNAL = {sample_categorical.SampleCategorical: sample_categorical}
 
 
 def lookup(dist) -> Optional[object]:
-    """The module of ``dist``'s exact type in :data:`SUPPORTED`, or None."""
-    return SUPPORTED.get(type(dist))
+    """The module of ``dist``'s exact type in :data:`SUPPORTED` (or :data:`INTERNAL`), or None."""
+    return SUPPORTED.get(type(dist)) or INTERNAL.get(type(dist))

@@ -373,6 +373,23 @@ def check_normalizers(pc, layout, gates, reference, label):
     return worst
 
 
+@pytest.mark.parametrize("shared", [False, True])
+def test_a_gate_for_every_node_and_child(shared, gate_sums, reference):
+    """The finest gates (one per node and child) on sums whose copies are tied, their normalizers made together."""
+    n, B = 5, 3
+    torch.manual_seed(0)
+    ns = gate_sums(juice.structures.HMM(seq_length = n, num_latents = 8, num_emits = V), child_gate = lambda ns: 1,
+                   node_gate = lambda ns: 1)
+    ns.init_parameters(perturbation = 4.0)
+    pc = juice.compile(ns, verbose = False).to(DEV)
+    gates = make_gates(pc, 1 if shared else B)
+    cc, (data, missing) = jc.compile(CONSTRAINTS["contains"](), pc), evidence(n, B)
+    with cc.decoder(sum_external_params = gates, precision = "fp32") as decoder:
+        ins = dict(sum_external_params = gates)
+        assert_close(decoder.marginal(data, missing), reference.marginal(cc, data, missing, inputs = ins), n)
+        assert_rows_close(decoder.conditional(data, missing), reference.conditional(cc, data, missing, inputs = ins), n)
+
+
 @pytest.mark.parametrize("nats", [40, 60, 70, 80, 90, 95, 100, 110])
 def test_log_normalizers_across_the_exact_threshold(nats, build_pc, reference):
     """A gate each row's nodes have no edge in (block-sparse sums) ``nats`` above the row's others: the nodes' fp32
@@ -395,6 +412,21 @@ def test_log_normalizers_across_the_exact_threshold(nats, build_pc, reference):
                 raised += 1
     assert raised > 0
     check_normalizers(pc, layout, gates, reference, nats)
+
+
+def test_a_reset_session_reads_the_parameters_as_they_are(build_pc):
+    """``decoder.reset()`` after the parameters changed: the gates' normalizers are of the new ones."""
+    n, B = 6, 3
+    pc = gated_pc(build_pc, "hmm_untied")
+    gates, (data, missing) = make_gates(pc, B), evidence(n, B)
+    with jc.compile(CONSTRAINTS["anything"](), pc).decoder(sum_external_params = gates) as decoder:
+        for step in range(2):
+            assert_close(decoder.marginal(data, missing), pc(data, missing_mask = missing, sum_external_params = gates), n)
+            with torch.no_grad():
+                g = torch.Generator(device = DEV).manual_seed(step)
+                pc.params.mul_(torch.exp(torch.randn(pc.params.shape, device = DEV, generator = g)))
+                pc._normalize_parameters(pc.params)
+            decoder.reset()
 
 
 def test_children_in_another_order(reference):
@@ -575,12 +607,14 @@ def test_gates_checked_and_refused(build_pc):
 
 
 def test_unsupported_gates_refused_at_compile():
-    """LowRank sums cannot be compiled under a constraint."""
+    """Sums with external parameters of another kind (a user's own) cannot be compiled under a constraint."""
+    class OtherScale(LowRank):
+        pass
     x = [inputs(v, num_node_blocks = 2, block_size = 4, dist = dists.Categorical(num_cats = V)) for v in range(2)]
     root = summate(multiply(x[0], x[1]), num_node_blocks = 2, block_size = 4,
-                   parameterization = LowRank(rank = 2))
+                   parameterization = OtherScale(rank = 2))
     root = summate(multiply(root), num_node_blocks = 1, block_size = 1)
     root.init_parameters()
     pc = juice.compile(root, verbose = False).to(DEV)
-    with pytest.raises(Exception, match = "LowRank"):
+    with pytest.raises(Exception, match = "OtherScale"):
         jc.compile(jc.DFA.anything(V), pc)

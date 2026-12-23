@@ -21,21 +21,28 @@ import numpy as np
 import torch
 from numba import njit
 
+from pyjuice.utils.launches import on_device
+
 from .backend import forward as F
-from ..kernels.common import pack_aligned
 from ..kernels.compact import (STORAGES, compact_buffers, held_elsewhere, held_moves, partial_carry, query_layout,
                                regather_into, resolve_storage, worth_parking)
 from ..kernels.live import live_successors, liveness
-from ..kernels.score import (class_weight_rows, class_weight_walk, combine_set_weights, most_live_columns, score_group, score_tables,
+from ..kernels.score import (add_scores, class_weight_rows, class_weight_walk, combine_set_weights, most_live_columns, score_group, score_nodes,
+                             score_sample_tables, score_tables,
                              set_weight_lists, set_weight_rows, set_weights_always, set_weights_apply)
 from ..kernels.transitions import enumerated_args
+from . import chain
+from .opening import opening
 from .backend.plans import (PLANS_PER_POSITION, PLAN_CACHE_SIZE, per_sample_intervals, prior_regions, query_plan,
                     read_regions, scope_intervals, top_down_prior)
 from .backend.top_down import run_backward
 
 
 
-def _host_mask(mask: torch.Tensor, B: int, n: int, name: str) -> np.ndarray:
+def host_mask(mask: Optional[torch.Tensor], B: int, n: int, name: str = "missing_mask") -> np.ndarray:
+    """A mask [n] or [B, n] as bool [B, n] on the host (None: False everywhere)."""
+    if mask is None:
+        return np.zeros((B, n), dtype = bool)
     m = mask.detach().cpu().numpy().astype(bool)
     if m.ndim == 1:
         m = m[None, :].repeat(B, axis = 0)
@@ -47,10 +54,10 @@ def _host_mask(mask: torch.Tensor, B: int, n: int, name: str) -> np.ndarray:
 def _masks(missing_mask: Optional[torch.Tensor], targets: Optional[torch.Tensor], B: int, n: int):
     """``(missing, targets)``, bool [B, n] on the host: every missing position targeted by default; each target must
     be missing."""
-    missing = np.zeros((B, n), dtype = bool) if missing_mask is None else _host_mask(missing_mask, B, n, "missing_mask")
+    missing = host_mask(missing_mask, B, n)
     if targets is None:
         return missing, missing
-    tgt = _host_mask(targets, B, n, "targets")
+    tgt = host_mask(targets, B, n, "targets")
     if (tgt & ~missing).any():
         raise ValueError("Every target must be a missing position (marginalized in `missing_mask`).")
     return missing, tgt
@@ -179,30 +186,26 @@ def _column_rows(tgt, rank, pos):
 
 @njit(cache = True)
 def _host_evidence(miss, data, token_class):
-    """``(tokens, classes, missing, bad)`` of a query's evidence on the host (``miss`` bool [B, n], ``data`` [B, n]),
-    packed as int64 for its upload: every token (0 where missing), its class (``token_class``'s, -1 where missing;
-    int32, two to an int64) and the missing flags (bytes, eight to an int64), and the first observed position (flat)
-    whose token is not in the vocabulary (-1: none; a negative one counts from its end, as an index does)."""
+    """``(tokens, classes, missing, bad)`` of a query's evidence on the host (``miss`` bool [B, n], ``data`` [B, n]):
+    every token (int64, 0 where missing), its class (int32, ``token_class``'s, -1 where missing) and the missing flags
+    ([B, n] each, for their upload), and the first observed position (flat) whose token is not in the vocabulary (-1:
+    none; a negative one counts from its end, as an index does)."""
     B, n = miss.shape
     V = token_class.size
-    x = np.empty(B * n, dtype = np.int64)
-    cls = np.zeros((B * n + 1) // 2, dtype = np.int64)
-    m = np.zeros((B * n + 7) // 8, dtype = np.int64)
-    c32, m8 = cls.view(np.int32), m.view(np.uint8)
+    x, cls, m = np.empty((B, n), dtype = np.int64), np.empty((B, n), dtype = np.int32), np.empty((B, n), dtype = np.bool_)
     for b in range(B):
         for t in range(n):
-            i = b * n + t
+            m[b, t] = miss[b, t]
             if miss[b, t]:
-                x[i] = 0
-                c32[i] = -1
-                m8[i] = 1
+                x[b, t] = 0
+                cls[b, t] = -1
             else:
                 v = data[b, t]
                 k = v + V if v < 0 else v
                 if k < 0 or k >= V:
-                    return x, cls, m, i
-                x[i] = v
-                c32[i] = np.int32(token_class[k])
+                    return x, cls, m, b * n + t
+                x[b, t] = v
+                cls[b, t] = np.int32(token_class[k])
     return x, cls, m, -1
 
 
@@ -214,7 +217,7 @@ def _scope_ivs(td, external) -> np.ndarray:
     return kept[1]
 
 
-def _check(backend, data: torch.Tensor, precision: str, storage: str = "dense"):
+def check(backend, data: torch.Tensor, precision: str, storage: str = "dense"):
     if precision not in F.PRECISIONS:
         raise ValueError(f"`precision` must be one of {sorted(F.PRECISIONS)}, got {precision!r}.")
     if storage not in STORAGES:
@@ -282,7 +285,13 @@ def class_weights(backend, data: torch.Tensor, missing: torch.Tensor, positions:
         observed = observed | external.observed_under(prog, masses)
     # compact, a query needs its liveness even with nothing observed: every column is live, but only the regions it
     # computes per sample get rows (none, every value input-independent, inside fast_inference)
-    lv = liveness(prog, obs_class, B, succ) if observed.any() or storage != "dense" or succ is not None else None
+    # -- and with its lists, its class weights' rows and its layout's counts in one go where launches can be issued natively
+    always = set_weights_always(prog)
+    lv, rows = None, None
+    if (observed.any() or succ is not None or storage == "compact") and storage != "dense" and not always:
+        lv, rows = opening(prog, obs_class, B, succ, col_pos, col_K, col_first, group_first, backend.token_classes.stored_of_class) or (None, None)
+    if lv is None and (observed.any() or storage != "dense" or succ is not None):
+        lv = liveness(prog, obs_class, B, succ)
     # the class weights' rows, issued while the liveness runs -- they read its live pairs alone, and the layout below
     # waits for its counts (the lists with their ranks first, as the layout reads them: built once) --, unless a dense
     # query observing nothing may give the liveness up below (its rows then every column's, as they were)
@@ -290,8 +299,7 @@ def class_weights(backend, data: torch.Tensor, missing: torch.Tensor, positions:
     # on an automaton whose class weights go through the pairs' class sets whatever the storage (:mod:`..kernels.score.set_weights`), the query's lists first and its rows
     # from them: the lists by class, as large as every other table together at long lengths, are then not read at all. With nothing observed every column is live for
     # every sample, so a position's samples share their lists
-    sets, rows = None, None
-    always = set_weights_always(prog)
+    sets = None
     if always:
         if lv is not None and storage != "dense":
             lv.lists(rank = True)
@@ -424,16 +432,21 @@ def conditional(backend, data: torch.Tensor, missing_mask: Optional[torch.Tensor
         a position its value mask leaves free: missing too, so a target may be there)
     :returns: [rows, V], or [rows, k] with ``candidates``
     """
-    _check(backend, data, precision, storage)
+    check(backend, data, precision, storage)
     n, dev = backend.n, backend.device
     B = data.size(0)
+    external = backend.query_inputs(external)
     if external is not None and external.batch not in (1, B):
         raise ValueError(f"The decoder's per-sample inputs have a batch of {external.batch}: a query's must be the "
                          f"same (or theirs 1), got {B}.")
     if external is not None and external.free is not None:                 # (a decoder's queries have them already)
-        miss = np.zeros((B, n), dtype = bool) if missing_mask is None else _host_mask(missing_mask, B, n, "missing_mask")
+        miss = host_mask(missing_mask, B, n)
         missing_mask = torch.from_numpy(miss | external.free_host)
     miss, tgt = _masks(missing_mask, targets, B, n)                          # on the host: the query's one wait
+    if isinstance(external, chain.Session):
+        if external.serves(miss, tgt):
+            return external.conditional(data, miss, tgt, return_log_marginal, candidates)
+        external = external.general()
     V = backend.token_classes.token_class.numel()
     width = V if candidates is None else candidates.size(2)
     rank, M, positions = _target_rows(tgt)                                   # a target's row, the rows, positions
@@ -446,10 +459,11 @@ def conditional(backend, data: torch.Tensor, missing_mask: Optional[torch.Tensor
     groups, col, K, blocks = _layout(backend, positions, B)
     masses = backend.state.masses(external)                                  # (the query's, read twice)
     cols = [_sample_columns(masses, score, g, pos, B, prog) for g, pos, _ in groups]
-    # every row group's columns' rows (-1: a sample not targeting the position), with the layout, every row's (sample,
-    # position) under candidates, and the per-sample columns' positions and weights' offsets: in one copy
+    # every row group's columns' rows (-1: a sample not targeting the position) and positions, the per-sample columns' weights' offsets, every row's (sample,
+    # position) under candidates, the layout and the evidence: in one copy
     out_rows = [_column_rows(tgt, rank, pos) for _, pos, _ in groups]                         # column p * B + b
-    rows_bt = list(np.nonzero(tgt)) if candidates is not None else []          # every row's (sample, position)
+    offsets = [np.zeros(0, dtype = np.int64) if c is None else c[2] for c in cols]
+    rows_bt = [np.ascontiguousarray(a) for a in np.nonzero(tgt)] if candidates is not None else []          # every row's (sample, position)
     G = len(groups)
     ev = []
     if data.device.type == "cpu":                       # (a decoder's evidence, kept on the host): every token, and
@@ -457,51 +471,52 @@ def conditional(backend, data: torch.Tensor, missing_mask: Optional[torch.Tensor
         *ev, bad = _host_evidence(miss, data.numpy(), classes)
         if bad >= 0:
             raise IndexError(f"Token {int(data.view(-1)[bad])} is not in the vocabulary of {classes.size} tokens.")
-    arrays = [col, K, *out_rows, *(np.asarray(pos, dtype = np.int64) for _, pos, _ in groups), *rows_bt,
-              *(a for c in cols if c is not None for a in c[1:])]
-    lb = len(arrays)                                    # (the layout's blocks, then the evidence: the last three)
-    tables, starts = pack_aligned(arrays + list(blocks) + ev, np.int64)
-    tables = torch.from_numpy(tables).to(dev)
-    starts = starts.tolist()
-    piece = lambda i, size: tables[starts[i]:starts[i] + size]               # (pieces padded: their own lengths)
+    given = on_device([col, K, *blocks, *out_rows, *(pos for _, pos, _ in groups), *offsets, *rows_bt, *ev], dev)
+    out_rows, places, offsets = given[6:6 + G], given[6 + G:6 + 2 * G], given[6 + 2 * G:6 + 3 * G]
     cand = None
     if candidates is not None:                                                # every row's candidates, [M, k]
-        sb, st = starts[2 + 2 * G], starts[3 + 2 * G]
-        cand = candidates.to(dev)[tables[sb:sb + M], tables[st:st + M]].to(torch.int32).contiguous()
-    samples, i = [], 2 + 2 * G + len(rows_bt)
-    for c in cols:
-        samples.append(None if c is None else
-                       dict(nodes = c[0], row = masses.row, stride = masses.stride, lognorm = masses.lognorm,
-                            logw = masses.token_logw, offset = piece(i + 1, len(c[2])), width = masses.token_width,
-                            ids = masses.token_ids))
-        i += 0 if c is None else 2
+        cand = candidates.to(dev)[given[6 + 3 * G], given[7 + 3 * G]].to(torch.int32).contiguous()
+    samples = [None if c is None else
+               dict(nodes = c[0], row = masses.row, stride = masses.stride, lognorm = masses.lognorm,
+                    logw = masses.token_logw, offset = offset, width = masses.token_width, ids = masses.token_ids) for c, offset in zip(cols, offsets)]
     evidence = None
     if ev:                                              # (the last three arrays, [B, n] each)
-        j = len(starts) - 4
-        x = tables.as_strided((B, n), (n, 1), starts[j])
-        missing = tables.view(torch.bool).as_strided((B, n), (n, 1), 8 * starts[j + 2])
-        evidence = (x, tables.view(torch.int32).as_strided((B, n), (n, 1), 2 * starts[j + 1]))
+        x, classes_of, missing = given[-3:]
+        evidence = (x, classes_of)
     else:
         missing = F.missing_tensor(missing_mask, B, n, dev) if missing_mask is None or missing_mask.is_cuda else \
             torch.from_numpy(miss).to(dev)
     with torch.no_grad():
-        layout = (groups, (piece(0, n), piece(1, n), *(piece(lb + i, len(a)) for i, a in enumerate(blocks))))
         groups, _ = class_weights(backend, data, missing, positions, precision, held,
-                                  observed = (~miss).any(axis = 0), layout = layout, report = report,
+                                  observed = (~miss).any(axis = 0), layout = (groups, tuple(given[:6])), report = report,
                                   storage = storage, carry = carry, external = external, masses = masses,
                                   evidence = evidence)
-        if masses.token_ids is not None and cand is None:                   # top-k weights: only theirs are written
+        own = [None] * len(groups)                                          # (the nodes that have a table a sample)
+        if masses.tables is not None:
+            own = [masses.tables.columns(backend.input_range[0] + score.nodes[g][pos[0]]) for g, pos, *_ in groups]
+        if (masses.token_ids is not None or any(c is not None for c in own)) and cand is None:   # only the tokens with a
             out = torch.full((M, width), -float("inf"), device = dev)
         else:
             out = torch.empty(M, width, device = dev)
         log_marginal = torch.empty(M + 1, device = dev) if return_log_marginal else None
         enum = enumerated_args(prog, masses)
         for gi, ((g, pos, w, row, rep), sample) in enumerate(zip(groups, samples)):
-            out_row = piece(2 + gi, len(pos) * B)
+            out_row = out_rows[gi]
+            if own[gi] is not None:
+                every = own[gi].size == score.nodes[g].shape[1]
+                logz = score_sample_tables(out, w if every else w[:, own[gi]], row, score_nodes(prog, backend, g, pos, own[gi], every),
+                                           masses.tables, places[gi], out_row, backend.token_classes, cand)
+                if every:
+                    if log_marginal is not None:
+                        log_marginal[torch.where(out_row >= 0, out_row, M)] = logz
+                    continue
+                theirs = (out.clone(), logz)                                # (the position's other nodes: added below)
             table = backend.state.token_table(g, score.rows[g], precision)
             logz = score_group(out, table, w, row, score.rows_t[g], masses.table, out_row, backend.token_classes,
-                               F.PRECISIONS[precision], piece(2 + G + gi, len(pos)), enum, candidates = cand,
+                               F.PRECISIONS[precision], places[gi], enum, candidates = cand,
                                sample = sample, rep = rep)
+            if own[gi] is not None:
+                logz = add_scores(out, logz, *theirs, out_row)
             if log_marginal is not None:
                 log_marginal[torch.where(out_row >= 0, out_row, M)] = logz
     return (out, log_marginal[:M]) if return_log_marginal else out

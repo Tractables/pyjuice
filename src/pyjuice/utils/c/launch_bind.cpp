@@ -194,6 +194,11 @@ struct Launcher {
     PyObject* grid;
 };
 
+// Who is told of every launch while a launch site is recorded (`pyjuice.utils.launches`): (kernel, grid, values, what they ran as, how many)
+using Note = void (*)(PyObject*, PyObject*, PyObject* const*, PyObject* const*, Py_ssize_t);
+Note note = nullptr;
+const bool* underway = nullptr;                                      // whether a recording is
+
 PyObject *s_runtime, *s_enter, *s_exit, *s_calls, *s_run, *s_function, *s_packed, *one, *no_keywords;
 
 // The call (its `nargs` positional arguments, then the values of the keywords `kwnames`) handed to `fn(grid, args,
@@ -321,6 +326,7 @@ PyObject* fast_launch(Launcher* L, PyObject* const* args, Py_ssize_t nargs, PyOb
     PyObject* r = PyObject_Vectorcall(fn.p, call, static_cast<size_t>(9 + n), nullptr);
     if (r == nullptr) return nullptr;
     Py_DECREF(r);
+    if (underway != nullptr && *underway) note(kernel, grid, values, run, n);   // (a launch site being recorded: it raises nothing)
     Py_RETURN_NONE;
 }
 
@@ -369,7 +375,22 @@ PyObject* launcher(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
     return reinterpret_cast<PyObject*>(L);
 }
 
+// set_note(address of the function, address of whether a recording is underway)
+PyObject* set_note(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 2) {
+        PyErr_SetString(PyExc_TypeError, "set_note(address, address)");
+        return nullptr;
+    }
+    const unsigned long long f = PyLong_AsUnsignedLongLong(args[0]), at = PyLong_AsUnsignedLongLong(args[1]);
+    if (PyErr_Occurred()) return nullptr;
+    note = reinterpret_cast<Note>(static_cast<uintptr_t>(f));
+    underway = reinterpret_cast<const bool*>(static_cast<uintptr_t>(at));
+    Py_RETURN_NONE;
+}
+
 PyMethodDef methods[] = {
+    {"set_note", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(set_note)), METH_FASTCALL,
+     "set_note(function, flag) -> who is told of the launches while a launch site is recorded (see launch_bind.cpp)"},
     {"bind", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(bind)), METH_FASTCALL,
      "bind(dev, values, constexpr, meta) -> (values to run with, signature), or None (see launch_bind.cpp)"},
     {"launcher", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(launcher)), METH_FASTCALL,

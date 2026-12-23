@@ -12,6 +12,8 @@ import triton
 import triton.language as tl
 
 from pyjuice.utils.kernel_launcher import triton_jit
+from pyjuice.utils import launches
+from pyjuice.utils.launches import bounded
 from pyjuice.utils.util import host_cdiv, host_next_power_of_2
 
 from ..common import _next_col
@@ -48,8 +50,8 @@ class ClassWeightRows:
     :ivar rep: None, or (``shared``) int32 [N, C]: every live (column, class)'s representative (itself for one), -1 if
         dead -- a row's owner is its representative
     :ivar starts: every row group's first float, then the size (host; read on first use, see :attr:`most`)
-    :ivar most: the most rows of any column (host): copied with :attr:`starts` as the rows are built, and waited for
-        on first use -- a query asks after its forward pass's launches, so the wait is the rows' alone
+    :ivar most: a bound on the rows of any column (host): the most, in the steps of :func:`~pyjuice.utils.launches.bounded`; copied with :attr:`starts` as the rows are
+        built, and waited for on first use -- a query asks after its forward pass's launches, so the wait is the rows' alone
     :ivar walk: per boundary, the most live columns of any sample there (host, every column under no pruning; set by
         :func:`class_weight_walk`): the class weights' longest walk at a position (:data:`CLASS_WEIGHT_CUDA_WALK`)
     """
@@ -58,8 +60,7 @@ class ClassWeightRows:
     cls: torch.Tensor
     off: torch.Tensor
     row: torch.Tensor
-    _host: torch.Tensor
-    _done: Any
+    _wait: Any
     _groups: int
     rep: Optional[torch.Tensor] = None
     _read: Optional[tuple] = None
@@ -68,8 +69,7 @@ class ClassWeightRows:
 
     def _sizes(self):
         if self._read is None:
-            self._done.synchronize()
-            v = self._host.tolist()
+            v = self._wait()
             g = self._groups
             self._read = (v[:g + 1], int(v[g + 1]))
         return self._read
@@ -80,7 +80,16 @@ class ClassWeightRows:
 
     @property
     def most(self) -> int:
+        return bounded(self._sizes()[1])
+
+    def count_most(self) -> int:
+        """The most rows of any column, as it is."""
         return self._sizes()[1]
+
+    def longest(self, at) -> int:
+        """A bound on the live columns of any sample at the boundaries ``at`` (:attr:`walk`)."""
+        walk = self.walk
+        return bounded(max(walk[t] for t in at))
 
     @property
     def walk(self) -> list:
@@ -384,32 +393,62 @@ def class_weight_rows(prog, liveness, col_pos: torch.Tensor, col_K: torch.Tensor
     :param col_K, col_first: int64 [N] on the device, every column's row group's rows and first column
     :param group_first: int64 [row groups + 1] on the device, every row group's first column, then ``N``
     """
+    N, G, dev = col_K.numel(), group_first.numel() - 1, prog.dev
+    shared = shares_rows(stored, N)
+    made = dict(zip(ROWS_MADE, (torch.empty(size, dtype = dtype, device = dev) for dtype, size in rows_made(prog.C, N, G, shared))))
+    launch_rows(prog, None if liveness is None else liveness.live, None if liveness is None else liveness.allowed, col_pos, col_K, col_first, group_first, B, stored, shared, **made)
+    host = torch.empty(G + 2, dtype = torch.int64, pin_memory = True)
+    host.copy_(made["sizes"], non_blocking = True)
+    done = torch.cuda.Event()
+    done.record(torch.cuda.current_stream(dev.index))
+
+    def wait():
+        done.synchronize()
+        return host.tolist()
+    return ClassWeightRows(count = made["count"], cls = made["cls"], off = made["off"], row = made["row"], _wait = wait, _groups = G,
+                           rep = made["rep"] if shared else None)
+
+
+def shares_rows(stored: Optional[torch.Tensor], N: int) -> bool:
+    """Whether the ``N`` target columns' classes share rows (:func:`class_weight_rows`)."""
+    return CLASS_ROWS_SHARED and stored is not None and N > 0
+
+
+#: the tensors :func:`launch_rows` writes: the rows' (:class:`ClassWeightRows`) and, for as long as it runs, the launches' own (``floats``, ``elen``, ``key``)
+ROWS_MADE = ("floats", "off", "sizes", "count", "cls", "row", "rep", "elen", "key")
+
+
+def rows_made(C: int, N: int, G: int, shared: bool) -> list:
+    """``(type, sizes)`` of each of :data:`ROWS_MADE` for ``N`` target columns in ``G`` row groups: the last three of a query whose classes do not share rows are never read."""
+    M = max(N, 1)
+    each = (M, C) if shared else (1, 1)
+    return [(torch.int64, (M + 1,)), (torch.int64, (N + 1,)), (torch.int64, (G + 2,)), (torch.int32, (M,)), (torch.int32, (M, C)), (torch.int32, (M, C)), (torch.int32, each),
+            (torch.int32, each), (torch.int64, each)]
+
+
+def launch_rows(prog, live: Optional[torch.Tensor], allowed: Optional[torch.Tensor], col_pos: torch.Tensor, col_K: torch.Tensor, col_first: torch.Tensor, group_first: torch.Tensor,
+                B: int, stored: Optional[torch.Tensor], shared: bool, floats: torch.Tensor, off: torch.Tensor, sizes: torch.Tensor, count: torch.Tensor, cls: torch.Tensor,
+                row: torch.Tensor, rep: torch.Tensor, elen: torch.Tensor, key: torch.Tensor) -> None:
+    """The launches of :func:`class_weight_rows` (``live``, ``allowed``: its liveness'), into the tensors of :data:`ROWS_MADE` (the row groups' first floats and the most rows of a
+    column: ``sizes``)."""
     tt, n, W, C = prog.succ, prog.n, prog.W, prog.C                         # (`cls_order`: both forms')
     N, G, dev = col_K.numel(), group_first.numel() - 1, prog.dev
-    shared = CLASS_ROWS_SHARED and stored is not None and N > 0
-    M, a, b = max(N, 1), N + 1 + (N + 1) % 2, G + 2 + G % 2                 # (pieces 16 B aligned)
-    z = torch.zeros(a + b + M + 1, dtype = torch.int64, device = dev)      # (the floats' programs counted past them)
-    off, sizes, floats = z.as_strided((N + 1,), (1,)), z.as_strided((G + 2,), (1,), a), z.as_strided((M,), (1,), a + b)
-    NC, MP = M * C + (-M * C) % 4, M + (-M) % 4
-    e = torch.empty((4 if shared else 2) * NC + MP, dtype = torch.int32, device = dev)
-    cls, row, count = e.as_strided((M, C), (C, 1)), e.as_strided((M, C), (C, 1), NC), e.as_strided((M,), (1,), 2 * NC)
-    if shared:                                      # every live class's representative, and its live pairs' number
-        rep, elen = e.as_strided((M, C), (C, 1), 2 * NC + MP), e.as_strided((M, C), (C, 1), 3 * NC + MP)
-        key = torch.empty(M, C, dtype = torch.int64, device = dev)
-    else:
+    for t in (floats, off, sizes):                                          # (the floats' programs counted past them)
+        launches.fill(t)
+    if not shared:
         rep, elen, key = row, row, floats
     if N > 0:                                       # (the last launch adding floats writes the columns' offsets)
-        prune = liveness is not None
-        classes = prune and liveness.allowed is not None                    # (a session's per-sample classes)
-        a_stride = n * C if classes and liveness.allowed.size(0) > 1 else 0  # (one set: every sample's)
+        prune = live is not None
+        classes = prune and allowed is not None                             # (a session's per-sample classes)
+        a_stride = n * C if classes and allowed.size(0) > 1 else 0          # (one set: every sample's)
         TC = min(LIVE_CLASS_TILE, host_next_power_of_2(C))
         while (prune or shared) and TC > 1 and N * host_cdiv(C, TC) < 4 * _num_sms(dev):   # (programs filling the
             TC //= 2                                                                         # device)
         TP = max(1, LIVE_CLASS_LANES // TC)
-        _live_classes_kernel[(N, host_cdiv(C, TC))](liveness.live if prune else row, *prog.class_lists(),
+        _live_classes_kernel[(N, host_cdiv(C, TC))](live if prune else row, *prog.class_lists(),
                                                      col_pos, col_K, row, floats, off, key, elen,
                                                      stored if shared else row, n, W, C, B, N,
-                                                     liveness.allowed if classes else row, a_stride, CLASS_ROW_KEY_MASK,
+                                                     allowed if classes else row, a_stride, CLASS_ROW_KEY_MASK,
                                                      TC = TC, TP = TP, PRUNE = prune, ALLOWED = classes, KEYS = shared,
                                                      num_warps = 4)
         if shared:                                  # every class's candidate: the first of its key in class order
@@ -425,7 +464,7 @@ def class_weight_rows(prog, liveness, col_pos: torch.Tensor, col_K: torch.Tensor
                 _ordered_keys_kernel[(N, host_cdiv(C, TK))](key, tt.cls_order, col_pos, ordered, C, B, TC = TK)
                 keys, sidx = torch.sort(ordered, dim = 1, stable = True)
                 _class_candidates_kernel[(N,)](keys, sidx, tt.cls_order, col_pos, rep, C, B, TC = TK, num_warps = 4)
-            _class_reps_kernel[(N, host_cdiv(C, TC))](liveness.live if prune else row, *prog.class_lists(),
+            _class_reps_kernel[(N, host_cdiv(C, TC))](live if prune else row, *prog.class_lists(),
                                                       col_pos, col_K, row, rep, elen, stored, floats, off,
                                                       prog.next_col_arg, prog.delta, prog.state_id, prog.col_of_state,
                                                       n, W, C, B, prog.K, N, TC = TC, TP = TP, PRUNE = prune,
@@ -433,9 +472,3 @@ def class_weight_rows(prog, liveness, col_pos: torch.Tensor, col_K: torch.Tensor
     TC = min(LIVE_CLASS_TILE, host_next_power_of_2(C))
     _class_rows_kernel[(max(N, G + 1),)](off, tt.cls_order, col_pos, col_K, col_first, group_first, row, rep, count,
                                          cls, sizes, N, G, C, B, TC = TC, SHARED = shared)
-    host = torch.empty(G + 2, dtype = torch.int64, pin_memory = True)
-    host.copy_(sizes, non_blocking = True)
-    done = torch.cuda.Event()
-    done.record(torch.cuda.current_stream(dev.index))
-    return ClassWeightRows(count = count, cls = cls, off = off, row = row, _host = host, _done = done, _groups = G,
-                           rep = rep if shared else None)

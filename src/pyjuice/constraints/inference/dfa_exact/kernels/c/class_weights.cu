@@ -25,6 +25,7 @@
 #include <math_constants.h>
 
 #include "tri_math.cuh"
+#include "../../../../../utils/c/launch_note.cuh"
 
 #define CW_TILE 16         // a node tile's rows (`common.NODE_TILE`)
 
@@ -256,6 +257,7 @@ size_t stage_smem_limit() {
 template <int TN, int NT>
 void launch_stage(const StageArgs& a, dim3 grid, size_t smem, cudaStream_t stream) {
     TORCH_CHECK(smem <= (stage_smem_limit<TN, NT>()), "cw_class_cuda: the rows do not fit in shared memory");
+    pj_note::launch(cw_stage_kernel<TN, NT>, grid, dim3(NT), smem, false, a);
     cw_stage_kernel<TN, NT><<<grid, NT, smem, stream>>>(a);
 }
 
@@ -303,9 +305,11 @@ void cw_class_cuda(torch::Tensor cw, torch::Tensor cw_col, torch::Tensor cw_K, t
                i32(cls_ptr, "cls_ptr"), i32(cls_col, "cls_col"), i32(cls_succ, "cls_succ"), live.data_ptr<int8_t>(),
                reinterpret_cast<unsigned*>(tab.data_ptr<int>()), cnt.data_ptr<int>(), (int)B, (int)n, (int)W,
                (int)C, (int)lanes, (int)maxl};
+    PJ_NOTE(cw_prep_kernel, dim3((unsigned)((lanes + 3) / 4), (unsigned)B, (unsigned)tlist.numel()), dim3(128), 0, false, p);
     cw_prep_kernel<<<dim3((unsigned)((lanes + 3) / 4), (unsigned)B, (unsigned)tlist.numel()), 128, 0, stream>>>(p);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     StageArgs a;
+    std::memset(&a, 0, sizeof a);                       // (its padding too: a recording looks for addresses in it, `launch_note.cuh`)
     a.cw = cw.data_ptr<float>();
     a.cw_col = widx(cw_col); a.cw_K = widx(cw_K); a.cw_off = widx(cw_off);
     a.cw_count = i32(cw_count, "cw_count");
@@ -340,6 +344,7 @@ void cw_class_cuda(torch::Tensor cw, torch::Tensor cw_col, torch::Tensor cw_K, t
 
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+    m.def("set_note", &pj_note::set_note, "who sees the launches while a launch site is recorded (`pyjuice.utils.launches`)");
     m.def("cw_class_cuda", &cw_class_cuda, "a class-weight launch of input @ block steps on compact values, staged");
     m.def("cw_stage_smem", &cw_stage_smem, "the shared memory of a class-weight CTA");
 }

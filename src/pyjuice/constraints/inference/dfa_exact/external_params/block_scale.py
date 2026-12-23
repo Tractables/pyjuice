@@ -231,6 +231,8 @@ class SessionGates:
     :ivar layers: bool [gated sum layers] (host): those given gates, run gated
     :ivar scopes: the intervals ``(a, b)`` (boundaries) of the gated node groups' scopes
     :ivar nodes: the gated node groups
+    :ivar low_rank: None, or what makes the normalizers of the node groups of :attr:`nodes` that are low-rank sums
+        (:meth:`.low_rank.Translation.log_normalizers`)
     """
 
     values: torch.Tensor
@@ -238,6 +240,7 @@ class SessionGates:
     layers: np.ndarray
     scopes: list
     nodes: list = field(default_factory = list)
+    low_rank: Optional[object] = None
     _logz: Optional[torch.Tensor] = None
     _minor: Optional[torch.Tensor] = None
 
@@ -261,7 +264,6 @@ def sample_minor(gates: SessionGates) -> torch.Tensor:
 
 def session_inputs(pc, layout: Cells, value) -> SessionGates:
     """``sum_external_params`` of a decoder session, checked against the PC (see the module docstring), in its rows."""
-    from pyjuice.layer.parameterized_sum_layer import validate_external_tensors
     if not isinstance(value, dict) or len(value) == 0:
         raise ValueError(f"`sum_external_params` must be a non-empty dict of node groups (or registered groups of them) "
                          f"to their gates, got {type(value).__name__}.")
@@ -271,6 +273,13 @@ def session_inputs(pc, layout: Cells, value) -> SessionGates:
         raise ValueError(f"`sum_external_params`' values must be tensors [batch, node gates, child gates], got "
                          f"{type(first).__name__}.")
     batch = int(first.size(0))
+    given = checked_gates(pc, value, batch)
+    return session_gates(pc, layout, {ns.parameterization.storage_owner(ns): t for ns, t in given.items()}, batch)
+
+
+def checked_gates(pc, value: dict, batch: int) -> dict:
+    """``{node group: its log gates}`` of ``sum_external_params``, checked against the PC, registered groups expanded."""
+    from pyjuice.layer.parameterized_sum_layer import validate_external_tensors
     try:
         for key in value:
             if not isinstance(key, str) and key not in pc.external_params_nodes:
@@ -281,7 +290,12 @@ def session_inputs(pc, layout: Cells, value) -> SessionGates:
                                                require_contiguous = False)[0] for ns, t in given.items()}
     except AssertionError as e:
         raise ValueError(str(e)) from None
-    owners = {ns.parameterization.storage_owner(ns): t for ns, t in given.items()}
+    return given
+
+
+def session_gates(pc, layout: Cells, owners: dict, batch: int, runs: tuple = ()) -> SessionGates:
+    """The gates of ``owners`` (storage owner -> its log gates [batch, node gates, child gates]; None where they are in
+    ``runs``: ``(first cell, [batch, cells])``, those of several owners one after the other)."""
     layers = np.zeros(len(layout.layers), dtype = bool)
     gated = []
     for k, layer in enumerate(layout.layers):
@@ -293,8 +307,11 @@ def session_inputs(pc, layout: Cells, value) -> SessionGates:
         gated += list(layer.nodes) if layers[k] else []
     values = torch.zeros(batch, max(1, layout.size), dtype = torch.float32, device = pc.params.device)
     for owner, t in owners.items():
-        b0 = layout.base[owner]
-        values[:, b0:b0 + t[0].numel()] = t.reshape(batch, -1)
+        if t is not None:
+            b0 = layout.base[owner]
+            values[:, b0:b0 + t[0].numel()] = t.reshape(batch, -1)
+    for b0, t in runs:
+        values[:, b0:b0 + t.size(1)] = t
     scopes = sorted({(min(ns.scope.to_list()), max(ns.scope.to_list()) + 1) for ns in gated})
     return SessionGates(values = values, batch = batch, layers = layers, scopes = scopes, nodes = gated)
 
@@ -325,7 +342,9 @@ def log_normalizers(pc, layout: Cells, gates: SessionGates) -> torch.Tensor:
     dev = pc.params.device
     out = torch.zeros(gates.batch, pc.num_nodes, dtype = torch.float32, device = dev)
     groups = {}                         # the node groups of one parameter table and gate sizes: one sigma, one pass
-    for ns in gates.nodes:
+    if gates.low_rank is not None:
+        gates.low_rank.log_normalizers(out)
+    for ns in gates.nodes if gates.low_rank is None else [ns for ns in gates.nodes if ns not in gates.low_rank.nodes]:
         groups.setdefault((ns.get_source_ns(), ns.parameterization.gate_sizes(ns)), []).append(ns)
     for (_, (gate_bs, gate_cbs)), members in groups.items():
         lsig = _log_gate_sums(pc, members[0], gate_cbs)                         # [nodes, Ck] float64
@@ -359,7 +378,7 @@ def log_normalizers(pc, layout: Cells, gates: SessionGates) -> torch.Tensor:
                 at, n = low.nonzero(as_tuple = True)
                 lz[at, n] = torch.logsumexp(lphi[at, n // gate_bs].double() + lsig[n], dim = 1)
             rows = torch.tensor([ns._output_ind_range[0] for ns in chunk], device = dev)[:, None] + node[None, :]
-            out[:, rows.reshape(-1)] = lz.view(gates.batch, -1).float()
+            out[:, rows.reshape(-1)] = lz.reshape(gates.batch, -1).float()
     gates._logz = out
     return out
 

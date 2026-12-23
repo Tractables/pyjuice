@@ -424,10 +424,9 @@ def test_shared_rows_are_exact_whatever_the_keys(kind, storage, pattern, build_p
 def test_the_querys_host_arrays_are_numpys(seed):
     """A conditional's host arrays (numba) are numpy's formulas: every target's row (`_target_rows`: a running count,
     sample by sample), the targets' number and positions; every column's row of a row group's positions
-    (`_column_rows`, -1 off the targets); and the host evidence packed for the upload (`_host_evidence`): the tokens (0
-    where missing), their classes (-1 where missing; a negative token's from the vocabulary's end) as int32 pairs and
-    the missing flags as bytes, zero-padded to whole int64 -- odd sizes too -- or the first token out of the vocabulary,
-    flat."""
+    (`_column_rows`, -1 off the targets); and the host evidence (`_host_evidence`): the tokens (0 where missing), their
+    classes (int32, -1 where missing; a negative token's from the vocabulary's end) and the missing flags, or the first
+    token out of the vocabulary, flat."""
     from pyjuice.constraints.inference.dfa_exact.queries.conditional import _column_rows, _host_evidence, _target_rows
     rng = np.random.default_rng(seed)
     B, n, V = int(rng.integers(1, 7)), int(rng.integers(1, 40)), int(rng.integers(1, 300))
@@ -441,11 +440,10 @@ def test_the_querys_host_arrays_are_numpys(seed):
         assert np.array_equal(_column_rows(tgt, rank, part), np.where(tgt[:, part], want[:, part], -1).T.ravel())
     token_class = rng.integers(0, 50, V).astype(np.int64)
     data = rng.integers(-V, V, (B, n)).astype(np.int64)
-    pad = lambda a: np.concatenate([a.view(np.uint8).ravel(), np.zeros((-a.nbytes) % 8, np.uint8)]).view(np.int64)
     x, cls, m, bad = _host_evidence(miss, data, token_class)
     x_h = np.where(miss, 0, data)
-    assert bad == -1 and np.array_equal(x, x_h.ravel())
-    assert np.array_equal(cls, pad(np.where(miss, -1, token_class[x_h]).astype(np.int32))) and np.array_equal(m, pad(miss))
+    assert bad == -1 and np.array_equal(x, x_h) and np.array_equal(cls, np.where(miss, -1, token_class[x_h])) and np.array_equal(m, miss)
+    assert (x.dtype, cls.dtype, m.dtype) == (np.int64, np.int32, np.bool_) and all(a.flags.c_contiguous for a in (x, cls, m))
     if (~miss).any():
         at = int(rng.choice(np.flatnonzero(~miss.ravel())))
         for v in (V, -V - 1):

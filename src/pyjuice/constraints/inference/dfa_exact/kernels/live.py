@@ -34,6 +34,7 @@ import torch
 import triton
 import triton.language as tl
 
+from pyjuice.utils import launches
 from pyjuice.utils.kernel_launcher import triton_jit
 from pyjuice.utils.util import host_cdiv, host_next_power_of_2
 
@@ -319,6 +320,11 @@ class SuccessorLists:
     num_entries: int
     boundaries: np.ndarray
 
+    def taken(self, at) -> int:
+        """Whether every boundary of ``at`` takes its lists (2), some (1) or none (0)."""
+        here = self.boundaries[at]
+        return 0 if not here.any() else 2 if here.all() else 1
+
 
 @triton_jit
 def _successor_lists_kernel(live, entry_ptr, entry_succ, boundary_base, count, start, columns, lstart, lcount, entries,
@@ -429,6 +435,7 @@ class Liveness:
     _rank: Optional[torch.Tensor] = None
     _all: Optional[LaneOrder] = None                # every interval's order, when the live counts were asked for
     _succ: Optional[SuccessorLists] = None
+    rectangles: Optional[Any] = None                # a compact layout's counts, launched with the sweeps (:mod:`..queries.opening`)
 
     def successor_lists(self, state) -> SuccessorLists:
         """The query's :class:`SuccessorLists` of the Program's transition tables, in ``state``'s storage
@@ -474,9 +481,7 @@ class Liveness:
             start = torch.empty(rows, dtype = torch.int64, device = prog.dev)
             columns = torch.empty(B * S, dtype = torch.int32, device = prog.dev)
             ranks = torch.empty(self.live.shape, dtype = torch.int32, device = prog.dev) if rank else count
-            _row_lists_kernel[(rows,)](self.live, count, start, columns, ranks, prog.width_t, S, n,
-                                       prog.W, NP = host_next_power_of_2(n + 1), RANK = rank,
-                                       TILE = ROW_TILE, num_warps = 4)
+            list_rows(prog, B, self.live, count, start, columns, ranks, rank)
             self._lists = (count, start, columns)
             if rank:
                 self._rank = ranks
@@ -560,6 +565,13 @@ LIVE_SUPPORT = True
 
 #: :func:`class_support` and :func:`sample_successors` take this many (sample, ...) entries at once, at most
 SUPPORT_CHUNK = 1 << 24
+
+
+def list_rows(prog, B: int, live: torch.Tensor, count: torch.Tensor, start: torch.Tensor, columns: torch.Tensor, ranks: torch.Tensor, rank: bool) -> None:
+    """The launch of :meth:`Liveness.lists`, into its ``count``, ``start``, ``columns`` and (``rank``) ``ranks``."""
+    _row_lists_kernel[(B * (prog.n + 1),)](live, count, start, columns, ranks, prog.width_t, sum(prog.width[:prog.n]) + 1, prog.n,
+                                           prog.W, NP = host_next_power_of_2(prog.n + 1), RANK = rank,
+                                           TILE = ROW_TILE, num_warps = 4)
 
 
 @dataclass
@@ -789,10 +801,14 @@ def liveness(prog, obs_class: torch.Tensor, B: int, succ: Optional[SampleSuccess
     memory (``kernels/c/liveness.cu``: with every class allowed, a full forward row stays full through the missing
     tokens after the last observed, and the backward rows over them are full, so a left-to-right query's sweeps
     cost its prefix), or without the extension the Triton kernels. Nothing waits for the device."""
+    live = torch.empty(B, prog.n + 1, prog.W, dtype = torch.int8, device = prog.dev)
+    sweep(prog, obs_class, B, succ, live, torch.empty_like(live), torch.empty(2 * B, dtype = torch.int32, device = prog.dev))
+    return Liveness(prog = prog, B = B, live = live, allowed = None if succ is None else succ.allowed)
+
+
+def sweep(prog, obs_class: torch.Tensor, B: int, succ: Optional[SampleSuccessors], live: torch.Tensor, back: torch.Tensor, scratch: torch.Tensor) -> None:
+    """The launches of :func:`liveness`, into ``live`` (int8 [B, n + 1, W]); ``back`` as large and ``scratch`` (int32 [2 B]) theirs to write."""
     n, W, C, K = prog.n, prog.W, prog.C, prog.K
-    dev = prog.dev
-    live = torch.empty(B, n + 1, W, dtype = torch.int8, device = dev)
-    back = torch.empty_like(live)
     if succ is not None and succ.ptr.size(0) not in (1, B):
         raise ValueError(f"Successor lists of {succ.ptr.size(0)} samples for a query of {B}.")
     ptr, ent = (prog.succ.entry_ptr, prog.succ.entry_succ) if succ is None else (succ.ptr, succ.succ)
@@ -802,8 +818,7 @@ def liveness(prog, obs_class: torch.Tensor, B: int, succ: Optional[SampleSuccess
     cuda = _cuda_module() is not None and obs_class.dtype == torch.int32 and obs_class.is_contiguous()
     if W >= LIVE_STEPS_MIN_WIDTH or (cuda and _cuda_sweep(prog) is None):   # too wide for shared memory
         if cuda:                                     # one CTA per sample and sweep, the rows in global memory, with
-            live.zero_()                             # shortcuts where the sweep saturates (every class allowed)
-            scratch = torch.empty(2 * B, dtype = torch.int32, device = dev)     # (the sweeps' per-sample flags)
+            launches.fill(live)                      # shortcuts where the sweep saturates (every class allowed); `scratch`: the sweeps' per-sample flags
             _cuda_module().liveness_wide_cuda(live, back, obs_class, prog.next_col_arg, prog.delta, prog.state_id,
                                               prog.col_of_state, ptr, ent, prog.width_t, n, W, C, K, ps, ss,
                                               homogeneous, succ is None, scratch)
@@ -826,4 +841,3 @@ def liveness(prog, obs_class: torch.Tensor, B: int, succ: Optional[SampleSuccess
         TILE = min(1024, max(32, host_next_power_of_2(W)))       # per column, a step's latency is the sweep's cost
         _liveness_kernel[(B,)](live, back, *tables, n, W, C, K, TILE = TILE, HOMOGENEOUS = homogeneous,
                                num_warps = max(4, TILE // 32))
-    return Liveness(prog = prog, B = B, live = live, allowed = None if succ is None else succ.allowed)

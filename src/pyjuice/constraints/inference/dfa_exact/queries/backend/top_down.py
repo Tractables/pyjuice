@@ -27,13 +27,13 @@ from typing import Callable, Optional
 import numpy as np
 import torch
 
-from . import forward as F
+from . import forward as F, native
 from ...compiled.tables import _align
 from ...kernels.common import SUM, tensor
 from ...kernels.prod import run_products as products
 from ...kernels.prod_top_down import run_top_down
 from ...kernels.score import run_class_weights
-from ...kernels.sum import (dense_sum_top_down, fill_dead_rows, fused_sum_top_down, per_sample_dense_sum_top_down, query_weights,
+from ...kernels.sum import (dense_sum_top_down, fill_dead_rows, fused_sum_top_down, narrow, per_sample_dense_sum_top_down, query_weights,
                             sample_spans, stacked_weights)
 
 
@@ -83,7 +83,7 @@ def run_backward(backend, bufs: dict, flows: dict, plan, x: torch.Tensor, missin
     pf = backend.state.prior_flows(td.once) if td.once.any() else None
     if pf is not None:                                   # where the values kept once go
         once = dict(offset = pf["offset_t"], width = pf["width_t"], first = prog.reg_first, slots = prog.reg_slots)
-    dot = F.PRECISIONS[precision]
+    dot, bf16 = F.PRECISIONS[precision], precision == "bf16"
     live = liveness.live if liveness is not None else None
     lanes = (liveness.lanes.perm, liveness.lanes.reg_first, liveness.lanes.reg_live) \
         if liveness is not None and compact is None else None
@@ -93,6 +93,7 @@ def run_backward(backend, bufs: dict, flows: dict, plan, x: torch.Tensor, missin
     prog.transitions(masses)
     stacks, kept = backend.state.weight_stacks()
     params = query_weights(backend.pc.params, stacks)   # fp32 (a kept copy where stored below fp32)
+    frags = stacks if kept or bf16 else None
 
     r = prog.root_region                                 # the root: top-down value 0 (log 1) on its slot
     computed, root_once = td.root
@@ -108,113 +109,138 @@ def run_backward(backend, bufs: dict, flows: dict, plan, x: torch.Tensor, missin
         if dead_width > 0:
             fill_dead_rows(node_flows, td.dead, fregions, dead_width)
 
-    for si in range(len(td.steps)) if td.busy is None or visit is not None else td.busy:   # (the others run nothing)
-        kind, prod_index, layers = td.steps[si]
-        elem_first = backend.element_regions[prod_index][0]
-        elem_width = lay["element_widths"][prod_index]                         # the products' inside values'
-        ew = elem_width if compact is None else compact.elem_width[prod_index]   # ... and top-down values'
-        if kind == "sum":
-            for block_size, dense_runs, fused_groups in layers:
-                for part in (0, 1):                      # once, then per sample
-                    if part == 0 and not (dense_runs[0] or fused_groups[0]):
-                        continue
-                    nf, regs, nb = (pf["flows"], once, 1) if part == 0 else (node_flows, fregions, nbatch)
-                    offsets, widths = (pf["offset"], pf["width"]) if part == 0 else (f_offsets, f_widths)
-                    for r, c0, E, piece, blocks, key, add in dense_runs[part]:
-                        ncols = nb * prog.slots[r]
-                        cols = None
-                        if part == 1 and compact is not None:    # a compact row's lanes, in order
-                            ncols = int(compact.total[prog.reg_iv_all[r]])
-                            if ncols == 0:
-                                continue
-                            ident = compact.identity(ncols)
-                            cols = (ident, ident, ncols)
-                        elif part == 1 and liveness is not None and \
-                                F.prune_dense(ncols, liveness.lanes.num_live(prog.reg_iv_host[r])):
-                            cols = liveness.lanes.segment(prog.reg_iv_host[r], ncols)
-                        stacked = None
-                        width_ = cols[2] if cols is not None else ncols
-                        if key is not None and width_ <= F.STACK_MAX_COLUMNS[precision] and \
-                                (kept or prog.stack_uses[key] > 1):
-                            if key not in stacks:
-                                stacks[key] = stacked_weights(params, key[2], key[0], block_size)
-                            stacked = stacks[key]
-                        dense_sum_top_down(element_flows, nf, params, blocks, E, block_size,
-                                          (int(offsets[r]), int(widths[r]), prog.firsts[r]), c0, elem_first, ew,
-                                          ncols, dot, add, live = cols, stacked = stacked, piece = piece,
-                                          bf16 = precision == "bf16", copies = stacks)
-                    for cbs, tables, idx in fused_groups[part]:
-                        max_cols = compact.lanes(tables["host"]["ivs"]) if part == 1 and compact is not None else \
-                            nb * prog.td_slots[tables["number"]]         # (its regions' most)
-                        if max_cols == 0:
-                            continue
-                        gated = F.part_gates(gates, tables["gate"], compact if part == 1 else None, prog, part == 0)
-                        dense = tables.get("dense")
-                        if dense is not None and gated is not None and part == 1 and compact is not None and \
-                                idx is None and dot == "tf32":           # one dense run: by sample?
-                            r = dense["run"]["reg"]
-                            iv = int(prog.reg_iv_all[r])
-                            ncols = int(compact.total[iv])
-                            spans = sample_spans(compact, iv, ncols, gated["gstride"] == 0)
-                            if spans is not None:
-                                per_sample_dense_sum_top_down(element_flows, nf, params, dense,
-                                                              (int(offsets[r]), int(widths[r]), prog.firsts[r]),
-                                                              elem_first, ew, ncols, dot, gated, spans,
-                                                              compact.identity(ncols), bf16 = precision == "bf16")
-                                continue
-                        fused_sum_top_down(element_flows, nf, params, tables, regs, elem_first, ew, nb,
-                                          block_size, cbs, max_cols = max_cols, precision = dot,
-                                          liveness = liveness if part == 1 and compact is None else None,
-                                          idx = tensor(idx), gated = gated,
-                                          frags = stacks if kept or precision == "bf16" else None,
-                                          bf16 = precision == "bf16")
-            if visit is not None:
-                visit(prod_index)
+    calls = td.calls
+    if calls is None:
+        calls = td.calls = native.top_down_calls(prog, td)
+    widths = F.scratch_widths(calls.temps, prog, B, mars)            # the folds' inside values'
+    fwidths = F.scratch_widths(calls.temp_flows, prog, B, compact)   # ... and top-down values'
+    temp, temp_flows = node_mars, node_mars              # (no scratch rows: never read)
+    if widths:
+        temp = backend.state.storage_view("product_scratch", max(num * widths[no] for no, num, _ in calls.temps))
+        temp_flows = backend.state.storage_view("product_scratch_flows", max(num * fwidths[no] for no, num, _ in calls.temp_flows))
+    G, T, elem_widths = len(backend.element_regions), len(prog.temp_slots), lay["element_widths"]        # the products' inside values' widths
+    flow_widths = elem_widths if compact is None else compact.elem_width                                # ... and top-down values'
+
+    def launch(call, asked, count):
+        """One call of the pass (:class:`~.native.Calls`); ``asked``: None, or where a site being recorded says what it asks of the query's sizes; ``count``: None, or how many of
+        its items the call runs, as such a site is to see it."""
+        kind, prod_index, once_, *what = call
+        elem_first, ew = backend.element_regions[prod_index][0], flow_widths[prod_index]
+        layout, inner, weights = compact, mars, class_weights
+        if asked is not None:
+            asked.append((native.WIDTHS, [prod_index if kind == "fold" else G + prod_index], None))
+            layout = None if compact is None else native.Asked(compact, asked)
+            inner = None if mars is None else layout
+            if kind == "weights":
+                weights = dict(class_weights, rows = native.AskedRows(class_weights["rows"], asked))
+        if kind == "dense":
+            block_size, runs = what
+            _dense(runs, once_, block_size, elem_first, ew)
+        elif kind == "fused":
+            block_size, cbs, tables, idx = what
+            _fused(tables, idx, once_, block_size, cbs, elem_first, ew, layout, count)
         else:
-            for folds, stages, num_temps, temp_no in layers:
-                temp, temp_flows, temp_width, tw = node_mars, node_mars, 0, 0
-                if num_temps > 0:
-                    temp_slots = prog.temp_slots[temp_no]
-                    temp_width = F.scratch_width(B, temp_slots, folds[1], mars)   # the folds' inside values'
-                    tw = _align(B * temp_slots) if compact is None else \
-                        compact.row_width(_sample_temp_intervals(stages), temp_slots)
-                    temp = backend.state.storage_view("product_scratch", num_temps * temp_width)
-                    temp_flows = backend.state.storage_view("product_scratch_flows", num_temps * tw)
-                if folds[0]:                             # the folds' inside values, for a batch of one ...
-                    products(folds[0], (temp, temp_width), prog, regions, element_mars, node_mars, masses,
-                             prog.no_evidence, None, elem_first, elem_width, 1, srcs, exact = True, sizes = td.fold_sizes)
-                if folds[1]:                             # ... and per sample
-                    products(folds[1], (temp, temp_width), prog, regions, element_mars, node_mars, masses,
-                             obs_class, live, elem_first, elem_width, B, srcs, exact = exact, compact = mars,
+            tw = fw = 0
+            if what[-1] is not None:                     # the layer's scratch rows
+                tw, fw = widths[what[-1]], fwidths[what[-1]]
+                if asked is not None:
+                    asked += [(native.WIDTHS, [2 * G + what[-1]], None), (native.WIDTHS, [2 * G + T + what[-1]], None)]
+            if kind == "fold":                           # the folds' inside values, for a batch of one, or per sample
+                stage = [[(what[0], what[1] if count is None else what[1].counted(count))]]
+                if once_:
+                    products(stage, (temp, tw), prog, regions, element_mars, node_mars, masses, prog.no_evidence, None, elem_first, elem_widths[prod_index], 1, srcs, exact = True,
                              sizes = td.fold_sizes)
-                for once_launches, sample_launches, cw_launches in stages:
-                    if once_launches:
-                        run_top_down(once_launches, (temp, temp_width), prog, once, element_flows, temp_flows,
-                                     pf["flows"], node_mars, masses, prog.no_evidence, None, elem_first, ew, 1,
-                                     srcs, out.skip, True, td.once_iv, tflow_width = tw)
-                    if sample_launches:
-                        run_top_down(sample_launches, (temp, temp_width), prog, fregions, element_flows, temp_flows,
-                                     node_flows, node_mars, masses, obs_class, live, elem_first, ew, B, srcs,
-                                     out.skip, exact, td.once_iv, lanes = lanes, compact = compact, tflow_width = tw,
-                                     inside_regions = regions, inside = mars is not None,
-                                     allowed = liveness.allowed if liveness is not None else None)
-                    if cw_launches and class_weights is not None:
-                        run_class_weights(cw_launches, class_weights, prog, (temp, temp_width), element_flows,
-                                          temp_flows, node_mars, liveness, elem_first, ew, B, srcs, td.once_iv,
-                                          regions, compact = compact, tflow_width = tw, inside = mars is not None)
+                else:
+                    products(stage, (temp, tw), prog, regions, element_mars, node_mars, masses, obs_class, live, elem_first, elem_widths[prod_index], B, srcs, exact = exact,
+                             compact = inner, sizes = td.fold_sizes)
+            elif kind == "down" and once_:
+                run_top_down([(what[0], what[1])], (temp, tw), prog, once, element_flows, temp_flows, pf["flows"], node_mars, masses, prog.no_evidence, None, elem_first, ew, 1, srcs,
+                             out.skip, True, td.once_iv, tflow_width = fw, count = count)
+            elif kind == "down":
+                run_top_down([(what[0], what[1])], (temp, tw), prog, fregions, element_flows, temp_flows, node_flows, node_mars, masses, obs_class, live, elem_first, ew, B, srcs, out.skip,
+                             exact, td.once_iv, lanes = lanes, compact = layout, tflow_width = fw, inside_regions = regions, inside = mars is not None,
+                             allowed = liveness.allowed if liveness is not None else None, count = count)
+            elif weights is not None:
+                run_class_weights([tuple(what[:3])], weights, prog, (temp, tw), element_flows, temp_flows, node_mars, liveness, elem_first, ew, B, srcs, td.once_iv, regions,
+                                  compact = layout, tflow_width = fw, inside = mars is not None)
+
+    def _dense(runs, once_, block_size, elem_first, ew):
+        """A sum layer's dense runs, once or per sample."""
+        nf, nb = (pf["flows"], 1) if once_ else (node_flows, nbatch)
+        offsets, rwidths = (pf["offset"], pf["width"]) if once_ else (f_offsets, f_widths)
+        for r, c0, E, piece, blocks, key, add in runs:
+            ncols = nb * prog.slots[r]
+            cols = None
+            if not once_ and compact is not None:        # a compact row's lanes, in order
+                ncols = int(compact.total[prog.reg_iv_all[r]])
+                if ncols == 0:
+                    continue
+                ident = compact.identity(ncols)
+                cols = (ident, ident, ncols)
+            elif not once_ and liveness is not None and \
+                    F.prune_dense(ncols, liveness.lanes.num_live(prog.reg_iv_host[r])):
+                cols = liveness.lanes.segment(prog.reg_iv_host[r], ncols)
+            stacked = None
+            width_ = cols[2] if cols is not None else ncols
+            if key is not None and width_ <= F.STACK_MAX_COLUMNS[precision] and \
+                    (kept or prog.stack_uses[key] > 1):
+                if key not in stacks:
+                    stacks[key] = stacked_weights(params, key[2], key[0], block_size)
+                stacked = stacks[key]
+            dense_sum_top_down(element_flows, nf, params, blocks, E, block_size,
+                              (int(offsets[r]), int(rwidths[r]), prog.firsts[r]), c0, elem_first, ew,
+                              ncols, dot, add, live = cols, stacked = stacked, piece = piece,
+                              bf16 = bf16, copies = stacks)
+
+    def _fused(tables, idx, once_, block_size, cbs, elem_first, ew, layout, count):
+        """A sum layer's fused child blocks of one size, once or per sample."""
+        nf, regs, nb = (pf["flows"], once, 1) if once_ else (node_flows, fregions, nbatch)
+        max_cols = layout.lanes(tables["host"]["ivs"]) if not once_ and compact is not None else \
+            nb * prog.td_slots[tables["number"]]         # (its regions' most)
+        if max_cols == 0:
+            return
+        gated = F.part_gates(gates, tables["gate"], None if once_ else layout, prog, once_)
+        dense = tables.get("dense")
+        if dense is not None and gated is not None and not once_ and compact is not None and \
+                idx is None and dot == "tf32":           # one dense run: by sample?
+            r, shared = dense["run"]["reg"], gated["gstride"] == 0
+            iv = int(prog.reg_iv_all[r])
+            if not narrow(layout, iv, shared):
+                ncols = int(compact.total[iv])
+                per_sample_dense_sum_top_down(element_flows, nf, params, dense,
+                                              (int(f_offsets[r]), int(f_widths[r]), prog.firsts[r]),
+                                              elem_first, ew, ncols, dot, gated, sample_spans(compact, iv, ncols, shared),
+                                              compact.identity(ncols), bf16 = bf16)
+                return
+        fused_sum_top_down(element_flows, nf, params, tables, regs, elem_first, ew, nb,
+                          block_size, cbs, max_cols = max_cols, precision = dot,
+                          liveness = liveness if not once_ and compact is None else None,
+                          idx = tensor(idx), gated = gated, frags = frags, bf16 = bf16, count = count)
+
+    if visit is not None:                                # (a step at a time, the ones that run nothing too)
+        at = 0
+        for si, (kind, prod_index, _) in enumerate(td.steps):
+            while at < len(calls) and calls.step[at] == si:
+                launch(calls.call(at), None, None)
+                at += 1
+            if kind == "sum":
+                visit(prod_index)
+    else:
+        sites = native.sites_for(prog, native.flags("down", prog, precision, frags, compact, masses, gates, mars is not None, class_weights is not None,
+                                                    class_weights is not None and class_weights.get("sets") is not None))
+        tables = None
+        if sites is not None:
+            tables = native.sizes(compact, native.widths(G, T, elem_widths, flow_widths, widths, fwidths), None if class_weights is None else class_weights["rows"], None)
+
+            lists = liveness.lists() if liveness is not None and compact is None and class_weights is not None else None   # (a class weight's: made ahead of the passes)
+
+        def given():
+            """The tensors of :data:`~.native.SLOTS`."""
+            return (node_mars, element_mars, temp, regions["offset"], regions["width"], None if mars is None else regions["slots"],
+                     node_flows, element_flows, temp_flows, fregions["offset"], fregions["width"], None if compact is None else fregions["slots"],
+                     srcs["mars"], srcs["offset"], srcs["width"], srcs["reg_prior"], *((None,) * 3 if pf is None else (pf["flows"], pf["offset_t"], pf["width_t"])), td.once_iv,
+                     obs_class, live, *(lanes or (None,) * 3), *native.layout_slots(compact, lists), None if liveness is None else liveness.allowed, *native.list_slots(None),
+                     *native.mass_slots(prog, masses), *native.gate_slots(gates), params, *native.copies(stacks), *native.weight_slots(class_weights), *native.scratch_slots(prog))
+        native.run(sites, calls, mars, tables, given, launch)
     if pf is not None:
         pf["valid"] |= td.todo
-
-
-def _sample_temp_intervals(stages) -> np.ndarray:
-    """The intervals (``prog.intervals``' numbers) of the scratch rows a product layer's per-sample top-down launches
-    write or read: their children's where those are scratch rows, their parents' where those are (a launch for a batch
-    of one writes and reads one sample's block)."""
-    ivs = [np.zeros(0, dtype = np.int64)]
-    for _, sample_launches, _ in stages:
-        for la, _ in sample_launches:
-            if la.kinds[0] != SUM:
-                ivs.append(la.host["child_ivs"])
-            if la.kinds[2 if la.form == "block_block" else 1]:
-                ivs.append(la.host["parent_ivs"])
-    return np.concatenate(ivs)

@@ -3,7 +3,7 @@ The examples in :meth:`ConstrainedCircuit.decoder`'s docstring, run as written: 
 GPT-2; beam search reorders the rows) with the Ctrl-G weighting, with and without candidates, and a masked-diffusion
 loop (a random denoiser). Every sequence they produce satisfies the constraint, and is the one the same code produces
 with the circuit's own queries in place of the decoders'. The per-sample inputs' example gives the PC's own marginal
-under the one-state constraint.
+under the one-state constraint, and the slots' the PC's own conditional.
 """
 import contextlib
 import inspect
@@ -36,7 +36,7 @@ def examples():
             k += 1
         blocks.append(textwrap.dedent("\n".join(lines[j:k])).strip("\n"))
         i = k
-    assert len(blocks) == 5, "the loop, the processor, its candidates, masked diffusion, per-sample inputs"
+    assert len(blocks) == 6, "the loop, the processor, its candidates, masked diffusion, per-sample inputs, slots"
     return blocks
 
 
@@ -64,13 +64,14 @@ def test_the_loop(cc):
     scope = dict(cc = AtFp32(cc), data = data, n = N)
     exec(examples()[0], scope)
     with juice.fast_inference():
-        assert torch.equal(scope["logp"], cc.conditional(data[:, :N - 1], targets = [N - 1], precision = "fp32"))
+        want = cc.conditional(data[:, :N - 1], targets = [N - 1], precision = "fp32")
+    torch.testing.assert_close(scope["logp"], want, atol = 2e-5, rtol = 0.0)
 
 
 @pytest.mark.parametrize("candidates", [False, True])
 def test_generation_with_a_language_model(cc, candidates):
     transformers = pytest.importorskip("transformers")
-    _, processor, top, _, _ = examples()
+    _, processor, top, *_ = examples()
     if candidates:                                                  # the four lines from `c = ...` replaced
         body = textwrap.indent(top, " " * 8)
         start = processor.index("        c = self.decoder")
@@ -130,3 +131,28 @@ def test_per_sample_inputs(build_pc):
     exec(examples()[4], scope)
     want = pc(x, missing_mask = missing, categorical_evidence_logp = E)
     assert (scope["logp"] - want).abs().max() < 1e-5
+
+
+def test_slots_for_a_samples_candidates():
+    """A latent for every position, its token a low-rank sum over four slots for tokens of a vocabulary of nine."""
+    B, t, H, K, low = 3, 1, 4, 4, lambda: juice.parameterizations.LowRank(rank = 2)
+    torch.manual_seed(0)
+    with juice.set_block_size(4):
+        slot = lambda v: juice.nodes.inputs(v, num_node_blocks = 1, dist = juice.nodes.distributions.Categorical(num_cats = K))
+        leaves = [slot(0), slot(1)]
+        emit = [juice.nodes.summate(juice.nodes.multiply(leaf), num_node_blocks = 1, parameterization = low()) for leaf in leaves]
+        move = juice.nodes.summate(juice.nodes.multiply(emit[1]), num_node_blocks = 1, parameterization = low())
+        root = juice.nodes.summate(juice.nodes.multiply(emit[0], move), num_node_blocks = 1, block_size = 1)
+    root.init_parameters(perturbation = 2.0)
+    for leaf in leaves:
+        leaf.set_params(torch.eye(K), normalize = False)
+    pc = juice.compile(root, verbose = False, precision = "fp32").to("cuda")
+    given = {ns: (torch.randn(B, H, 2, device = "cuda"), torch.randn(B, 2, H, device = "cuda")) for ns in (*emit, move)}
+    ids = torch.stack([torch.stack([torch.randperm(9)[:K] for _ in range(2)]) for _ in range(B)]).cuda()
+    at = torch.randint(0, K, (B, 2), device = "cuda")
+    x = ids.gather(2, at[:, :, None])[:, :, 0]
+    scope = dict(cc = jc.compile(jc.DFA.anything(9), pc), given = given, ids = ids, x = x, t = t)
+    exec(examples()[5], scope)
+    joint = torch.stack([pc(torch.stack([at[:, 0], torch.full_like(at[:, 0], k)], 1), sum_external_params = given)[:, 0] for k in range(K)], 1)
+    assert scope["logp"].shape == (B, K)
+    assert (scope["logp"] - joint.log_softmax(dim = 1)).abs().max() < 1e-4

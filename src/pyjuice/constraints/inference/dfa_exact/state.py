@@ -72,6 +72,11 @@ class ExternalInputs:
     evidence_batch: int = 1
     _observed_under: Optional[tuple] = None
 
+    def forget(self):
+        """Drop what was made of them with the parameters as they were (the gates' normalizers)."""
+        if self.gates is not None:
+            self.gates._logz = None
+
     def observed_under(self, prog, masses: "ClassMasses") -> np.ndarray:
         """
         bool [n] (host): the positions a query under ``masses`` (the session's :class:`ClassMasses`) plans as
@@ -128,6 +133,8 @@ class ClassMasses:
     :ivar enum_logw: under per-sample inputs with enumerated classes, fp32 [batch, enumerated tokens live at any
         boundary] (:class:`~.kernels.transitions.EnumeratedTokens`): ``log w`` of every such token per sample at its
         boundary (0 at a position no input reweights, -inf for a token the inputs rule out); else None
+    :ivar tables: None, or what the conditionals read of the input nodes that have a table of tokens a sample
+        (:class:`~pyjuice.constraints.distributions.sample_categorical.SampleTables`)
     """
 
     table: torch.Tensor
@@ -148,6 +155,7 @@ class ClassMasses:
     prow: Optional[torch.Tensor] = None
     enum_probs: Optional[torch.Tensor] = None
     enum_logw: Optional[torch.Tensor] = None
+    tables: Any = None
 
 
 class State:
@@ -476,7 +484,7 @@ class State:
         prow[:table.size(0)] = self._shared_rows()
         token_row = torch.full(mass_row.shape, -1, dtype = torch.int64, device = self._device)
         enum_logw = self._enumerated_weights(Be) if enum else None
-        num_rows, sample, logw, ids, num_wrows = table.size(0), {}, [], [], 0
+        num_rows, sample, logw, ids, num_wrows, tables = table.size(0), {}, [], [], 0, None
         for k, layer, rows_s in zip(external.layers, layers, sizes):
             out = full[num_rows:num_rows + Be * rows_s].view(Be, rows_s, C)
             si = lookup(layer.dist).sample_inputs(layer, be.token_classes, external.inputs, out)
@@ -486,6 +494,9 @@ class State:
                 stride[first - input_start:end - input_start] = rows_s
             lognorm[num_rows:num_rows + Be * rows_s] = si.logz.reshape(-1)
             prow[num_rows:num_rows + Be * rows_s] = (firsts[k] + si.pair_rows).to(torch.int32).repeat(Be)
+            if si.token_logw is None:                               # a token's weight is a node's own (`tables`)
+                tables, num_rows, sample[k] = si.data, num_rows + Be * rows_s, si
+                continue
             token_row[first - input_start:end - input_start] = num_wrows + si.token_rows
             logw.append(si.token_logw)
             ids.append(si.token_ids)
@@ -498,11 +509,12 @@ class State:
                                       "layers (or listing the tokens in some only) are not supported.")
         cat = lambda ts: (ts[0] if len(ts) == 1 else torch.cat(ts, dim = 1)).contiguous().view(-1)
         self.class_mars_version += 1
-        masses = ClassMasses(full, row, stride if Be > 1 else None, Be, self.class_mars_version, sample,
+        masses = ClassMasses(full, row, stride if Be > 1 else None, Be, self.class_mars_version, sample, prow = prow,
+                             enum_probs = eprobs, tables = tables) if not logw else ClassMasses(full, row, stride if Be > 1 else None, Be, self.class_mars_version, sample,
                              lognorm = lognorm, token_logw = cat(logw), token_row = token_row,
                              token_row_host = token_row.cpu().numpy(), token_stride = num_wrows if Be > 1 else 0,
                              token_width = logw[0].size(2), token_ids = None if ids[0] is None else cat(ids),
-                             prow = prow, enum_probs = eprobs, enum_logw = enum_logw)
+                             prow = prow, enum_probs = eprobs, enum_logw = enum_logw, tables = tables)
         self._session = (external, self._class_mars_at, masses)
         if is_active():
             register_layer(self)                                # its exit calls `_release_fast_inference_params`

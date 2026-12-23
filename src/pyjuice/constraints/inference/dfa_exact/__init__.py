@@ -28,7 +28,12 @@ WHAT MAKES IT FAST
 * Query plans: a query computes only the values its targets need; those no sample's evidence reaches are computed
   once for the batch, and inside :func:`pyjuice.fast_inference` once across queries; values a caching engine says the
   buffers hold (``held``) are not computed. A plan is index lists into the passes' fixed launch tables, built by numba
-  planners and cached by the query's inputs (:mod:`.queries.backend.plans`, :mod:`.queries.backend.planners`).
+  planners and cached by the query's inputs (:mod:`.queries.backend.plans`, :mod:`.queries.backend.planners`; in one go,
+  with the passes' calls as flat arrays, where the circuit has no scratch rows: :mod:`.queries.backend.planners.flat`).
+* Launches without their sites: what a launch site decides -- its tile, its grid, some forty arguments -- follows from a
+  few whole numbers, so it runs in Python once for every combination of them, and its launches are issued by C++ from
+  then on, in that query or any other (:mod:`pyjuice.utils.launches`; the passes: :mod:`.queries.backend.native`, what a
+  conditional launches before anything is decided: :mod:`.queries.opening`).
 * Kept across queries inside :func:`pyjuice.fast_inference`: the class masses, the values no evidence reaches, the
   stacked weights of dense sums and the token tables the conditionals score against, in bf16 if allowed
   (:mod:`.state`).

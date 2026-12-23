@@ -155,9 +155,8 @@ def _input_block_cuda(la: TopDownLaunch, tiles: torch.Tensor, height: int, prog,
     if mod is None or xb >= 32 or W >= 1 << (32 - xb) or B > 65535:
         return None
     st, ecum, ecum_t = _input_block_boundaries(la, prog)
-    mc = compact.max_count
-    cq = int(mc[st["ts"] + 1].max())                                         # a sample's most live columns at t + 1
-    lp = max(int((mc[st["ta"]] * mc[st["te"]]).max()), 1)                   # ... lanes of a parent's row
+    cq = compact.most(st["ts"] + 1)                                         # a sample's most live columns at t + 1
+    lp = max(compact.most_lanes(st["ta"], st["te"]), 1)                     # ... lanes of a parent's row
     team = lambda tn: (4 * tn * (lp + mw + 1) + 15) // 16 * 16             # a sample's shared memory (bytes:
     ms = min(mw, INPUT_BLOCK_CUDA_CODES)                                    # c/walk.cu's `ibtd_smem`), and its
     staged = lambda tn: (4 * tn * (lp + ms + 1) + 15) // 16 * 16           # CTAs' (`ibtd_smem_compact`)
@@ -166,7 +165,7 @@ def _input_block_cuda(la: TopDownLaunch, tiles: torch.Tensor, height: int, prog,
         tn //= 2
     if team(tn) > INPUT_BLOCK_CUDA_SMEM and team(tn) > _ibtd_smem_max(mod):  # (one child: the device's most)
         return None
-    items = cq * int(mc[st["te"]].max()) * max(tn // 4, 1)                  # a sample's most (lane, 4 children)
+    items = cq * compact.most(st["te"]) * max(tn // 4, 1)                   # a sample's most (lane, 4 children)
     warps = items <= INPUT_BLOCK_CUDA_WARP_ITEMS and 8 * staged(tn) <= INPUT_BLOCK_CUDA_SMEM
     threads = 256 if warps or items >= INPUT_BLOCK_CUDA_WIDE else 128
     T, nterms = st["ts"].size, B * int(ecum[-1])

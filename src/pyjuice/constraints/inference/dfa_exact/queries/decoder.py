@@ -33,6 +33,11 @@ The other inside values stay where the calls that left them laid them out (``par
 :func:`~..kernels.compact.compact_buffers`) until a call reads them, or new evidence on their scope gives them up --
 decoding left to right, the call at ``t`` reads the block after ``t`` alone of the suffixes' blocks it holds, so each
 is moved once instead of by every call.
+
+Two kinds of circuit have shorter ways, by kernels of their own, for the calls they answer; what the passes left for the next
+call then stays as it is. A chain of latents over a sample's slots (the Codpular HMM: :mod:`.chain`) needs no pass at all. Along
+the prefixes of a plain chain (an HMM: :mod:`.prefix`) every call after the first needs what the first one kept once, and a few
+launches.
 """
 
 from __future__ import annotations
@@ -50,7 +55,8 @@ from ..kernels.blocks import move_blocks, move_table
 from ..kernels.common import pack_aligned
 from ..kernels.compact import CompactLayout
 from ..kernels.live import Liveness
-from .conditional import conditional
+from . import chain, prefix
+from .conditional import check, conditional, host_mask
 from .marginal import marginal
 
 
@@ -159,25 +165,75 @@ class DFAExactDecoder(Decoder):
         self._regions = None                        # see `_region_tables`
         self._layouts = {}                          # batch size -> (sum offsets, sum widths) as int64 arrays
         self._aranges = {}                          # batch size -> its rows' identity parents (see `_identity`)
+        self._walk = None                           # a plain chain's prefixes, as far as its queries came (`_along_prefixes`)
+        self._passes = True                         # whether the passes over the layers answered the last call
 
     def __enter__(self) -> "DFAExactDecoder":
         super().__enter__()
+        if isinstance(self._external, chain.Session):
+            self._external.begin()
         self.cc.backend.state.bf16_tokens = self._bf16_tokens
         self.cc.backend.state.set_prior_budget(self._memory_budget)
         return self
 
     def __exit__(self, *exc) -> bool:
-        self._kept, self._layouts = None, {}
+        self._forget()
+        if isinstance(self._external, chain.Session):
+            self._external.close()
         self.cc.backend.state.bf16_tokens = False
         self.cc.backend.state.set_prior_budget(None)
         return super().__exit__(*exc)
 
     def _forget(self):
         self._kept, self._layouts = None, {}
+        if self._external is not None:
+            self._external.forget()
+        if self._walk:
+            self._walk.forget()
+
+    def _remember(self, data: torch.Tensor, missing: torch.Tensor):
+        if self._passes:                                        # (what kernels of their own answered is no call to continue)
+            super()._remember(data, missing)
+
+    def _along_prefixes(self, data: torch.Tensor, missing: torch.Tensor, targets: Optional[torch.Tensor], precision: str,
+                        storage: str, external, candidates: Optional[torch.Tensor] = None) -> Optional[tuple]:
+        """A query of a plain chain about the token after every row's prefix, or a marginal of prefixes (``targets``: None), by
+        kernels of their own (:meth:`.prefix.Walk.ask`), or None: the passes' to answer -- as the first query is, which leaves
+        what the kernels read."""
+        if external is not None or self._previous is None or self.cc.backend.no_prefixes or missing.dim() != 2 or data.shape != missing.shape:
+            return None
+        p = prefix.length_of(missing.numpy(), None if targets is None else host_mask(targets, *missing.shape, "targets"), candidates)
+        if p is None or self._walk is None and self.cc.backend.prefixes is None:
+            return None
+        check(self.cc.backend, data, precision, storage)
+        if self._walk is None:
+            self._walk = prefix.Walk(self.cc.backend, self.cc.backend.prefixes)
+        out = self._walk.ask(data, p, targets is not None, precision, candidates)
+        self._passes = out is None
+        return out
+
+    def _chain(self, external, missing: torch.Tensor, targets: Optional[torch.Tensor]) -> tuple:
+        """``(session, inputs)`` of a query under ``external``: the session of a circuit and an automaton whose queries are a
+        chain's (:mod:`.chain`, which keep what they need of it themselves), if its kernels answer this one (``targets``: None
+        for a marginal), or None and the inputs for the passes over the layers."""
+        if external is None and self.cc.backend.chain is not None:
+            external = self.cc.backend.chain.plain()
+        session = external if isinstance(external, chain.Session) else None
+        if session is not None and session.chain.wide and \
+                not session.serves(missing.numpy(), None if targets is None else host_mask(targets, *missing.shape, "targets")):
+            session, external = None, session.general()
+        self._passes = session is None
+        return session, external
 
     def _marginal(self, data: torch.Tensor, missing: torch.Tensor, precision: str = "fp32",
                   storage: str = "auto", external = None) -> torch.Tensor:
         be = self.cc.backend
+        session, external = self._chain(external, missing, None)
+        if session is not None:
+            return marginal(be, data, missing, precision, storage = storage, external = session)
+        found = self._along_prefixes(data, missing, None, precision, storage, external)
+        if found is not None:
+            return found[0][:, None]
         held, keep, compact, carry = self._reuse(data, missing, None, precision, storage, marginal = True,
                                                  external = external)
 
@@ -193,6 +249,13 @@ class DFAExactDecoder(Decoder):
                      return_log_marginal: bool, candidates: Optional[torch.Tensor], precision: str = "bf16",
                      storage: str = "auto", external = None):
         be = self.cc.backend
+        session, external = self._chain(external, missing, missing if targets is None else targets)
+        if session is not None:
+            return conditional(be, data, missing, targets, precision, return_log_marginal = return_log_marginal,
+                               candidates = candidates, storage = storage, external = session)
+        found = self._along_prefixes(data, missing, missing if targets is None else targets, precision, storage, external, candidates)
+        if found is not None:
+            return (found[1], found[0]) if return_log_marginal else found[1]
         held, keep, compact, carry = self._reuse(data, missing, targets, precision, storage, marginal = False,
                                                  external = external)
 
