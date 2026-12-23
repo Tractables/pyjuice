@@ -144,41 +144,30 @@ class Chain:
         region = {first: r for r, (first, _, _) in enumerate(backend.sum_regions)}
         found, tables = [], {}
         for t, (ns, leaf) in enumerate(levels):
-            N, k = leaf.num_nodes, next((k for k, layer in enumerate(layers) if leaf in layer.nodes), None)
-            if N % 4 or N > mod.ROOM or ns.num_ch_nodes != N or k is None or t and min(ns.block_size, ns.ch_block_size) < 4:
+            N, emission = leaf.num_nodes, emission_of(leaf, t, layers, score, prog, mod)
+            if emission is None or ns.num_ch_nodes != N or t and min(ns.block_size, ns.ch_block_size) < 4:
                 return None                                             # (the kernels read four numbers at a time)
             r = region.get(ns._output_ind_range[0], -1) if t else -1
             if t and (r < 0 or backend.sum_regions[r][1:] != (ns._output_ind_range[1], int(layout.width[t]))):
                 return None                                             # (a node's values: one a column of the boundary)
-            nodes = score.nodes[score.group_of[t]][t] + prog.input_start - leaf._output_ind_range[0]        # a token table's column's
-            if not np.array_equal(nodes, np.arange(N)):
-                return None                                             # (latents that share a distribution share a column)
-            of, a = ns.get_source_ns(), leaf._output_ind_range[0] - layers[k]._output_ind_range[0]
-            at = layers[k].s_pids[a:a + N].contiguous()
-            begins = at.cpu().numpy()
-            even = int(begins[1] - begins[0]) if N > 1 and np.array_equal(begins, begins[0] + (begins[1] - begins[0]) * np.arange(N)) else 0
+            (k, at, begin, even), of = emission, ns.get_source_ns()
             if of not in tables:
                 first = _first_places(of)
                 if t and (first[first >= 0] % 4).any():
                     return None
                 tables[of] = torch.from_numpy(first).to(backend.device), _in_a_row(first, of.block_size * of.ch_block_size)
-            found.append((tables[of][0], at, of.block_size, of.ch_block_size, ns.num_nodes, N, k, r, tables[of][1], int(begins[0]), even))
+            found.append((tables[of][0], at, of.block_size, of.ch_block_size, ns.num_nodes, N, k, r, tables[of][1], begin, even))
         moves = live_moves(layout, backend.device)
         return None if moves is None else Chain(backend, mod, found, score, moves, [_gate_of(ns, prog.gate_cells) for ns, _ in levels])
 
     def __init__(self, backend, mod, levels: list, score, moves: tuple, gates: list):
-        layout, classes, prog = backend.layout, backend.token_classes, backend.program()
-        *moves, states = moves
-        moves[3][-1] = torch.where(moves[3][-1] >= 0, 0, -1)             # (at the end the states, accepted all, are one column)
-        tokens, tile_class = classes.class_tiles(32)
+        layout, prog = backend.layout, backend.program()
         self.regions = [level[7] for level in levels]
         self.scattered = max((level[4] * level[5] for level in levels[1:] if level[8] < 0), default = 0)
         self.intervals = [int(prog.reg_iv_np[r]) if r >= 0 else -1 for r in self.regions]
         self.score, self.n, self.gates = score, layout.n, gates
-        self._levels, self._rest = levels, (torch.from_numpy(classes.host().copy()), tokens, tile_class, moves, (classes.stored_of_class >= 0).tolist())
-        self._tables, self._device, self._gated = None, backend.device, None
-        if all(level[10] > 0 for level in levels):                       # (a session's other questions: a sweep's, where the automaton is one for it)
-            self._tables = _by_columns(layout, classes, [a.numpy() for a in (*moves, states)], mod.COLUMNS)
+        self._levels, self._device, self._gated = levels, backend.device, None
+        self._rest, self._tables = automaton_of(backend, moves, mod.COLUMNS if all(level[10] > 0 for level in levels) else 0)       # (a session's other questions: a sweep's, where the automaton is one for it)
         self.kernels, self.columns = self._of(mod)
 
     def _of(self, mod) -> tuple:
@@ -189,6 +178,15 @@ class Chain:
                 level.gate(*gate[1:])
         return mod.Chain(levels, *self._rest), None if self._tables is None else mod.Columns(*self._tables, self._device)
 
+    def session(self, gates = None):
+        """The kernels' side of a session's questions of any kind (``gates``: under a session's)."""
+        kernels, columns = (self.kernels, self.columns) if gates is None else self.gated()
+        return kernels.sweep(columns)
+
+    def large(self) -> int:
+        """From how large a question on it is the passes' to answer (:data:`SWEEP_LARGE`)."""
+        return SWEEP_LARGE
+
     def gated(self) -> Optional[tuple]:
         """The same for sweeps under a session's gates, whose kernels are a module of their own (made at the first), or None: no such module, or no sweeps."""
         if self._gated is None:
@@ -198,12 +196,57 @@ class Chain:
         return self._gated[0]
 
 
+def emission_of(leaf, t: int, layers: list, score, prog, mod) -> Optional[tuple]:
+    """An input node group's distributions as the kernels read them -- its layer's number, where each begins among the layer's parameters, where the first does and how far on
+    the next one's (0: they do not lie evenly) --, or None: not a Categorical group of a multiple of four nodes whose distributions are variable ``t``'s token table, column by column."""
+    N, k = leaf.num_nodes, next((k for k, layer in enumerate(layers) if leaf in layer.nodes), None)
+    if N % 4 or N > mod.ROOM or k is None:
+        return None
+    nodes = score.nodes[score.group_of[t]][t] + prog.input_start - leaf._output_ind_range[0]        # a token table's column's
+    if not np.array_equal(nodes, np.arange(N)):
+        return None                                                     # (latents that share a distribution share a column)
+    a = leaf._output_ind_range[0] - layers[k]._output_ind_range[0]
+    at = layers[k].s_pids[a:a + N].contiguous()
+    begins = at.cpu().numpy()
+    even = int(begins[1] - begins[0]) if N > 1 and np.array_equal(begins, begins[0] + (begins[1] - begins[0]) * np.arange(N)) else 0
+    return k, at, int(begins[0]), even
+
+
+def automaton_of(backend, moves: tuple, most: int) -> tuple:
+    """What the kernels' ``Chain`` is told of a backend's automaton after its levels (``moves``: :func:`~.chain.live_moves`'), and :func:`_by_columns`' tables, or None: more than ``most`` columns."""
+    classes = backend.token_classes
+    *moves, states = moves
+    moves[3][-1] = torch.where(moves[3][-1] >= 0, 0, -1)                 # (at the end the states, accepted all, are one column)
+    tokens, tile_class = classes.class_tiles(32)
+    rest = torch.from_numpy(classes.host().copy()), tokens, tile_class, moves, (classes.stored_of_class >= 0).tolist()
+    return rest, None if not most else _by_columns(backend.layout, classes, [a.numpy() for a in (*moves, states)], most)
+
+
 def _gate_of(ns, cells) -> Optional[tuple]:
     """What :attr:`Chain.gates` says of a sum."""
     if getattr(ns, "parameterization", None) is None:
         return None
     owner = ns.parameterization.storage_owner(ns)
     return next(k for k, layer in enumerate(cells.layers) if ns in layer.nodes), cells.base[owner], cells.shape[owner][1], *ns.parameterization.gate_sizes(ns)
+
+
+def _one_step_at_the_end(columns: np.ndarray, steps: np.ndarray, member: np.ndarray) -> tuple:
+    """The steps (:func:`~.chain._column_steps`) with those of the last variable, which lead to one column, the accepted states', made one a column: by the classes of all of them together,
+    a set more (``member`` [sets, classes])."""
+    base, last, ends, more, known = int(columns[-1, 0]), columns[-1].copy(), [], [], {}
+    for q in range(last.size - 1):
+        columns[-1, q] = base + len(ends)
+        of = steps[last[q]:last[q + 1]] & 0xffff
+        if of.size > 1:
+            row = member[of].any(axis = 0)
+            k = known.setdefault(row.tobytes(), member.shape[0] + len(more))
+            if k == member.shape[0] + len(more):
+                more.append(row)
+            ends.append(k)
+        elif of.size:
+            ends.append(int(of[0]))
+    columns[-1, -1] = base + len(ends)
+    return columns, np.append(steps[:base], np.asarray(ends, dtype = steps.dtype)), np.concatenate([member, np.stack(more)]) if more else member
 
 
 def _by_columns(layout, classes, moves: list, most: int) -> Optional[tuple]:
@@ -231,22 +274,24 @@ def _by_columns(layout, classes, moves: list, most: int) -> Optional[tuple]:
     if not same:                                                         # (two sets of one sum: as good as impossible)
         return None
     columns, steps = _column_steps(states, place, np.append(layout.width[:n].numpy(), 1), ptr, nxt, number, W)
+    columns, steps, member = _one_step_at_the_end(columns, steps, member)
+    if member.shape[0] >= (1 << 16) - 1:
+        return None
     k, c = np.nonzero(member)
     sign, stored, token = sign.reshape(-1), classes.stored_of_class.cpu().numpy(), np.zeros(C, dtype = np.int64)
     token[classes.host()] = np.arange(classes.host().size)
-    item, sizes = np.where(stored >= 0, stored, -1 - token), np.append(np.bincount(k, minlength = one.size), np.bincount(sign, minlength = jump.shape[1]))
+    item, sizes = np.where(stored >= 0, stored, -1 - token), np.append(np.bincount(k, minlength = member.shape[0]), np.bincount(sign, minlength = jump.shape[1]))
     tables = columns, steps.astype(np.int32), jump.astype(np.int16), sign.astype(np.int16), np.append(0, np.cumsum(sizes)).astype(np.int32), \
         np.append(item[c], item[np.argsort(sign, kind = "stable")]).astype(np.int32)
     return tuple(torch.from_numpy(np.ascontiguousarray(t)) for t in tables)
 
 
 class Sweep:
-    """A decoder session's questions of any kind, and what is kept of the last one's values (``budget``: the bytes it may take, or None; ``gates``: None, or the session's,
-    :class:`~..external_params.block_scale.SessionGates`, of a chain that has the kernels for them: :meth:`Chain.gated`)."""
+    """A decoder session's questions of any kind, and what is kept of the last one's values (``chain``: a :class:`Chain`, or a circuit of another shape, :class:`~.regions.Circuit`; ``budget``: the
+    bytes it may take, or None; ``gates``: None, or the session's, :class:`~..external_params.block_scale.SessionGates`, of a chain that has the kernels for them: :meth:`Chain.gated`)."""
 
     def __init__(self, backend, chain: Chain, budget: Optional[int] = None, gates = None):
-        kernels, columns = (chain.kernels, chain.columns) if gates is None else chain.gated()
-        self.backend, self.chain, self.sweep, self.gates = backend, chain, kernels.sweep(columns), gates
+        self.backend, self.chain, self.sweep, self.gates = backend, chain, chain.session(gates), gates
         self.room = SHARE * torch.cuda.get_device_properties(backend.device).total_memory
         self.room = self.room if budget is None else min(self.room, budget)
         self.groups, self.masses, self.tables = len(chain.score.rows), None, {}         # tables: the token tables made, by precision and group
@@ -259,7 +304,7 @@ class Sweep:
     def _bind(self):
         score, pc = self.chain.score, self.backend.pc
         self.masses = self.backend.state.masses(None)
-        self.sweep.bind(pc.params, [layer.params for layer in pc.input_layer_group], self.masses.table, score.rows_t, score.group_of.tolist(), SWEEP_LARGE, SCORE_MOST,
+        self.sweep.bind(pc.params, [layer.params for layer in pc.input_layer_group], self.masses.table, score.rows_t, score.group_of.tolist(), self.chain.large(), SCORE_MOST,
                         self.room)
         if self.gates is not None:
             self.sweep.gate(self.gates.values, [gate is not None and bool(self.gates.layers[gate[0]]) for gate in self.chain.gates])

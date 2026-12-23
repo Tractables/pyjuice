@@ -808,11 +808,11 @@ def small_case(kind, seed = 0):
 @pytest.mark.parametrize("precision", ["fp32", "tf32", "bf16"])
 @pytest.mark.parametrize("storage", ["dense", "compact"])
 @pytest.mark.parametrize("mode", ["diffusion", "l2r"])
-@pytest.mark.parametrize("kind", ["codpula", "pd", "hmm", "hmm by its own kernels"])
+@pytest.mark.parametrize("kind", ["codpula", "pd", "pd by its own kernels", "hmm", "hmm by its own kernels"])
 def test_a_session_against_float64(kind, mode, storage, precision, request):
     """Every call of a decoder session -- marginals, log marginals, every missing token's conditional -- against the
     float64 reference (to :data:`TOLERANCE`; -inf exactly where it has it)."""
-    if kind == "hmm":
+    if kind in ("hmm", "pd"):
         request.getfixturevalue("by_the_passes")
     pc, dfa, data, inputs = small_case(kind.split()[0])
     cc = jc.compile(dfa, pc)
@@ -882,7 +882,7 @@ def enumerating_case(kind, seed = 0):
 @pytest.mark.parametrize("storage", ["dense", "compact"])
 @pytest.mark.parametrize("mode", ["diffusion", "l2r"])
 @pytest.mark.parametrize("kind", ["codpula", "pd"])
-def test_a_session_with_enumerated_classes_against_float64(kind, mode, storage):
+def test_a_session_with_enumerated_classes_against_float64(kind, mode, storage, by_the_passes):
     """:func:`test_a_session_against_float64` (fp32) where the backend enumerates the automaton's one-token
     classes."""
     pc, dfa, data, inputs = enumerating_case(kind)
@@ -915,7 +915,7 @@ def test_enumerated_scores_under_class_weights_beyond_fp32_exp(mode):
 
 
 @pytest.mark.parametrize("kind", ["codpula", "pd"])
-def test_the_invariants(kind):
+def test_the_invariants(kind, by_the_passes):
     """The invariants of the module docstring on a diffusion session's calls 0, 1 and 3."""
     pc, dfa, data, inputs = small_case(kind)
     cc = jc.compile(dfa, pc)
@@ -953,7 +953,7 @@ def shape_case(kind, latents = 1024, B = 2, keys = 8, seed = 0):
 @pytest.mark.slow
 @pytest.mark.parametrize("precision", ["tf32", "fp32", "bf16"])
 @pytest.mark.parametrize("kind", ["codpula", "pd"])
-def test_the_shapes_against_float64(kind, precision):
+def test_the_shapes_against_float64(kind, precision, by_the_passes):
     """Codpula (1024 latents, 126464 tokens, top-1024, gates, 8 keyword phrases) and PD16 (50257 tokens): diffusion
     sessions' calls 0, 1, 4, 10, 20 and 30 against the float64 reference."""
     pc, dfa, data, inputs = shape_case(kind)
@@ -965,7 +965,7 @@ def test_the_shapes_against_float64(kind, precision):
 
 @pytest.mark.slow
 @pytest.mark.parametrize("kind", ["codpula", "pd"])
-def test_the_invariants_at_the_shapes(kind):
+def test_the_invariants_at_the_shapes(kind, by_the_passes):
     pc, dfa, data, inputs = shape_case(kind, B = 3)
     cc = jc.compile(dfa, pc)
     check_invariants(cc, data, schedule("diffusion", data.size(0), data.size(1), calls = [0, 4, 20]), inputs, "tf32")

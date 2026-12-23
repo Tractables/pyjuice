@@ -32,13 +32,17 @@
 #include "logs.cuh"
 #include "automaton.cuh"
 
+// This file is three modules (`..c.get_prefix_module`): a plain chain's; the sweeps under a session's gates; any circuit's (`regions.cuh`)
 #ifndef PJ_GATED
 #define PJ_GATED 0
+#endif
+#ifndef PJ_CIRCUITS
+#define PJ_CIRCUITS 0
 #endif
 
 namespace {
 
-constexpr bool GATED = PJ_GATED;         // whether the sweeps take a session's gates (`sweep.cuh`): a module of its own (`..c.get_prefix_module`), so that the others cost nothing more
+constexpr bool GATED = PJ_GATED;         // whether the sweeps take a session's gates (`sweep.cuh`), so that the others cost nothing more
 using u16 = unsigned short;
 constexpr int NT = 256, WARPS = NT / 32;
 constexpr int KIDS = WARPS;              // children a CTA of ADVANCE makes: a warp one
@@ -645,11 +649,14 @@ struct Walk {
 
 }  // namespace
 #include "sweep.cuh"
+#if PJ_CIRCUITS
+#include "regions.cuh"
+#endif
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     namespace py = pybind11;
     m.attr("ROOM") = (int)ROOM;
-    using local = py::module_local;                                      // (this file is two modules: `GATED`)
+    using local = py::module_local;                                      // (the modules have classes of one name)
     py::class_<Level>(m, "Level", local()).def(py::init([](torch::Tensor first, torch::Tensor pid, int block, int ch_block, int M, int N, int layer, int region, int64_t start, int64_t at, int64_t step) {
         return Level{first, pid, block, ch_block, M, N, layer, region, start, at, step}; }))
         .def("gate", [](Level& v, int64_t cell, int grid, int nodes, int children) { v.cell = cell; v.grid = grid; v.lgn = __builtin_ctz(nodes); v.lgc = __builtin_ctz(children); });
@@ -673,4 +680,17 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def(py::init<const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, torch::Device>());
     m.attr("COLUMNS") = (int)COLUMNS; m.attr("INPUTS") = (int)INPUTS;
     py::class_<Sweep>(m, "Sweep", local()).def("bind", &Sweep::bind).def("gate", &Sweep::gate).def("limit", &Sweep::limit).def("answer", &Sweep::answer).def("forget", &Sweep::forget).def_readonly("launched", &Sweep::launched);
+#if PJ_CIRCUITS
+    py::class_<Circuit, std::shared_ptr<Circuit>>(m, "Circuit", local())
+        .def(py::init([](const std::vector<std::tuple<int, int, int, int, int, torch::Tensor, int, int, int, int64_t, int64_t>>& regions, const std::vector<std::array<int, 5>>& terms, std::vector<int> width, int W, std::shared_ptr<const Columns> a, torch::Device dev) {
+            std::vector<Circuit::Region> r; std::vector<Circuit::Term> t;
+            for (const auto& [i, j, N, C, kind, first, block, ch_block, layer, at, step] : regions) r.push_back({i, j, N, C, kind, first, block, ch_block, layer, at, step});
+            for (const auto& k : terms) t.push_back({k[0], k[1], k[2], k[3], k[4]});
+            return std::make_shared<Circuit>(std::move(r), std::move(t), std::move(width), W, *a, dev);
+        }))
+        .def("session", [](std::shared_ptr<Circuit> k, std::shared_ptr<Chain> c, std::shared_ptr<Columns> a) { Regions w; w.c = c; w.a = a; w.k = k; return w; })
+        .def_readonly("in_size", &Circuit::in_size).def_readonly("out_size", &Circuit::out_size);
+    py::class_<Regions>(m, "Regions", local()).def("bind", [](Regions& r, torch::Tensor a, std::vector<torch::Tensor> b, torch::Tensor c, std::vector<torch::Tensor> d, std::vector<int> e, double f, double g, double h) { r.bind(a, b, c, d, e, f, g, h); })
+        .def("answer", &Regions::answer).def("forget", &Regions::forget).def_readonly("levels", &Regions::levels).def_readonly("steps", &Regions::steps).def_readonly("work", &Regions::work).def_property_readonly("launched", [](const Regions& r) { return r.launched; });
+#endif
 }

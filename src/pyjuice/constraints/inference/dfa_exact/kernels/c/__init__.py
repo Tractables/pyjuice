@@ -203,12 +203,13 @@ def get_chain_module():
 _px_modules = {}
 
 
-def get_prefix_module(gated: bool = False):
+def get_prefix_module(gated: bool = False, circuits: bool = False):
     """The queries of a plain chain (``prefix.cu``), its own extension, or None if it is unavailable (warns once): those queries then run as every
-    other. ``gated``: the same kernels under a session's gates, an extension of their own, so that the plain ones cost nothing more."""
-    if gated in _px_modules:
-        return _px_modules[gated]
-    _px_modules[gated] = None
+    other. ``gated``: the same kernels under a session's gates; ``circuits``: any circuit's (``regions.cuh``): extensions of their own, so that the plain ones cost nothing more."""
+    kind = "_gated" if gated else "_regions" if circuits else ""
+    if kind in _px_modules:
+        return _px_modules[kind]
+    _px_modules[kind] = None
     if not ENABLE_CUDA_KERNELS or not torch.cuda.is_available():
         return None
     from torch.utils.cpp_extension import CUDA_HOME
@@ -216,11 +217,11 @@ def get_prefix_module(gated: bool = False):
     if CUDA_HOME is None or cc < (8, 0):
         return None
     from pyjuice.utils.cuda_ext import jit_load
-    name = f"pyjuice_dfa_exact_prefix{'_gated' if gated else ''}_cuda"
+    name, define = f"pyjuice_dfa_exact_prefix{kind}_cuda", {"": [], "_gated": ["-DPJ_GATED=1"], "_regions": ["-DPJ_CIRCUITS=1"]}[kind]
     try:
-        _px_modules[gated] = jit_load(name, sources = [os.path.join(_THIS_DIR, "prefix.cu")],
-                                      extra_cuda_cflags = ["-O3", f"-arch=sm_{cc[0]}{cc[1]}", "-DNDEBUG"] + ["-DPJ_GATED=1"] * gated, verbose = False)
+        _px_modules[kind] = jit_load(name, sources = [os.path.join(_THIS_DIR, "prefix.cu")],
+                                     extra_cuda_cflags = ["-O3", f"-arch=sm_{cc[0]}{cc[1]}", "-DNDEBUG"] + define, verbose = False)
     except Exception as e:
         warnings.warn(f"pyjuice CUDA kernel '{name}' failed to compile ({type(e).__name__}: {e}). "
                       f"The dfa_exact backend answers a chain's queries as every other circuit's.", RuntimeWarning)
-    return _px_modules[gated]
+    return _px_modules[kind]
