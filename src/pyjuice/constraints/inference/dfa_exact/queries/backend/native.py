@@ -216,6 +216,14 @@ def top_down_calls(prog, td) -> Calls:
     return out.done()
 
 
+def noted(asked: list, value: int, table: int, a, b = None) -> launches.Count:
+    """A size of the query's, ``value``, the most of its ``table``'s entries ``a`` (or of their products with the entries ``b``), as a site being recorded sees it: noted in ``asked``, and
+    noting itself what it is used for."""
+    number = launches.Number(value, place = len(asked) + 1, least = 0)
+    asked.append((table, a, b, number))
+    return launches.Count(value, number)
+
+
 class Asked:
     """A query's :class:`~...kernels.compact.CompactLayout` as a launch site being recorded sees it: what the site asks of its sizes is noted."""
 
@@ -226,16 +234,13 @@ class Asked:
 
     def lanes(self, ivs) -> int:
         ivs = np.asarray(ivs, dtype = np.int64)
-        self._asked.append((LANES, ivs, None))
-        return self._layout.lanes(ivs)
+        return noted(self._asked, self._layout.lanes(ivs), LANES, ivs)
 
     def most(self, at) -> int:
-        self._asked.append((COLUMNS, np.asarray(at), None))
-        return self._layout.most(at)
+        return noted(self._asked, self._layout.most(at), COLUMNS, np.asarray(at))
 
     def most_lanes(self, a, e) -> int:
-        self._asked.append((COLUMNS, np.asarray(a), np.asarray(e)))
-        return self._layout.most_lanes(a, e)
+        return noted(self._asked, self._layout.most_lanes(a, e), COLUMNS, np.asarray(a), np.asarray(e))
 
 
 class AskedRows:
@@ -247,12 +252,10 @@ class AskedRows:
 
     @property
     def most(self) -> int:
-        self._asked.append((CLASS_ROWS, [0], None))
-        return self._rows.most
+        return noted(self._asked, self._rows.most, CLASS_ROWS, [0])
 
     def longest(self, at) -> int:
-        self._asked.append((COLUMNS, np.asarray(at), None))
-        return self._rows.longest(at)
+        return noted(self._asked, self._rows.longest(at), COLUMNS, np.asarray(at))
 
 
 class AskedLists:

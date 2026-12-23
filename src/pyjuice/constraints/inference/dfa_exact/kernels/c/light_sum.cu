@@ -321,13 +321,13 @@ static void launch(const Args& a, dim3 grid, size_t bytes, cudaStream_t stream) 
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// One launch: the tables as `kernels/sum/light.py` passes them. Its grid has so many programs on its first axis for every row block launched, and nothing else of it goes by their number
-void light_sum(int64_t num_blocks, bool td, torch::Tensor out0, torch::Tensor out1, torch::Tensor weights, torch::Tensor values, torch::Tensor rows, torch::Tensor rreg,
+// One launch, over a grid of `row_tiles` (of the row blocks launched, one after the other) by `col_tiles`: the tables as `kernels/sum/light.py` passes them
+void light_sum(int64_t row_tiles, int64_t col_tiles, bool td, torch::Tensor out0, torch::Tensor out1, torch::Tensor weights, torch::Tensor values, torch::Tensor rows, torch::Tensor rreg,
                torch::Tensor colreg, torch::Tensor adds, torch::Tensor sel, torch::Tensor reg_offset, torch::Tensor reg_width, torch::Tensor reg_first, torch::Tensor reg_slots,
                torch::Tensor perm, torch::Tensor reg_perm, torch::Tensor reg_live, int64_t elem_first, int64_t elem_width, torch::Tensor cids, torch::Tensor pids, torch::Tensor par_ptr,
                torch::Tensor par_nid, torch::Tensor par_reg, int64_t t0, torch::Tensor scales, int64_t sstride, torch::Tensor lz, int64_t lzstride, torch::Tensor cells, torch::Tensor ck,
                torch::Tensor lc, torch::Tensor gcbs, torch::Tensor coff, torch::Tensor reg_ivk, int64_t Bq, int64_t steps, int64_t B, int64_t E, int64_t BS, int64_t RB, int64_t NG,
-               int64_t terms, int64_t entries, int64_t max_cols, int64_t tn, bool ext, bool lanes, bool prune, bool indexed, bool run) {
+               int64_t terms, int64_t entries, int64_t tn, bool ext, bool lanes, bool prune, bool indexed, bool run) {
     for (const torch::Tensor* t : {&out0, &out1, &weights, &values, &scales, &lz})
         TORCH_CHECK(t->is_cuda() && t->scalar_type() == torch::kFloat32, "light sum: fp32 values on the device");
     TORCH_CHECK(tn == 4 || tn == 16, "light sum: tiles of 4 or 16 columns");
@@ -347,7 +347,7 @@ void light_sum(int64_t num_blocks, bool td, torch::Tensor out0, torch::Tensor ou
     a.coff = idx_of(coff); a.reg_ivk = idx_of(reg_ivk);
     a.Bq = (int)Bq; a.steps = (int)steps; a.B = (int)B; a.E = (int)E; a.BS = (int)BS; a.RB = (int)RB; a.NG = (int)NG;
     a.lanes = lanes; a.prune = prune; a.indexed = indexed; a.run = run;
-    const dim3 grid((unsigned)(num_blocks * ((RB + ROWS - 1) / ROWS)), (unsigned)((max_cols + tn - 1) / tn));
+    const dim3 grid((unsigned)row_tiles, (unsigned)col_tiles);
     if (grid.x == 0 || grid.y == 0) return;
     const size_t bytes = smem_bytes(terms, entries, tn, td, ext, run);
     const cudaStream_t stream = c10::cuda::getCurrentCUDAStream();

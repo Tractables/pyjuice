@@ -15,6 +15,7 @@ import triton.language as tl
 
 from pyjuice.utils import kernel_launcher, launches
 from pyjuice.utils.kernel_launcher import triton_jit
+from pyjuice.utils.util import host_cdiv, host_next_power_of_2
 
 DEV = torch.device("cuda", torch.cuda.current_device())
 
@@ -481,13 +482,120 @@ def test_a_count_notes_what_is_decided_by_it():
                     assert all(low <= m <= high for m in same) and (high > 199 or high == max(same)) and (low == 1 or low == min(same))
     c = C(5)
     assert min(c * 4, 7) == 7 and c.bounds == [2, 1 << 40]                     # (which of the two: by a comparison)
-    assert max(1, c) == 5 and type(max(1, c)) is C and (3 * c * 2).unit == 6
+    assert max(1, c) == 5 and type(max(1, c)) is C and (3 * c * 2).b == 6
     for spoil in (lambda x: x + 1, lambda x: 1 + x, lambda x: x - 1, lambda x: x // 2, lambda x: 7 // x, lambda x: x % 2, lambda x: -x, lambda x: int(x), lambda x: hash(x), lambda x: {x: 1},
-                  lambda x: x == 5, lambda x: x != 4, lambda x: bool(x), lambda x: x.bit_length(), lambda x: f"{x}", lambda x: x * 2.0, lambda x: x * 0, lambda x: x * x, lambda x: x ** 2,
+                  lambda x: x == 5, lambda x: x.bit_length(), lambda x: f"{x}", lambda x: x * 2.0, lambda x: x * 0, lambda x: x * x, lambda x: x ** 2,
                   lambda x: divmod(x, 2), lambda x: x < 5.5, lambda x: x & 3, lambda x: x << 1, lambda x: float(x), lambda x: abs(x), lambda x: x / 2):
         c = C(5)
         assert spoil(c * 1) == spoil(5)
         assert c.bounds == [5, 5]
+
+
+def test_a_number_that_is_not_another():
+    """``==`` and ``!=`` note which side of the other the number is; a number that is there at all, that it is not 0."""
+    for spoken, bounds in ((lambda x: x != 4, [5, 1 << 40]), (lambda x: x == 9, [1, 8]), (lambda x: bool(x), [1, 1 << 40]), (lambda x: x == 5, [5, 5]), (lambda x: x * 2 == 9, [5, 1 << 40])):
+        c = launches.Count(5)
+        assert spoken(c) == spoken(5) and c.bounds == bounds
+    none = launches.Count(0, launches.Number(0, 1, 0))
+    assert not none and none == 0 and none.bounds == [0, 0]
+
+
+def _decided(n, x, y, k: int) -> tuple:
+    """What some launch site makes of a count ``n``, two sizes and a constant: tiles by capped powers of two, grids by ``host_cdiv``, how many tiles two sizes have together and how they
+    are shared out, comparisons of any and of their products."""
+    if x == 0 or not y:
+        return ("none",)
+    tile = min(256, max(16, host_next_power_of_2(x) // k))
+    across, side = host_cdiv(x, tile), 32 if x >= 32 or y >= 32 else 16
+    tiles, want = host_cdiv(x, side) * host_cdiv(y, side), 40
+    split = 1 if tiles == 1 or n * k >= want else min(tiles, host_cdiv(want, n * k))
+    group = host_cdiv(tiles, max(1, split))
+    out = ("tiles", tile, side, split, group, host_cdiv(tiles, group))
+    if n * (7 * across) <= 900 and n * k > 3:
+        return out + ("a", n * k, across * 2)
+    if n * (host_cdiv(x, 16) * 3) < 5000 or across > 9:
+        return out + ("b", n, host_cdiv(across * 3, 3), min(64, host_next_power_of_2(y)))
+    return out + ("c", host_cdiv(n * 4, 8), across)
+
+
+def test_numbers_are_kept_for_what_is_decided_the_same():
+    """For all values within the bounds a site leaves its numbers it decides as it did, and its grids are the formulas it left."""
+    C, N = launches.Count, launches.Number
+    rng, wide, held, off = np.random.default_rng(0), 0, 0, 0
+    for _ in range(1500):
+        k = int(rng.choice([1, 2, 4]))
+        numbers = [N(int(rng.integers(1, 60)))] + [N(int(rng.choice([0, 1, rng.integers(1, 40), rng.integers(1, 4000)])), place, 0) for place in (1, 2)]
+        values = tuple(x.value for x in numbers)
+        got = _decided(*(C(x.value, x) for x in numbers), k)
+        assert got == _decided(*values, k)
+        forms = [(v.of.place, v.a, v.b, v.c) if type(v) is C else launches._plain(v) for v in got]
+        bounds, conditions = [x.bounds for x in numbers], [c for x in numbers for c in x.conditions]
+        assert all(low <= v <= high for v, (low, high) in zip(values, bounds))
+        for _ in range(12):
+            reach = [(low, min(high, 9000)) if rng.random() < 0.5 else (max(low, v // 3), min(high, 3 * v + 3)) for v, (low, high) in zip(values, bounds)]     # (anywhere, or near by)
+            at = tuple(int(rng.integers(low, high + 1)) for low, high in reach)
+            formula = lambda f: f[1] * -(-f[2] * at[f[0]] // f[3])
+            if any((q * formula(u) * formula(w) <= v) != at_most for u, w, q, v, at_most in conditions):
+                off += 1
+                continue
+            put_in = tuple(formula(f) if isinstance(f, tuple) else f for f in forms)
+            assert put_in == _decided(*at, k), (got, at, bounds)
+            held += 1
+        wide += bounds[1][1] > bounds[1][0]
+    assert wide > 1000 and held > 5000                                           # (most sizes stand for others)
+
+
+def test_a_product_leaves_a_condition_on_both():
+    """``k u w`` against a limit: what is left says for every two values whether they are on the same side -- and nothing of either alone."""
+    C, N = launches.Count, launches.Number
+    rng, other = np.random.default_rng(1), 0
+    for _ in range(200):
+        n, x = N(int(rng.integers(1, 40))), N(int(rng.integers(1, 900)), 1, 0)
+        k, limit = int(rng.integers(1, 5)), int(rng.integers(1, 2500))
+        decide = lambda n, x: n * (k * host_cdiv(x, 16)) <= limit
+        side = decide(C(n.value, n), C(x.value, x))
+        assert side == decide(n.value, x.value) and n.bounds == [1, 1 << 40] and x.bounds == [0, 1 << 40]
+        (u, w, q, v, at_most), = n.conditions
+        for _ in range(20):
+            at = int(rng.integers(1, 80)), int(rng.integers(1, 1800))
+            formula = lambda f: f[1] * -(-f[2] * at[f[0]] // f[3])
+            assert ((q * formula(u) * formula(w) <= v) == at_most) == (decide(*at) == side)
+            other += decide(*at) != side
+    assert other > 300
+
+
+def test_a_launch_is_kept_for_the_sizes_it_is_right_for(fixed):
+    """A site that asks for a size of the query's and launches so many tiles for it: recorded at one, issued at every size that would have been tiled so, over as many programs as that
+    one takes; a size it passes to the kernel is in the key."""
+    s, ran = sites(fixed), []
+
+    def ask(entries, x, y, passed: bool):
+        tables = [np.asarray(entries, dtype = np.int64)]
+        site_ = int(passed)
+
+        def site(asked):
+            size = launches.bounded(max(entries))
+            if asked is not None:
+                number = launches.Number(size, 1, 0)
+                asked.append((0, [0, 1, 2], None, number))
+                size = launches.Count(size, number)
+            tile = min(256, max(64, host_next_power_of_2(size)))
+            _scaled_kernel[(host_cdiv(size, tile),)](x, fixed.table, y, 3.0, size if passed else 4096, TILE = tile)
+        if s.run(np.full(1, site_, dtype = np.int64), *one()[1:], 0, tables, (x, y, None, None))[0] != 1:
+            ran.append(max(entries))
+            s.record(site_, [0], [None], tables, (x, y, None, None), site)
+        return launches.bounded(max(entries))
+    for passed in (False, True):
+        ran.clear()
+        for entries in ((300, 7, 9), (5, 700, 600), (4000, 1, 1), (40, 60, 2), (1, 64, 3), (100, 90, 120), (257, 3, 3), (128, 65, 1), (300, 7, 9)):
+            x, y, want = vectors()
+            y.zero_(), want.zero_()
+            size = ask(entries, x, y, passed)
+            tile = min(256, max(64, host_next_power_of_2(size)))
+            _scaled_kernel[(host_cdiv(size, tile),)](x, fixed.table, want, 3.0, size if passed else 4096, TILE = tile)
+            assert torch.equal(y, want), entries
+        assert ran == ([300, 700, 4000, 60, 64, 120, 257, 128] if passed else [300, 60, 120]), ran     # (three tiles; past 128 one for all)
+    assert not s.refused
 
 
 def test_a_launch_is_kept_for_the_counts_it_is_right_for(fixed):

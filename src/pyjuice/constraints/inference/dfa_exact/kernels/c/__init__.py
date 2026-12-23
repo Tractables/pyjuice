@@ -97,7 +97,7 @@ def get_light_module():
     from pyjuice.utils.cuda_ext import jit_load
     try:
         _ls_module = seen(jit_load("pyjuice_dfa_exact_light_sum_cuda", sources = [os.path.join(_THIS_DIR, "light_sum.cu")],
-                                   extra_cuda_cflags = ["-O3", f"-arch=sm_{cc[0]}{cc[1]}", "-DNDEBUG"], verbose = False), "light_sum", counted = ("light_sum",))
+                                   extra_cuda_cflags = ["-O3", f"-arch=sm_{cc[0]}{cc[1]}", "-DNDEBUG"], verbose = False), "light_sum", grids = dict(light_sum = 2))
     except Exception as e:
         warnings.warn(f"pyjuice CUDA kernel 'pyjuice_dfa_exact_light_sum_cuda' failed to compile ({type(e).__name__}: {e}). The dfa_exact backend runs its sums over "
                       f"few columns as it runs the others.", RuntimeWarning)

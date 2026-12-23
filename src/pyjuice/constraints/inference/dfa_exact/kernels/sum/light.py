@@ -61,10 +61,10 @@ def _launch(num_blocks: int, td: bool, out0, out1, params, values, rows: tuple, 
         (values, 0, values, 0, dummy, dummy, dummy, dummy, dummy, dummy, 1, 1, False, 1)
     perm, reg_perm, reg_live = (lanes.perm, lanes.reg_first, lanes.reg_live) if lanes is not None else (dummy,) * 3
     E, BS, RB, terms, entries = sizes
-    _module().light_sum(num_blocks, td, out0, out1, params, values, at, rreg, colreg, dummy if adds is None else adds, dummy if sel is None else sel, regions["offset"], regions["width"],
+    _module().light_sum(num_blocks * host_cdiv(RB, ROWS), host_cdiv(cols, tn), td, out0, out1, params, values, at, rreg, colreg, dummy if adds is None else adds, dummy if sel is None else sel, regions["offset"], regions["width"],
                         regions["first"], regions["slots"], perm, reg_perm, reg_live, elem_first, elem_width, dummy if cids is None else cids, pids, dummy if par_ptr is None else par_ptr,
                         dummy if par_nid is None else par_nid, dummy if par_reg is None else par_reg, t0, scales, sstride, lz, lzstride, cells, ck, lc, gcbs, coff, reg_ivk, Bq, steps, B,
-                        E, BS, RB, NG, terms, entries, cols, tn, gates is not None, by_lane, lanes is not None, sel is not None, not td and cids is None)
+                        E, BS, RB, NG, terms, entries, tn, gates is not None, by_lane, lanes is not None, sel is not None, not td and cids is None)
 
 
 def _gates_of(gated: dict, g: tuple, cells: tuple, node_gate: int) -> tuple:
