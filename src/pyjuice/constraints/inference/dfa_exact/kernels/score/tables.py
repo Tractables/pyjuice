@@ -34,6 +34,32 @@ class ScoreTables:
     nodes: list
 
 
+@dataclass
+class Places:
+    """
+    The tables of several row groups at once (:class:`~.group.Together`), by position, on the device: what a position's columns read, a row of its row group each.
+
+    :ivar place: int64 [n]: where a position's entries start
+    :ivar rows: int64: their rows of the class masses (:attr:`ScoreTables.rows`)
+    :ivar nodes: int64: their input nodes (:attr:`ScoreTables.nodes`; 0 for none)
+    """
+
+    place: torch.Tensor
+    rows: torch.Tensor
+    nodes: torch.Tensor
+
+
+def score_places(prog) -> Places:
+    """The :class:`Places` of a program (built on first use, kept on it)."""
+    if prog.__dict__.get("places") is None:
+        score = score_tables(prog)
+        rows = [score.rows[g] if g >= 0 else np.zeros(0, dtype = np.int64) for g in score.group_of]
+        nodes = [np.maximum(score.nodes[g][t], 0) if g >= 0 else np.zeros(0, dtype = np.int64) for t, g in enumerate(score.group_of)]
+        place = np.cumsum([0] + [len(r) for r in rows], dtype = np.int64)[:-1]
+        prog.places = Places(*(torch.from_numpy(a).to(prog.dev) for a in (place, np.concatenate(rows), np.concatenate(nodes))))
+    return prog.places
+
+
 def score_tables(prog) -> ScoreTables:
     """The :class:`ScoreTables` of a lifted :class:`~.program.Program` (built on first use, kept on it): the input
     operands of its product steps, by position."""

@@ -21,14 +21,15 @@ import numpy as np
 import torch
 from numba import njit
 
+from pyjuice.utils.fast_inference import param_copies_allowed
 from pyjuice.utils.launches import on_device
 
 from .backend import forward as F
 from ..kernels.compact import (STORAGES, compact_buffers, held_elsewhere, held_moves, partial_carry, query_layout,
                                regather_into, resolve_storage, worth_parking)
 from ..kernels.live import live_successors, liveness
-from ..kernels.score import (add_scores, class_weight_rows, class_weight_walk, combine_set_weights, most_live_columns, score_group, score_nodes,
-                             score_sample_tables, score_tables,
+from ..kernels.score import (Together, add_scores, class_weight_rows, class_weight_walk, combine_set_weights, fits_together, most_live_columns, score_group, score_nodes,
+                             score_places, score_sample_tables, score_tables,
                              set_weight_lists, set_weight_rows, set_weights_always, set_weights_apply)
 from ..kernels.transitions import enumerated_args
 from . import chain
@@ -229,7 +230,29 @@ def check(backend, data: torch.Tensor, precision: str, storage: str = "dense"):
         raise ValueError(f"`data` must be [batch, {backend.n}], got {list(data.shape)}.")
 
 
-def class_weights(backend, data: torch.Tensor, missing: torch.Tensor, positions: np.ndarray, precision: str = "fp32",
+def class_weights(backend, *args, **kwargs):
+    """
+    The forward and top-down passes of a conditional query (:func:`weights_of`), its class weights by row group.
+
+    :returns: ``(groups, masses)``: per row group with a target position, ``(group, its target positions (host),
+        weights [rows, rows of the group], row [positions x B, classes], rep)``: column ``p * B + b`` (sample ``b`` of
+        the ``p``-th position) class ``c``'s weights at row ``row[p * B + b, c]`` (int32; -1: dead, -inf), a row shared
+        by the classes with the same live pairs -- ``rep`` (None, or int32 [positions x B, classes]) every class's
+        representative, its row's owner (see :class:`~..kernels.score.ClassWeightRows`) -- and the class masses the
+        query read (:class:`~..state.ClassMasses`)
+    """
+    groups, buf, rows, masses = weights_of(backend, *args, **kwargs)
+    return _by_group(backend, groups, buf, rows), masses
+
+
+def _by_group(backend, groups: list, buf: torch.Tensor, rows) -> list:
+    """:func:`class_weights`' groups, of :func:`weights_of`'s weights."""
+    score, ends = score_tables(backend.program()), [f for _, _, f in groups[1:]] + [rows.row.size(0)]
+    return [(g, pos, buf[rows.starts[i]:rows.starts[i + 1]].view(-1, len(score.rows[g])), rows.row[f:end], None if rows.rep is None else rows.rep[f:end])
+            for i, ((g, pos, f), end) in enumerate(zip(groups, ends))]
+
+
+def weights_of(backend, data: torch.Tensor, missing: torch.Tensor, positions: np.ndarray, precision: str = "fp32",
                   held: Optional[dict] = None, observed: Optional[np.ndarray] = None, layout = None,
                   report: Optional[dict] = None, storage: str = "auto", carry: Optional[dict] = None,
                   external = None, masses = None, evidence: Optional[tuple] = None):
@@ -256,15 +279,10 @@ def class_weights(backend, data: torch.Tensor, missing: torch.Tensor, positions:
         taken
     :param evidence: None, or ``(x, obs_class)`` on the device if already built: the tokens (int64 [B, n], 0 where
         missing) and their classes (int32 [B, n], -1 where missing)
-    :returns: ``(groups, masses)``: per row group with a target position, ``(group, its target positions (host),
-        weights [rows, rows of the group], row [positions x B, classes], rep)``: column ``p * B + b`` (sample ``b`` of
-        the ``p``-th position) class ``c``'s weights at row ``row[p * B + b, c]`` (int32; -1: dead, -inf), a row shared
-        by the classes with the same live pairs -- ``rep`` (None, or int32 [positions x B, classes]) every class's
-        representative, its row's owner (see :class:`~..kernels.score.ClassWeightRows`) -- and the class masses the
-        query read (:class:`~..state.ClassMasses`)
+    :returns: ``(groups, buf, rows, masses)``: :func:`_layout`'s groups, the weights (flat) with their :class:`~..kernels.score.ClassWeightRows`, and the class masses the query
+        read (:class:`~..state.ClassMasses`)
     """
     prog, td, dev = backend.program(), backend.top_down_program(), backend.device
-    score = score_tables(prog)
     B = data.size(0)
     if layout is None:
         groups, col, K, blocks = _layout(backend, positions, B)
@@ -383,9 +401,7 @@ def class_weights(backend, data: torch.Tensor, missing: torch.Tensor, positions:
                  masses = masses, compact = compact, gates = gates)
     if sets is not None:
         combine_set_weights(prog, cw, col_K)
-    return [(g, pos, buf[rows.starts[i]:rows.starts[i + 1]].view(-1, len(score.rows[g])), rows.row[f:f + len(pos) * B],
-             None if rows.rep is None else rows.rep[f:f + len(pos) * B])
-            for i, (g, pos, f) in enumerate(groups)], masses
+    return groups, buf, rows, masses
 
 
 def conditional(backend, data: torch.Tensor, missing_mask: Optional[torch.Tensor] = None,
@@ -459,19 +475,24 @@ def conditional(backend, data: torch.Tensor, missing_mask: Optional[torch.Tensor
     groups, col, K, blocks = _layout(backend, positions, B)
     masses = backend.state.masses(external)                                  # (the query's, read twice)
     cols = [_sample_columns(masses, score, g, pos, B, prog) for g, pos, _ in groups]
-    # every row group's columns' rows (-1: a sample not targeting the position) and positions, the per-sample columns' weights' offsets, every row's (sample,
+    # the scoring's rounds: a row group each, or all of them in one, where the scope keeps their token tables and their columns are of one kind
+    sizes, places = [len(pos) * B for _, pos, _ in groups], [pos for _, pos, _ in groups]
+    together = param_copies_allowed() and masses.tables is None and len({c is None for c in cols}) == 1 and fits_together(sizes)
+    if together:
+        places, cols = [blocks[0]], [None if cols[0] is None else (score_places(prog).nodes, blocks[0], np.concatenate([c[2] for c in cols]))]
+    # every round's columns' rows (-1: a sample not targeting the position) and positions, the per-sample columns' weights' offsets, every row's (sample,
     # position) under candidates, the layout and the evidence: in one copy
-    out_rows = [_column_rows(tgt, rank, pos) for _, pos, _ in groups]                         # column p * B + b
+    out_rows = [_column_rows(tgt, rank, pos) for pos in places]                               # column p * B + b
     offsets = [np.zeros(0, dtype = np.int64) if c is None else c[2] for c in cols]
     rows_bt = [np.ascontiguousarray(a) for a in np.nonzero(tgt)] if candidates is not None else []          # every row's (sample, position)
-    G = len(groups)
+    G = len(places)
     ev = []
     if data.device.type == "cpu":                       # (a decoder's evidence, kept on the host): every token, and
         classes = backend.token_classes.host()                                # its class, built here, in the copy
         *ev, bad = _host_evidence(miss, data.numpy(), classes)
         if bad >= 0:
             raise IndexError(f"Token {int(data.view(-1)[bad])} is not in the vocabulary of {classes.size} tokens.")
-    given = on_device([col, K, *blocks, *out_rows, *(pos for _, pos, _ in groups), *offsets, *rows_bt, *ev], dev)
+    given = on_device([col, K, *blocks, *out_rows, *places, *offsets, *rows_bt, *ev], dev)
     out_rows, places, offsets = given[6:6 + G], given[6 + G:6 + 2 * G], given[6 + 2 * G:6 + 3 * G]
     cand = None
     if candidates is not None:                                                # every row's candidates, [M, k]
@@ -487,10 +508,10 @@ def conditional(backend, data: torch.Tensor, missing_mask: Optional[torch.Tensor
         missing = F.missing_tensor(missing_mask, B, n, dev) if missing_mask is None or missing_mask.is_cuda else \
             torch.from_numpy(miss).to(dev)
     with torch.no_grad():
-        groups, _ = class_weights(backend, data, missing, positions, precision, held,
-                                  observed = (~miss).any(axis = 0), layout = (groups, tuple(given[:6])), report = report,
-                                  storage = storage, carry = carry, external = external, masses = masses,
-                                  evidence = evidence)
+        _, buf, rows, _ = weights_of(backend, data, missing, positions, precision, held,
+                                     observed = (~miss).any(axis = 0), layout = (groups, tuple(given[:6])), report = report,
+                                     storage = storage, carry = carry, external = external, masses = masses,
+                                     evidence = evidence)
         own = [None] * len(groups)                                          # (the nodes that have a table a sample)
         if masses.tables is not None:
             own = [masses.tables.columns(backend.input_range[0] + score.nodes[g][pos[0]]) for g, pos, *_ in groups]
@@ -500,7 +521,16 @@ def conditional(backend, data: torch.Tensor, missing_mask: Optional[torch.Tensor
             out = torch.empty(M, width, device = dev)
         log_marginal = torch.empty(M + 1, device = dev) if return_log_marginal else None
         enum = enumerated_args(prog, masses)
-        for gi, ((g, pos, w, row, rep), sample) in enumerate(zip(groups, samples)):
+        if together:
+            at, (table, table_at) = score_places(prog), backend.state.token_places([g for g, _, _ in groups], score, precision)
+            _, _, col_pos, col_K, col_first, group_first = given[:6]
+            logz = score_group(out, table, buf, rows.row, at.rows, masses.table, out_rows[0], backend.token_classes, F.PRECISIONS[precision], col_pos, enum, candidates = cand,
+                               sample = samples[0], rep = rows.rep,
+                               together = Together(rows = [len(score.rows[g]) for g, _, _ in groups], blocks = sizes, off = rows.off, first = col_first, col_K = col_K,
+                                                   group_first = group_first, place = at.place, table_at = table_at))
+            if log_marginal is not None:
+                log_marginal[torch.where(out_rows[0] >= 0, out_rows[0], M)] = logz
+        for gi, ((g, pos, w, row, rep), sample) in enumerate(zip([] if together else _by_group(backend, groups, buf, rows), samples)):
             out_row = out_rows[gi]
             if own[gi] is not None:
                 every = own[gi].size == score.nodes[g].shape[1]
