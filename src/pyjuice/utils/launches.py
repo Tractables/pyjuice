@@ -312,12 +312,13 @@ class Sites:
         self.version = version
         self.refused: Dict[int, List] = {}                               # site -> [tries in a row that failed, why the last did]
 
-    def run(self, site: np.ndarray, numbers: np.ndarray, own: np.ndarray, first: int, tables: list, given: tuple) -> Tuple[int, int]:
-        """The steps from ``first`` on, launched while their keys are known. ``(i, j)``: ``i`` the first whose key is not (how many there are: none); where ``j`` is ``i`` too its site is
+    def run(self, site: np.ndarray, numbers: np.ndarray, own: np.ndarray, first: int, tables: list, given: tuple, base: int = 0) -> Tuple[int, int]:
+        """The steps from ``first`` on, launched while their keys are known (``own``: the addresses of a step's own slots, 0 for none; with a ``base``, how many 4-byte entries past
+        that address they are, -1 for none). ``(i, j)``: ``i`` the first whose key is not (how many there are: none); where ``j`` is ``i`` too its site is
         to be recorded (:meth:`record`), else the sites of the steps ``i`` .. ``j - 1`` are to be run and no more -- their keys' first time (see ``Engine::run``)."""
         if self.version != version:
             self.start_over()
-        return self.engine.run(site, numbers, own, first, tables, given)
+        return self.engine.run(site, numbers, own, first, tables, given, base)
 
     def start_over(self) -> None:
         """Drop what was kept: under other tunables than now (:func:`watch`)."""
@@ -564,16 +565,18 @@ class Site:
     A launch site on its own: ``site(numbers, given, make)`` launches what ``make()`` does -- natively where it was recorded under these ``numbers``, with the tensors ``given``
     (or None) in the places of theirs --, else by running it, recorded, or, where launches cannot be issued natively, by running it. ``numbers`` are all it goes by, besides
     which of ``given`` are one tensor or none, their types and the shapes of those ``shaped`` says (by place); everything else it launches at must be among ``tables`` (None:
-    nothing is).
+    nothing is). ``counted``: the first of the ``numbers`` is how many of something the site runs, and ``make`` is given it -- as a :class:`Count` while it is recorded, so what it
+    launches is kept for every value that would have been decided the same.
     """
 
     def __init__(self, places: int, tables: Optional[Tables] = None, shaped: Iterable[int] = ()):
         self._of = [str(i) for i in range(places)], [str(i) for i in shaped], Tables(lambda: ()) if tables is None else tables
         self.sites: Optional[Sites] = None                               # (made at its first call: what it is made of builds then)
 
-    def __call__(self, numbers: tuple, given: tuple, make: Callable[[], None]) -> None:
+    def __call__(self, numbers: tuple, given: tuple, make: Callable[..., None], counted: bool = False) -> None:
+        count = numbers[:1] if counted else ()
         if not available(CUDA):
-            make()
+            make(*count)
             return
         s = self.sites
         if s is None:
@@ -583,9 +586,10 @@ class Site:
             s.start_over()
         known = s.engine.one(0, numbers, given)
         if known < 0:
-            make()
+            make(*count)
         elif known == 0:
-            s.record(0, numbers, (), [], given, lambda asked: make())
+            noting = Count(numbers[0]) if counted else None
+            s.record(0, numbers, (), [], given, lambda asked: make(*(count if asked is None or not counted else (noting,))), noting)
 
 
 def bounded(x: int) -> int:

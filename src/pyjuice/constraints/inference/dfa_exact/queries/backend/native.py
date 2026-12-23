@@ -63,7 +63,8 @@ class Calls:
 
     :ivar made: what Python runs, ``(kind, product layer group, once, ..)`` each (:meth:`call`)
     :ivar step: of which of the plan's steps every one is
-    :ivar site, numbers, own, indices: what C++ goes by: int64 [S] (-1: in Python always), int64 [S, NUMBERS], and the addresses (int64 [S, OWN]) of its index lists (:meth:`lists`);
+    :ivar site, numbers, own, indices: what C++ goes by: int64 [S] (-1: in Python always), int64 [S, NUMBERS], and the addresses (int64 [S, OWN]) of its index lists (:meth:`lists`; with
+        a ``base``, how many 4-byte entries past that address they are, -1 for none);
         ``compact``: the numbers of a query whose values are compact, whose sites do not go by the plan's slots
     :ivar temps, temp_flows: the product layers with scratch rows, for inside and for top-down values: ``(number, rows, the intervals kept there per sample)`` each
     :ivar walks: whether some call walks the successors of its columns per sample
@@ -79,6 +80,7 @@ class Calls:
     temps: list
     temp_flows: list
     walks: bool
+    base: int = 0
 
     def __len__(self) -> int:
         return len(self.made)
@@ -357,7 +359,7 @@ def run(sites: Optional[launches.Sites], calls: Calls, compact, tables: list, gi
     i, numbers = 0, calls.numbers if compact is None else calls.compact
     while i < S:
         slots = given()
-        i, end = sites.run(calls.site, numbers, calls.own, i, tables, slots)
+        i, end = sites.run(calls.site, numbers, calls.own, i, tables, slots, calls.base)
         if i < end:                                                               # (their like comes for the first time: run, not recorded)
             for i in range(i, end):
                 launch(calls.call(i), None, None)

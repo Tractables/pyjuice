@@ -36,6 +36,53 @@ def _position_groups(ptr: np.ndarray, pos: np.ndarray, n: int):
     return gptr, pos[idx][starts], starts, np.r_[starts[1:], idx.size] if idx.size else starts, idx
 
 
+def _in_segments(a: dict, n: int) -> None:
+    """The product rows of :func:`_top_down_tables`' arrays ``a`` renumbered by SEGMENTS, in place: the longest runs of a layer group's rows that nothing here cuts -- a run of
+    children has all of a segment's rows among its parents or none, and so have a sum layer's run or child block and a stage's inputs at a position. A plan marks and counts a few
+    segments (a node block of a product, as a rule) instead of every row. ``elem_base`` counts them; an input step stands for all of its stage and position in one segment."""
+    first = a["elem_base"]                                                  # (every group's first row, the groups' one after the other)
+    of = lambda *ptrs: _owners(ptrs)                                        # (which range of the first an item of the last is in)
+    stage_pi = a["layer_pi"][of(a["layer_stage_ptr"])]
+    ranges = {}                                                             # per kind of range: which of them are of rows, and their groups' first rows
+    par = of(a["unit_run_ptr"], a["run_par_ptr"])
+    ranges["par"] = a["unit_out_temp"][par] == 0, stage_pi[of(a["stage_unit_ptr"])][par]
+    ranges["run"] = np.ones(a["run_lo"].size, dtype = bool), a["sumlayer_pi"][of(a["sumlayer_run_ptr"])]
+    ranges["block"] = a["block_elem"] != 0, a["sumlayer_pi"][of(a["sumlayer_group_ptr"], a["group_block_ptr"])]
+    # a stage's inputs at a position, as runs of rows (the scratch rows, numbered per stage, stay as they are)
+    stage, scratch = of(a["stage_input_ptr"]), a["input_out_temp"] != 0
+    group = 2 * (stage * n + a["input_pos"]) + scratch
+    row = a["input_row"] + np.where(scratch, 0, first[stage_pi[stage]] if stage.size else 0)
+    order = np.argsort(group * (int(row.max(initial = 0)) + 2) + row, kind = "stable")                         # (in order already, as a rule)
+    group, row, stage, pos, scratch = group[order], row[order], stage[order], a["input_pos"][order], scratch[order]
+    cut = np.r_[True, (row[1:] > row[:-1] + 1) | (group[1:] != group[:-1])] if row.size else np.zeros(0, dtype = bool)
+    end = np.r_[cut[1:], True] if row.size else cut
+    lo, hi = row[cut & ~scratch], row[end & ~scratch] + 1
+    cuts = np.unique(np.concatenate([first, lo, hi] + [a[f"{k}_{side}"][on] + first[pi[on]] for k, (on, pi) in ranges.items() for side in ("lo", "hi")]))
+    base = np.searchsorted(cuts, first)
+    for k, (on, pi) in ranges.items():
+        for side in ("lo", "hi"):
+            x = a[f"{k}_{side}"].copy() if k == "par" else np.zeros_like(a[f"{k}_{side}"])                     # (a child block that is no product's: never read)
+            x[on] = np.searchsorted(cuts, a[f"{k}_{side}"][on] + first[pi[on]]) - base[pi[on]]
+            a[f"{k}_{side}"] = x
+    s0, s1, at = np.searchsorted(cuts, lo), np.searchsorted(cuts, hi), np.flatnonzero(cut & ~scratch)
+    size = s1 - s0
+    which = np.repeat(np.arange(at.size), size)                             # every run's segments, one after the other
+    segment = np.arange(which.size) - np.repeat(np.cumsum(size) - size, size) + s0[which]
+    at = at[which]
+    steps = np.unique(np.concatenate([np.stack([stage[at], pos[at], np.zeros(at.size, dtype = np.int64), segment - base[stage_pi[stage[at]]]], axis = 1),
+                                      np.stack([stage[scratch], pos[scratch], np.ones(int(scratch.sum()), dtype = np.int64), row[scratch]], axis = 1)]), axis = 0)
+    a.update(elem_base = base.astype(np.int64), input_pos = steps[:, 1].copy(), input_out_temp = steps[:, 2].copy(), input_row = steps[:, 3].copy(),
+             stage_input_ptr = np.searchsorted(steps[:, 0], np.arange(a["stage_input_ptr"].size, dtype = np.int64)).astype(np.int64))
+
+
+def _owners(ptrs) -> np.ndarray:
+    """Of the CSR pointers ``ptrs``, each into the ranges of the next: the range of the first that every item of the last is in."""
+    of = np.repeat(np.arange(ptrs[0].size - 1, dtype = np.int64), np.diff(ptrs[0]))
+    for ptr in ptrs[1:]:
+        of = np.repeat(of, np.diff(ptr))
+    return of
+
+
 def _top_down_tables(prog, td):
     """``(tables, index)``: the :func:`_top_down_tables` of ``td`` and, per step, where its launches are in them --
     per product layer ``([(first launch, first class weight launch)] per stage, [[(first row, end row)] per fold
@@ -195,6 +242,7 @@ def _top_down_tables(prog, td):
     F.add("group_block_ptr", n_blocks)
     arrays = F.done()
     arrays.update(elem_base = elem_base, reg_iv = td.reg_iv)
+    _in_segments(arrays, prog.n)
     for name, ptr, pos in (("ipos", arrays["stage_input_ptr"], arrays["input_pos"]),
                            ("dpos", arrays["cw_dest_ptr"], arrays["dest_pos"])):
         groups = _position_groups(ptr, pos, prog.n)
@@ -248,16 +296,15 @@ def _top_down_active(td, index, unit_count, cw_count, foldrow_mode, run_mode, gr
 
 
 def _mode_workspace(t, td):
-    """The work arrays of :func:`_top_down_modes` sized by the program, the ones indexed by every launch child, class
-    weight destination or product row -- a query writes a few of their entries and the next resets those
-    (:func:`_top_down_modes` keeps the runs and launches it touched), so that a query pays for what it computes, not for
-    the program's size. Kept with the circuit's tables, taken from there while a plan reads them (the caller gives them
+    """The work arrays of :func:`_top_down_modes` sized by the program, the ones indexed by every run of launch children,
+    class weight destination or segment of product rows -- a query writes a few of the last two's entries and the next
+    resets those (:func:`_top_down_modes` keeps the launches and groups it touched), so that a query pays for what it
+    computes, not for the program's size. Kept with the circuit's tables, taken from there while a plan reads them (the caller gives them
     back in ``td.shared``: a plan of another thread takes its own)."""
     work = td.shared.pop("mode_work", None)
     if work is None:
         temps = int(t.layer_temps.max()) if t.layer_temps.size else 1
-        work = (np.full(int(t.unit_child_ptr[-1]), -1, dtype = np.int8),            # child_mode
-                np.zeros(t.run_src.size, dtype = np.bool_),                        # run_on
+        work = (np.full(t.run_src.size, -1, dtype = np.int8),                       # child_mode
                 np.zeros(t.dest_pos.size, dtype = np.bool_),                        # dest_sel
                 np.zeros(t.cw_temp.size, dtype = np.int64),                        # cw_count
                 np.zeros(int(t.elem_base[-1]), dtype = np.bool_),                   # ereq
@@ -267,15 +314,16 @@ def _mode_workspace(t, td):
     return work
 
 
+# (:mod:`.flat`'s compiled functions have this one in them, and numba's cache of theirs does not see it change: change that file too)
 @njit(cache = True)
-def _top_down_modes(req, positions, once, scoring, data, offsets, child_mode, run_on, dest_sel, cw_count, ereq, E,
-                    touched, treq_all, tin_all):
+def _top_down_modes(req, positions, once, scoring, data, offsets, child_mode, dest_sel, cw_count, ereq, E, touched,
+                    treq_all, tin_all):
     """The plan of :func:`top_down_plan` over :func:`_top_down_tables`, in one pass from the bottom up: per product
     layer, the stages in the forward's order (a child computed -- a sum region ``req`` marks, or a fold a later
     stage's computed child reads -- marks its parents' outputs; an input at a target position its product's), then in
     the order they run (every computed child's mode, 1 kept once if its interval is, else 0 per sample; the siblings'
     and folds' inside values read in that mode); then the sum layers (a run or child block computed when one of its
-    children's values is). Returns the modes (-1 not computed) of every launch child, fold row, dense run and child
+    children's values is). Returns the modes (-1 not computed) of every run of launch children, fold row, dense run and child
     block, per launch and group the count in each mode, the class weight destinations at target positions with their
     count per launch, and the sum regions whose inside values a launch reads for a batch of one."""
     layer_pi = data[offsets[0]:offsets[1]]
@@ -338,10 +386,7 @@ def _top_down_modes(req, positions, once, scoring, data, offsets, child_mode, ru
     dpos_end = data[offsets[57]:offsets[58]]
     dpos_idx = data[offsets[58]:offsets[59]]
     # the work arrays (:func:`_mode_workspace`): what the query before wrote, reset
-    for j in range(run_on.size):
-        if run_on[j]:
-            child_mode[run_child_ptr[j]:run_child_ptr[j + 1]] = -1
-            run_on[j] = False
+    child_mode[:] = -1
     for w in range(cw_count.size):
         if cw_count[w] > 0:
             dest_sel[cw_dest_ptr[w]:cw_dest_ptr[w + 1]] = False
@@ -363,7 +408,7 @@ def _top_down_modes(req, positions, once, scoring, data, offsets, child_mode, ru
             for u in range(stage_unit_ptr[s], stage_unit_ptr[s + 1]):
                 for j in range(unit_run_ptr[u], unit_run_ptr[u + 1]):         # children of one source
                     if treq[run_src[j]] if unit_child_temp[u] else req[run_src[j]]:
-                        run_on[j] = True                                    # computed (its mode set below)
+                        child_mode[j] = 0                                   # computed (its mode set below)
                         for k in range(run_par_ptr[j], run_par_ptr[j + 1]):
                             if unit_out_temp[u]:
                                 treq[par_lo[k]:par_hi[k]] = True
@@ -396,12 +441,11 @@ def _top_down_modes(req, positions, once, scoring, data, offsets, child_mode, ru
                                     tin[dest_edge_temp[e]] = 0
             for u in range(stage_unit_ptr[s], stage_unit_ptr[s + 1]):
                 for j in range(unit_run_ptr[u], unit_run_ptr[u + 1]):
-                    if not run_on[j]:
+                    if child_mode[j] < 0:
                         continue
                     mode = 1 if once[run_iv[j]] else 0
-                    c0, c1 = run_child_ptr[j], run_child_ptr[j + 1]
-                    child_mode[c0:c1] = mode
-                    unit_count[u, mode] += c1 - c0
+                    child_mode[j] = mode
+                    unit_count[u, mode] += run_child_ptr[j + 1] - run_child_ptr[j]
                     for k in range(run_sib_ptr[j], run_sib_ptr[j + 1]):   # the siblings' inside values, in that mode
                         if unit_sib_temp[u]:
                             tin[sib_id[k]] = mode
@@ -454,7 +498,7 @@ def _top_down_steps(td, t, index, m, scoring: bool, lists: IndexLists) -> tuple:
     active = _top_down_active(td, index, unit_count, cw_count if scoring else None, foldrow_mode, run_mode,
                               group_count)
     unit_count, cw_count, run_mode, group_count = (a.tolist() for a in (unit_count, cw_count, run_mode, group_count))
-    child_ptr, dest_ptr = t.unit_child_ptr.tolist(), t.cw_dest_ptr.tolist()
+    run_ptr, dest_ptr = t.unit_run_ptr.tolist(), t.cw_dest_ptr.tolist()
 
     def selection(modes, mode, count):
         return None if count == modes.size else lists.add(np.nonzero(modes == mode)[0])
@@ -483,7 +527,8 @@ def _top_down_steps(td, t, index, m, scoring: bool, lists: IndexLists) -> tuple:
                         u = u0 + k
                         for mode, lst in ((1, once_l), (0, sample_l)):
                             if unit_count[u][mode]:
-                                modes = child_mode[child_ptr[u]:child_ptr[u + 1]]
+                                a, b = run_ptr[u], run_ptr[u + 1]
+                                modes = np.repeat(child_mode[a:b], np.diff(t.run_child_ptr[a:b + 1]))
                                 lst.append((la, tiled(la, modes, mode, unit_count[u][mode])))
                     for k, cw in enumerate(cws if scoring else ()):
                         w = w0 + k

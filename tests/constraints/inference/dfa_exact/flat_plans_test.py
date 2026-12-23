@@ -1,6 +1,8 @@
 """Plans made in one go (``queries/backend/planners/flat.py``) are the ones ``planners/forward.py`` and ``planners/top_down.py`` make: what is computed, held and read, every call of
 their passes in the same order, its numbers and its index lists, and the objects a launch site is given."""
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 import torch
@@ -12,7 +14,7 @@ if not torch.cuda.is_available():
 
 from pyjuice.constraints.inference.dfa_exact.queries import conditional as Q, marginal as M
 from pyjuice.constraints.inference.dfa_exact.queries.backend import native, plans as P
-from pyjuice.constraints.inference.dfa_exact.queries.backend.planners import flat
+from pyjuice.constraints.inference.dfa_exact.queries.backend.planners import flat, top_down
 
 V = 12
 KINDS = {"hmm": 6, "hmm_untied": 6, "hmm_block_sparse": 6, "left_linear": 6, "pd": 8, "pd_prod_dominated": 8, "pd_blockified": 8, "hand": 5, "hand_permuted": 5, "hand_unit": 4,
@@ -43,7 +45,7 @@ def same_calls(new, old, where):
         for j in range(native.OWN):
             x, y = a[j], b[j] if j < len(b) else None
             same(x, y, (at, "list", j))
-            assert int(new.own[i, j]) == (0 if x is None else x.data_ptr())
+            assert (0 if new.own[i, j] < 0 else new.base + 4 * int(new.own[i, j])) == (0 if x is None else x.data_ptr())       # (the address a launch gets)
             assert x is None or x.data_ptr() % 16 == 0
         x, y = new.call(i), old.call(i)
         assert x[:3] == y[:3] and len(x) == len(y), at
@@ -71,13 +73,17 @@ def same_calls(new, old, where):
             assert x[4] is None or x[4].height == y[4].height, at
 
 
+#: what a query reads of a top-down plan
+TOP_DOWN = ("root", "once", "todo", "sample", "per_sample", "once_iv", "prior", "dead", "dead_regions", "cw_fill", "input_reads")
+
+
 def compare(prog, observed, targets, valid, prior, held, top_down):
     """Both plans of one query."""
     td_new = td_old = None
     if top_down is not None:
         args = (top_down["program"], targets, top_down["once"], top_down["valid"], top_down["held"], top_down.get("scoring", False))
         td_new, td_old = flat.plan_down(prog, *args), P.top_down_plan(prog, *args)
-        for name in ("root", "once", "todo", "sample", "per_sample", "once_iv", "prior", "dead", "dead_regions", "cw_fill", "input_reads"):
+        for name in TOP_DOWN:
             same(getattr(td_new, name), getattr(td_old, name), ("top-down", name))
         same_calls(td_new.calls, native.top_down_calls(prog, td_old), "top-down")
         assert len(td_new.steps) == len(td_old.steps) and td_new.busy == td_old.busy
@@ -89,6 +95,15 @@ def compare(prog, observed, targets, valid, prior, held, top_down):
     same(new.sizes, old.sizes, "sizes")
     same_calls(new.calls, native.forward_calls(prog, old), "forward")
     assert new.busy == old.busy
+    if top_down is not None:                                                    # (both in one go: the same two)
+        both = flat.plan_both(prog, observed, targets, valid, prior, held, top_down)
+        assert both[0].top_down is both[1]
+        for a, b, names in ((both[0], new, ("todo", "prior_read", "prior", "root_prior", "reg_prior", "sample", "input_reads", "input_positions", "sizes", "part_slots")),
+                            (both[1], td_new, TOP_DOWN)):
+            for name in names:
+                same(getattr(a, name), getattr(b, name), ("both", name))
+            for name in ("step", "site", "numbers", "compact", "own", "what", "index", "walks"):
+                same(getattr(a.calls, name), getattr(b.calls, name), ("both", "calls", name))
 
 
 @pytest.mark.parametrize("kind", KINDS)
@@ -120,3 +135,41 @@ def test_plans_in_one_go_are_the_planners(kind, build_pc, by_the_passes, monkeyp
                     miss[:max(B - k % 2, 1), t] = False
     assert flat.applies(cc.backend.program(), cc.backend.top_down_program()) == (kind not in FOLDED)
     assert kind in FOLDED or seen[0] > 30
+
+
+@pytest.mark.parametrize("kind", [*KINDS, "hand_fold", "hand_dead", "walks", "walks_unit"])
+def test_segments_decide_what_rows_do(kind, build_pc, monkeypatch):
+    """The top-down planner goes by segments of the products' rows (:func:`~..planners.top_down._in_segments`): on random questions it decides what it does by the rows themselves,
+    its work arrays used again from one question to the next."""
+    n = {"hand_fold": 4, "hand_dead": 3, "walks": 6, "walks_unit": 6, **KINDS}[kind]
+    cc = jc.compile(jc.DFA.contains([[1, 2], [5, 3]], V), build_pc(kind, n, V))
+    prog, td = cc.backend.program(), cc.backend.top_down_program()
+    td.shared.pop("flat", None)
+    segments, _ = top_down._top_down_tables(prog, td)
+    del td.shared["flat"]
+    monkeypatch.setattr(top_down, "_in_segments", lambda a, n: None)
+    rows, _ = top_down._top_down_tables(prog, td)
+    del td.shared["flat"]                                                       # (kept with the circuit's tables, which others share)
+    assert rows.elem_base[-1] == sum(end - first for first, end in td.elem_regions) and segments.elem_base[-1] <= rows.elem_base[-1]
+    assert kind not in ("hmm", "hmm_untied", "pd", "pd_prod_dominated") or 4 * segments.elem_base[-1] <= rows.elem_base[-1] + 4 * n
+    kept = [SimpleNamespace(shared = {}) for _ in range(2)]
+    rng, refused = np.random.default_rng(0), 0
+    for _ in range(300):
+        positions = rng.random(n) < rng.choice([0.2, 0.6, 1.0])
+        args = (rng.random(len(td.reg_iv)) < rng.choice([0.1, 0.5, 1.0]), positions, rng.random(td.iv_bounds.shape[0]) < rng.choice([0, 0.5]), bool(rng.random() < 0.7))
+        out = []
+        for t, own in zip((segments, rows), kept):
+            work = top_down._mode_workspace(t, own)
+            try:
+                out.append([x.copy() for x in top_down._top_down_modes(*args, t.data, t.offsets, *work)])
+                own.shared["mode_work"] = work
+            except ValueError as e:                                             # (a fold's value read once and per sample: no such question is asked)
+                out.append(str(e))
+        if isinstance(out[1], str):
+            assert out[0] == out[1]
+            refused += 1
+            continue
+        assert len(out[0]) == len(out[1]) == 9
+        for i, (a, b) in enumerate(zip(*out)):
+            assert np.array_equal(a, b), (kind, i)
+    assert refused < 250

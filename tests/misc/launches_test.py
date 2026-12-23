@@ -405,6 +405,27 @@ def test_a_site_on_its_own(fixed):
     assert ran == [2, 4, 4]                                                      # (4: run, then recorded)
 
 
+def test_a_site_on_its_own_with_a_count(fixed):
+    """``counted``: the site is given the first of its numbers, and what it launches kept for every value of it decided the same."""
+    site = launches.Site(2, launches.Tables(lambda: (fixed,)))
+    ran = []
+
+    def ask(programs, scale, x, y):
+        def make(count):
+            ran.append((int.__int__(count), type(count) is launches.Count))      # (looked at without a use that counts)
+            tile = 256 if count >= 4 else 128
+            _scaled_kernel[(count,)](x, fixed.table, y, float(scale), 4096, TILE = tile)
+        site((programs, scale), (x, y), make, counted = True)
+    for programs, scale in ((8, 2), (5, 2), (16, 2), (4, 2), (3, 2), (2, 2), (1, 2), (7, 3), (6, 3), (9, 3)):
+        x, y, want = vectors()
+        ask(programs, scale, x, y)
+        tile = 256 if programs >= 4 else 128
+        _scaled_kernel[(programs,)](x, fixed.table, want, float(scale), 4096, TILE = tile)
+        assert torch.equal(y[:programs * tile], want[:programs * tile]), (programs, scale)
+    # 8: recorded for 4 and more; 3: no launch is kept for it yet, run, then 2 recorded for 3 and fewer; the other scale: run, then recorded
+    assert ran == [(8, True), (3, False), (2, True), (7, False), (6, True)]
+
+
 @pytest.mark.parametrize("dtype, value", [(torch.float32, -float("inf")), (torch.float32, 0.0), (torch.int32, -7), (torch.int64, 0), (torch.int8, 0), (torch.int64, 5), (torch.bfloat16, 1.0)])
 def test_fill_is_a_fill(dtype, value):
     for n in (64, 6, 3):

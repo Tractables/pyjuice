@@ -372,6 +372,7 @@ struct Kept {
 struct Shape {                                                           // the keys that read the same
     std::vector<Reading> readings;
     std::unordered_map<Key, std::vector<Kept>, KeyHash> kept;
+    bool ranged = false;                                                 // whether something was kept for more than one count
 };
 struct Site { std::vector<Shape> shapes; };
 
@@ -480,6 +481,7 @@ class Engine {
         if (!covers(*shape, made, c)) return "numbers out of their own conditions";
         const size_t before = at.size();
         at.erase(std::remove_if(at.begin(), at.end(), [&](const Kept& k) { return covers(*shape, k, c); }), at.end());   // (it was there, but asked for more scratch)
+        shape->ranged = shape->ranged || made.least < made.most;
         at.push_back(std::move(made));
         count += at.size() - before;
         return "";
@@ -487,24 +489,22 @@ class Engine {
 
     // The steps from `first` on: `site` [S], `numbers` [S, k], `own` [S, m] the addresses of a step's own slots (numbered after the run's), launched
     // while their keys are known. Returns (i, j): `i` the first step whose key is not (S: none); its site is to be recorded if j = i, else the sites of the steps i .. j - 1 are to be run
-    // and no more (`again`). `tables`: int64 arrays; `given`: a tensor or None a slot.
-    std::pair<int64_t, int64_t> run(const Ints& site, const Ints& numbers, const Ints& own, int64_t first, const std::vector<Ints>& tables, const py::sequence& given) {
+    // and no more (`again`). `tables`: int64 arrays; `given`: a tensor or None a slot. With a `base`, `own` are 4-byte entries past it (-1: none) instead of addresses.
+    std::pair<int64_t, int64_t> run(const Ints& site, const Ints& numbers, const Ints& own, int64_t first, const std::vector<Ints>& tables, const py::sequence& given, int64_t base) {
         const int64_t S = site.shape(0), k = numbers.shape(1), m = own.shape(1);
         take(given);
         std::vector<std::pair<const int64_t*, py::ssize_t>> t;
         for (const Ints& a : tables) t.emplace_back(a.data(), a.size());
         address.resize(n + m);
         CUstream stream = at::cuda::getCurrentCUDAStream().stream();
-        auto known = [&](int64_t i) {
+        auto its = [&](int64_t i, int64_t j) { const int64_t v = own.data()[i * m + j]; return base == 0 ? v : v < 0 ? 0 : base + 4 * v; };
+        auto aligned = [&](int64_t i) {
             int64_t off = 0;
-            for (int64_t j = 0; j < m; j++) off |= own.data()[i * m + j];
-            return off % ALIGNED ? nullptr : find(site.data()[i], numbers.data() + i * k, k, t);
+            for (int64_t j = 0; j < m; j++) off |= its(i, j);
+            return off % ALIGNED == 0;
         };
-        auto to_record = [&](int64_t i) {
-            int64_t off = 0;
-            for (int64_t j = 0; j < m; j++) off |= own.data()[i * m + j];
-            return off % ALIGNED == 0 && again(site.data()[i], numbers.data() + i * k, k, t);
-        };
+        auto known = [&](int64_t i) { return aligned(i) ? find(site.data()[i], numbers.data() + i * k, k, t) : nullptr; };
+        auto to_record = [&](int64_t i) { return aligned(i) && again(site.data()[i], numbers.data() + i * k, k, t); };
         for (int64_t i = first; i < S; i++) {
             const Kept* found = known(i);
             if (!found || found->bare) {
@@ -513,7 +513,7 @@ class Engine {
                 for (; j < S; j++) { const Kept* next = known(j); if (next ? !next->bare : to_record(j)) break; }
                 return {i, j};
             }
-            for (int64_t j = 0; j < m; j++) address[n + j] = own.data()[i * m + j];
+            for (int64_t j = 0; j < m; j++) address[n + j] = its(i, j);
             for (const Launch& o : found->launches) issue(const_cast<Launch&>(o), numbers.data()[i * k], stream);
         }
         return {S, S};
@@ -636,8 +636,8 @@ class Engine {
         uint64_t which = (uint64_t)site << 20;
         for (const Shape& s : sites[site].shapes) {
             Key key = key_of(s, numbers, k, t);
-            const auto kept = s.kept.find(key);                          // (what is kept under it is each time for one count alone: then this count of it)
-            bool alone = true;
+            const auto kept = s.kept.find(key);                          // (what is kept under it -- or, nothing yet, under the others -- is each time for one count alone: then
+            bool alone = kept != s.kept.end() || !s.ranged;               // this count of it)
             if (kept != s.kept.end()) for (const Kept& x : kept->second) alone = alone && x.least == x.most;
             for (const Reading& r : s.readings) alone = alone && !r.free;
             key.v.push_back(alone && k ? numbers[0] : 0);

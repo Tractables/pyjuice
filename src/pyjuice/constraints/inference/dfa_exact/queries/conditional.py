@@ -78,23 +78,43 @@ def _layout(backend, positions: np.ndarray, B: int):
         prog.layouts.move_to_end(key)
         return prog.layouts[key]
     score, n = score_tables(prog), backend.n
-    union = np.nonzero(positions)[0]
-    assert (score.group_of[union] >= 0).all(), "a target position without an input node in any product"
-    col, K = np.full(n, -1, dtype = np.int64), np.zeros(n, dtype = np.int64)
-    groups, first = [], 0
-    for g in np.unique(score.group_of[union]).tolist():
-        pos = union[score.group_of[union] == g]
-        K[pos] = len(score.rows[g])
-        col[pos] = first + np.arange(len(pos)) * B
-        groups.append((g, pos, first))
-        first += len(pos) * B
-    col_pos = np.concatenate([pos for _, pos, _ in groups]).astype(np.int64)
-    group_first = np.array([f for _, _, f in groups] + [first], dtype = np.int64)
-    col_first = np.repeat(group_first[:-1], [len(pos) * B for _, pos, _ in groups])
-    prog.layouts[key] = layout = (groups, col, K, (col_pos, np.repeat(K[col_pos], B), col_first, group_first))
+    ok, which, first, col, K, *blocks = _columns(np.asarray(positions, dtype = bool), score.group_of, score.sizes, B)
+    assert ok, "a target position without an input node in any product"
+    first = first.tolist()
+    groups = [(g, blocks[0][a:b], a * B) for g, a, b in zip(which.tolist(), first, first[1:])]
+    prog.layouts[key] = layout = (groups, col, K, tuple(blocks))
     if len(prog.layouts) > max(PLAN_CACHE_SIZE, PLANS_PER_POSITION * n):   # bounded as the plans are
         prog.layouts.popitem(last = False)
     return layout
+
+
+@njit(cache = True)
+def _columns(positions, group_of, rows, B):
+    """:func:`_layout`'s arrays, of the row groups ``group_of`` the positions (-1: none) with ``rows`` rows each: ``(whether every target position has one, the groups with a target
+    position, where each one's positions start among col_pos (and their end), col, K, col_pos, col_K, col_first, group_first)``."""
+    n, G = positions.size, rows.size
+    col, K, each = np.full(n, -1, dtype = np.int64), np.zeros(n, dtype = np.int64), np.zeros(G, dtype = np.int64)
+    ok = True
+    for t in range(n):
+        if positions[t]:
+            ok = ok and group_of[t] >= 0
+            each[max(group_of[t], 0)] += 1
+    which = np.nonzero(each)[0]
+    first, at = np.zeros(which.size + 1, dtype = np.int64), np.zeros(G, dtype = np.int64)
+    for i in range(which.size):
+        at[which[i]] = first[i]
+        first[i + 1] = first[i] + each[which[i]]
+    P, start = first[-1], at.copy()
+    col_pos, col_K, col_first = np.empty(P, dtype = np.int64), np.empty(P * B, dtype = np.int64), np.empty(P * B, dtype = np.int64)
+    for t in range(n):
+        if positions[t]:
+            g = max(group_of[t], 0)
+            p = at[g]
+            at[g] += 1
+            col[t], K[t], col_pos[p] = p * B, rows[g], t
+            for b in range(p * B, (p + 1) * B):
+                col_K[b], col_first[b] = rows[g], start[g] * B
+    return ok, which, first, col, K, col_pos, col_K, col_first, first * B
 
 
 def _sample_columns(masses, score, g: int, pos: np.ndarray, B: int, prog) -> Optional[tuple]:

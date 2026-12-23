@@ -452,10 +452,10 @@ def regather(prog, old: "CompactLayout", src: torch.Tensor, new: "CompactLayout"
     table, = launches.on_device([table], prog.dev)
     lanes = bounded(max(int(lanes), 1))
     tile = min(REGATHER_TILE, max(16, host_next_power_of_2(lanes)))
-    grid = (-(-lanes // tile), table.size(0), -(-int(most) // REGATHER_ROWS))
+    x, z = -(-lanes // tile), -(-int(most) // REGATHER_ROWS)
     given = (src, dst, table, parents, old.off, old.count, old.rank, new.off, new.count, new.start, new.columns)
-    _REGATHER((*grid, tile, old.B, new.B, prog.n, prog.W), given,
-              lambda: _regather_kernel[grid](*given, old.B, new.B, prog.n, prog.W, new.steps, ROWS = REGATHER_ROWS, STEP = max(1, REGATHER_FLOATS // tile), TILE = tile, num_warps = 4))
+    _REGATHER((table.size(0), x, z, tile, old.B, new.B, prog.n, prog.W), given, counted = True,
+              make = lambda R: _regather_kernel[(x, R, z)](*given, old.B, new.B, prog.n, prog.W, new.steps, ROWS = REGATHER_ROWS, STEP = max(1, REGATHER_FLOATS // tile), TILE = tile, num_warps = 4))
 
 
 @njit(cache = True)
@@ -523,9 +523,8 @@ def regather_into(state, prog, old: "CompactLayout", new: "CompactLayout", regio
     del src
     out = allocate()
     table, = launches.on_device([np.stack([starts[regs], new_offset[regs], sizes], axis = 1)], prog.dev)
-    grid = (-(-bounded(max(int(sizes.max()), 1)) // COPY_TILE), regs.size)
-    given = (scratch, out[name], table)
-    _COPY(grid, given, lambda: _copy_segments_kernel[grid](*given, TILE = COPY_TILE, num_warps = 4))
+    x, given = -(-bounded(max(int(sizes.max()), 1)) // COPY_TILE), (scratch, out[name], table)
+    _COPY((regs.size, x), given, counted = True, make = lambda R: _copy_segments_kernel[(x, R)](*given, TILE = COPY_TILE, num_warps = 4))
     return out
 
 

@@ -5,6 +5,7 @@ What every scoring kernel reads: a program's tables by class (:class:`ScoreTable
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
 
 import numpy as np
 import torch
@@ -32,6 +33,11 @@ class ScoreTables:
     rows_t: list
     col_of: np.ndarray
     nodes: list
+
+    @cached_property
+    def sizes(self) -> np.ndarray:
+        """int64: how many rows each group has."""
+        return np.asarray([len(r) for r in self.rows], dtype = np.int64)
 
 
 @dataclass
