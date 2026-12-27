@@ -15,6 +15,7 @@ import pyjuice as juice
 import pyjuice.constraints as jc
 import pyjuice.nodes.distributions as dists
 from pyjuice.constraints.inference.dfa_exact.compiled import layout as layouts
+from pyjuice.constraints.inference.dfa_exact.kernels.c import get_chain_module
 from pyjuice.constraints.inference.dfa_exact.queries import automaton, chain as chains
 from pyjuice.nodes import inputs, multiply, summate
 from pyjuice.parameterizations import LowRank, LowRankTerm
@@ -398,8 +399,17 @@ def test_many_columns():
         assert cc.backend.max_width == S
 
 
+@pytest.fixture(params = [True, False], ids = ["reached", "every"])
+def reached(request):
+    """What stands below the columns of a wide automaton: of those that a sample's slots lead to, or, as where they are few, of every one."""
+    few = get_chain_module().few
+    was = few(*((-1, 0) if request.param else (1 << 30, 0)))
+    yield request.param
+    few(*was)
+
+
 @pytest.mark.parametrize("seed", range(12))
-def test_a_wide_automaton(seed, monkeypatch):
+def test_a_wide_automaton(seed, reached, monkeypatch):
     """More states at a position than a block of the device takes: what decoding asks a level a launch, other questions by the
     layers' passes, in one session, in any order -- the exact answers."""
     g = torch.Generator().manual_seed(seed)
@@ -456,7 +466,7 @@ def test_a_wide_automaton(seed, monkeypatch):
 
 
 @pytest.mark.parametrize("states, dead", [(20, 0.4), (150, 0.95)])
-def test_hundreds_of_classes(states, dead):
+def test_hundreds_of_classes(states, dead, reached):
     """Most tokens a class of their own, under an automaton of few columns and of many."""
     chain = Chain([8] * 3, [True] * 3, 600, ["prior"] * 3, ["rank"] * 3, seed = 4)
     dfa = random_automaton(600, states, 600, 4, dead = dead)
@@ -472,12 +482,64 @@ def test_hundreds_of_classes(states, dead):
         assert_conditionals(rows, want, total)
 
 
+@pytest.mark.parametrize("states, classes, B", [(9000, 40, 2), (3000, 700, 3), (300, 30, 70)])
+@pytest.mark.parametrize("own", [True, False])
+def test_the_columns_that_the_slots_lead_to(states, classes, B, own):
+    """Thousands of columns; hundreds of moves from one, or thousands of columns that lead to the same few; more samples than blocks of the device at a boundary. Rows of the columns alone that a sample's
+    slots lead to, or of every one: the same bits, for a session's first question and later ones, on along the string, back from it, and along another."""
+    V, module = 900, get_chain_module()
+    chain = Chain([8, 4, 12, 8], [True, True, True, True], 48, ["prior", "plain", "terms", "prior"], ["rank"] * 4, seed = 2)
+    g = torch.Generator().manual_seed(states)
+    delta = (torch.arange(states + 1)[:, None] * 31 + torch.arange(classes) * 17 + 1) % states           # (a class a next state: few sets of classes)
+    delta[torch.rand(delta.shape, generator = g) < (0.2 if classes > 100 else 0.5)] = states
+    delta[:, : classes // 5] = 7                                                                         # (where thousands go)
+    delta[states] = states
+    dfa = jc.DFA(V, torch.randint(0, classes, (V,), generator = g), delta, 0, list(range(states)))
+    ids, given = some_slots(chain, B if own else 1, V, states), chain.tensors(B, 5)
+    cc = jc.compile(dfa, chain.pc)
+    assert cc.backend.chain.wide and cc.backend.width_per_boundary.max() > (4000 if states > 5000 else 200)
+    x, _ = evidence(chain, dfa, ids, B, V, 1)
+    y = torch.where(torch.rand(x.shape, device = DEV) < 0.3, torch.randint(0, V, x.shape, device = DEV), x)  # (another, partly of no slot)
+    starts = [[0, 1, 2, 3], [2, 3, 1, 0], [3, 0]]
+    held = {}
+    def answers(packed):
+        was, out = module.few(*((-1, 0) if packed else (1 << 30, 0))), []
+        try:
+            for order in starts:
+                with cc.decoder(precision = "fp32", sum_external_params = given, soft_evidence_cat_ids = ids) as d:
+                    for k, p in enumerate(order):
+                        for z in (x, y) if k else (x,):
+                            each = (torch.arange(B, device = DEV) % 2 * (p < 3) + p)[:, None]             # (every other sample a token on)
+                            at = torch.arange(4, device = DEV)[None]
+                            out += d.conditional(z, at >= each, targets = at == each, return_log_marginal = True)
+                        held.setdefault(packed, []).append(d._external.made.rows)
+        finally:
+            module.few(*was)
+        return out
+    packed, every = answers(True), answers(False)
+    assert len(packed) == len(every) and all(torch.equal(a, b) for a, b in zip(packed, every))
+    assert any(torch.isfinite(a).any() for a in packed)
+    # the rows, a level's of a variable each: as many as the automaton, stepped from where a sample's first tokens (of the first question) end by its slots, has states
+    classes_of, first = dfa._token_class[ids.cpu().clamp(min = 0)], [b % 2 for b in range(B)]
+    rows = 0
+    for b in range(ids.size(0)):
+        begin = [(first[k], dfa.run(x[k, : first[k]].tolist())) for k in ([b] if own else range(B))]
+        at = set()
+        for t in range(4):
+            at |= {s for p, s in begin if p == t}
+            at.discard(states)
+            rows += len(at) * (1 if own else B)
+            on = [int(c) for c, v in zip(classes_of[b, t], ids[b, t].tolist()) if v >= 0]
+            at = set(dfa._delta[sorted(at)][:, on].unique().tolist()) if at else at
+    assert held[False] == [int(cc.backend.width_per_boundary[:4].sum()) * B] * len(held[False]) and held[True][0] == rows < held[False][0]
+
+
 def test_a_wide_automaton_and_the_memory(monkeypatch):
-    """What stands under the latents, every column of a wide automaton for every sample, may take a share of the device's memory:
-    a batch it is not enough for is the layers' passes'."""
+    """What stands under the latents, of the columns of a wide automaton that a sample's slots lead to, may take a share of the device's memory, did they lead to all: a batch it is not enough for is the
+    layers' passes'."""
     chain = Chain([8] * 3, [True] * 3, 20, ["prior"] * 3, ["rank"] * 3, seed = 3)
     dfa = random_automaton(20, 200, 20, 3, dead = 0.1)
-    size = 4 * 64 * max(jc.compile(dfa, chain.pc).backend.width_per_boundary.tolist()[:-1]) * 3
+    size = 4 * 64 * sum(jc.compile(dfa, chain.pc).backend.width_per_boundary.tolist()[:-1])
     monkeypatch.setattr(chains, "SHARE", 2.5 * size / torch.cuda.get_device_properties(DEV).total_memory)
     cc = jc.compile(dfa, chain.pc)
     assert cc.backend.chain.wide and cc.backend.chain.most_batch == 2
