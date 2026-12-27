@@ -4,5 +4,6 @@ Decoder sessions: queries of a circuit that reuse, between calls, the values the
 groups it recomputes and which cached values it reads.
 """
 
+from .beam import Beam, StepFunction
 from .plan import ConditionalPlan, MarginalPlan, Planner, Structure
 from .session import Decoder, decoder

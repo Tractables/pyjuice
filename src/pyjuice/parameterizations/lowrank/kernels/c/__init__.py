@@ -5,6 +5,7 @@ and the caller falls back to its Triton or torch kernels. The switch and the com
 parameterizations' (`pyjuice.parameterizations.kernels.c`).
 """
 
+import hashlib
 import os
 import warnings
 
@@ -197,20 +198,41 @@ def get_shared_rows_module():
 
 _path_module = None
 _path_attempted = False
+_path_functions = {}
 
 
-def get_path_module():
+def get_path_module(function = None):
     """A decoder session's conditionals along paths of small sums (`lowrank_path.cu`: `queries/decoder/paths.py`), or None
     if unavailable (warns once; silently below compute capability 9.0, whose dependent launches they chain by): the
     session then runs the layers' passes. Plain CUDA, without `--use_fast_math`: its logs and exponentials are the
-    accurate ones, and infinite logs (a probability of 0) count."""
+    accurate ones, and infinite logs (a probability of 0) count.
+
+    `function`: a header with a model's `StepFunction` (`lowrank_beam.cuh`): the kernels built with it, a module of their own.
+    One that does not compile is an error."""
     global _path_module, _path_attempted
+
+    if function is not None:
+        function = os.path.abspath(function)
+        if function not in _path_functions:
+            _path_functions[function] = _load_path_module(function)
+        return _path_functions[function]
 
     if _path_attempted:
         return _path_module
 
     _path_attempted = True
 
+    try:
+        _path_module = _load_path_module()
+    except Exception as e:
+        warnings.warn(
+            f"pyjuice CUDA kernel 'pyjuice_lowrank_path_cuda' failed to compile ({type(e).__name__}: {e}). "
+            "Decoder sessions run the layers' passes.", RuntimeWarning)
+        _path_module = None
+    return _path_module
+
+
+def _load_path_module(function = None):
     if not ENABLE_CUDA_KERNELS:
         return None
 
@@ -223,17 +245,17 @@ def get_path_module():
         return None
 
     from pyjuice.utils.cuda_ext import jit_load
-    try:
-        _path_module = jit_load(
-            "pyjuice_lowrank_path_cuda",
-            sources = [os.path.join(_THIS_DIR, "lowrank_path.cu")],
-            extra_cuda_cflags = [f for f in flags if f != "--use_fast_math"], verbose = False)
-    except Exception as e:
-        warnings.warn(
-            f"pyjuice CUDA kernel 'pyjuice_lowrank_path_cuda' failed to compile ({type(e).__name__}: {e}). "
-            "Decoder sessions run the layers' passes.", RuntimeWarning)
-        _path_module = None
-    return _path_module
+    name, source = "pyjuice_lowrank_path_cuda", os.path.join(_THIS_DIR, "lowrank_path.cu")
+    if function is not None:                                     # a source of its own: the header's name, then the kernels
+        from torch.utils.cpp_extension import _get_build_directory
+        name += "_" + hashlib.md5(function.encode()).hexdigest()[:12]
+        text = f'#define STEP_FUNCTION "{function}"\n#include "{source}"\n'
+        source = os.path.join(_get_build_directory(name, verbose = False), "with_function.cu")
+        os.makedirs(os.path.dirname(source), exist_ok = True)
+        if not os.path.exists(source) or open(source).read() != text:
+            with open(source, "w") as f:
+                f.write(text)
+    return jit_load(name, sources = [source], extra_cuda_cflags = [f for f in flags if f != "--use_fast_math"], verbose = False)
 
 
 _top_k_module = None

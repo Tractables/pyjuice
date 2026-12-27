@@ -52,17 +52,18 @@ class _Full(Exception):
     """An answer the kernel does not take, or has no room for."""
 
 
-def _build(paths, order) -> Optional[_Program]:
-    """The program that draws the variables `order` one after the other as the session stands, or as many of the first ones as the
-    kernel takes (None: not one), the session's flags moved along."""
-    walk = paths.mod.Walk()
+def _build(paths, order, mod, makes: dict) -> Optional[_Program]:
+    """The program that gives the variables `order` values one after the other as the session stands, or as many of the first ones
+    as the kernel takes (None: not one), the session's flags moved along. `makes`: the sum groups whose priors are made on the
+    way (:mod:`.beam`): `{group: (by which answer, output, stage)}`."""
+    walk = mod.Walk()
     p = _Program()
-    p.walk, p.sums, p.starts, p.zs, p.reads, p.beside, p.made, p.last = walk, [], [], [], [], [], (set(), set(), set()), None
+    p.walk, p.sums, p.starts, p.zs, p.reads, p.beside, p.made, p.last = walk, [], [], [], [], [], ({}, {}, {}), None
     at, last = {}, None                                                   # a group's sum in the program; the sum of the last step down
-    for n, t in enumerate(order[:paths.mod.ANSWERS]):
-        kept = _flags(paths), dict(paths.at_z), len(p.beside), [set(x) for x in p.made], len(p.reads)
+    for n, t in enumerate(order[:mod.ANSWERS]):
+        kept = _flags(paths), dict(paths.at_z), len(p.beside), [dict(x) for x in p.made], len(p.reads)
         try:
-            last = _answer(paths, p, at, t, last)
+            last = _answer(paths, mod, p, at, n, t, last, makes)
         except _Full:
             _set_flags(paths, kept[0])
             paths.at_z = kept[1]
@@ -77,17 +78,17 @@ def _build(paths, order) -> Optional[_Program]:
     return p
 
 
-def _answer(paths, p: _Program, at: dict, t: int, last):
-    """Variable `t`'s answer added to the program, `last` the sum of the step down before it (its sums still at hand) -> that of
-    its own last one."""
-    shapes, s, mod, row, walk = paths.shapes, paths.s, paths.mod, paths.shapes.row, p.walk
+def _answer(paths, mod, p: _Program, at: dict, k: int, t: int, last, makes: dict):
+    """Variable `t`'s answer, the `k`-th, added to the program, `last` the sum of the step down before it (its sums still at hand)
+    -> that of its own last one."""
+    shapes, s, row, walk = paths.shapes, paths.s, paths.shapes.row, p.walk
     made_in, made_out, made_z = p.made
 
     def sum_of(key, spec, n):
         if key not in at:
             if len(at) == mod.SUMS or walk.tiles + -(-n // 64) > mod.TILES:
                 raise _Full
-            at[key] = walk.sum(spec)
+            at[key] = walk.sum(spec if mod is paths.mod else mod.Sum(*spec.parts()))
             p.sums.append(key)
         return at[key]
 
@@ -107,8 +108,7 @@ def _answer(paths, p: _Program, at: dict, t: int, last):
     # among them; the others by steps of their own
     ups = [x for x in steps if x[0] == "up" and shapes.sum(x[1]).n > SMALL]
     small = [x for x in steps if x not in ups]
-    if walk.steps + len(steps) > mod.STEPS or walk.reads + len(ups) > mod.READS + 1 or \
-            any(shapes.sum(x[1]).n > SMALL for x in small):
+    if walk.steps + len(steps) > mod.STEPS or walk.reads + len(ups) > mod.READS + 1 or any(shapes.sum(x[1]).n > SMALL for x in small):
         raise _Full
     var_of = {}
     for _, g in ups:
@@ -121,7 +121,7 @@ def _answer(paths, p: _Program, at: dict, t: int, last):
     now = next((g for g in var_of if var_of[g] == p.last), next(iter(var_of), None))
     first = next((x[1] for x in small if x[0] == "down"), wide)
     start = None if first == s.root or first == last else first           # (its message at hand, or all 1)
-    walk.answer(t, -1 if start is None else row[first], shapes.sum(first).M)
+    walk.answer(t, -1 if start is None else row[first], shapes.sum(first).M, made_out.get(start, -1))
     p.starts.append(None if start in made_out else start)
     zs, here, slots = None, {}, 0                                         # the insides at hand, by their slots (-1: the wide sum read first)
 
@@ -129,15 +129,19 @@ def _answer(paths, p: _Program, at: dict, t: int, last):
         """Whether this launch makes them, and else the group whose stored ones are read."""
         made = g not in paths.at_z
         if made:
-            made_z.add(g)
+            made_z[g] = k
             paths.at_z[g] = None
         return made, None if g in made_z else g
 
+    # (a prior made on the way: of the wide sum above the step's own target, read at the next step; of sums gone down through)
+    if any(g in makes and (g != now or makes[g][0] != k - 1) for g in var_of) or (wide in makes and makes[wide][0] != k) or \
+            any(x[1] in makes and (x[0] == "up" or makes[x[1]][0] > k) for x in small):
+        raise _Full
     if now is not None:
-        made, zs = normalizers(now)
-        walk.seen(of(now), var_of[now], row[now], True, made)
+        made, zs = (False, None) if now in makes else normalizers(now)
+        walk.seen(of(now), var_of[now], row[now], now not in makes, made)
         here[now] = -1
-        made_in.add(now)
+        made_in[now] = k
         paths.in_ok[now] = 1
     p.zs.append(zs)
     for x in steps:
@@ -149,9 +153,9 @@ def _answer(paths, p: _Program, at: dict, t: int, last):
             made, zs = normalizers(g)
             walk.read(of(g), var_of[g], row[g], True, made, slot)
             p.reads.append(zs)
-            here = {c: k for c, k in here.items() if k != slot}
+            here = {c: i for c, i in here.items() if i != slot}
             here[g], slots = slot, slots + 1
-            made_in.add(g)
+            made_in[g] = k
             paths.in_ok[g] = 1
             continue
         f = shapes.sum(g)
@@ -175,27 +179,28 @@ def _answer(paths, p: _Program, at: dict, t: int, last):
             elif s.kind[c] == INPUT:
                 walk.beside(mod.SEEN, shapes.on_device(g, c), 0, layer.params, var, -1)
             else:
-                walk.beside(mod.STORED, nodes, row[c], paths.no_cols, 0, -1)
+                walk.beside(mod.STORED, nodes, row[c], paths.no_cols, 0, made_in.get(c, -1))
                 stored[-1] = None if c in made_in else c
         p.beside.append(stored)
         if up:
-            here = {c: k for c, k in here.items() if k != slot}
+            here = {c: i for c, i in here.items() if i != slot}
             here[g], slots = slot, slots + 1
-            made_in.add(g)
+            made_in[g] = k
             paths.in_ok[g] = 1
         else:
             last = g
             if out >= 0:
-                made_out.add(x[2])
+                made_out[x[2]] = k
                 paths.out_ok[x[2]] = 1
     p.last = t
     if wide is None:
         n = leaf_of(target)
     else:
         n = of(wide)
-        made_z.add(wide)
-        paths.at_z[wide] = None
-    walk.above(n, -1 if wide is None else row[wide], wide is not None)
+        if wide not in makes:
+            made_z[wide] = k
+            paths.at_z[wide] = None
+    walk.above(n, -1 if wide is None else row[wide], wide is not None and wide not in makes)
     return last
 
 
@@ -210,32 +215,25 @@ def _leaf_sum(paths, target):
     return paths.tables[key]
 
 
-def draw(paths, order, x: torch.Tensor, miss: torch.Tensor, rng, keep: bool = False):
-    """The variables `order`, or as many of the first ones as one launch holds, drawn one after the other into `x` -- `[B,
-    variables]`, laid out row after row; its other variables the evidence as `paths` has it: what is observed in some sample is in
-    all of them --, the `i`-th with the number `rng[i]`; `miss`: a mask that says so (false throughout). How many it drew, or with
-    `keep` the conditionals each was drawn from (`[B, categories]` each); 0 or None where the kernel does not serve the first of
-    them, and nothing is changed then. The session's flags after it are those after the draws one by one."""
-    B, dec = x.size(0), paths.decoder
-    if not ENABLED or torch.cuda.is_current_stream_capturing():           # (recorded in a CUDA graph: an answer at a time)
-        return None if keep else 0
-    for given in paths.params.values():                                   # (the samples' own factors, not the priors)
-        if B > 1 and any(t.dim() == 3 and t.size(0) > 1 for t in given[0]):
-            return None if keep else 0
-    key = ("walk", tuple(order), paths.in_ok.tobytes(), paths.out_ok.tobytes(), paths.empty.tobytes(), paths.given.tobytes(),
-           paths.seen.tobytes(), tuple(sorted(paths.at_z)))
+def program(paths, order, mod, makes: dict) -> Optional[_Program]:
+    """:func:`_build`'s, kept for calls that find the session's messages as valid as this one; the session's flags as they were."""
+    key = (mod.__name__, tuple(order), tuple(sorted(makes.items())), paths.in_ok.tobytes(), paths.out_ok.tobytes(),
+           paths.empty.tobytes(), paths.given.tobytes(), paths.seen.tobytes(), tuple(sorted(paths.at_z)))
     if key not in paths.plans:
         before, at_z = _flags(paths), dict(paths.at_z)
         if len(paths.plans) >= PLANS_MOST:
             paths.plans.clear()
-        paths.plans[key] = _build(paths, order)
+        paths.plans[key] = _build(paths, order, mod, makes)
         _set_flags(paths, before)
         paths.at_z = at_z
-    p = paths.plans[key]
-    if p is None:
-        return None if keep else 0
-    none, now = paths.none, dec._time
-    since = lambda at: none if at == now else dec._rows_since(at)
+    return paths.plans[key]
+
+
+def handed(paths, p: _Program) -> tuple:
+    """What a call hands a program beside its evidence: the tensors of its sums, their rows of them, and the columns the session's
+    messages and normalizers are read from (`Walk`'s `ts`, `maps`, `omaps`, `smaps`, `zmaps`)."""
+    dec, none = paths.decoder, paths.none
+    since = lambda at: none if at == dec._time else dec._rows_since(at)
     tensors, maps, any_map = [], [], False
     for g in p.sums:
         given = None if isinstance(g, tuple) else paths.params.get(g)
@@ -251,7 +249,27 @@ def draw(paths, order, x: torch.Tensor, miss: torch.Tensor, rng, keep: bool = Fa
     zmaps = [none if g is None else since(paths.at_z[g]) for g in p.zs + p.reads]
     beside = [c for stored in p.beside for c in stored]
     smaps = [none if c is None else since(paths.at_in[c]) for c in beside] if any(c is not None for c in beside) else []
-    out = p.walk.run(tensors, maps if any_map else [], omaps, smaps, zmaps, x, miss, *paths.buffers, B, list(rng)[:p.count], keep)
+    return tensors, maps if any_map else [], omaps, smaps, zmaps
+
+
+def draw(paths, order, x: torch.Tensor, miss: torch.Tensor, rng, keep: bool = False):
+    """The variables `order`, or as many of the first ones as one launch holds, drawn one after the other into `x` -- `[B,
+    variables]`, laid out row after row; its other variables the evidence as `paths` has it: what is observed in some sample is in
+    all of them --, the `i`-th with the number `rng[i]`; `miss`: a mask that says so (false throughout). How many it drew, or with
+    `keep` the conditionals each was drawn from (`[B, categories]` each); 0 or None where the kernel does not serve the first of
+    them, and nothing is changed then. The session's flags after it are those after the draws one by one."""
+    B, dec = x.size(0), paths.decoder
+    if not ENABLED or torch.cuda.is_current_stream_capturing():           # (recorded in a CUDA graph: an answer at a time)
+        return None if keep else 0
+    for given in paths.params.values():                                   # (the samples' own factors, not the priors)
+        if B > 1 and any(t.dim() == 3 and t.size(0) > 1 for t in given[0]):
+            return None if keep else 0
+    p = program(paths, order, paths.mod, {})
+    if p is None:
+        return None if keep else 0
+    now = dec._time
+    tensors, maps, omaps, smaps, zmaps = handed(paths, p)
+    out = p.walk.run(tensors, maps, omaps, smaps, zmaps, x, miss, *paths.buffers, B, list(rng)[:p.count], keep)
     _set_flags(paths, p.after)
     for made, at in zip(p.made, (paths.at_in, paths.at_out, paths.at_z)):
         at.update(dict.fromkeys(made, now))

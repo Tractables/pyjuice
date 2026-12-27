@@ -974,6 +974,12 @@ struct SumSpec {
         TORCH_CHECK(rank() <= 128, "a rank of 128 at most");
     }
     int rank() const { return K[0] + K[1]; }
+    // what it was made of: another build of these kernels makes its own of them
+    std::tuple<torch::Tensor, int, std::vector<std::tuple<int, int, torch::Tensor>>, bool> parts() const {
+        std::vector<std::tuple<int, int, torch::Tensor>> terms;
+        for (int t = 0; t < nt; t++) terms.emplace_back(K[t], W[t], map[t].defined() ? map[t] : torch::empty({0}, LT.options().dtype(torch::kInt32)));
+        return {LT, n, terms, prior};
+    }
 
     // whether a call's tensors (A0, B0, (A1, B1), (C)) lie as the kernels read them
     bool reads(const std::vector<torch::Tensor>& ts) const {
@@ -1193,11 +1199,11 @@ void check_rows(const torch::Tensor& rows, int64_t most) {
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("check_rows", &check_rows);
-    py::class_<SumSpec, std::shared_ptr<SumSpec>>(m, "Sum").def(py::init<torch::Tensor, int, std::vector<std::tuple<int, int, torch::Tensor>>, bool>()).def("reads", &SumSpec::reads).def("fits", &SumSpec::fits).def_property_readonly("rank", &SumSpec::rank);
+    py::class_<SumSpec, std::shared_ptr<SumSpec>>(m, "Sum").def(py::init<torch::Tensor, int, std::vector<std::tuple<int, int, torch::Tensor>>, bool>()).def("reads", &SumSpec::reads).def("fits", &SumSpec::fits).def("parts", &SumSpec::parts).def_property_readonly("rank", &SumSpec::rank);
     py::class_<Path>(m, "Path").def(py::init<>()).def_static("holds", &Path::holds).def("begin", &Path::begin).def("step", &Path::step).def("beside", &Path::beside)
         .def("stale", &Path::stale).def("above", &Path::above).def("end", &Path::end).def("run", &Path::run);
     py::class_<Walk>(m, "Walk").def(py::init<>()).def("sum", &Walk::sum).def("answer", &Walk::answer).def("seen", &Walk::seen).def("step", &Walk::step).def("read", &Walk::read).def("beside", &Walk::beside).def("above", &Walk::above)
-        .def("cut", &Walk::cut).def_readonly("tiles", &Walk::tiles).def_readonly("steps", &Walk::steps).def_readonly("besides", &Walk::besides).def_readonly("reads", &Walk::reads).def("run", &Walk::run);
-    m.attr("ANSWERS") = WANS; m.attr("STEPS") = WSTEP; m.attr("SLOTS") = USLOT; m.attr("SUMS") = WSUM; m.attr("TILES") = WTILE; m.attr("BESIDES") = WBY; m.attr("READS") = WREAD;
+        .def("cut", &Walk::cut).def_readonly("tiles", &Walk::tiles).def_readonly("steps", &Walk::steps).def_readonly("besides", &Walk::besides).def_readonly("reads", &Walk::reads).def("run", &Walk::run).def("beam", &Walk::beam);
+    m.attr("ANSWERS") = WANS; m.attr("STEPS") = WSTEP; m.attr("SLOTS") = USLOT; m.attr("SUMS") = WSUM; m.attr("TILES") = WTILE; m.attr("BESIDES") = WBY; m.attr("READS") = WREAD; m.attr("BEAM_ROWS") = RB; m.attr("BEAM_OFFERS") = BOFF;
     m.attr("STORED") = (int)STORED; m.attr("SEEN") = (int)SEEN; m.attr("HERE") = (int)HERE; m.attr("BESIDE") = NS;
 }

@@ -44,12 +44,12 @@ struct WRead { const float *S, *C, *Z; long cs; const long* crow; int var, from;
 struct WStep { int outs, ins, how, slot; const float* N; long ns; float* out; int next, by, nby, pad; };
 // the wide sum above the target: its tiles, children; Y [K][samples][YROW]; where its conditional goes (none: not asked for)
 struct TileHead { int tile, tiles, n, var; const float* Y; float* q; };
-// the variable's wide sum that is read at one child: whether there is one (2: not of the variable drawn last), its nodes; its scores, the priors and their stride; where the session keeps the insides. The steps; the nodes of the outsides they begin with
-struct OwnHead { int seen, M, s0, end; const float *S, *C; long cs; float* in; const float* from; const long* crow; float* q; int M0, pad; };
+// the variable's wide sum that is read at one child: whether there is one (2: not of the variable drawn last), its nodes; its scores, the priors and their stride; where the session keeps the insides. The steps; the nodes of the outsides they begin with; how many of them have a table
+struct OwnHead { int seen, M, s0, end; const float *S, *C; long cs; float* in; const float* from; const long* crow; float* q; int M0, tables; };
 struct WAnswer {
     TileHead t; OwnHead o;
     const float *Zf, *Zw, *N; long ns;                                     // the normalizers [samples][64] of the one read, of the one above the target; the first step's table
-    int drawn, from_var; const long* orow;                                 // (seen 2) the answer its variable was drawn by, -1: observed; the rows of `from`
+    int drawn, from_var, from_at, pad; const long* orow;                   // (seen 2) the answer its variable was drawn by, -1: observed; the answer that made `from` (BEAM's; -1: the session has it), the rows of it
     const float* Cw; long csw; const long* croww;                          // the priors of the sum above the target
 };
 struct Program { WAnswer a[WANS]; WStep st[WSTEP]; };
@@ -64,7 +64,7 @@ static_assert(sizeof(Program) % 8 == 0 && sizeof(WalkArgs) <= 32764, "fetched 8 
 // own or all theirs; `z`: a wide sum's among those with normalizers (-1: none); `scores`: whether it is a wide one. Then K tiles an answer: `wide` the sum, `rng` its numbers
 struct Tables {
     Sum s[WSUM]; unsigned long long rng[WANS]; int down[WSUM], up[WSUM]; short z[WSUM]; unsigned char of[WTILE], tile[WTILE], scores[WSUM], wide[WANS];
-    float *S, *T, *P, *Y, *N; long b0; int tiles, K, B, Q, np;
+    float *S, *T, *P, *Y, *N, *F, *R, *U; long b0; int tiles, K, B, Q, np;  // BEAM's (else none): the steps' tables as probabilities too; the scores [tile][child][node] too; T's factors so [tile][child][ROW] (of a sum whose `scores` is 2)
 };
 constexpr int ZMOST = 2 * WANS + WREAD;
 struct Norms { const float* P; float *Z, *nz; const long* map[ZMOST]; int row[ZMOST], M[ZMOST], tiles[ZMOST]; long BS, b0; int B, np; };          // tiles: 0: kept by the session, their columns `map`
@@ -215,6 +215,8 @@ __global__ void __launch_bounds__(NT) lw_tables_kernel(const __grid_constant__ T
             for (int n = 0; n < 4; n++) {
                 *reinterpret_cast<float2*>(A.S + at + 512 * e + 8 * n) = make_float2(S[n][2 * e], S[n][2 * e + 1]);
                 *reinterpret_cast<float2*>(T + i * ROW + 32 * h + 8 * n + 2 * tq) = make_float2(ex2(S[n][2 * e] + o), ex2(S[n][2 * e + 1] + o));
+                if (A.R) { float* const R = A.R + (long)blockIdx.x * 4096 + (32 * h + 8 * n + 2 * tq) * 64 + i; R[0] = S[n][2 * e]; R[64] = S[n][2 * e + 1]; }
+                if (A.scores[u] == 2) { float* const U = A.U + (long)blockIdx.x * NREC + (32 * h + 8 * n + 2 * tq) * ROW + i; U[0] = ex2(S[n][2 * e] + o); U[ROW] = ex2(S[n][2 * e + 1] + o); }
             }
         }
         __syncthreads();
@@ -253,8 +255,14 @@ __global__ void __launch_bounds__(NT) lw_tables_kernel(const __grid_constant__ T
                 for (int n = 0; n < 4; n++) {
                     const float2 v = make_float2(t[n][2 * e] - mm - l, t[n][2 * e + 1] - mm - l);
                     const int c = 32 * h + 8 * n + 2 * tq;
-                    if (A.up[u] >= 0) *reinterpret_cast<float2*>(A.N + ((long)A.up[u] + q0 + b) * NREC + i * ROW + c) = v;
-                    if (A.down[u] >= 0) { float* const to = A.N + ((long)A.down[u] + q0 + b) * NREC + c * ROW + i; to[0] = v.x; to[ROW] = v.y; }
+                    const long up = ((long)A.up[u] + q0 + b) * NREC + i * ROW + c, down = ((long)A.down[u] + q0 + b) * NREC + c * ROW + i;
+                    if (A.up[u] >= 0) *reinterpret_cast<float2*>(A.N + up) = v;
+                    if (A.down[u] >= 0) { A.N[down] = v.x; A.N[down + ROW] = v.y; }
+                    if (A.F) {
+                        const float2 f = make_float2(ex2(v.x), ex2(v.y));
+                        if (A.up[u] >= 0) *reinterpret_cast<float2*>(A.F + up) = f;
+                        if (A.down[u] >= 0) { A.F[down] = f.x; A.F[down + ROW] = f.y; }
+                    }
                 }
             }
             __syncthreads();
@@ -346,11 +354,11 @@ __device__ __forceinline__ void bulk_here(unsigned long long* mb, int phase) {
 // The tables of the owner's steps, one after the other in the same place: asked for by one thread, once everybody is done with the one before
 struct Steps {
     int asked, seen;
-    __device__ __forceinline__ void ask(const float* N, WalkSm& s) {
+    template <class Sm> __device__ __forceinline__ void ask(const float* N, Sm& s) {
         if (threadIdx.x == 0) { if (seen < asked) bulk_here(&s.mb[1], asked - 1); bulk_expect(&s.mb[1], NREC * 4); bulk(s.N, N, NREC * 4, &s.mb[1]); }
         asked++;
     }
-    __device__ __forceinline__ void here(WalkSm& s) { bulk_here(&s.mb[1], asked - 1); seen = asked; }
+    template <class Sm> __device__ __forceinline__ void here(Sm& s) { bulk_here(&s.mb[1], asked - 1); seen = asked; }
 };
 // answer a's tile, into the places of the one before
 __device__ __forceinline__ void tile_ask(const WalkArgs& A, const WAnswer& a, int k, int q0, int nq, WalkSm& s) {
@@ -634,10 +642,28 @@ __global__ void __launch_bounds__(NTW, 1) lw_walk_kernel(const __grid_constant__
     meet(); met();                                                        // (nobody leaves while its shared memory is read)
 }
 
+#include "lowrank_beam.cuh"
+
 // ---- host: a list of answers, built once a plan, run every call
 struct Walk {
     struct OneStep { int sum, up, out, slot; bool again; int var; bool z, made; std::vector<BesideSpec> by; };                 // (var: of a sum read, -1: a step)
-    struct One { int var = 0, start = -1, M0 = 1, seen = -1, seen_var = 0, seen_row = -1, wide = -1, row = -1; bool seen_z = false, seen_made = false, z = false; std::vector<OneStep> st; };
+    struct One { int var = 0, start = -1, start_at = -1, M0 = 1, seen = -1, seen_var = 0, seen_row = -1, wide = -1, row = -1; bool seen_z = false, seen_made = false, z = false; std::vector<OneStep> st; };
+    // a sum whose prior the model makes on the way (BEAM's): by the answer `at`, its function's output `out`, [rows, n], after stage `stage`
+    struct Prior { int at = -1, out = 0, stage = 0, n = 0; float* g = nullptr; };
+    // what a call's sums come to; then a launch's part of it: samples b0 .. b0 + B, its tables in `m`
+    struct Called {
+        std::vector<Sum> all, sm;
+        std::vector<int> z, kept;                                         // the normalizers' places in Z: those made here, by sum; those the session keeps, by the answer that reads them, then by the `read`
+        std::vector<bool> ups, downs, wide;
+        std::vector<Prior> priors;
+        int rank = 0, np = 2, lk = 0, nz = 0, K = 1;
+        bool beam = false;                                                // (BEAM's: the steps' tables as probabilities, the scores a child at a time)
+        long BB = 0, b0 = 0, B = 0, aN = 0, aF = 0, aR = 0, aU = 0, aZ = 0, aY = 0;
+        torch::Tensor room;
+        float* m = nullptr; const float* none = nullptr;
+        std::unique_ptr<Tables> T = std::make_unique<Tables>();
+        const long* column(const torch::Tensor& map) const { const long* p = Path::column(map, BB); return p ? p + b0 : nullptr; }
+    };
     std::vector<std::shared_ptr<SumSpec>> sums;
     std::vector<int> first;                                               // a sum's first tile
     torch::Tensor zeros;                                                  // (what is read where there is nothing to read)
@@ -650,7 +676,8 @@ struct Walk {
         sums.push_back(s); first.push_back(tiles); tiles += tiles_of(*s);
         return (int)sums.size() - 1;
     }
-    void answer(int var, int start, int M0) { TORCH_CHECK((int)an.size() < WANS, "a walk's answers"); One a; a.var = var; a.start = start; a.M0 = M0; an.push_back(a); }
+    // start: the session's row of the outsides it begins with (-1: the root's); start_at: the answer of this launch that makes them (-1: the session has them)
+    void answer(int var, int start, int M0, int start_at) { TORCH_CHECK((int)an.size() < WANS, "a walk's answers"); One a; a.var = var; a.start = start; a.M0 = M0; a.start_at = start_at; an.push_back(a); }
     // z: whether the sum has normalizers; made: here, where the session has none yet
     void seen(int sum_, int var, int row, bool z, bool made) { One& a = an.back(); a.seen = sum_; a.seen_var = var; a.seen_row = row; a.seen_z = z; a.seen_made = made; }
     // again: from the same message as the step down before it, whichever answer's; slot: where a step up leaves its insides at hand
@@ -675,159 +702,283 @@ struct Walk {
     // the answer before `i` that variable `var` was drawn by, or -1
     int drawn(int var, int i) const { for (int k = i - 1; k >= 0; k--) if (an[k].var == var) return k; return -1; }
 
-    // ts: the sums' tensors in their order; maps: two a sum (Path::run's), or none; omaps: a column map an answer for the outsides it starts from (empty: the samples' own); smaps: one a factor beside a step, or none;
-    // zmaps: an answer's for the normalizers of the sum it reads, then one a `read` -> the draws, in x; the answers' conditionals [B, n] where `keep`
+    // ts: the sums' tensors in their order; maps: two a sum (Path::run's), or none; which of them the model makes the priors of
+    Called open(const std::vector<torch::Tensor>& ts, const std::vector<torch::Tensor>& maps, std::vector<Prior> priors, long BB, int least, const torch::TensorOptions& o) {
+        Called c;
+        const int na = (int)an.size(), ns = (int)sums.size();
+        TORCH_CHECK(na >= 1 && (maps.empty() || (int)maps.size() == 2 * ns), "two maps a sum");
+        c.BB = BB; c.all.resize(ns); c.z.assign(ns, -1); c.kept.assign(na + reads, -1); c.ups.assign(ns, false); c.downs.assign(ns, false); c.wide.assign(ns, false);
+        priors.resize(ns); c.priors = std::move(priors); c.lk = least;
+        size_t at = 0, which = 0;
+        for (int i = 0; i < ns; i++) {
+            bool shared;
+            c.all[i] = Path::fill(*sums[i], ts, at, maps, which, BB, shared);
+            TORCH_CHECK(shared || BB == 1, "a walk's samples share the factors");
+            if (c.priors[i].at >= 0) { c.all[i].C = nullptr; c.all[i].crow = nullptr; c.all[i].cs = 0; }
+            c.rank = std::max(c.rank, sums[i]->rank());
+        }
+        TORCH_CHECK(at == ts.size(), "the call's tensors: as many as its sums take");
+        auto normal = [&](int u) { c.np = std::max(c.np, 2 * tiles_of(*sums[u])); if (c.z[u] < 0) c.z[u] = c.nz++; };
+        for (auto& a : an) {
+            while ((1 << c.lk) < tiles_of(*sums.at(a.wide))) c.lk++;
+            c.wide[a.wide] = true;
+            if (a.seen >= 0) c.wide[a.seen] = true;
+            if (a.z) normal(a.wide);
+            if (a.seen_made) normal(a.seen);
+            for (auto& u : a.st) {
+                if (u.var < 0) { if (!u.again) (u.up ? c.ups : c.downs)[u.sum] = true; continue; }
+                c.wide[u.sum] = true;
+                if (u.made) normal(u.sum);
+            }
+        }
+        for (int i = 0; i < na; i++) if (an[i].seen >= 0 && an[i].seen_z && c.z[an[i].seen] < 0) c.kept[i] = c.nz++;
+        { int e = na; for (auto& a : an) for (auto& u : a.st) if (u.var >= 0) { if (u.z && c.z[u.sum] < 0) c.kept[e] = c.nz++; e++; } }
+        c.K = 1 << c.lk;
+        TORCH_CHECK(c.K <= KMOST && c.nz <= ZMOST, "a cluster's tiles, the sums with normalizers");
+        for (int i = 0, t = 0; i < ns; i++) for (int j = 0; j < tiles_of(*sums[i]); j++, t++) { c.T->of[t] = (unsigned char)i; c.T->tile[t] = (unsigned char)j; }
+        if (!zeros.defined() || zeros.numel() < std::max(BMOST * 64, 1024l)) zeros = torch::zeros({std::max(BMOST * 64, 1024l)}, o);
+        c.none = zeros.data_ptr<float>();
+        return c;
+    }
+    // TABLES and NORMS for samples b0 .. b0 + B; zmaps: a column map an answer for the normalizers of the sum it reads (empty: the samples' own), then one a `read`
+    void tables(Called& c, long b0, long B, const std::vector<torch::Tensor>& zmaps, const torch::Tensor& nz, const std::vector<int64_t>& rng, cudaStream_t st) {
+        const int na = (int)an.size(), ns = (int)sums.size(), K = c.K;
+        TORCH_CHECK((int)rng.size() == na && (int)zmaps.size() == na + reads, "a number an answer, a map a sum read");
+        Tables& T = *c.T;
+        c.b0 = b0; c.B = B; c.sm = c.all;
+        for (auto& s : c.sm) if (s.C && s.cs) { if (s.crow) s.crow += b0; else s.C += b0 * s.cs; }
+        // ---- the tables' room: one piece of memory, the same for every launch of the call
+        long slots = 0, len = 0;
+        for (int i = 0; i < ns; i++) for (int up = 0; up < 2; up++) { const bool on = up ? c.ups[i] : c.downs[i]; (up ? T.up : T.down)[i] = on ? (int)slots : -1; if (on) slots += c.sm[i].C && c.sm[i].cs ? B : 1; }
+        auto take = [&](long n) { const long p = len; len += (n + 31) / 32 * 32; return p; };
+        const long aS = take(tiles * 4096l), aT = take(tiles * (long)TREC), aP = take(c.nz * B * c.np * 64);
+        c.aN = take(slots * NREC); c.aF = c.beam ? take(slots * NREC) : c.aN; c.aR = c.beam ? take(tiles * 4096l) : aS; c.aU = c.beam ? take(tiles * (long)NREC) : 0; c.aZ = take(c.nz * B * 64); c.aY = take(na * B * K * YROW);
+        if (!c.room.defined() || c.room.numel() < len) c.room = torch::empty({len}, zeros.options());
+        float* const m = c.m = c.room.data_ptr<float>();
+        for (int i = 0; i < ns; i++) { T.s[i] = c.sm[i]; T.z[i] = (short)c.z[i]; T.scores[i] = !c.wide[i] ? 0 : c.priors[i].at >= 0 ? 2 : 1; }
+        for (int i = 0; i < na; i++) { T.wide[i] = (unsigned char)an[i].wide; T.rng[i] = (unsigned long long)rng[i] * 0x9E3779B97F4A7C15ull + 1ull; }
+        T.S = m + aS; T.T = m + aT; T.N = m + c.aN; T.P = m + aP; T.F = c.beam ? m + c.aF : nullptr; T.R = c.beam ? m + c.aR : nullptr; T.U = c.beam ? m + c.aU : nullptr; T.Y = m + c.aY; T.b0 = b0; T.tiles = tiles; T.K = K; T.B = (int)B; T.np = c.np;
+        T.Q = Path::per(tiles + na * K, B);
+        const int kp = pad(c.rank);
+        const dim3 grid(tiles + na * K, (unsigned)((B + T.Q - 1) / T.Q));
+        RUN(lw_tables_kernel, kp, std::max(TABLE_WORDS - words(kp), 0), 1, grid, NT, T, false)
+        if (!c.nz) return;
+        Norms N{};
+        N.P = m + aP; N.Z = m + c.aZ; N.nz = nz.data_ptr<float>() + b0; N.BS = nz.size(1); N.b0 = b0; N.B = (int)B; N.np = c.np;
+        auto made = [&](int sum_, int row) { const int e = c.z[sum_]; N.row[e] = row; N.M[e] = c.sm[sum_].M; N.tiles[e] = tiles_of(*sums[sum_]); N.map[e] = nullptr; };
+        auto had = [&](int e, int sum_, int row, const torch::Tensor& map) { if (e >= 0) { N.row[e] = row; N.M[e] = c.sm[sum_].M; N.tiles[e] = 0; N.map[e] = c.column(map); } };
+        for (int i = 0, at_read = na; i < na; i++) {
+            const One& a = an[i];
+            if (a.z) made(a.wide, a.row);
+            if (a.seen_made) made(a.seen, a.seen_row);
+            if (a.seen >= 0) had(c.kept[i], a.seen, a.seen_row, zmaps[i]);
+            for (auto& u : a.st) if (u.var >= 0) { if (u.made) made(u.sum, u.out); had(c.kept[at_read], u.sum, u.out, zmaps[at_read]); at_read++; }
+        }
+        launch(lw_norms_kernel, 0, dim3((unsigned)((B + 3) / 4), c.nz), NT, N, st, true);
+    }
+    // the answers as the kernels read them; omaps: a column map an answer for the outsides it starts from; smaps: one a factor beside a step, or none; q: where an answer's conditional goes (empty: nowhere);
+    // nm, no: the session's messages. own_in, own_out: BEAM's own, `cols` columns (none: the session's are written): what the launch makes goes there, and is read there
+    void program(const Called& c, WalkArgs& A, const std::vector<torch::Tensor>& omaps, const std::vector<torch::Tensor>& smaps, const std::vector<torch::Tensor>& q, const torch::Tensor& x, const torch::Tensor& miss,
+                 const torch::Tensor& nm, const torch::Tensor& no, float* own_in, float* own_out, long cols) const {
+        const int na = (int)an.size();
+        const long b0 = c.b0, B = c.B;
+        const Tables& T = *c.T;
+        const float* const R = c.m + c.aR;                                // (the scores a sum's insides are read off: BEAM's a child at a time, WALK's a node at a time)
+        TORCH_CHECK((int)omaps.size() == na && (smaps.empty() || (int)smaps.size() == besides), "a map an answer, a factor beside a step");
+        A.S = T.S; A.T = T.T; A.BS = nm.size(1);
+        A.x = x.data_ptr<int64_t>() + b0 * x.stride(0); A.xs = x.stride(0); A.miss = miss.data_ptr<bool>() + b0 * miss.stride(0); A.ms = miss.stride(0); A.b0 = b0;
+        A.na = na; A.B = (int)B; A.lk = c.lk;
+        float *const had_in = nm.data_ptr<float>() + b0, *const had_out = no.data_ptr<float>() + b0, *const in_ = own_in ? own_in : had_in, *const out_ = own_out ? own_out : had_out;
+        const long BS = own_in ? cols : A.BS;
+        int l = 0, nb = 0, listed = 0, nr = 0;
+        for (int i = 0; i < na; i++) {
+            const One& a = an[i];
+            WAnswer& d = A.p.a[i];
+            const Sum& w = c.sm[a.wide];
+            d = WAnswer{};
+            d.t = TileHead{first[a.wide], tiles_of(*sums[a.wide]), w.n, a.var, c.m + c.aY + i * B * c.K * YROW, q.empty() ? nullptr : q[i].data_ptr<float>() + b0 * w.n};
+            d.Cw = w.C; d.csw = w.cs; d.croww = w.crow; d.Zw = a.z ? c.m + c.aZ + c.z[a.wide] * B * 64 : c.none; d.Zf = d.o.C = c.none; d.o.S = d.N = c.m; d.o.q = d.t.q;
+            if (a.seen >= 0) {
+                const Sum& f = c.sm[a.seen];
+                const int e = a.seen_z ? (c.z[a.seen] >= 0 ? c.z[a.seen] : c.kept[i]) : -1;
+                d.drawn = drawn(a.seen_var, i); d.from_var = a.seen_var; d.o.seen = i && d.drawn == i - 1 ? 1 : 2; d.o.M = f.M; d.o.S = R + first[a.seen] * 4096l;
+                if (f.C) { d.o.C = f.C; d.o.cs = f.cs; d.o.crow = f.crow; }
+                if (e >= 0) d.Zf = c.m + c.aZ + e * B * 64;
+                if (a.seen_row >= 0) d.o.in = in_ + a.seen_row * BS;
+            }
+            d.from_at = own_in ? a.start_at : -1;
+            d.o.s0 = l; d.o.end = l + (int)a.st.size(); d.o.M0 = a.M0; d.o.tables = 0; d.orow = c.column(omaps[i]);
+            d.o.from = a.start < 0 ? nullptr : d.from_at >= 0 ? out_ + a.start * BS : had_out + a.start * A.BS;
+            int last = -1;
+            for (auto& t : a.st) {
+                WStep& u = A.p.st[l];
+                const Sum& s = c.sm[t.sum];
+                if (t.var >= 0) {
+                    const int e = c.z[t.sum] >= 0 ? c.z[t.sum] : c.kept[na + nr];
+                    A.read[nr] = WRead{R + first[t.sum] * 4096l, s.C ? s.C : c.none, e >= 0 ? c.m + c.aZ + e * B * 64 : c.none, s.C ? s.cs : 0, s.C ? s.crow : nullptr, t.var, drawn(t.var, i)};
+                    u = WStep{};
+                    u.outs = s.M; u.how = READ; u.slot = t.slot; u.by = nr++; u.next = -1; u.out = t.out >= 0 ? in_ + t.out * BS : nullptr;
+                    l++;
+                    continue;
+                }
+                u.outs = t.up ? s.M : s.n; u.ins = t.up ? s.n : s.M; u.how = (t.up ? UP : 0) | (t.again ? AGAIN : 0); u.next = -1; u.slot = t.slot; u.by = listed; u.nby = u.pad = 0;
+                u.N = t.again ? nullptr : c.m + (own_in ? c.aF : c.aN) + (long)(t.up ? T.up : T.down)[t.sum] * NREC; u.ns = s.C && s.cs ? NREC : 0;
+                u.out = t.out >= 0 ? (t.up ? in_ : out_) + t.out * BS : nullptr;
+                if (!t.again) { d.o.tables++; if (last < 0) { d.N = u.N; d.ns = u.ns; } else A.p.st[last].next = l; last = l; }
+                for (const BesideSpec& b : t.by) {
+                    const long* const map = smaps.empty() ? nullptr : c.column(smaps[nb]);
+                    nb++;
+                    if (b.kind == HERE && b.from < 0 && b.at.numel() == 0 && !(u.how & IN)) { u.how |= IN; continue; }
+                    Beside& y = A.by[listed++];
+                    y = Beside{};
+                    y.kind = b.kind; y.var = b.var; y.from = b.kind == SEEN ? drawn(b.var, i) : b.from; y.map = map;
+                    if (b.kind == SEEN) { y.pid = b.at.data_ptr<int64_t>(); y.cat = b.cat.data_ptr<float>(); }
+                    else { y.at = b.at.numel() ? b.at.data_ptr<int>() : nullptr; if (b.kind == STORED) y.cat = own_in && b.from >= 0 ? in_ + b.base * BS : had_in + b.base * A.BS; }
+                    u.how |= MORE; u.nby++;
+                }
+                l++;
+            }
+        }
+    }
+    static void evidence(const torch::Tensor& x, const torch::Tensor& miss, const torch::Tensor& nm, const torch::Tensor& no, const torch::Tensor& nz, long BB) {
+        TORCH_CHECK(x.is_cuda() && x.scalar_type() == torch::kInt64 && x.dim() == 2 && x.size(0) == BB && (x.size(1) == 1 || x.stride(1) == 1) && miss.is_cuda() && miss.scalar_type() == torch::kBool && miss.dim() == 2 && miss.size(0) == BB &&
+                    (miss.size(1) == 1 || miss.stride(1) == 1), "the evidence: int64 and bool [B, variables]");
+        TORCH_CHECK(nm.is_contiguous() && no.is_contiguous() && nz.is_contiguous() && nm.dim() == 2 && no.size(1) == nm.size(1) && nz.size(1) == nm.size(1) && BB >= 1 && BB <= nm.size(1) && nm.scalar_type() == torch::kFloat32, "the session's buffers: float32 [rows, samples]");
+    }
+    // a launch of clusters of K CTAs under the tail of the one before it; whole: all its CTAs at once, or none (they wait for each other)
+    template <class A> static void clusters(void (*fn)(const A), const A& args, int K, int many, int threads, int bytes, cudaStream_t st, bool whole) {
+        static std::map<std::pair<int, void*>, bool> ready;               // (a kernel's on a device: asked once)
+        int dev;
+        C10_CUDA_CHECK(cudaGetDevice(&dev));
+        bool& had = ready[{dev, (void*)fn}];
+        if (!had) { C10_CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes)); C10_CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeNonPortableClusterSizeAllowed, 1)); had = true; }
+        cudaLaunchConfig_t c = {};
+        cudaLaunchAttribute la[3];
+        c.gridDim = dim3((unsigned)(many * K)); c.blockDim = dim3(threads); c.dynamicSmemBytes = bytes; c.stream = st;
+        la[0].id = cudaLaunchAttributeClusterDimension; la[0].val.clusterDim.x = K; la[0].val.clusterDim.y = 1; la[0].val.clusterDim.z = 1;
+        la[1].id = cudaLaunchAttributeProgrammaticStreamSerialization; la[1].val.programmaticStreamSerializationAllowed = 1;
+        la[2].id = cudaLaunchAttributeCooperative; la[2].val.cooperative = 1;
+        c.attrs = la; c.numAttrs = whole ? 3 : 2;
+        C10_CUDA_CHECK(cudaLaunchKernelEx(&c, fn, args));
+    }
+
+    // how many clusters of K CTAs of `fn` a device holds at once
+    template <class A> static int held(void (*fn)(const A), int K, int threads, int bytes) {
+        static std::map<std::tuple<int, void*, int>, int> known;
+        int dev;
+        C10_CUDA_CHECK(cudaGetDevice(&dev));
+        const auto at = known.emplace(std::make_tuple(dev, (void*)fn, K), 0);
+        if (at.second) {
+            cudaLaunchConfig_t c = {};
+            cudaLaunchAttribute la[1];
+            C10_CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+            C10_CUDA_CHECK(cudaFuncSetAttribute(fn, cudaFuncAttributeNonPortableClusterSizeAllowed, 1));
+            c.gridDim = dim3(K); c.blockDim = dim3(threads); c.dynamicSmemBytes = bytes;
+            la[0].id = cudaLaunchAttributeClusterDimension; la[0].val.clusterDim.x = K; la[0].val.clusterDim.y = 1; la[0].val.clusterDim.z = 1;
+            c.attrs = la; c.numAttrs = 1;
+            C10_CUDA_CHECK(cudaOccupancyMaxActiveClusters(&at.first->second, fn, &c));
+        }
+        return at.first->second;
+    }
+
+    // ts, maps: `open`'s; omaps, smaps: `program`'s; zmaps, rng: `tables`' -> the draws, in x; the answers' conditionals [B, n] where `keep`
     std::vector<torch::Tensor> run(const std::vector<torch::Tensor>& ts, const std::vector<torch::Tensor>& maps, const std::vector<torch::Tensor>& omaps, const std::vector<torch::Tensor>& smaps,
                                    const std::vector<torch::Tensor>& zmaps, const torch::Tensor& x, const torch::Tensor& miss, const torch::Tensor& nm, const torch::Tensor& no, const torch::Tensor& nz,
                                    long BB, const std::vector<int64_t>& rng, bool keep) {
         const c10::cuda::CUDAGuard guard(nm.device());
         const auto st_ = at::cuda::getCurrentCUDAStream();
         const cudaStream_t st = st_;
-        const int na = (int)an.size(), ns = (int)sums.size();
-        TORCH_CHECK(na >= 1 && (int)rng.size() == na && (int)omaps.size() == na && (int)zmaps.size() == na + reads && (smaps.empty() || (int)smaps.size() == besides) && (maps.empty() || (int)maps.size() == 2 * ns), "a map and a number an answer");
-        TORCH_CHECK(x.is_cuda() && x.scalar_type() == torch::kInt64 && x.dim() == 2 && x.size(0) == BB && (x.size(1) == 1 || x.stride(1) == 1) && miss.is_cuda() && miss.scalar_type() == torch::kBool && miss.dim() == 2 && miss.size(0) == BB &&
-                    (miss.size(1) == 1 || miss.stride(1) == 1), "the evidence: int64 and bool [B, variables]");
-        TORCH_CHECK(nm.is_contiguous() && no.is_contiguous() && nz.is_contiguous() && nm.dim() == 2 && no.size(1) == nm.size(1) && nz.size(1) == nm.size(1) && BB >= 1 && BB <= nm.size(1) && nm.scalar_type() == torch::kFloat32, "the session's buffers: float32 [rows, samples]");
-        const auto o = nm.options();
-        std::vector<Sum> all(ns);
-        std::vector<int> z(ns, -1), kept(na + reads, -1);                 // the normalizers' places in Z: those made here, by sum; those the session keeps, by the answer that reads them, then by the `read`
-        std::vector<bool> ups(ns, false), downs(ns, false), wide(ns, false);
-        size_t at = 0, which = 0;
-        int rank = 0, np = 2, lk = 0, nz_ = 0;
-        for (int i = 0; i < ns; i++) {
-            bool shared;
-            all[i] = Path::fill(*sums[i], ts, at, maps, which, BB, shared);
-            TORCH_CHECK(shared || BB == 1, "a walk's samples share the factors");
-            rank = std::max(rank, sums[i]->rank());
-        }
-        TORCH_CHECK(at == ts.size(), "the call's tensors: as many as its sums take");
-        for (auto& a : an) {
-            const int t = tiles_of(*sums.at(a.wide));
-            while ((1 << lk) < t) lk++;
-            wide[a.wide] = true;
-            if (a.seen >= 0) wide[a.seen] = true;
-            if (a.z) { np = std::max(np, 2 * t); if (z[a.wide] < 0) z[a.wide] = nz_++; }
-            if (a.seen_made) { np = std::max(np, 2 * tiles_of(*sums[a.seen])); if (z[a.seen] < 0) z[a.seen] = nz_++; }
-            for (auto& u : a.st) {
-                if (u.var < 0) { if (!u.again) (u.up ? ups : downs)[u.sum] = true; continue; }
-                wide[u.sum] = true;
-                if (u.made) { np = std::max(np, 2 * tiles_of(*sums[u.sum])); if (z[u.sum] < 0) z[u.sum] = nz_++; }
-            }
-        }
-        for (int i = 0; i < na; i++) if (an[i].seen >= 0 && an[i].seen_z && z[an[i].seen] < 0) kept[i] = nz_++;
-        { int e = na; for (auto& a : an) for (auto& u : a.st) if (u.var >= 0) { if (u.z && z[u.sum] < 0) kept[e] = nz_++; e++; } }
-        const int K = 1 << lk, sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
-        TORCH_CHECK(K <= KMOST && nz_ <= ZMOST, "a cluster's tiles, the sums with normalizers");
+        evidence(x, miss, nm, no, nz, BB);
+        Called c = open(ts, maps, {}, BB, 0, nm.options());
+        const int K = c.K, sms = at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
         std::vector<torch::Tensor> q;
-        if (keep) for (auto& a : an) q.push_back(torch::empty({BB, sums[a.wide]->n}, o));
-        auto T = std::make_unique<Tables>();
+        if (keep) for (auto& a : an) q.push_back(torch::empty({BB, sums[a.wide]->n}, nm.options()));
         auto A = std::make_unique<WalkArgs>();
-        Norms N{};
-        for (int i = 0, t = 0; i < ns; i++) for (int j = 0; j < tiles_of(*sums[i]); j++, t++) { T->of[t] = (unsigned char)i; T->tile[t] = (unsigned char)j; }
-        torch::Tensor room;
-        if (!zeros.defined() || zeros.numel() < std::max(BMOST * 64, 1024l)) zeros = torch::zeros({std::max(BMOST * 64, 1024l)}, o);
-        const float* const none = zeros.data_ptr<float>();
         for (long b0 = 0; b0 < BB; b0 += BMOST) {
             const long B = std::min(BMOST, BB - b0);
-            std::vector<Sum> sm = all;
-            for (auto& s : sm) if (s.C && s.cs) { if (s.crow) s.crow += b0; else s.C += b0 * s.cs; }
-            auto column = [&](const torch::Tensor& m) { const long* p = Path::column(m, BB); return p ? p + b0 : nullptr; };
-            // ---- the tables' room: one piece of memory, the same for every launch of the call
-            long slots = 0, len = 0;
-            for (int i = 0; i < ns; i++) for (int up = 0; up < 2; up++) { const bool on = up ? ups[i] : downs[i]; (up ? T->up : T->down)[i] = on ? (int)slots : -1; if (on) slots += sm[i].C && sm[i].cs ? B : 1; }
-            auto take = [&](long n) { const long p = len; len += (n + 31) / 32 * 32; return p; };
-            const long aS = take(tiles * 4096l), aT = take(tiles * (long)TREC), aN = take(slots * NREC), aP = take(nz_ * B * np * 64), aZ = take(nz_ * B * 64), aY = take(na * B * K * YROW);
-            if (!room.defined() || room.numel() < len) room = torch::empty({len}, o);
-            float* const m = room.data_ptr<float>();
-            // ---- TABLES
-            for (int i = 0; i < ns; i++) { T->s[i] = sm[i]; T->z[i] = (short)z[i]; T->scores[i] = wide[i]; }
-            for (int i = 0; i < na; i++) { T->wide[i] = (unsigned char)an[i].wide; T->rng[i] = (unsigned long long)rng[i] * 0x9E3779B97F4A7C15ull + 1ull; }
-            T->S = m + aS; T->T = m + aT; T->N = m + aN; T->P = m + aP; T->Y = m + aY; T->b0 = b0; T->tiles = tiles; T->K = K; T->B = (int)B; T->np = np;
-            T->Q = Path::per(tiles + na * K, B);
-            const Tables& tables = *T;
-            const int kp = pad(rank);
-            const dim3 grid(tiles + na * K, (unsigned)((B + T->Q - 1) / T->Q));
-            RUN(lw_tables_kernel, kp, std::max(TABLE_WORDS - words(kp), 0), 1, grid, NT, tables, false)
-            // ---- NORMS
-            if (nz_) {
-                N.P = m + aP; N.Z = m + aZ; N.nz = nz.data_ptr<float>() + b0; N.BS = nz.size(1); N.b0 = b0; N.B = (int)B; N.np = np;
-                for (int i = 0, at_read = na; i < na; i++) {
-                    const One& a = an[i];
-                    auto made = [&](int sum_, int row) { const int e = z[sum_]; N.row[e] = row; N.M[e] = sm[sum_].M; N.tiles[e] = tiles_of(*sums[sum_]); N.map[e] = nullptr; };
-                    if (a.z) made(a.wide, a.row);
-                    if (a.seen_made) made(a.seen, a.seen_row);
-                    auto had = [&](int e, int sum_, int row, const torch::Tensor& map) { if (e >= 0) { N.row[e] = row; N.M[e] = sm[sum_].M; N.tiles[e] = 0; N.map[e] = column(map); } };
-                    if (a.seen >= 0) had(kept[i], a.seen, a.seen_row, zmaps[i]);
-                    for (auto& u : a.st) if (u.var >= 0) { if (u.made) made(u.sum, u.out); had(kept[at_read], u.sum, u.out, zmaps[at_read]); at_read++; }
-                }
-                launch(lw_norms_kernel, 0, dim3((unsigned)((B + 3) / 4), nz_), NT, N, st, true);
-            }
-            // ---- WALK
-            A->S = T->S; A->T = T->T; A->BS = nm.size(1);
-            A->x = x.data_ptr<int64_t>() + b0 * x.stride(0); A->xs = x.stride(0); A->miss = miss.data_ptr<bool>() + b0 * miss.stride(0); A->ms = miss.stride(0); A->b0 = b0;
-            float* const in_ = nm.data_ptr<float>() + b0; float* const out_ = no.data_ptr<float>() + b0;
+            tables(c, b0, B, zmaps, nz, rng, st);
+            program(c, *A, omaps, smaps, q, x, miss, nm, no, nullptr, nullptr, 0);
             int R = 1, lg = 0;                                            // (as few samples a cluster as keep the CTAs within the SMs)
             while (R < std::min(QC, OWN * K) && (B + R - 1) / R * K > sms) R *= 2;
-            while ((1 << lg) < R && lg < lk) lg++;
-            A->na = na; A->B = (int)B; A->R = R; A->lk = lk; A->lg = lg;
-            int l = 0, nb = 0, listed = 0, nr = 0;
-            for (int i = 0; i < na; i++) {
-                const One& a = an[i];
-                WAnswer& d = A->p.a[i];
-                const Sum& w = sm[a.wide];
-                d = WAnswer{};
-                d.t = TileHead{first[a.wide], tiles_of(*sums[a.wide]), w.n, a.var, m + aY + i * B * K * YROW, keep ? q[i].data_ptr<float>() + b0 * w.n : nullptr};
-                d.Cw = w.C; d.csw = w.cs; d.croww = w.crow; d.Zw = a.z ? m + aZ + z[a.wide] * B * 64 : none; d.Zf = d.o.C = none; d.o.S = d.N = m; d.o.q = d.t.q;
-                if (a.seen >= 0) {
-                    const Sum& f = sm[a.seen];
-                    const int e = a.seen_z ? (z[a.seen] >= 0 ? z[a.seen] : kept[i]) : -1;
-                    d.drawn = drawn(a.seen_var, i); d.from_var = a.seen_var; d.o.seen = i && d.drawn == i - 1 ? 1 : 2; d.o.M = f.M; d.o.S = T->S + first[a.seen] * 4096l;
-                    if (f.C) { d.o.C = f.C; d.o.cs = f.cs; d.o.crow = f.crow; }
-                    if (e >= 0) d.Zf = m + aZ + e * B * 64;
-                    if (a.seen_row >= 0) d.o.in = in_ + a.seen_row * A->BS;
-                }
-                d.o.s0 = l; d.o.end = l + (int)a.st.size(); d.o.M0 = a.M0; d.o.from = a.start >= 0 ? out_ + a.start * A->BS : nullptr; d.orow = column(omaps[i]);
-                int last = -1;
-                for (auto& t : a.st) {
-                    WStep& u = A->p.st[l];
-                    const Sum& s = sm[t.sum];
-                    if (t.var >= 0) {
-                        const int e = z[t.sum] >= 0 ? z[t.sum] : kept[na + nr];
-                        A->read[nr] = WRead{T->S + first[t.sum] * 4096l, s.C ? s.C : none, e >= 0 ? m + aZ + e * B * 64 : none, s.C ? s.cs : 0, s.C ? s.crow : nullptr, t.var, drawn(t.var, i)};
-                        u = WStep{};
-                        u.outs = s.M; u.how = READ; u.slot = t.slot; u.by = nr++; u.next = -1; u.out = t.out >= 0 ? in_ + t.out * A->BS : nullptr;
-                        l++;
-                        continue;
-                    }
-                    u.outs = t.up ? s.M : s.n; u.ins = t.up ? s.n : s.M; u.how = (t.up ? UP : 0) | (t.again ? AGAIN : 0); u.next = -1; u.slot = t.slot; u.by = listed; u.nby = u.pad = 0;
-                    u.N = t.again ? nullptr : m + aN + (long)(t.up ? T->up : T->down)[t.sum] * NREC; u.ns = s.C && s.cs ? NREC : 0;
-                    u.out = t.out >= 0 ? (t.up ? in_ : out_) + t.out * A->BS : nullptr;
-                    if (!t.again) { if (last < 0) { d.N = u.N; d.ns = u.ns; } else A->p.st[last].next = l; last = l; }
-                    for (const BesideSpec& b : t.by) {
-                        const long* const map = smaps.empty() ? nullptr : column(smaps[nb]);
-                        nb++;
-                        if (b.kind == HERE && b.from < 0 && b.at.numel() == 0 && !(u.how & IN)) { u.how |= IN; continue; }
-                        Beside& y = A->by[listed++];
-                        y = Beside{};
-                        y.kind = b.kind; y.var = b.var; y.from = b.kind == SEEN ? drawn(b.var, i) : b.from; y.map = map;
-                        if (b.kind == SEEN) { y.pid = b.at.data_ptr<int64_t>(); y.cat = b.cat.data_ptr<float>(); } else { y.at = b.at.numel() ? b.at.data_ptr<int>() : nullptr; if (b.kind == STORED) y.cat = in_ + b.base * A->BS; }
-                        u.how |= MORE; u.nby++;
-                    }
-                    l++;
-                }
-            }
-            static std::map<int, bool> ready;                             // (a device's: asked once)
-            int dev;
-            C10_CUDA_CHECK(cudaGetDevice(&dev));
-            if (!ready[dev]) { C10_CUDA_CHECK(cudaFuncSetAttribute(lw_walk_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sizeof(WalkSm))); C10_CUDA_CHECK(cudaFuncSetAttribute(lw_walk_kernel, cudaFuncAttributeNonPortableClusterSizeAllowed, 1)); ready[dev] = true; }
-            cudaLaunchConfig_t c = {};
-            cudaLaunchAttribute la[2];
-            c.gridDim = dim3((unsigned)((B + R - 1) / R * K)); c.blockDim = dim3(NTW); c.dynamicSmemBytes = sizeof(WalkSm); c.stream = st;
-            la[0].id = cudaLaunchAttributeClusterDimension; la[0].val.clusterDim.x = K; la[0].val.clusterDim.y = 1; la[0].val.clusterDim.z = 1;
-            la[1].id = cudaLaunchAttributeProgrammaticStreamSerialization; la[1].val.programmaticStreamSerializationAllowed = 1;
-            c.attrs = la; c.numAttrs = 2;
-            C10_CUDA_CHECK(cudaLaunchKernelEx(&c, lw_walk_kernel, *A));
+            while ((1 << lg) < R && lg < c.lk) lg++;
+            A->R = R; A->lg = lg;
+            clusters(lw_walk_kernel, *A, K, (int)((B + R - 1) / R), NTW, (int)sizeof(WalkSm), st, false);
         }
         return q;
+    }
+
+    // ---- BEAM. The likeliest continuations of `beams` rows of evidence, `keep[t]` rows kept at step t, each row offering its best offers[t]; allowed: which children may be taken, [n] bool a step (empty: all);
+    // priors: (sum, step, output 0 or 1, stage) of those the model's function makes; ctas: of its stages; tensors, numbers: what it is given -> [steps, beams, RB]: the rows' log-probabilities, the row each continues, the
+    // value it takes
+    std::vector<torch::Tensor> beam(const std::vector<torch::Tensor>& ts, const std::vector<torch::Tensor>& maps, const std::vector<torch::Tensor>& omaps, const std::vector<torch::Tensor>& smaps, const std::vector<torch::Tensor>& zmaps,
+                                    const torch::Tensor& x, const torch::Tensor& miss, const torch::Tensor& nm, const torch::Tensor& no, const torch::Tensor& nz, long beams, const std::vector<int>& keep, const std::vector<int>& offers,
+                                    const std::vector<torch::Tensor>& allowed, const std::vector<std::tuple<int, int, int, int>>& priors, const std::vector<int>& ctas, const std::vector<torch::Tensor>& tensors,
+                                    const std::vector<double>& numbers) {
+        const c10::cuda::CUDAGuard guard(nm.device());
+        const auto st_ = at::cuda::getCurrentCUDAStream();
+        const cudaStream_t st = st_;
+        const int na = (int)an.size();
+        evidence(x, miss, nm, no, nz, beams);
+        TORCH_CHECK((int)keep.size() == na && (int)offers.size() == na && (int)allowed.size() == na && (int)ctas.size() <= BSTAGE && (int)tensors.size() <= BTENSOR && (int)numbers.size() <= BNUMBER, "a number a step; what a function is given");
+        std::vector<Prior> made(sums.size());
+        int width[WANS][2] = {}, each = 0;
+        for (auto& [u, at, out, stage] : priors) {
+            const int n = sums.at(u)->n;
+            TORCH_CHECK(at >= 0 && at < na && out >= 0 && out < 2 && stage >= 0 && stage < (int)ctas.size() && n % 4 == 0 && sums[u]->prior, "a prior made: by which step, output, stage; of a sum with a prior");
+            TORCH_CHECK(width[at][out] == 0 || width[at][out] == n, "an output is of one width");
+            made[u] = Prior{at, out, stage, n, nullptr};
+            width[at][out] = n;
+        }
+        for (int n : ctas) { TORCH_CHECK(n >= 1, "a stage's CTAs"); each += n; }
+        Called c = open(ts, maps, made, beams, LEASTB, nm.options());
+        c.beam = true;
+        // (a function's CTAs and those of its beam wait for each other: all of a launch have to be there at once)
+        auto takes = [&](long B) { return B + (each * B + c.K - 1) / c.K; };                                               // (clusters, of B beams)
+        long most = BMOST;
+        if (each) {
+            const int all = held(lw_beam_kernel, c.K, NT, (int)sizeof(BeamSm));
+            most = 0;
+            while (most < BMOST && takes(most + 1) <= all) most++;
+            TORCH_CHECK(most >= 1, "a beam and its function are ", takes(1), " clusters of ", c.K, " CTAs that have to run at once, the device holds ", all);
+        }
+        const auto ints = nm.options().dtype(torch::kInt32);
+        const auto logp = torch::empty({na, beams, RB}, nm.options()), parent = torch::empty({na, beams, RB}, ints), value = torch::empty({na, beams, RB}, ints);
+        long len = 0;
+        for (auto& w : width) len += w[0] + w[1];
+        const long room = std::min(most, beams), cols = room * RB;
+        const auto outputs = torch::empty({len * cols}, nm.options()), own = torch::empty({2, nm.size(0), cols}, nm.options()), between = torch::empty({room * 2 * (long)(sizeof(Between) / 4)}, nm.options());
+        for (long b0 = 0; b0 < beams; b0 += most) {
+            const long B = std::min(most, beams - b0);
+            auto A = std::make_unique<BeamArgs>();                        // (all zeros)
+            tables(c, b0, B, zmaps, nz, std::vector<int64_t>(na, 0), st);
+            const auto counts = torch::zeros({B * na * (1 + 2 * BSTAGE)}, ints);
+            float* out = outputs.data_ptr<float>();
+            for (int i = 0; i < na; i++) for (int e = 0; e < 2; e++) { A->width[i][e] = width[i][e]; if (width[i][e]) { A->made[i][e] = out; out += cols * width[i][e]; } }
+            auto prior = [&](int sum_) { Prior g = sum_ >= 0 ? c.priors[sum_] : Prior{}; if (g.at >= 0) g.g = A->made[g.at][g.out]; return g; };
+            A->in = own.data_ptr<float>(); A->out = A->in + nm.size(0) * cols;
+            program(c, A->w, omaps, smaps, {}, x, miss, nm, no, A->in, A->out, B * RB);
+            int rows = 1, l = 0;
+            for (int i = 0; i < na; i++) {
+                const One& a = an[i];
+                const Prior w = prior(a.wide), f = prior(a.seen);
+                const auto& ok = allowed[i];
+                TORCH_CHECK(offers[i] >= 1 && offers[i] <= std::min(BOFF, sums[a.wide]->n) && keep[i] >= 1 && keep[i] <= std::min(RB, rows * offers[i]) && (ok.numel() == 0 || (ok.is_cuda() && ok.is_contiguous() && ok.scalar_type() == torch::kBool && ok.numel() == sums[a.wide]->n)), "a step's rows, offers and children");
+                TORCH_CHECK((w.at < 0 || (w.at == i && !a.z)) && (f.at < 0 || (f.at == i - 1 && !a.seen_z)), "a prior made: of the step's own wide sum, and read by the next step alone");
+                A->l[i] = BLevel{rows, keep[i], offers[i], w.stage, ok.numel() ? ok.data_ptr<bool>() : nullptr, w.g, f.g, w.n, f.n, f.at, 0};
+                for (auto& t : a.st) {
+                    const Prior g = prior(t.sum);
+                    TORCH_CHECK(g.at < 0 || (t.var < 0 && !t.up && g.at <= i), "a prior made: of a sum gone down through");
+                    A->g[l++] = t.var < 0 && !t.again ? BPrior{g.g, g.n, g.at, g.stage, 0} : BPrior{};
+                }
+                rows = keep[i];
+            }
+            A->logp = logp.data_ptr<float>() + b0 * RB; A->parent = parent.data_ptr<int>() + b0 * RB; A->value = value.data_ptr<int>() + b0 * RB; A->go = counts.data_ptr<int>(); A->ready = A->go + B * na; A->done = A->ready + B * na * BSTAGE;
+            A->x = reinterpret_cast<Between*>(between.data_ptr<float>()); A->logs = c.aN - c.aF; A->U = c.m + c.aU; A->beams = (int)B; A->all = (int)beams; A->stages = (int)ctas.size();
+            for (size_t e = 0; e < ctas.size(); e++) A->ctas[e] = ctas[e];
+            for (size_t e = 0; e < tensors.size(); e++) { TORCH_CHECK(tensors[e].is_cuda() && tensors[e].is_contiguous(), "a function's tensors: on the device, contiguous"); A->given.tensor[e] = tensors[e].data_ptr(); }
+            for (size_t e = 0; e < numbers.size(); e++) A->given.number[e] = (float)numbers[e];
+            clusters(lw_beam_kernel, *A, c.K, (int)takes(B), NT, (int)sizeof(BeamSm), st, each > 0);
+        }
+        return {logp, parent, value};
     }
 };
