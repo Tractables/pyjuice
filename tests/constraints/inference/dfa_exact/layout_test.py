@@ -561,6 +561,6 @@ def test_a_layout_built_on_the_host_is_the_one_built_on_the_device(seed, monkeyp
         assert torch.equal(torch.cat([live, torch.tensor([-1])])[state_id], host.state_id) and torch.equal(col_of_state[:, :S], host.col_of_state[:, live])
         assert bool((col_of_state[:, S] == -1).all()) and int(order[S]) == S and torch.equal(host.col_of_state.max(dim = 0).values >= 0, number < S)
     with monkeypatch.context() as m:                                    # (too many steps for the host: the device's)
-        m.setattr(L, "HOST_STEPS", 0)
+        m.setattr(L, "TABLE_STEPS", 0)
         m.setattr(L, "_build_on_device", lambda *_: "the device's")
         assert dev.type == "cpu" or L._build(dfa, 3, dev) == "the device's"

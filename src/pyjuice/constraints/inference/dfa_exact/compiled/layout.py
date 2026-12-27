@@ -319,6 +319,9 @@ def _columns_of(states, ptr, classes, to, accept, n, most):
     """
     R, words, last = states.size, (n + 64) // 64, _ALL >> np.uint64(63 - n % 64)
     most -= (n + 1) * R
+    if most < 0:
+        none = np.zeros(1, dtype = np.int32)
+        return np.full(n + 1, -1, dtype = np.int64), none, none, np.zeros(1, dtype = np.int64), none, none, np.zeros((n + 1, 1), dtype = np.int32), np.zeros((n + 1, 1), dtype = np.int32)
     # every state's distinct next ones but itself, and the ones before it
     begin, stamp, total, loops = np.zeros(R + 1, dtype = np.int64), np.full(R, -1, dtype = np.int32), 0, np.zeros(R, dtype = np.bool_)
     succ, into = np.empty(to.size, dtype = np.int32), np.zeros(R + 1, dtype = np.int64)
@@ -479,17 +482,18 @@ HOST_ENTRIES = 1 << 16
 #: The most moves of an automaton to come that a layout is made of on the host, and the most steps of its sweeps, from a state to a next one, a state's columns at every boundary among them: of more, on
 #: the device. A move takes the host some 9 ns, a step 2. MEASURED, JSON schemas over Qwen3's vocabulary, n 64: 750 states 0.45 ms, 9.4 thousand 4.3, 44 thousand (2.7 million moves) 35
 HOST_READS, HOST_STEPS = 1 << 22, 1 << 24
-#: The most moves of the live states, and the most of these times boundaries, whose columns the host keeps. A table that is there is read there, to so many moves: it need not go to the device, gigabytes
-#: of the largest ones
-MOVES, PLACES = 1 << 25, 1 << 27
+#: The most moves of the live states, and the most of these times boundaries, whose columns the host keeps. A table that is there is read there, to twice as many moves and to so many steps: it need not go to the
+#: device, gigabytes of the largest ones. MEASURED, the moves read and the columns made there, or all of it on the device, ms: 187 thousand states that 64 tokens lead to 183 + 156, 545; 289 thousand 435 + 303, 784; 503
+#: thousand, 128 tokens, 792 + 655, 917
+MOVES, PLACES, TABLE_STEPS = 1 << 25, 1 << 27, 1 << 28
 #: The entries of a table that the device looks through at once
 TABLE = 1 << 24
 
 
 def _build(dfa: DFA, n: int, device = None, report = None) -> BoundaryLayout:
     dev = torch.device("cpu") if device is None else torch.device(device)
-    reads = 1 << 59 if dev.type == "cpu" else MOVES if isinstance(dfa._table, torch.Tensor) else HOST_READS
-    layout = _build_on_host(dfa, n, dev, report, reads, 1 << 59 if dev.type == "cpu" else HOST_STEPS)
+    limits = (1 << 59, 1 << 59) if dev.type == "cpu" else (2 * MOVES, TABLE_STEPS) if isinstance(dfa._table, torch.Tensor) else (HOST_READS, HOST_STEPS)
+    layout = _build_on_host(dfa, n, dev, report, *limits)
     return _build_on_device(dfa, n, dev, report) if layout is None else layout
 
 

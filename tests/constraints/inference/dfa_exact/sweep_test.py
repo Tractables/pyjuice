@@ -538,7 +538,7 @@ def test_masks_and_errors():
 
 
 def test_which_automata(monkeypatch):
-    """Of at most 256 states at any boundary, or of some thousands (``wide_test``); the passes begin a session under wider ones, and the walks go on. Of more than ``NARROW`` the kernels of many CTAs, where
+    """Of at most 256 states at any boundary, or of some thousands (``wide_test``); the walks alone, token by token, under wider ones (``far_test``). Of more than ``NARROW`` the kernels of many CTAs, where
     there are such and the latents are at most ``LIGHT``; under gates always the others."""
     from pyjuice.constraints.inference.dfa_exact.kernels import c as modules
     chain = CIRCUITS["tied"](2)
@@ -563,4 +563,6 @@ def test_which_automata(monkeypatch):
         with jc.compile(many, chain.pc).decoder(precision = "fp32") as d:
             for p in range(n):
                 close(d.conditional(x, (torch.arange(n) >= p)[None].expand(2, n), targets = [p]), chain.exact(many, x.to(DEV), p)[1])
-                assert d._passes == (most == 1000 and p == 0)
+                assert not d._passes and (most == 1000) == (d._walk is not None and d._walk.below is not None)
+            d.conditional(x, torch.ones(2, n, dtype = torch.bool), targets = [1])
+            assert d._passes == (most == 1000)

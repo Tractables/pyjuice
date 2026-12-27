@@ -558,7 +558,7 @@ def test_an_automaton_s_moves(on_host, monkeypatch):
     """What the host keeps of an automaton, laid out there or, a large one, on the device: from every state, the column of the next one by class. With more moves than it may
     keep, no kernels."""
     if not on_host:
-        monkeypatch.setattr(layouts, "HOST_STEPS", 0)
+        monkeypatch.setattr(layouts, "TABLE_STEPS", 0)
         monkeypatch.setattr(layouts, "_layout", lambda *args, own = layouts._layout, **kept: made.append(len(made)) or own(*args, **kept))
     made = []
     pc = juice.compile(juice.structures.HMM(seq_length = 5, num_latents = 8, num_emits = 50), verbose = False, precision = "fp32").to(DEV)
