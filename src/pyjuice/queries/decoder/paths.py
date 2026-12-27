@@ -102,7 +102,7 @@ class _Shapes:
         self.row = np.where(sizes > 0, np.cumsum(sizes) - sizes, -1).tolist()
         self.num_rows = int(sizes.sum())
         self._sums, self._leaves, self._targets, self._above = {}, {}, {}, {}
-        self._children, self._on = {}, {}
+        self._children, self._on, self._orders = {}, {}, {}
 
     @staticmethod
     def of(pc, s) -> "_Shapes":
@@ -212,22 +212,38 @@ class _Shapes:
         return f
 
     def order(self, wanted: np.ndarray) -> Optional[list]:
-        """The variables `wanted` marks, those under the fewest sums first, or None where the kernels take one of them not."""
-        depth, out = {}, []
-        for t in np.flatnonzero(wanted).tolist():
+        """The variables `wanted` marks in an order whose conditionals, each given those before, take few steps -- None where the
+        kernels do not take one of them: down the tree of sums, branch by branch, a sum's own variables first and its branch of
+        the most variables last. A branch done with is taken up once, the last one not at all."""
+        key = wanted.tobytes()
+        if key not in self._orders:
+            if len(self._orders) >= PLANS_MOST:
+                self._orders.clear()
+            self._orders[key] = self._order(np.flatnonzero(wanted).tolist())
+        return self._orders[key]
+
+    def _order(self, wanted: list) -> Optional[list]:
+        own, below, many, roots = {}, {}, {}, []                 # a sum group's variables; the sums below it; how many variables in all
+        for t in wanted:
             target = self.target(t)
             if target is None:
                 return None
-            up, g = [], target.g
-            while g is not None and g not in depth:              # (each sum group counted from once)
-                up.append(g)
-                g = self.above(g)
-            d = -1 if g is None else depth[g]
-            for g in reversed(up):
-                d += 1
-                depth[g] = d
-            out.append((depth[target.g], t))
-        return [t for _, t in sorted(out)]
+            g = self.above(target.g)
+            own.setdefault(g, []).append(t)
+            while g is not None:
+                if g in many:
+                    many[g] += 1
+                    g = self.above(g)
+                    continue
+                many[g], up = 1, self.above(g)
+                (roots if up is None else below.setdefault(up, [])).append(g)
+                g = up
+        out, stack = own.get(None, []), sorted(roots, key = lambda g: -many[g])
+        while stack:
+            g = stack.pop()
+            out += own.get(g, [])
+            stack += sorted(below.get(g, []), key = lambda c: -many[c])
+        return out
 
     def on_device(self, g, c) -> torch.Tensor:
         """What stands at the children of sum group `g` (`[N]`, zeros past the last): of an input group `c` each node's first
@@ -240,6 +256,16 @@ class _Shapes:
             table[:f.n] = self.leaf(c)[1][at] if self.s.kind[c] == INPUT else at
             got = torch.from_numpy(table if self.s.kind[c] == INPUT else table.astype(np.int32)).to(self.device)
             self._on[(g, c)] = got
+        return got
+
+    def nodes_on_device(self, g, c) -> torch.Tensor:
+        """... the node of child group `c` at each of them, an input group's too (`[N]` int32)."""
+        got = self._on.get((g, c, "nodes"))
+        if got is None:
+            f = self._sums[g]
+            table = np.zeros([f.N], dtype = np.int32)
+            table[:f.n] = next(at for k, at in f.kids if k == c)
+            got = self._on[(g, c, "nodes")] = torch.from_numpy(table).to(self.device)
         return got
 
 
@@ -403,10 +429,12 @@ class Paths:
     def _takes(self, g) -> bool:
         return self.given[g] != 2 and self.shapes.sum(g) is not None
 
-    def _steps(self, t) -> Optional[list]:
+    def _steps(self, t, beside: Optional[int] = None) -> Optional[list]:
         """The steps of variable `t`'s conditional in order -- `("up", g)`: the stale insides of `g`; `("down", g, c)`: the
-        outsides of its products' child `c` --, or None where the kernels do not serve it."""
+        outsides of its products' child `c` --, or None where the kernels do not serve it; `beside`: how many factors may stand
+        beside one (None: as the path kernels have it)."""
         s, shapes, target = self.s, self.shapes, self.shapes.target(t)
+        most = self.mod.BESIDE if beside is None else beside
         if target is None or self.seen[t]:
             return None
         path, cur = [], target.g
@@ -415,7 +443,7 @@ class Paths:
             if g is None or not self._takes(g):
                 return None
             f = shapes.sum(g)
-            if cur not in f.straight or len(f.kids) > self.mod.BESIDE + 1 or (f.n > SMALL and cur != target.g):
+            if cur not in f.straight or len(f.kids) > most + 1 or (f.n > SMALL and cur != target.g):
                 return None
             path.append((g, cur))
             cur = g
@@ -424,14 +452,15 @@ class Paths:
         steps, made = [], set()
         for g, cur in reversed(path):
             for c, _ in shapes.sum(g).kids:
-                if c != cur and not self._insides(c, steps, made):
+                if c != cur and not self._insides(c, steps, made, most):
                     return None
             steps.append(("down", g, cur))
         return steps
 
-    def _insides(self, c, steps, made) -> bool:
+    def _insides(self, c, steps, made, beside) -> bool:
         """The steps that make group `c`'s insides, and those of the groups below that are stale, children first, added to
-        `steps` (`made`: the groups whose insides they make); False where the kernels do not take one of them."""
+        `steps` (`made`: the groups whose insides they make); False where the kernels do not take one of them, `beside` the most
+        factors beside a step."""
         stack = [(c, False)]
         while stack:
             c, below = stack.pop()
@@ -449,7 +478,7 @@ class Paths:
             if not self._takes(c):
                 return False
             f = self.shapes.sum(c)
-            if len(f.kids) > self.mod.BESIDE:
+            if len(f.kids) > beside:
                 return False
             made.add(c)
             stack.append((c, True))

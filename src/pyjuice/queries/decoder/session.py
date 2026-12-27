@@ -87,7 +87,7 @@ from pyjuice.model.child_mass import MassedExternalParams
 from pyjuice.utils.fast_inference import fast_inference
 
 from .. import distributions
-from . import kernels
+from . import kernels, walk
 from .paths import Paths
 from .plan import INPUT, PROD, SUM, Planner, Structure
 
@@ -101,8 +101,9 @@ _DISCRETE = ("Categorical", "DiscreteLogistic")
 # The most targets of a conditional the path kernels answer one after the other (beyond, the layers' passes, together)
 _PATHS_MOST = 32
 
-# A draw of all missing variables goes one by one through the path kernels (`Decoder._sample_in_turn`) up to this many
-# samples, and where the circuit has at least this many inner layer groups a variable: the sampler's walk costs by those
+# A draw of several variables goes one by one through the path kernels (`Decoder._sample_in_turn`) up to this many samples, and
+# where the circuit has at least this many inner layer groups a variable: the sampler's walk costs by those (many of them in one
+# launch: `walk.SAMPLES`, `walk.LAYERS`)
 _IN_TURN_SAMPLES = 128
 _IN_TURN_LAYERS = 1
 
@@ -1287,10 +1288,11 @@ class Decoder:
         ``target_vars``: these variables alone drawn (where missing), the others as ``data`` has them. ``return_conditional``,
         for one target: ``(samples, the conditional it was drawn from)``, the latter as :meth:`conditional` returns it.
 
-        How: one target, by its conditional. All missing variables, where the path kernels take them, one after the other,
-        each from its conditional given those before -- which is a draw of them together --; else by the sampler's walk from
-        the root, after the forward it needs: the rows of the variables whose evidence changed since the last call, up to
-        the root (every node must be current -- the walk may reach any -- so no marginal's cut).
+        How: one target, by its conditional. Several, or all missing variables, where the kernels take them, one after the
+        other, each from its conditional given those before -- which is a draw of them together --, up to 32 of them in one
+        launch (:mod:`.walk`); else by the sampler's walk from the root, after the forward it needs: the rows of the variables
+        whose evidence changed since the last call, up to the root (every node must be current -- the walk may reach any -- so no
+        marginal's cut).
 
         Without ``data``: ``num_samples`` unconditional samples (``p(x)``), as many as the session's per-sample inputs
         when it has them -- one gate per drawn sample, as :func:`pyjuice.queries.sample` takes them. No forward: the
@@ -1328,8 +1330,8 @@ class Decoder:
         if return_conditional or (targets is not None and len(targets) == 1 and data.dim() == 2 and
                                   all(layer.dist_signature in _DISCRETE for layer in pc.input_layer_group)):
             return self._sample_one(data, missing_mask, miss, targets[0], return_conditional)
-        if targets is None and not options:
-            out = self._sample_in_turn(data, miss)
+        if not options:
+            out = self._sample_in_turn(data, miss, targets)
             if out is not None:
                 return out
         self._catch_up()
@@ -1365,31 +1367,54 @@ class Decoder:
             out[:, t] = torch.where(miss[:, t], drawn.to(out.dtype), data[:, t])
         return (out, probs[:, None, :]) if return_conditional else out
 
-    def _sample_in_turn(self, data, miss) -> Optional[torch.Tensor]:
-        """The missing variables drawn one after the other by the path kernels, each given those before -- nearest the root
-        first: the order in which a chain's steps are short --, or None where they do not serve it, or the sampler's walk
-        costs less (`_IN_TURN_LAYERS`): then nothing has been drawn."""
-        paths, pc = self._paths, self.pc
-        if paths is None or data.dim() != 2 or data.dtype != torch.long or data.size(0) > _IN_TURN_SAMPLES:
+    def _sample_in_turn(self, data, miss, targets: Optional[Sequence[int]] = None) -> Optional[torch.Tensor]:
+        """The missing variables (of `targets` alone where given) drawn one after the other, each from its conditional given
+        those before -- in an order whose steps are few (`_Shapes.order`) --: many in one launch
+        (:mod:`.walk`), else by the path kernels. None where neither serves them, or the sampler's walk costs less
+        (`_IN_TURN_LAYERS`): then nothing has been drawn."""
+        paths, B, groups = self._paths, data.size(0), len(self.pc.inner_layer_groups)
+        if paths is None or data.dim() != 2 or data.dtype != torch.long or B > max(_IN_TURN_SAMPLES, walk.SAMPLES):
             return None
         missing, seen = torch.stack([miss.any(dim = 0), (~miss).any(dim = 0)]).cpu().numpy()[:, :self._structure.num_vars]
-        order = paths.shapes.order(missing)
-        if order is None or (missing & seen).any() or len(order) * _IN_TURN_LAYERS > len(pc.inner_layer_groups):
+        if (missing & seen).any():
             return None
-        x, none = data.clone(), torch.zeros([1, data.size(1)], dtype = torch.bool, device = data.device).expand(data.size())
+        if targets is not None:
+            wanted = np.zeros_like(missing)
+            wanted[list(targets)] = True
+            missing = missing & wanted
+        order = paths.shapes.order(missing)
+        if order is None:
+            return None
+        single = B <= _IN_TURN_SAMPLES and len(order) * _IN_TURN_LAYERS <= groups       # (whether a launch or three a variable pay)
+        many = B <= walk.SAMPLES and len(order) <= walk.LAYERS * groups
+        if not (single or many):
+            return None
+        x = data.clone(memory_format = torch.contiguous_format)
+        none = torch.zeros([1, data.size(1)], dtype = torch.bool, device = data.device).expand(data.size())
         was = paths.seen.copy()
         paths.observe(np.zeros([0], dtype = np.int64), seen)         # (exactly the variables observed)
-        drawn = []
-        for t in order:
-            got = paths.conditional(t, x, none, rng = random.getrandbits(62))
+        numbers = [random.getrandbits(62) for _ in order]
+        drawn, tries = 0, 2 if many else 0                           # (an answer of the path kernels may leave what the walk needs)
+        while drawn < len(order):
+            some = slice(drawn, drawn + walk.MOST)
+            if tries and drawn + 1 < len(order):
+                n = walk.draw(paths, order[some], x, none, numbers[some])
+                if n:
+                    drawn += n
+                    continue
+                tries -= 1
+                if not single and drawn == 0:
+                    break
+            t = order[drawn]
+            got = paths.conditional(t, x, none, rng = numbers[drawn])
             if got is None:
                 break
             x[:, t] = got[1]
-            drawn.append(t)
+            drawn += 1
             paths.observe(np.array([t], dtype = np.int64), None)
         # (what was computed with the drawn values is not the evidence's)
-        paths.observe(np.array(sorted(drawn), dtype = np.int64), was)
-        return x if len(drawn) == len(order) else None
+        paths.observe(np.array(sorted(order[:drawn]), dtype = np.int64), was)
+        return x if drawn == len(order) else None
 
     @contextmanager
     def _as_forward(self):
