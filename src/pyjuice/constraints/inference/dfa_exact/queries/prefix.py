@@ -42,7 +42,7 @@ from pyjuice.utils.fast_inference import param_copies_allowed
 
 from ..compiled.circuit import circuit_rows
 from ..compiled.program import circuit_of
-from ..kernels.score import circuit_scores, score_group
+from ..kernels.score import SetMasses, circuit_scores, score_group, short_lists
 from ..kernels.transitions import enumerated_args
 from .backend.forward import PRECISIONS
 from . import automaton, wide
@@ -262,6 +262,8 @@ class Chain:
             from ..kernels.c import get_prefix_module
             mod = get_prefix_module(wide = True) if self._even and automaton.most_columns(self._automaton[0]) <= wide.COLUMNS else None
             tables = None if mod is None else wide.tables_of(*self._automaton, mod.MANY)
+            if tables is not None:                                      # (its class sets' lists, the longest as columns of a table)
+                tables = (*tables[:7], *short_lists(self._automaton[1], "wide", tables[1], tables[2], *tables[7:9]), *tables[9:])
             self._wide = (None if tables is None else (self._of(mod), mod.Table(*tables, self._device)),)
         return self._wide[0]
 
@@ -302,7 +304,7 @@ def by_columns(layout, classes, moves: tuple, most: int) -> Optional[tuple]:
 
     :returns: ``columns`` int64 [n, W + 1] and ``steps`` int32 (:func:`~.automaton.column_steps`: every column's next ones, each by a set of classes); ``jump`` int16 [n, signs, W], the next column of every
         one after a class of a SIGN (:func:`~.automaton.signs_of`; -1: none), and ``sign`` int16 [classes]; the classes of the sets, then of the signs, ``ptr`` int32 [sets + signs + 1] and ``items`` int32
-        (:meth:`~pyjuice.constraints.distributions.TokenClasses.items`)
+        (:meth:`~pyjuice.constraints.distributions.TokenClasses.items`; the long lists of classes on a device as :func:`~..kernels.score.short_lists` has them)
     """
     first, kinds, to, place, states = (a.numpy() for a in moves)
     n, W, C, width = layout.n, automaton.most_columns(layout), layout.num_classes, np.append(layout.width[:layout.n].numpy(), 1)
@@ -318,8 +320,9 @@ def by_columns(layout, classes, moves: tuple, most: int) -> Optional[tuple]:
     columns, steps, begin, members, same = automaton.one_step_at_the_end(columns, steps, states, place, first, kinds, to, begin, members)
     if not same or begin.size >= 1 << 16:
         return None
-    return tuple(torch.from_numpy(a) for a in (columns, steps, automaton.next_columns(after, states, place, width, W), sign.astype(np.int16),
-                                               *automaton.class_lists(begin, members, sign, one.size, classes.items())))
+    columns, steps, jump, sign, ptr, items = (torch.from_numpy(a) for a in (columns, steps, automaton.next_columns(after, states, place, width, W), sign.astype(np.int16),
+                                                                            *automaton.class_lists(begin, members, sign, one.size, classes.items())))
+    return columns, steps, jump, sign, *short_lists(classes, "few", columns, steps, ptr, items)
 
 
 class Tokens:
@@ -353,19 +356,29 @@ class Sweep:
         self.room = SHARE * torch.cuda.get_device_properties(backend.device).total_memory
         self.room = self.room if budget is None else min(self.room, budget)
         self.groups, self.masses, self.tokens = len(chain.score.rows), None, Tokens(backend, chain.score)
+        self.rows = self.classes = None                                 # (of `masses`: the rows of every group of variables; the classes' own columns, as the passes' scoring kernel reads them)
 
     def forget(self):
         """Drop what was made with the parameters as they were."""
         self.sweep.forget()
-        self.masses = None
+        self.masses = self.rows = self.classes = None
 
     def _bind(self):
         score, pc = self.chain.score, self.backend.pc
-        self.masses = self.backend.state.masses(None)
-        self.sweep.bind(pc.params, [layer.params for layer in pc.input_layer_group], self.masses.table, score.rows_t, score.group_of.tolist(), self.chain.large(self.gates), SCORE_MOST,
-                        self.room)
+        self.masses, self.rows = self._set_masses()
+        self.sweep.bind(pc.params, [layer.params for layer in pc.input_layer_group], self.masses, self.rows, score.group_of.tolist(), self.chain.large(self.gates), SCORE_MOST, self.room)
         if self.gates is not None:
             self.sweep.gate(self.gates.values, [gate is not None and bool(self.gates.layers[gate[0]]) for gate in self.chain.gates])
+
+    def _set_masses(self) -> tuple:
+        """What the kernels sum the masses of the automaton's class sets from, natural logs, and its rows by group of variables: :class:`~..kernels.score.SetMasses`' table, or the passes' class masses."""
+        be, score, kept = self.backend, self.chain.score, self.chain.__dict__.setdefault("set_masses", {})
+        kind = "wide" if self.gates is None and self.chain.columns is None else "few"
+        if kind not in kept:                                            # (what of it is the automaton's and the circuit's: once)
+            sets = be.token_classes.class_sets[kind]
+            kept[kind] = None if sets is None else SetMasses(sets, be.token_classes, score, be.state.class_mass_rows()[0])
+        made = kept[kind]
+        return (be.state.masses(None).table, score.rows_t) if made is None else (made([layer.params for layer in be.pc.input_layer_group]), made.rows_of)
 
     def _tables(self, asked: torch.Tensor, precision: str) -> list:
         """The token tables of the groups of variables that are asked for (:data:`_NONE`: another's, or one read straight from the parameters)."""
@@ -385,12 +398,14 @@ class Sweep:
             return None
         total, rows, of = out
         if of is not None:                                              # (`rows`: the vectors by the classes' signs, `of`: which a class of a row has)
-            score, dev, at = self.chain.score, self.backend.device, np.nonzero(asked.numpy())[1]
+            score, dev, at, classes, enum = self.chain.score, self.backend.device, np.nonzero(asked.numpy())[1], self.backend.token_classes, self.backend.program().enum
             R, g = of.size(1), int(score.group_of[at[0]])
             table = tables[g] if tables[g] is not _NONE else self.tokens.table(g, precision)
+            if self.classes is None:
+                self.classes = self.masses if self.masses.size(1) == classes.num_stored else self.masses[:, :classes.num_stored].contiguous()
             out = torch.empty(R, table.size(0), device = dev)
-            score_group(out, table, rows, of[0], score.rows_t[g], self.masses.table, torch.arange(R, device = dev), self.backend.token_classes, PRECISIONS[precision],
-                        torch.from_numpy(at).to(dev), enumerated_args(self.backend.program(), self.masses), rep = of[1])
+            score_group(out, table, rows, of[0], self.rows[g], self.classes, torch.arange(R, device = dev), classes, PRECISIONS[precision], torch.from_numpy(at).to(dev),
+                        dict(code = enum.code, tok_ptr = enum.ptr, enum_logw = self.classes, logw_stride = 0, LOGW = False), rep = of[1])
             rows = out
         return total, rows
 
