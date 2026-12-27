@@ -2,6 +2,7 @@ import itertools
 import random
 import weakref
 
+import numpy as np
 import pytest
 import torch
 
@@ -524,23 +525,42 @@ def test_a_layout_built_on_the_host_is_the_one_built_on_the_device(seed, monkeyp
     dfa = jc.DFA(C, torch.arange(C), delta, 0, accept)
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     for n in (0, 1, 3, 17, 63, 64, 130):
-        host, device = L._build(dfa, n, dev), L._build_on_device(dfa, n, dev)
-        assert host.moves is not None and device.moves is None and "on_device" not in host.__dict__
-        assert torch.equal(host.width, device.width) and host.satisfiable == device.satisfiable, (K, C, n)
-        assert (host.num_states, host.num_classes, host.max_width) == (device.num_states, device.num_classes, device.max_width)
-        assert torch.equal(host.state_id, device.state_id) and torch.equal(host.col_of_state, device.col_of_state), (K, C, n)
-        assert host.on_device[0] == device.on_device[0] and all(torch.equal(a, b) for a, b in zip(host.on_device[1:4], device.on_device[1:4])), (K, C, n)
-        live = (device.on_device[3] >= 0).any(dim = 0)                  # (the states in the order of the columns: of those that have some, the same)
-        a, b = host.on_device[4], device.on_device[4]
-        assert torch.equal(a.sort().values, b.sort().values) and torch.equal(a[live[a]], b[live[b]]), (K, C, n)
-        if host.satisfiable:                                            # the live states' moves: but for those that only a whole string ends in, which have none
-            (first, classes, to, place, states), other = host.moves, automaton.live_moves(device, dev)
-            assert torch.equal(place, other[3]) and torch.equal(states, other[4])
+        host, layouts = L._build(dfa, n, dev), [L._build_on_device(dfa, n, dev)]
+        with monkeypatch.context() as m:                                # (some states at a time; and its moves too many for the host)
+            m.setattr(L, "TABLE", 2 * C)
+            layouts.append(L._build_on_device(dfa, n, dev))
+            for limit in ("MOVES", "PLACES"):
+                m.setattr(L, limit, 0)
+                layouts.append(L._build_on_device(dfa, n, dev))
+        assert host.moves is not None and [x.moves is None for x in layouts] == [False, False, layouts[0].moves[1].numel() > 0, True]
+        for device in layouts:
+            assert torch.equal(host.width, device.width) and host.satisfiable == device.satisfiable, (K, C, n)
+            assert (host.num_states, host.num_classes, host.max_width) == (device.num_states, device.num_classes, device.max_width)
+            assert torch.equal(host.state_id, device.state_id) and torch.equal(host.col_of_state, device.col_of_state), (K, C, n)
+            assert np.array_equal(host.live, device.live) and np.array_equal(host.order, device.order), (K, C, n)
+            inner = torch.cat([(host.on_device[2][:-1] >= 0).any(dim = 0)[:-1], torch.ones(1, dtype = torch.bool, device = dev)])
+            for k, (a, b) in enumerate(zip(host.on_device, device.on_device)):
+                assert a.device == b.device == dev or a.device.type == dev.type
+                assert a.dtype == b.dtype == torch.int32
+                assert torch.equal(a, b) if k else torch.equal(a[inner], b[inner]), (K, C, n, k)      # (of a state that only a whole string ends in the host has not looked)
+            if device.moves is None:
+                continue
+            (first, classes, to, place, states), other = host.moves, device.moves
+            assert torch.equal(place, other[3]) and torch.equal(states, other[4]) and automaton.live_moves(device) is other
+            assert all(a.dtype == b.dtype for a, b in zip(host.moves, other))
             inner = (place[:-1] >= 0).any(dim = 0)
             for q in range(first.numel() - 1):
                 own, all_ = slice(first[q], first[q + 1]), slice(other[0][q], other[0][q + 1])
                 assert own.start == own.stop and not inner[q] or torch.equal(classes[own], other[1][all_]) and torch.equal(to[own], other[2][all_]), (K, C, n, q)
-    for limit in ("HOST_READS", "HOST_STEPS"):                          # (too much for the host: the device's)
-        with monkeypatch.context() as m:
-            m.setattr(L, limit, 0)
-            assert dev.type == "cpu" or L._build(dfa, 3, dev).moves is None
+        # what is on the device is the automaton's, by the live states' numbers
+        table, state_id, col_of_state, order = (a.cpu().long() for a in layouts[0].on_device)
+        S, live = host.live.size, torch.from_numpy(host.live).long()
+        number = torch.full((K,), S)
+        number[live] = torch.arange(S)
+        assert table.shape == (S + 1, C) and torch.equal(table[:S], number[dfa._delta[live]]) and bool((table[S] == S).all())
+        assert torch.equal(torch.cat([live, torch.tensor([-1])])[state_id], host.state_id) and torch.equal(col_of_state[:, :S], host.col_of_state[:, live])
+        assert bool((col_of_state[:, S] == -1).all()) and int(order[S]) == S and torch.equal(host.col_of_state.max(dim = 0).values >= 0, number < S)
+    with monkeypatch.context() as m:                                    # (too many steps for the host: the device's)
+        m.setattr(L, "HOST_STEPS", 0)
+        m.setattr(L, "_build_on_device", lambda *_: "the device's")
+        assert dev.type == "cpu" or L._build(dfa, 3, dev) == "the device's"

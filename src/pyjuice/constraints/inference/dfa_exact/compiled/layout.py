@@ -46,7 +46,11 @@ class BoundaryLayout:
     :ivar satisfiable: whether any string of length ``n`` is accepted. If not, every boundary is empty.
     :ivar num_states, num_classes, max_width: ``K``, ``C``, ``W``
     :ivar device: where the passes over the circuit's layers read it (:attr:`on_device`)
-    :ivar moves: None, or the live states' moves and their columns, on the host (:func:`_columns_of`'s), of a layout built there (:func:`_build_on_host`)
+    :ivar live: int32 [S] on the host, the LIVE states, those with a column at some boundary, by state id: what is kept of the automaton, and all that the kernels read of it, is theirs alone, by their
+        numbers here (one more, ``S``, stands for every other state). A schema's automaton of 778 thousand states has 73 thousand in 32 tokens
+    :ivar order: int32 [S] on the host, their numbers in the order of the columns
+    :ivar moves: their moves and their columns, on the host (:func:`_columns_of`'s); None where they are too many (:data:`MOVES`, :data:`PLACES`): then ``made`` has them
+    :ivar made: None, or `on_device`
 
     Boundary 0 holds only the initial state (column 0), and every active state at boundary ``n`` is
     accepting, so neither needs a separate table. The column-to-column transitions between boundaries are the
@@ -64,14 +68,17 @@ class BoundaryLayout:
     num_classes: int
     max_width: int
     device: torch.device
-    made: object                                      # `on_device`, or what makes it
+    live: np.ndarray
+    order: np.ndarray
     moves: Optional[tuple] = None
+    made: Optional[tuple] = None
 
     @cached_property
     def on_device(self) -> tuple:
-        """``(device, delta, state_id, col_of_state, order)``: the layout as the passes over the circuit's layers read it, on :attr:`device`, made when first read (sessions
-        whose kernels answer everything never do); ``order`` the automaton's states in the order of the columns."""
-        return self.made(self) if callable(self.made) else self.made
+        """``(delta, state_id, col_of_state, order)``, int32: the layout as the passes over the circuit's layers read it, on :attr:`device`, made when first read (sessions whose
+        kernels answer everything never do), of the live states alone, by their numbers: ``delta`` [S + 1, C], ``state_id`` [n + 1, W] (-1: padding), ``col_of_state`` [n + 1, S + 1],
+        ``order`` [S + 1] the states in the order of the columns. The last state stands for all others."""
+        return _tables_of(self) if self.made is None else self.made
 
     @cached_property
     def delta(self) -> torch.Tensor:
@@ -79,11 +86,13 @@ class BoundaryLayout:
 
     @cached_property
     def state_id(self) -> torch.Tensor:
-        return self.on_device[2].cpu()
+        column = self.on_device[1].cpu().numpy() if self.moves is None else self.moves[4].numpy()
+        live = np.append(self.live, -1).astype(np.int64)                # (padding: -1, or one past the live states)
+        return torch.from_numpy(live[column])
 
     @cached_property
     def col_of_state(self) -> torch.Tensor:
-        return self.on_device[3].cpu() if self.moves is None else torch.from_numpy(_places_of(self.state_id.numpy(), self.num_states))
+        return torch.from_numpy(_places_of(self.state_id.numpy(), self.num_states))
 
     @cached_property
     def reachability(self) -> "Reachability":
@@ -106,11 +115,14 @@ class BoundaryLayout:
 
     @property
     def on_host(self) -> Optional[tuple]:
-        """``(delta, state_id, col_of_state)`` as arrays, for a small automaton (:data:`HOST_ENTRIES`) whose layout was built on the host, else None: the passes' tables are then made there too
-        (:mod:`~..kernels.transitions.host`)."""
-        if self.moves is None or self.num_states * self.num_classes > HOST_ENTRIES:
+        """:attr:`on_device`'s ``(delta, state_id, col_of_state)`` as arrays, int64, for an automaton of few live states (:data:`HOST_ENTRIES`), else None: the passes' tables are then made on the host
+        too (:mod:`~..kernels.transitions.host`)."""
+        S = self.live.size
+        if self.moves is None or (S + 1) * self.num_classes > HOST_ENTRIES:
             return None
-        return self.delta.numpy(), self.state_id.numpy(), self.col_of_state.numpy()
+        first, kinds, dst, _, column = (a.numpy() for a in self.moves)
+        state_id = np.where(column == S, -1, column).astype(np.int64)
+        return _table_of(first, kinds, dst, self.num_classes), state_id, _places_of(state_id, S + 1)
 
     def transitions(self, device) -> "Transitions":
         """The layout's transitions on ``device`` (:class:`Transitions`)."""
@@ -119,13 +131,8 @@ class BoundaryLayout:
         tr = kept.get(device)
         if tr is None:
             widths = [int(w) for w in self.width.tolist()]
-            dev, delta, state_id, col_of_state, order = self.on_device
-            host = self.on_host
-            if dev == device:
-                tr = Transitions(delta, state_id, col_of_state, widths, order, host)
-            else:
-                tr = Transitions(delta.to(device), state_id.to(device), col_of_state.to(device), widths, order.to(device), host)
-            kept[device] = tr
+            delta, state_id, col_of_state, order = (a.to(device) for a in self.on_device)
+            tr = kept[device] = Transitions(delta, state_id, col_of_state, widths, order, self.on_host)
         return tr
 
     @cached_property
@@ -154,9 +161,9 @@ class Transitions:
     (:meth:`BoundaryLayout.next_col_at`) -- what the program's transition tables are built from, one boundary at a
     time.
 
-    :ivar delta, state_id, col_of_state: the layout's, on the device
+    :ivar delta, state_id, col_of_state, order: the layout's :attr:`~BoundaryLayout.on_device`: of its live states, by their numbers, and one more that stands for all others (``K`` in all).
+        Every boundary's columns are those of its states in ``order``
     :ivar width: the boundaries' columns (Python ints)
-    :ivar order: int64 [K] the states in the order of the columns: every boundary's columns are those of its states in this order
     :ivar host: ``(delta, state_id, col_of_state)`` as arrays, for a small automaton (its tables are then built on the host,
         :mod:`~..kernels.transitions.host`), else None
     """
@@ -300,9 +307,9 @@ def _and_all_earlier(bits, i):
 def _columns_of(states, ptr, classes, to, accept, n, most):
     """
     The layout of an automaton over ``n`` positions, from the part of it that ``n`` tokens lead to (``states``, ``ptr``, ``classes``, ``to``: :func:`~.....language.backend.dfa.reached_moves`; ``accept``
-    [R], which of them accept): ``(width int64 [n + 1], state_id int64 [n + 1, W], order int32 [R], first int64 [S + 2], kinds int32, dst int32, place int32 [n + 1, S + 1], column int32 [n + 1, W])``.
+    [R], which of them accept): ``(width int64 [n + 1], live int32 [S], order int32 [S], first int64 [S + 2], kinds int32, dst int32, place int32 [n + 1, S + 1], column int32 [n + 1, W])``.
 
-    ``order``: the reached states (their numbers) in the order of the columns. The rest is of the ``S`` LIVE states, those with a column at some boundary, numbered by state id: every one's moves to live
+    ``live``: the ``S`` LIVE states, those with a column at some boundary, by state id; ``order``: their numbers there, in the order of the columns. The rest is by those numbers: every one's moves to live
     ones by class in order, from ``first`` on (the ``kinds`` of the classes, and where to), its column at a boundary (-1: none; at the end 0: all that is accepted is one column), and the live state of
     every column (``S``: a padded column's; it has no moves).
 
@@ -334,7 +341,7 @@ def _columns_of(states, ptr, classes, to, accept, n, most):
             fill[succ[k]] += 1
     # the boundaries a string can be in a state at, and those from which it can be accepted at the end
     reach, end, dirty = np.zeros((R, words), dtype = np.uint64), np.zeros((R, words), dtype = np.uint64), np.zeros(R, dtype = np.bool_)
-    failed = (np.full(n + 1, -1, dtype = np.int64), np.zeros((n + 1, 1), dtype = np.int64), stamp, begin, succ, succ, np.zeros((n + 1, 1), dtype = np.int32), np.zeros((n + 1, 1), dtype = np.int32))
+    failed = (np.full(n + 1, -1, dtype = np.int64), stamp, stamp, begin, succ, succ, np.zeros((n + 1, 1), dtype = np.int32), np.zeros((n + 1, 1), dtype = np.int32))
     reach[0, 0], dirty[0], again = 1, True, True
     while again:
         again = False
@@ -396,12 +403,14 @@ def _columns_of(states, ptr, classes, to, accept, n, most):
             for t in range(n + 1):
                 width[t] += np.int64(end[i, t // 64] >> np.uint64(t % 64) & _ONE)
     W, some = max(width.max(), 1), order[number[order] >= 0]
-    state_id, column, place = np.full((n + 1, W), -1, dtype = np.int64), np.full((n + 1, W), S, dtype = np.int32), np.full((n + 1, S + 1), -1, dtype = np.int32)
+    ids, column, place = np.empty(S, dtype = np.int32), np.full((n + 1, W), S, dtype = np.int32), np.full((n + 1, S + 1), -1, dtype = np.int32)
+    for i in some:
+        ids[number[i]] = states[i]
     for t in range(n + 1):
         w, bit, q = t // 64, np.uint64(t % 64), 0
         for i in some:
             if end[i, w] >> bit & _ONE:
-                state_id[t, q], column[t, q], place[t, number[i]] = states[i], number[i], 0 if t == n else q
+                column[t, q], place[t, number[i]] = number[i], 0 if t == n else q
                 q += 1
     first, num = np.zeros(S + 2, dtype = np.int64), 0
     kinds, dst = np.empty(to.size, dtype = np.int32), np.empty(to.size, dtype = np.int32)
@@ -414,7 +423,7 @@ def _columns_of(states, ptr, classes, to, accept, n, most):
                     num += 1
             first[number[i] + 1] = num
     first[S + 1] = num
-    return width, state_id, order, first, kinds[:num].copy(), dst[:num].copy(), place, column
+    return width, ids, number[some], first, kinds[:num].copy(), dst[:num].copy(), place, column
 
 
 @njit(cache = True)
@@ -428,18 +437,59 @@ def _places_of(state_id, K):
     return out
 
 
-#: an automaton of at most so many table entries has the passes' tables made on the host, as its layout is (a few array operations a boundary on the device are milliseconds, the same sweeps in
-#: compiled loops microseconds)
-HOST_ENTRIES = 1 << 19
-#: The most moves of an automaton's (or eight times as many entries of its table) that a layout is made of on the host, and the most steps of its sweeps, from a state to a next one, a state's columns at
-#: every boundary among them: of more, on the device. A move takes the host some 9 ns, a step 2, an entry of a table 1 (the device has all of the table first, written there or copied, gigabytes of the
-#: largest ones, and waits twice a boundary). MEASURED, JSON schemas over Qwen3's vocabulary, n 64: 750 states 0.45 ms, 9.4 thousand 4.3, 44 thousand (2.7 million moves) 35
+
+
+@njit(cache = True)
+def _table_of(first, kinds, dst, C):
+    """int64 [S + 1, C]: the live states' next ones by class, ``S`` where that is no live one (the last state's all are)."""
+    S = first.size - 2
+    out = np.full((S + 1, C), S, dtype = np.int64)
+    for q in range(S):
+        for e in range(first[q], first[q + 1]):
+            out[q, kinds[e]] = dst[e]
+    return out
+
+
+def _tables_of(layout: BoundaryLayout) -> tuple:
+    """:attr:`BoundaryLayout.on_device` of the live states' moves on the host."""
+    dev, S, n = layout.device, layout.live.size, layout.n
+    first, kinds, dst, place, column = (a.to(dev) for a in layout.moves)
+    state = torch.repeat_interleave(torch.arange(S + 1, device = dev), torch.diff(first), output_size = kinds.numel())
+    delta = torch.full((S + 1, layout.num_classes), S, dtype = torch.int32, device = dev)
+    delta.view(-1)[state * layout.num_classes + kinds] = dst
+    return delta, *_columns_on(place, column, int(layout.width[n])), _order_on(layout.order, dev)
+
+
+def _columns_on(place: torch.Tensor, column: torch.Tensor, last: int) -> tuple:
+    """``(state_id, col_of_state)`` of the live states' columns (:func:`_columns_of`), whose accepted strings are one column at the end: there every state has its own, ``last`` in all."""
+    S, dev = place.size(1) - 1, place.device
+    places = place.clone()
+    places[-1] = -1
+    places[-1, column[-1, :last].long()] = torch.arange(last, dtype = torch.int32, device = dev)
+    return torch.where(column == S, -1, column), places
+
+
+def _order_on(order: np.ndarray, dev) -> torch.Tensor:
+    return torch.from_numpy(np.append(order, order.size).astype(np.int32)).to(dev)
+
+
+#: an automaton of at most so many table entries (its live states' alone) has the passes' tables made on the host, as its layout is (a few array operations a boundary on the device are milliseconds, the
+#: same sweeps in compiled loops microseconds)
+HOST_ENTRIES = 1 << 16
+#: The most moves of an automaton to come that a layout is made of on the host, and the most steps of its sweeps, from a state to a next one, a state's columns at every boundary among them: of more, on
+#: the device. A move takes the host some 9 ns, a step 2. MEASURED, JSON schemas over Qwen3's vocabulary, n 64: 750 states 0.45 ms, 9.4 thousand 4.3, 44 thousand (2.7 million moves) 35
 HOST_READS, HOST_STEPS = 1 << 22, 1 << 24
+#: The most moves of the live states, and the most of these times boundaries, whose columns the host keeps. A table that is there is read there, to so many moves: it need not go to the device, gigabytes
+#: of the largest ones
+MOVES, PLACES = 1 << 25, 1 << 27
+#: The entries of a table that the device looks through at once
+TABLE = 1 << 24
 
 
 def _build(dfa: DFA, n: int, device = None, report = None) -> BoundaryLayout:
     dev = torch.device("cpu") if device is None else torch.device(device)
-    layout = _build_on_host(dfa, n, dev, report, *((HOST_READS, HOST_STEPS) if dev.type != "cpu" else (1 << 59, 1 << 59)))
+    reads = 1 << 59 if dev.type == "cpu" else MOVES if isinstance(dfa._table, torch.Tensor) else HOST_READS
+    layout = _build_on_host(dfa, n, dev, report, reads, 1 << 59 if dev.type == "cpu" else HOST_STEPS)
     return _build_on_device(dfa, n, dev, report) if layout is None else layout
 
 
@@ -455,28 +505,17 @@ def _build_on_host(dfa: DFA, n: int, dev: torch.device, report, reads: int, step
     if report is not None:
         report.stage("layout: columns", 1)
     states, ptr, classes, to = reached
-    width, state_id, order, *moves = _columns_of(states, ptr, classes, to, dfa._accept.numpy()[states], n, steps)
+    width, live, order, *moves = _columns_of(states, ptr, classes, to, dfa._accept.numpy()[states], n, steps)
     if width[0] < 0:
         return None
-    of = weakref.ref(dfa)
-
-    def on_device(layout) -> tuple:
-        dfa, K = of(), layout.num_states
-        table = dfa._tables_on(dev)[1] if dfa is not None else layout.table.to(dev, torch.int32) if isinstance(layout.table, torch.Tensor) else layout.table.on_device(dev)
-        if table.numel() <= HOST_ENTRIES:                               # (a small one as the tables made on the host are: int64; a large one is one copy, the kernels')
-            table = table.long()
-        sid = layout.state_id.to(dev)
-        place = torch.full((n + 1, K + 1), -1, dtype = torch.long, device = dev)       # (the last: the padded columns')
-        place.scatter_(1, torch.where(sid >= 0, sid, K), torch.arange(sid.size(1), device = dev).expand_as(sid))
-        every = np.ones(K, dtype = bool)                                # (the states no string is in come after the others)
-        every[states] = False
-        return dev, table, sid, place[:, :K].contiguous(), torch.from_numpy(np.concatenate([states[order], np.nonzero(every)[0]])).to(dev)
-    layout = BoundaryLayout(n = n, token_class = dfa._token_class, width = torch.from_numpy(width), table = dfa._table, satisfiable = bool(width[0] > 0), num_states = dfa.num_states,
-                            num_classes = dfa.num_classes, max_width = state_id.shape[1], device = dev, made = on_device, moves = tuple(torch.from_numpy(a) for a in moves))
-    layout.__dict__["state_id"] = torch.from_numpy(state_id)
     if report is not None:
         report.advance()
-    return layout
+    return _layout(dfa, n, dev, torch.from_numpy(width), moves[-1].shape[1], live, order, moves = tuple(torch.from_numpy(a) for a in moves))
+
+
+def _layout(dfa: DFA, n: int, dev, width: torch.Tensor, W: int, live: np.ndarray, order: np.ndarray, **kept) -> BoundaryLayout:
+    return BoundaryLayout(n = n, token_class = dfa._token_class, width = width, table = dfa._table, satisfiable = bool(width[0] > 0), num_states = dfa.num_states, num_classes = dfa.num_classes,
+                          max_width = W, device = dev, live = live, order = order, **kept)
 
 
 def _sweep(first: torch.Tensor, step, n: int, report, stage: str) -> torch.Tensor:
@@ -499,20 +538,32 @@ def _sweep(first: torch.Tensor, step, n: int, report, stage: str) -> torch.Tenso
     return out
 
 
+def _rows(table: torch.Tensor, states: Optional[torch.Tensor], dev):
+    """``(first, rows)``: some rows of a table on the host after another, on ``dev`` in int32: the ``states``' (on the host; None: all), the ``first`` of them told."""
+    some = max(1, TABLE // table.size(1))
+    for at in range(0, table.size(0) if states is None else states.numel(), some):
+        yield at, (table[at:at + some] if states is None else table[states[at:at + some]]).to(torch.int32).to(dev)
+
+
+def _pairs_of(table: torch.Tensor, dev) -> tuple:
+    """``(state, succ)``, int64 on ``dev``: the pairs of states a table's moves join, each once."""
+    state, succ = [], []
+    for at, rows in _rows(table, None, dev):
+        rows = rows.sort(dim = 1).values
+        new = torch.ones_like(rows, dtype = torch.bool)
+        new[:, 1:] = rows[:, 1:] != rows[:, :-1]
+        state.append(new.nonzero()[:, 0] + at)
+        succ.append(rows[new].long())
+    return torch.cat(state), torch.cat(succ)
+
+
 def _build_on_device(dfa: DFA, n: int, dev: torch.device, report = None) -> BoundaryLayout:
-    """:func:`_build`, on the device."""
-    K = dfa.num_states
-    _, delta, accept = dfa._tables_on(dev)                                  # [K, C], [K]
-    accept = accept.bool()
-    # the sweeps walk the pairs of states the automaton joins, each once (a state's classes lead to some ten states), but those into a state that never
-    # accepts and never leaves itself: most of its [K, C] table, and nothing can be accepted through them. At every boundary: it is most of a long layout's cost
-    if isinstance(dfa._table, torch.Tensor):
-        dead = (delta == torch.arange(K, device = dev)[:, None]).all(dim = 1) & ~accept
-        state, cls = torch.nonzero(~dead[delta], as_tuple = True)
-        keys = torch.unique(state * K + delta[state, cls])
-        state, succ = torch.div(keys, K, rounding_mode = "floor"), torch.remainder(keys, K)
-    else:
-        state, succ = dfa._table.pairs_on(dev)
+    """:func:`_build`, on the device: by the pairs of states that the automaton joins, then the moves between the live ones, and never all of its table there."""
+    K, C, table = dfa.num_states, dfa.num_classes, dfa._table
+    given = isinstance(table, torch.Tensor)
+    accept = dfa._accept.to(dev)
+    # the sweeps walk the pairs of states the automaton joins, each once: a state's classes lead to some ten states
+    state, succ = _pairs_of(table, dev) if given else table.pairs_on(dev)
 
     def forward(row):                                                       # the successors of a set of states
         nxt = torch.zeros(K, dtype = torch.bool, device = dev)
@@ -527,29 +578,56 @@ def _build_on_device(dfa: DFA, n: int, dev: torch.device, report = None) -> Boun
     initial = torch.zeros(K, dtype = torch.bool, device = dev)
     initial[dfa.initial] = True
     # reachable from the initial state in exactly t tokens ...
-    reach = _sweep(initial, forward, n, report, "layout: reachable states")
+    active = _sweep(initial, forward, n, report, "layout: reachable states")
     # ... and able to reach acceptance in exactly n - t more tokens
     accept_in = _sweep(accept, backward, n, report, "layout: accepting states")
-    active = reach & accept_in.flip(0)                                      # [n+1, K]
-    # the column order: the fewest tokens to acceptance (within n), descending, then the state id
-    to_accept = torch.where(accept_in.any(dim = 0), accept_in.to(torch.uint8).argmax(dim = 0), n + 1)
-    order = torch.argsort((n + 1 - to_accept) * K + torch.arange(K, device = dev))     # the states in that order
-
+    del state, succ, forward, backward
+    for t in range(n + 1):
+        active[t] &= accept_in[n - t]                                       # [n + 1, K]
     if report is not None:
         report.stage("layout: columns", 1)
-    width = active.sum(dim = 1)
+    live = active.any(dim = 0).nonzero()[:, 0]                              # (from here on by the live states' numbers)
+    S = live.numel()
+    active, to_accept = active[:, live], accept_in[:, live].to(torch.uint8).argmax(dim = 0) if S else live
+    # the column order: the fewest tokens to acceptance, descending, then the state id
+    order = torch.argsort((n - to_accept) * S + torch.arange(S, device = dev))
+    width = active.sum(dim = 1).cpu()
     W = max(int(width.max()), 1)
     in_order = active[:, order]
-    cols = torch.cumsum(in_order, dim = 1) - 1                              # a state's column, were it active
+    cols = torch.cumsum(in_order, dim = 1, dtype = torch.int32) - 1         # a state's column, were it active
     rows, at = torch.nonzero(in_order, as_tuple = True)
-    state_id = torch.full((n + 1, W), -1, dtype = torch.long, device = dev)
-    state_id[rows, cols[rows, at]] = order[at]
-    col_of_state = torch.full((n + 1, K), -1, dtype = torch.long, device = dev)
-    col_of_state[rows, order[at]] = cols[rows, at]
-    # (the automaton's tables are not copied: nothing writes them)
-    width = width.cpu()
-    layout = BoundaryLayout(n = n, token_class = dfa._token_class, width = width, table = dfa._table, satisfiable = bool(width[0] > 0), num_states = K, num_classes = delta.size(1), max_width = W,
-                            device = dev, made = (dev, delta, state_id, col_of_state, order))
+    column = torch.full((n + 1, W), S, dtype = torch.int32, device = dev)
+    column[rows, cols[rows, at].long()] = order[at].to(torch.int32)
+    place = torch.full((n + 1, S + 1), -1, dtype = torch.int32, device = dev)
+    place[rows, order[at]] = cols[rows, at]
+    place[-1].clamp_(max = 0)                                               # (at the end all that is accepted is one column)
+    del active, accept_in, in_order, cols, rows, at
+    number = torch.full((K,), S, dtype = torch.int32, device = dev)
+    number[live] = torch.arange(S, dtype = torch.int32, device = dev)
+    live = live.cpu()
+    if given:                                                               # the live states' next ones by class, then their moves
+        delta = torch.full((S + 1, C), S, dtype = torch.int32, device = dev)
+        for first, some in _rows(table, live, dev):
+            delta[first:first + some.size(0)] = number[some.long()]
+        count = (delta < S).sum(dim = 1)
+        moves = (torch.cat(a) for a in zip(*(_moves_in(some, S) for some in delta.split(max(1, TABLE // C))))) if int(count.sum()) <= MOVES else None
+    else:
+        state, kinds, dst = table.moves_on(dev, number < S)
+        count, moves = torch.bincount(number[state], minlength = S + 1), (kinds, number[dst])
+        delta = None
+    first = torch.nn.functional.pad(count.cumsum(0), (1, 0))
     if report is not None:
         report.advance()
-    return layout
+    live, order = live.numpy().astype(np.int32), order.cpu().numpy().astype(np.int32)
+    if int(first[-1]) <= MOVES and (n + 1) * (S + 1) <= PLACES:
+        return _layout(dfa, n, dev, width, W, live, order, moves = tuple(a.cpu() for a in (first, *moves, place, column)))
+    if delta is None:
+        delta = torch.full((S + 1, C), S, dtype = torch.int32, device = dev)
+        delta.view(-1)[number[state].long() * C + moves[0]] = moves[1]
+    return _layout(dfa, n, dev, width, W, live, order, made = (delta, *_columns_on(place, column, int(width[n])), _order_on(order, dev)))
+
+
+def _moves_in(delta: torch.Tensor, S: int) -> tuple:
+    """``(class, next state)``, int32, of every move of some live states to a live one, by state, then class."""
+    q, c = (delta < S).nonzero(as_tuple = True)
+    return c.to(torch.int32), delta[q, c]

@@ -45,7 +45,7 @@ def next_by_class(layout, t):
 
 
 def moves_of(backend):
-    moves = automaton.live_moves(backend.layout, None)
+    moves = automaton.live_moves(backend.layout)
     moves[3][-1] = torch.where(moves[3][-1] >= 0, 0, -1)
     return moves
 

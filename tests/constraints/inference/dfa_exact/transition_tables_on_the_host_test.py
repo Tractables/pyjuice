@@ -98,7 +98,7 @@ def test_every_boundarys_columns_keep_the_order_of_the_states(seed):
     for n in (1, 5, 33):
         tr = build_layout(dfa, n, device = DEV).transitions(DEV)
         assert sorted(tr.order.tolist()) == list(range(tr.K))
-        rank = torch.empty_like(tr.order)
+        rank = torch.empty(tr.K, dtype = torch.int64, device = DEV)
         rank[tr.order] = torch.arange(tr.K, device = DEV)
         for t, w in enumerate(tr.width):
             states = tr.state_id[t, :w]

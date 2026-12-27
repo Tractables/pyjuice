@@ -193,7 +193,7 @@ class DFA(Constraint):
 
     def _reached(self, n: int, most: int) -> Optional[tuple]:
         """``(states, ptr, classes, to)``, NumPy (:func:`~.backend.dfa.reached_moves`): the states that a string of at most ``n`` tokens leads to, and their moves; None where that would be more than
-        ``most`` of them, or a look at more than eight times as many entries of the table."""
+        ``most`` of them."""
         table = self._table
         out = reached_moves(table.numpy(), self._accept.numpy(), self._initial, n, most) if isinstance(table, torch.Tensor) else table.reached(self._initial, n, most)
         return out if out[0].size else None

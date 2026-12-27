@@ -273,7 +273,7 @@ def _moves(layout, circuit: Sums, device) -> Optional[dict]:
     :returns: :func:`~.automaton.moves_by_column`'s tables, and ``levels`` (:func:`_level_table`) -- or None: too large for :func:`~.automaton.live_moves`
     """
     n, W, width = layout.n, automaton.most_columns(layout), np.append(layout.width[:layout.n].numpy(), 1)
-    table = automaton.live_moves(layout, device)
+    table = automaton.live_moves(layout)
     if table is None:
         return None
     nxt, fmove, cptr, clist, eoff, fcol = automaton.moves_by_column(*(a.numpy() for a in table), width, W, layout.num_classes)
@@ -291,7 +291,7 @@ def _wide_moves(layout, circuit: Sums, device) -> Optional[dict]:
         ``classes``, ``to`` and ``place`` (:func:`~.automaton.live_moves`) -- or None: too large for them
     """
     n, W, C, width = layout.n, automaton.most_columns(layout), layout.num_classes, np.append(layout.width[:layout.n].numpy(), 1)
-    table = automaton.live_moves(layout, device)
+    table = automaton.live_moves(layout)
     if table is None:
         return None
     first, classes, to, place, state_id = (a.numpy() for a in table)

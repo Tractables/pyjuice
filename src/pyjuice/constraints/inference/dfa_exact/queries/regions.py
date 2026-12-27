@@ -175,7 +175,7 @@ class Circuit:
         from ..kernels.c import get_prefix_module
         mod = get_prefix_module(circuits = True)
         shape = None if mod is None else Shape.of(backend, mod.ROOM)
-        moves = None if shape is None else automaton.live_moves(layout, backend.device)
+        moves = None if shape is None else automaton.live_moves(layout)
         return None if moves is None else Circuit(backend, mod, shape, moves)
 
     def __init__(self, backend, mod, shape: Shape, moves: tuple):

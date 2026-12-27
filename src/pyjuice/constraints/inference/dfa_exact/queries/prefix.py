@@ -194,7 +194,7 @@ class Chain:
         from ..kernels.c import get_prefix_module
         mod = get_prefix_module()
         circuit = None if mod is None else Levels.of(backend, mod.ROOM)
-        moves = None if circuit is None else automaton.live_moves(layout, backend.device)
+        moves = None if circuit is None else automaton.live_moves(layout)
         return None if moves is None else Chain(backend, mod, circuit, moves)
 
     def __init__(self, backend, mod, circuit: Levels, moves: tuple):

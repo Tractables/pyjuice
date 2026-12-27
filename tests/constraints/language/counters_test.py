@@ -917,11 +917,17 @@ def test_a_table_written_goes_to_a_device_as_it_is(monkeypatch):
         assert torch.equal(table.on_device(device).cpu().long(), want._delta)
         assert torch.equal(got._tables_on(device)[1].cpu().long(), host)
         state, succ = table.pairs_on(device)
-        assert table.written_on is None                                 # (the table's moves let go)
+        assert table.written_on is not None                             # (kept for the moves, which let them go)
+        for among in (torch.ones(table.rows, dtype = torch.bool, device = device), torch.arange(table.rows, device = device) % 3 > 0):
+            q, c, to = table.moves_on(device, among)
+            assert table.written_on is None and (q.dtype, c.dtype, to.dtype) == (torch.int64, torch.int32, torch.int64)
+            rows, classes = torch.nonzero(among.cpu()[host] & among.cpu()[:, None], as_tuple = True)
+            dead = ((host == torch.arange(table.rows)[:, None]).all(dim = 1) & ~got._accept)[host[rows, classes]]
+            assert torch.equal(torch.stack([rows, classes, host[rows, classes]])[:, ~dead], torch.stack([q, c, to]).cpu().long())
         assert torch.equal(host[state.cpu()].eq(succ.cpu()[:, None]).any(dim = 1), torch.ones(state.numel(), dtype = torch.bool))
-    first, last = on_devices()[-1], on_devices()[0]                     # (the moves kept on one device, the pairs asked for on another)
-    table.on_device(first)
-    state, _ = table.pairs_on(last)
+    first, last = on_devices()[-1], on_devices()[0]                     # (kept on one device, the moves asked for on another)
+    table.pairs_on(first)
+    state, _, _ = table.moves_on(last, torch.ones(table.rows, dtype = torch.bool, device = last))
     assert state.device.type == last and state.numel() > 0
 
 
@@ -1010,7 +1016,8 @@ def test_a_tree_circuit_on_a_table_to_come(monkeypatch):
 @pytest.mark.parametrize("on_host", [False, True])
 @pytest.mark.parametrize("eos", [True, False])
 def test_a_compile_and_its_queries_leave_the_table_unwritten(eos, on_host, monkeypatch):
-    """The layout reads the moves on the host, or for the largest automata the device's table, as every query does: no table on the host. The answers are the eager table's."""
+    """The layout reads the moves on the host, or for the largest automata on the device, and every query those of the live states: no table on the host, and none on the device. The answers are the
+    eager table's."""
     if not torch.cuda.is_available():
         pytest.skip("needs a device")
     vocabulary = vocabulary_of(random.Random(0), pieces = LONG_TOKENS)
@@ -1048,15 +1055,17 @@ def test_a_compile_and_its_queries_leave_the_table_unwritten(eos, on_host, monke
     late = jc.compile(constraint, pc)
     table = late.backend.automaton._table
     assert isinstance(table, token_lift.TableToCome)
-    for a, b in zip(answers(late, data, missing), want):
-        assert torch.allclose(a, b, atol = 1e-4, rtol = 1e-4)
+    with monkeypatch.context() as m:
+        m.setattr(token_lift.TableToCome, "on_device", not_written)
+        for a, b in zip(answers(late, data, missing), want):
+            assert torch.allclose(a, b, atol = 1e-4, rtol = 1e-4)
     automaton = late.backend.automaton                                  # (the device's table, as it is)
     weights = torch.randn(2, n, vocabulary.size, device = "cuda", generator = torch.Generator(device = "cuda").manual_seed(1))
     assert torch.allclose(automaton.wmc(weights), dfa.wmc(weights))
     drawn = automaton.sample(weights, 3, generator = torch.Generator(device = "cuda").manual_seed(2))
     assert torch.equal(drawn, dfa.sample(weights, 3, generator = torch.Generator(device = "cuda").manual_seed(2)))
     built = late.backend.layout
-    assert (built.num_states, built.num_classes) == (dfa.num_states, dfa.num_classes) and (built.moves is not None) == on_host
+    assert (built.num_states, built.num_classes) == (dfa.num_states, dfa.num_classes) and built.moves is not None
     monkeypatch.setattr(token_lift.TableToCome, "dense", real)
     assert torch.equal(built.delta, dfa._delta)                         # (asked for: as the eager one, kept where the layout keeps it)
     assert built.delta is table.made and late.backend.automaton._table is table

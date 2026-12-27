@@ -38,7 +38,7 @@ def reached_moves(delta, accept, initial, n, most):
     """
     What a complete DFA does in ``n`` tokens: ``(states int32 [R], ptr int64 [R + 1], classes int32, to int32)`` -- the states that a string of at most ``n`` tokens leads to, as a breadth-first search finds
     them, and from ``ptr`` on the moves of each, by class in order, to such a state's number; those to a state that never accepts and never leaves itself are left out, and the states only ``n`` tokens
-    lead to have none. Nothing (no states) if that takes a look at more than ``8 most`` entries of the table.
+    lead to have none. Nothing (no states) after more than ``most`` moves.
     """
     K, C = delta.shape
     number, gone = np.full(K, -1, dtype = np.int32), np.zeros(K, dtype = np.int8)      # (gone: 0 not looked at, 1 no, 2 yes)
@@ -49,9 +49,6 @@ def reached_moves(delta, accept, initial, n, most):
         end = R
         if done == end:
             break
-        most -= (end - done) * C / 8
-        if most < 0:
-            return states[:0].copy(), ptr[:1].copy(), classes[:0].copy(), to[:0].copy()
         for i in range(done, end):
             if total + C > classes.size:
                 more = np.empty(2 * classes.size, dtype = np.int32)
@@ -78,6 +75,8 @@ def reached_moves(delta, accept, initial, n, most):
                 classes[total], to[total] = c, number[t]
                 total += 1
             ptr[i + 1] = total
+            if total > most:
+                return states[:0].copy(), ptr[:1].copy(), classes[:0].copy(), to[:0].copy()
         done = end
     ptr[done + 1:R + 1] = total
     return states[:R].copy(), ptr[:R + 1].copy(), classes[:total].copy(), to[:total].copy()

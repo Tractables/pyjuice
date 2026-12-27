@@ -493,16 +493,18 @@ def test_a_wide_automaton_and_the_memory(monkeypatch):
 
 @pytest.mark.parametrize("on_host", [True, False])
 def test_an_automaton_s_moves(on_host, monkeypatch):
-    """What the host keeps of an automaton, read off its table there or, a large one's, off the device's however many states at a time: from every state, the column of
-    the next one by class. With more moves than it may keep, no kernels."""
+    """What the host keeps of an automaton, laid out there or, a large one, on the device: from every state, the column of the next one by class. With more moves than it may
+    keep, no kernels."""
     if not on_host:
-        monkeypatch.setattr(layouts, "HOST_READS", 0)
+        monkeypatch.setattr(layouts, "HOST_STEPS", 0)
+        monkeypatch.setattr(layouts, "_layout", lambda *args, own = layouts._layout, **kept: made.append(len(made)) or own(*args, **kept))
+    made = []
     pc = juice.compile(juice.structures.HMM(seq_length = 5, num_latents = 8, num_emits = 50), verbose = False, precision = "fp32").to(DEV)
     for seed in range(3):
         dfa = random_automaton(50, [3, 40, 40][seed], 12, seed, dead = [0.6, 0.6, 0.0][seed], initial = seed)
         layout = jc.compile(dfa, pc).backend.layout
-        assert (layout.moves is not None) == on_host
-        first, classes, to, place, states = (table.long() for table in automaton.live_moves(layout, DEV))
+        assert layout.moves is not None and len(made) == (0 if on_host else seed + 1)
+        first, classes, to, place, states = (table.long() for table in automaton.live_moves(layout))
         S, n = first.numel() - 2, layout.n
         assert first[S] == first[S + 1] == classes.numel() and (place[:, S] == -1).all() and (place[0, :S] >= 0).sum() == 1 and place[n].max() == 0
         for t in range(n):
@@ -511,19 +513,15 @@ def test_an_automaton_s_moves(on_host, monkeypatch):
                 assert (classes[a:b].diff() > 0).all()                                                  # (in order)
                 got = torch.full((layout.num_classes,), -1).scatter_(0, classes[a:b], place[t + 1, to[a:b]])
                 assert torch.equal(got, layout.next_col_at(t)[q].long().cpu().clamp(min = -1, max = 0 if t + 1 == n else None))
-        for part in (1, 30, 12 * 7):
-            with monkeypatch.context() as m:
-                m.setattr(automaton, "TABLE", part)
-                assert all(torch.equal(x.long(), y) for x, y in zip(automaton.live_moves(layout, DEV), (first, classes, to, place, states)))
         for most in (classes.numel(), classes.numel() - 1):
             with monkeypatch.context() as m:
                 m.setattr(automaton, "MOVES", most)
-                assert (automaton.live_moves(layout, DEV) is None) == (most < classes.numel())
+                assert (automaton.live_moves(layout) is None) == (most < classes.numel())
                 assert (jc.compile(dfa, pc).backend.prefixes is None) == (most < classes.numel())
         for most in ((n + 1) * (S + 1), (n + 1) * (S + 1) - 1):
             with monkeypatch.context() as m:
                 m.setattr(automaton, "PLACES", most)
-                assert (automaton.live_moves(layout, DEV) is None) == (most < (n + 1) * (S + 1))
+                assert (automaton.live_moves(layout) is None) == (most < (n + 1) * (S + 1))
 
 
 def test_an_open_end():

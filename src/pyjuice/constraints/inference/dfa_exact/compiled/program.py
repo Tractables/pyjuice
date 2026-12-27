@@ -51,20 +51,18 @@ INPUT_BLOCK_GROUP = 8
 #: :func:`~.prod.run_products`); 16 measured best on a 168-state automaton at batch 16 (x1.05 over 8)
 INPUT_BLOCK_GROUP_ALTERNATIVES = (16, 4)
 
-#: Floats of transition masses (see :func:`~.transitions.transition_masses`) a program keeps at most: every input
 #: The transition table over every boundary, ``next_col`` [n, W, C] int32 (the column every class leads every column to,
-#: see :class:`~.layout.BoundaryLayout`), is kept on the device while it has at most this many entries (4 GiB) and read
-#: directly; past that the kernels read a transition through the automaton's ``delta`` [K, C] and the boundaries'
-#: column maps (:func:`~..kernels.common._next_col`), two dependent gathers instead of one load. The maps cost the walks
-#: that loop over every class of a column and read the table per lane -- those of automata of FEW classes (Ctrl-G
-#: ex108, 14 classes, B8 diffusion on croissant: the class weights' sample walk +11%, the input @ block group walk +17%,
-#: decode 4479 -> 4721 ms), whose tables are small: 4 GiB admits 49152 columns of 16 classes over 1024 positions
-#: (ex110). Automata of many classes walk the entry lists instead, and their tables are what grows past the bound
-#: (JSON hard_0 at n = 1024: 3.1e9 entries): through the maps they lose nothing -- hard_0 left to right at n = 1024
-#: 10.1 -> 9.5 ms a call (the maps stay in L2, the 12 GB table streamed from memory), hard_1 B8 diffusion the same --
-#: and compile in 35 s on 4.7 GB instead of 59 s on 29.6 GB; the 10x schema's 61 GB of tables go.
-TRANSITION_TABLE_MAX_ENTRIES = 1 << 30
+#: see :class:`~.layout.BoundaryLayout`), is kept on the device while it has at most this many entries (64 MiB) and read
+#: directly; past that the kernels read a transition through the live states' ``delta`` [S + 1, C] and the boundaries'
+#: column maps (:func:`~..kernels.common._next_col`), two dependent gathers instead of one load. The table is most of what
+#: a circuit holds under a large automaton: 3.2 GB for 778 thousand states of 634 classes over 32 positions, whose maps
+#: are 0.2, and a question takes as long. One of FEW classes, whose kernels loop over every class, takes longer by the maps
+#: (Ctrl-G ex110, 47 thousand columns of 16 classes: a question in any order 2%, a session's first 18%) and its table is
+#: small beside the values it leads to (64 bytes a column, 256 of 64 latents): that is kept up to so many entries (1 GiB)
+TRANSITION_TABLE_MAX_ENTRIES = 1 << 24
+FEW_CLASSES, FEW_CLASSES_MAX_ENTRIES = 32, 1 << 28
 
+#: Floats of transition masses (see :func:`~.transitions.transition_masses`) a program keeps at most: every input
 #: step's, built once per computation of the class masses. Transitions whose masses would not fit are not grouped
 #: (rebuilding them query by query would read every class's mass anyway, and write besides; the forward reads the
 #: classes' masses directly instead): the floats they may take, at least -- or :data:`TRANSITION_MEMORY_SHARE` of the
@@ -139,7 +137,7 @@ class Program:
                                                         for x in (tr.delta, tr.state_id, tr.col_of_state))
         self.K, self.W, self.C = tr.K, tr.W, tr.C
         self.next_col = None                                             # the table over every boundary, if kept
-        if n * self.W * self.C <= TRANSITION_TABLE_MAX_ENTRIES:
+        if n * self.W * self.C <= (FEW_CLASSES_MAX_ENTRIES if self.C <= FEW_CLASSES else TRANSITION_TABLE_MAX_ENTRIES):
             self.next_col = next_col_table(tr)
         self.homogeneous = self.next_col is None
         self.next_col_arg = self.delta if self.homogeneous else self.next_col    # (a pointer the kernels never read)
