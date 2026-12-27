@@ -708,24 +708,28 @@ struct Table : Columns {
 // A session's questions of any kind
 struct Wide : Sweep {
     std::shared_ptr<const Table> t;
-    torch::Tensor values, blank, ways;                                   // the last question's samples', those with nothing observed [size]; `WideArgs::ways`
-    std::vector<int64_t> above_at, below_at; int64_t size = 0;           // where a level's values begin among those with nothing observed, floats
+    torch::Tensor values, blank, blank_above, ways;                      // the last question's samples', those with nothing observed: below every level [size], and above [size_above], which decoding from left to right never asks for:
+                                                                         // made room for when a question does; `WideArgs::ways`
+    std::vector<int64_t> above_at, below_at; int64_t size = 0, size_above = 0;                         // where a level's values begin among those with nothing observed, floats from the first of `blank` on
     Rooms rooms;                                                         // where the samples' are [ways][B], a row a column
     std::vector<Few> front, back, over, under; std::vector<int> far;     // the columns a sample's strings can be at, by what is before a boundary, as far as boundary `far`, and by what is after [n + 1][B]; those the values are there for
     std::vector<int> highs, lows; int blank_high = 0, blank_low = 0;     // above: up to level `high` of a sample, below: from `low` on; with nothing observed
     std::vector<WayT> told;                                              // (`ways`, on the host)
     int levels = 0, steps = 0; double work = 0;                          // the last question's, for tests
-    void forget() { Sweep::forget(); values = blank = ways = torch::Tensor(); size = 0; rooms.clear(0); }
+    void forget() { Sweep::forget(); values = blank = blank_above = ways = torch::Tensor(); size = 0; rooms.clear(0); }
     std::optional<Answer> answer(const torch::Tensor& data, const torch::Tensor& missing, const torch::Tensor& asked, const std::vector<torch::Tensor>& tokens, torch::Tensor cand, bool whole);
 
     void places() {
         const int n = c->n; above_at.assign(n + 1, 0); below_at.assign(n + 1, 0); size = 0;
         auto take = [&](int64_t rows, int each) { const int64_t at = size; size += (rows * each + 15) & ~15ll; return at; };
-        for (int l = 0; l < n; l++) above_at[l] = take(t->width[l], c->levels[l].N);
+        above_at[0] = take(t->width[0], c->levels[0].N);
         for (int l = 1; l <= n; l++) below_at[l] = take(t->width[l], c->levels[l - 1].N);
+        const int64_t first = size;
+        for (int l = 1; l < n; l++) above_at[l] = take(t->width[l], c->levels[l].N) - first;             // (from the first of `blank_above` on, until there is one)
+        size_above = size - first; size = first;
     }
-    // how every level's values follow, as this session has the parameters; what does not follow: the root's children, and what is below the last variable
-    void begin() {
+    // how every level's values follow, as this session has the parameters
+    void tell_ways() {
         const Chain& h = *c; const int n = h.n; std::vector<WayT> w(2 * n, WayT{}); const auto stream = at::cuda::getCurrentCUDAStream();
         for (int l = 1; l < n; l++) for (int down : {0, 1}) {
             const int v = down ? l - 1 : l; const Level &x = h.levels[l], &u = h.levels[v];
@@ -735,6 +739,17 @@ struct Wide : Sweep {
         ways = torch::empty({(int64_t)(sizeof(WayT) * w.size() / 8)}, theta.options().dtype(torch::kLong));
         TORCH_CHECK(cudaMemcpyAsync(ways.data_ptr<int64_t>(), w.data(), sizeof(WayT) * w.size(), cudaMemcpyHostToDevice, stream) == cudaSuccess, "a chain's levels");
         told = std::move(w);
+    }
+    // room for what stands above the levels with nothing observed
+    void begin_above() {
+        blank_above = torch::empty({size_above}, f32()); const int64_t from = blank_above.const_data_ptr<float>() - blank.const_data_ptr<float>();
+        for (int l = 1; l < c->n; l++) above_at[l] += from;
+        tell_ways();
+    }
+    // ... for the rest; and what does not follow: the root's children, and what is below the last variable
+    void begin() {
+        const Chain& h = *c; const int n = h.n; const auto stream = at::cuda::getCurrentCUDAStream();
+        tell_ways();
         blank = torch::empty({size}, f32());
         const Level& v = h.levels[0]; float* const to = blank.data_ptr<float>();
         launch(pf_matrix_kernel, 0, dim3((v.N + NT - 1) / NT, 1), MatrixArgs{rd<float>(theta), rd<int>(v.first), to + above_at[0], (int)v.first.size(1), __builtin_ctz(v.block), __builtin_ctz(v.ch_block), v.M, v.N, false, true});
@@ -972,7 +987,7 @@ struct WideQuestion : Question {
             }
             cut.level();
         }
-        double bytes = 4. * w.size + 4. * UNIT * rooms.taken + 4. * scratch;
+        double bytes = 4. * (w.size + (blank_high ? w.size_above : 0)) + 4. * UNIT * rooms.taken + 4. * scratch;
         for (const auto& [order, r] : runs) { bytes += 4. * r.size(); work += r.work; }
         for (size_t r = 0; r < vectors.size(); r++) bytes += 8. * vectors[r] * h.levels[asks1[r].t].N;
         return bytes <= s.room && work <= s.large;
@@ -996,6 +1011,7 @@ struct WideQuestion : Question {
     }
     void allocate_wide() {
         if (!w.blank.defined()) w.begin();
+        if (blank_high && !w.blank_above.defined() && w.size_above) w.begin_above();
         w.B = 0;                                                         // (what is kept counts again when this question is answered)
         int64_t first = 0;                                               // (at first four rows a level)
         for (int l = 0; l < n; l++) first += Rooms::units(4, width_of(l));

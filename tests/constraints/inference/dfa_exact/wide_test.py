@@ -117,6 +117,10 @@ def test_what_is_kept_of_a_sample(H):
             ask(d, truth, x, (torch.arange(n) >= p)[None].expand(B, n), (torch.arange(n) == p)[None].expand(B, n))
             taken, waste, _ = d._sweep.sweep.units
             assert not d._passes and waste == 0 and taken <= p * B * row
+            assert d._sweep.sweep.free[0] > 0 == d._sweep.sweep.free[1]
+        wide, below = cc.backend.layout.width.tolist(), d._sweep.sweep.free[0]
+        ask(d, truth, x, torch.ones(B, n, dtype = torch.bool), (torch.arange(n) == 1)[None].expand(B, n))                                     # (what stands above with nothing observed: when it is asked for)
+        assert d._sweep.sweep.free == [below, sum((H * w + 15) // 16 * 16 for w in wide[1:n])] and not d._passes
     moved, left = False, False
     for seed in range(3):
         with cc.decoder(precision = "fp32") as d:
