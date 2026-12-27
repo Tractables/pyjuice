@@ -17,6 +17,8 @@
 //     wait for the CTA's longest list).
 // Values kept once (the outputs' interval, a block operand's region) are staged by slot, the others by compact lane, as
 // `_parent_lane` reads them.
+//
+// And the masses of sets of token classes, which a decoder's session reads of its input nodes (`kernels/score/set_masses.py`): the last part.
 
 #include <torch/extension.h>
 #include <cuda_runtime.h>
@@ -261,6 +263,108 @@ void launch_stage(const StageArgs& a, dim3 grid, size_t smem, cudaStream_t strea
     cw_stage_kernel<TN, NT><<<grid, NT, smem, stream>>>(a);
 }
 
+// -------------------------------------------------------------------------------------------------
+// The masses of SETS of token classes (`kernels/score/set_masses.py`): log sum of p(v) over the tokens v of a set's classes, under every row of the input nodes' parameters, for all the variables of a
+// circuit in two launches:
+//   * `sm_tokens_kernel` (a CTA per (CHUNK: up to 512 tokens of one class, eight rows)): a class's probabilities summed, a warp a row -- for the classes alone that can come at the variables whose rows these
+//     are, whose other tokens are not read;
+//   * `sm_sets_kernel` (a CTA per (some rows, some sets)): the classes' sums, of their chunks, or the probability of the one token they have; then the sets', from shared memory.
+// All sums are of probabilities 2^64 times as large, so that what is no normal number adds up too.
+
+constexpr int SM_LAYERS = 16;                    // input layers whose parameters a launch is told itself; of more a table is
+constexpr int SM_ROWS = 8;                       // rows of a CTA of TOKENS: a warp's one
+constexpr int SM_TILE = 32, SM_TILES = 16;       // a chunk: so many tokens (of one class, -1 past the last), so many times
+
+struct Layers {
+    const float* params[SM_LAYERS]; const unsigned long long* more;
+    __device__ __forceinline__ const float* operator[](int l) const { return more ? reinterpret_cast<const float*>(__ldg(more + l)) : params[l]; }
+};
+// chunks {its rows' first among `rows`, how many, its layer << 16 | its tiles, its first tile}; rows: where a row is among its layer's parameters; part [chunks][stride]; first: the first eight of the launch
+struct SumTokensArgs { Layers params; const int4* chunks; const int* rows; const int* tokens; float* part; long long V; int stride, first; };
+__device__ __forceinline__ float sm_up(float x) { float y; asm("mul.f32 %0, %1, 0f5F800000;" : "=f"(y) : "f"(x)); return y; }                      // (2^64: whatever the compiler's flags)
+
+__global__ void __launch_bounds__(SM_ROWS * 32) sm_tokens_kernel(const SumTokensArgs A) {
+    __shared__ int sT[SM_TILES * SM_TILE];
+    const int tid = threadIdx.x, lane = tid & 31, r = SM_ROWS * (A.first + blockIdx.y) + (tid >> 5);
+    const int4 c = __ldg(A.chunks + blockIdx.x); const int tiles = c.z & 0xffff; const bool on = r < c.y;
+    const int row = on ? __ldg(A.rows + c.x + r) : 0;
+    for (int i = tid; i < SM_TILE * tiles; i += SM_ROWS * 32) sT[i] = __ldg(A.tokens + (long long)SM_TILE * c.w + i);
+    __syncthreads();
+    if (!on) return;
+    const float* const p = A.params[c.z >> 16] + row * A.V;
+    float x[SM_TILES], s = 0.f;
+#pragma unroll
+    for (int i = 0; i < SM_TILES; i++) { const int v = i < tiles ? sT[SM_TILE * i + lane] : -1; x[i] = v >= 0 ? __ldg(p + v) : 0.f; }
+#pragma unroll
+    for (int i = 0; i < SM_TILES; i++) s += sm_up(x[i]);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+    if (lane == 0) A.part[(long long)blockIdx.x * A.stride + r] = s;
+}
+
+// groups {layer, its rows' first, how many, -}, a variable's rows each; chunk_first [groups][stored + 1]: a group's chunks by class. A class is one of `stored`, or, from these on, one of `alone` tokens. A
+// set's classes [first[k] .. first[k + 1]) of `slots`; blocks: the first of the sets that a CTA makes, [CTAs + 1]. out [rows][sets], natural logs
+struct SumSetsArgs {
+    Layers params; const int4* groups; const int* rows; const int* chunk_first; const float* part; const int* token; const int* first; const int* slots; const int* blocks; float* out;
+    long long V; int stride, stored, alone, at_once, sets, most_chunks, most_sets, pad;
+};
+__host__ __device__ constexpr long long sm_sets_bytes(long long at_once, long long classes, long long stored, long long chunks, long long sets, long long entries) {
+    return 4 * at_once * (classes + chunks) + 4 * (stored + 1) + 4 * (sets + 1) + 2 * entries;
+}
+// log2 of a positive normal number less 64, to an absolute 2^-22.6 where that is near 0
+__device__ __forceinline__ float sm_log2_less64(float x) {
+    const int i = __float_as_int(x), e = (i - 0x3f3504f3) >> 23; float y;
+    asm("lg2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(__int_as_float(i - (e << 23))));
+    return y + (float)(e - 64);
+}
+__global__ void __launch_bounds__(256) sm_sets_kernel(const SumSetsArgs A) {     // CTA (`at_once` rows, group, some sets)
+    extern __shared__ __align__(16) float raw[];                         // the classes' sums [classes][at_once], the chunks' [..][at_once]; where a class's chunks begin, and a set's classes; these
+    const int tid = threadIdx.x, R = A.at_once, lr = __ffs(R) - 1, r = tid & (R - 1), classes = A.stored + A.alone;
+    const int4 g = __ldg(A.groups + blockIdx.y); const int at = R * blockIdx.x + r, k0 = __ldg(A.blocks + blockIdx.z), k1 = __ldg(A.blocks + blockIdx.z + 1); const bool on = at < g.z;
+    if (R * (int)blockIdx.x >= g.z) return;
+    float* const sV = raw; float* const sP = sV + classes * R; int* const sC = reinterpret_cast<int*>(sP + A.most_chunks * R); int* const sF = sC + A.stored + 1; unsigned short* const sE = reinterpret_cast<unsigned short*>(sF + A.most_sets + 1);
+    const int row = on ? __ldg(A.rows + g.y + at) : 0, e0 = __ldg(A.first + k0), e1 = __ldg(A.first + k1);
+    for (int i = tid; i <= A.stored; i += 256) sC[i] = __ldg(A.chunk_first + (long long)blockIdx.y * (A.stored + 1) + i);
+    for (int i = tid; i <= k1 - k0; i += 256) sF[i] = __ldg(A.first + k0 + i) - e0;
+    for (int i = tid; i < e1 - e0; i += 256) sE[i] = (unsigned short)__ldg(A.slots + e0 + i);
+    const float* const p = A.params[g.x] + row * A.V;
+    for (int i = tid >> lr; i < A.alone; i += 8 * (256 >> lr)) {
+        float x[8];
+#pragma unroll
+        for (int u = 0; u < 8; u++) { const int k = i + u * (256 >> lr); x[u] = on && k < A.alone ? __ldg(p + __ldg(A.token + k)) : 0.f; }
+#pragma unroll
+        for (int u = 0; u < 8; u++) { const int k = i + u * (256 >> lr); if (k < A.alone) sV[(A.stored + k) * R + r] = sm_up(x[u]); }
+    }
+    __syncthreads();
+    const int c0 = sC[0], chunks = sC[A.stored] - c0;
+    for (int i = tid >> lr; i < chunks; i += 8 * (256 >> lr)) {
+        float x[8];
+#pragma unroll
+        for (int u = 0; u < 8; u++) { const int k = i + u * (256 >> lr); x[u] = on && k < chunks ? __ldg(A.part + (long long)(c0 + k) * A.stride + at) : 0.f; }
+#pragma unroll
+        for (int u = 0; u < 8; u++) { const int k = i + u * (256 >> lr); if (k < chunks) sP[k * R + r] = x[u]; }
+    }
+    __syncthreads();
+    // the sum of so many numbers, eight at a time: x(i) is the i-th
+    auto sum = [&](int many, auto x) {
+        float s = 0.f;
+        for (int i = 0; i < many; i += 8) {
+            float y[8];
+#pragma unroll
+            for (int u = 0; u < 8; u++) y[u] = i + u < many ? x(i + u) : 0.f;
+            s += ((y[0] + y[1]) + (y[2] + y[3])) + ((y[4] + y[5]) + (y[6] + y[7]));
+        }
+        return s;
+    };
+    for (int c = tid >> lr; c < A.stored; c += 256 >> lr) { const int i0 = sC[c] - c0; sV[c * R + r] = sum(sC[c + 1] - c0 - i0, [&](int i) { return sP[(i0 + i) * R + r]; }); }
+    __syncthreads();
+    if (!on) return;
+    for (int k = tid >> lr; k < k1 - k0; k += 256 >> lr) {
+        const int i0 = sF[k]; const float s = sum(sF[k + 1] - i0, [&](int i) { return sV[sE[i0 + i] * R + r]; });
+        A.out[(long long)(g.y + at) * A.sets + k0 + k] = s > 0.f && s < CUDART_INF_F ? sm_log2_less64(s) * 0.6931471805599453f : s == 0.f ? -CUDART_INF_F : s;                     // (NaN: NaN)
+    }
+}
+
 }  // namespace
 
 
@@ -343,8 +447,67 @@ void cw_class_cuda(torch::Tensor cw, torch::Tensor cw_col, torch::Tensor cw_K, t
 }
 
 
+// How many rows a CTA of SETS takes, as it has room for on this device (0: not for one)
+int64_t set_masses_rows(int64_t classes, int64_t stored, int64_t most_chunks, int64_t most_sets, int64_t most_entries) {
+    static int most[64] = {0};
+    int dev = 0;
+    C10_CUDA_CHECK(cudaGetDevice(&dev));
+    if (!most[dev % 64]) C10_CUDA_CHECK(cudaDeviceGetAttribute(&most[dev % 64], cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+    for (int64_t rows = SM_ROWS; rows; rows /= 2) if (sm_sets_bytes(rows, classes, stored, most_chunks, most_sets, most_entries) <= most[dev % 64]) return rows;
+    return 0;
+}
+// TOKENS, for the rows from the `first`-th on (a multiple of eight), `count` of them, of every group of the `chunks` [..][4]: their sums into `part` [chunks][stride]. params: the input layers'; V: a row's
+// tokens; the tables int32, on the device
+//
+// (sm_params: where these are, told the launch, or, of many layers, left in the table that is returned, for as long as that lives)
+torch::Tensor sm_params(Layers& to, const std::vector<torch::Tensor>& params) {
+    std::vector<const float*> at;
+    for (const torch::Tensor& t : params) {
+        TORCH_CHECK(t.scalar_type() == torch::kFloat32 && t.is_contiguous(), "set masses: fp32 parameters");
+        at.push_back(t.const_data_ptr<float>());
+    }
+    if (at.size() <= SM_LAYERS) { std::copy(at.begin(), at.end(), to.params); return {}; }
+    const torch::Tensor more = torch::empty({(int64_t)at.size()}, params[0].options().dtype(torch::kInt64));
+    C10_CUDA_CHECK(cudaMemcpyAsync(more.data_ptr(), at.data(), sizeof(float*) * at.size(), cudaMemcpyHostToDevice, at::cuda::getCurrentCUDAStream()));                         // (the source, ordinary memory, is read before the call returns)
+    to.more = reinterpret_cast<const unsigned long long*>(more.const_data_ptr<int64_t>());
+    return more;
+}
+void set_masses_tokens(const std::vector<torch::Tensor>& params, const torch::Tensor& chunks, const torch::Tensor& rows, const torch::Tensor& tokens, torch::Tensor part, int64_t V, int64_t first, int64_t count) {
+    const int64_t C = chunks.numel() / 4;
+    if (!C || !count) return;
+    TORCH_CHECK(part.size(0) == C && part.is_contiguous() && first % SM_ROWS == 0, "set masses: the chunks' sums");
+    SumTokensArgs a;
+    std::memset(&a, 0, sizeof a);
+    const torch::Tensor more = sm_params(a.params, params);
+    a.chunks = reinterpret_cast<const int4*>(i32(chunks, "chunks")); a.rows = i32(rows, "rows"); a.tokens = i32(tokens, "tokens"); a.part = part.data_ptr<float>(); a.V = V; a.stride = (int)part.size(1); a.first = (int)(first / SM_ROWS);
+    sm_tokens_kernel<<<dim3((unsigned)C, (unsigned)((count + SM_ROWS - 1) / SM_ROWS)), SM_ROWS * 32, 0, at::cuda::getCurrentCUDAStream()>>>(a);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+// SETS, after TOKENS for all: [rows][sets], natural logs. most_chunks, most_sets, most_entries: what a CTA has at most
+torch::Tensor set_masses_sets(const std::vector<torch::Tensor>& params, const torch::Tensor& rows, const torch::Tensor& groups, const torch::Tensor& chunk_first, const torch::Tensor& token, const torch::Tensor& first,
+                              const torch::Tensor& slots, const torch::Tensor& blocks, const torch::Tensor& part, int64_t V, int64_t most_chunks, int64_t most_sets, int64_t most_entries) {
+    const int64_t G = groups.numel() / 4, stored = chunk_first.numel() / G - 1, sets = first.numel() - 1, at_once = set_masses_rows(stored + token.numel(), stored, most_chunks, most_sets, most_entries),
+                  bytes = sm_sets_bytes(at_once, stored + token.numel(), stored, most_chunks, most_sets, most_entries);
+    TORCH_CHECK(at_once > 0, "set masses: a CTA has no room for the classes");
+    const torch::Tensor out = torch::empty({rows.numel(), sets}, params[0].options());
+    if (!sets) return out;
+    SumSetsArgs a;
+    std::memset(&a, 0, sizeof a);
+    const torch::Tensor more = sm_params(a.params, params);
+    a.groups = reinterpret_cast<const int4*>(i32(groups, "groups")); a.rows = i32(rows, "rows"); a.chunk_first = i32(chunk_first, "chunk_first"); a.part = part.const_data_ptr<float>(); a.token = token.numel() ? i32(token, "token") : nullptr;
+    a.first = i32(first, "first"); a.slots = i32(slots, "slots"); a.blocks = i32(blocks, "blocks"); a.out = out.data_ptr<float>(); a.V = V; a.stride = (int)part.size(1);
+    a.stored = (int)stored; a.alone = (int)token.numel(); a.at_once = (int)at_once; a.sets = (int)sets; a.most_chunks = (int)most_chunks; a.most_sets = (int)most_sets;
+    C10_CUDA_CHECK(cudaFuncSetAttribute(sm_sets_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes));
+    sm_sets_kernel<<<dim3((unsigned)((part.size(1) + at_once - 1) / at_once), (unsigned)G, (unsigned)(blocks.numel() - 1)), 256, (size_t)bytes, at::cuda::getCurrentCUDAStream()>>>(a);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return out;
+}
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("set_note", &pj_note::set_note, "who sees the launches while a launch site is recorded (`pyjuice.utils.launches`)");
     m.def("cw_class_cuda", &cw_class_cuda, "a class-weight launch of input @ block steps on compact values, staged");
     m.def("cw_stage_smem", &cw_stage_smem, "the shared memory of a class-weight CTA");
+    m.def("set_masses_tokens", &set_masses_tokens, "the sums of the classes' tokens, some at a time, under some rows of the input nodes' parameters");
+    m.def("set_masses_sets", &set_masses_sets, "the masses of sets of token classes under every row, from these");
+    m.def("set_masses_rows", &set_masses_rows, "how many rows a CTA of theirs takes at once (0: it has no room for one)");
 }
