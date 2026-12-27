@@ -9,6 +9,7 @@ import torch
 import pyjuice as juice
 import pyjuice.constraints as jc
 import pyjuice.nodes.distributions as dists
+from pyjuice.constraints.inference.dfa_exact.kernels.c import get_prefix_module
 from pyjuice.constraints.inference.dfa_exact.queries import prefix, regions
 from pyjuice.nodes import inputs, multiply, summate
 
@@ -305,6 +306,30 @@ def test_samples_alike():
             missing[:, p] = False
 
 
+@pytest.mark.parametrize("make, S", [(lambda: halves(8, 8, 30, seed = 0), 60), (lambda: around(8, 8, 30, seed = 0), 30), (lambda: around(8, 8, 30, seed = 1), 60), (lambda: pd(7, 8, 30, seed = 1), 60)])
+def test_evidence_that_changes_at_one_variable(make, S):
+    """Another token, one more or one fewer, for every sample at one place: the columns on one side of a region are others then and those on the other are not, and what is kept of it holds for the columns it was made for alone. What a
+    session that has kept nothing says."""
+    pc, dfa, B, g = make(), random_automaton(30, S, 8, 0, dead = 0.5), 32, torch.Generator().manual_seed(0)
+    n, rows, (cc, fresh) = pc.num_vars, torch.arange(B), [jc.compile(dfa, pc) for _ in range(2)]
+    x, pool, missing = strings(dfa, B, n, 0), [strings(dfa, B, n, 100 * k) for k in range(1, 6)], torch.rand(B, n, generator = g) < 0.6
+    with cc.decoder(precision = "fp32") as d:
+        for q in range(40):
+            t, how, new = torch.randint(0, n, (B,), generator = g), torch.randint(0, 3, (B,), generator = g), pool[int(torch.randint(0, 5, (), generator = g))]
+            missing[rows, t] = torch.where(how == 0, ~missing[rows, t], False)
+            x[rows[how > 0], t[how > 0]] = new[rows[how > 0], t[how > 0]]
+            targets = torch.zeros_like(missing)
+            for b in rows[missing.any(1)].tolist():
+                left = missing[b].nonzero()[:, 0]
+                targets[b, left[q % len(left)]] = True
+            with fresh.decoder(precision = "fp32") as e:
+                want = e.marginal(x, missing), e.conditional(x, missing, targets = targets)
+                assert not e._passes
+            close(d.marginal(x, missing), want[0].double())
+            close(d.conditional(x, missing, targets = targets), want[1].double())
+            assert not d._passes
+
+
 def test_many_samples():
     """More rows and targets than there are blocks for them."""
     pc = halves(6, 16, 30)
@@ -341,6 +366,7 @@ def test_what_the_passes_answer(monkeypatch):
     for large in (max(most), 1):
         with monkeypatch.context() as m:
             m.setattr(regions, "LARGE", large)
+            m.setattr(regions, "LARGE_WIDE", large)
             session(lambda k: large == 1)
     session(lambda k: k % 3 == 1, lambda k: monkeypatch.setattr(regions, "ENABLED", k % 3 != 1))
 
@@ -364,8 +390,9 @@ def test_parameters_that_change():
 
 
 def test_which_circuits(monkeypatch):
-    """A tree of products of a node of every child; not a chain, one of soft evidence, latents that are no fours, or of a variable's inputs in two groups, nor an automaton of many columns."""
+    """A tree of products of a node of every child; not a chain, one of soft evidence, latents that are no fours, or of a variable's inputs in two groups. An automaton of many columns has kernels of its own."""
     any_ = lambda pc, V = 30: jc.compile(jc.DFA.anything(V), pc).backend.regions
+    assert get_prefix_module(circuits = True).ROOM == regions.ROOM
     assert any_(halves(4, 8, 30)) is not None and any_(pd(4, 8, 30)) is not None
     assert any_(juice.compile(juice.structures.HMM(seq_length = 5, num_latents = 8, num_emits = 30), verbose = False, precision = "fp32").to(DEV)) is None
     with juice.set_block_size(2):
@@ -375,5 +402,7 @@ def test_which_circuits(monkeypatch):
         soft = summate(multiply(summate(multiply(x[0], x[1]), num_node_blocks = 2), x[2]), num_node_blocks = 1, block_size = 1)
     for root in (odd, two, soft):
         assert any_(compiled(root, 0)) is None
+    many = lambda: jc.compile(random_automaton(30, 40, 20, 1, dead = 0.0), halves(6, 8, 30)).backend.regions
+    assert not many()._wide
     monkeypatch.setattr(regions, "COLUMNS", 8)
-    assert jc.compile(random_automaton(30, 40, 20, 1, dead = 0.0), halves(6, 8, 30)).backend.regions is None
+    assert many()._wide
