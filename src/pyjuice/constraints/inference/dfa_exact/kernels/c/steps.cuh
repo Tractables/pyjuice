@@ -35,8 +35,13 @@ __device__ __noinline__ float4 terms_log(const float4* a, const float4* z, const
     return s.log();
 }
 
-// A CTA's step. `Own` says what it is: its rows, and where they go (`row_at`), its edges, its parameters (`fetch`), which edges an input has (`edges_of`)
+// what a step's parameters are times (`Steps::sums`): nothing; a row's factor for an input and four outputs; one for each of these; that, from the device
+enum Factors { PLAIN, ONE, EACH, ASKED };
+// A CTA's step. `Own` says what it is: its rows, and where they go (`row_at`), its edges, its parameters (`fetch`), which edges an input has (`edges_of`). SCALED: also factors of the parameters, a row's
+// own, each for some inputs and outputs, 1 the largest of an output's (`factors`, `asked`); what counts besides in its sums, log2 (`besides`: LOW at most where nothing comes to an output); and rows some factor
+// of which is so small that its products may be none (`tiny`, bits)
 template <class Own> struct Steps {
+    static constexpr bool SCALED = false;
     const StepArgs& T; const int tid, lane, w, lt;                       // lt: log2 of the rows
     int2* sE; int2* sQ; float* sX; float* sU; float* sV; int* sM; int* sL; float* sT; float* sZ;
     // the edges [rows][edges]: where the two operands' rows would have the step's first four inputs, in fours from `from_a` and `from_z` on (the first NONE: there is no such edge; the second: it has one
@@ -132,10 +137,11 @@ template <class Own> struct Steps {
     }
 
     __device__ __forceinline__ float* input(int r, int k) const { return sX + 4 * ((r >> 2) * n_inputs + k) + (r & 3); }
-    // The step. A unit: a row and four inputs, or four outputs. All its units' rows are of whole fours (more than there are: nothing)
-    __device__ __forceinline__ void run() {
+    // The step. A unit: a row and four inputs, or four outputs. All its units' rows are of whole fours (more than there are: nothing). (FINE: SCALED's `products`)
+    template <bool FINE = false> __device__ __forceinline__ void run() {
         const int lp = lg2(P), part = tid & (P - 1), u = tid >> lp, r = u & (T.rows - 1), more = NT >> lp >> lt; const bool here = r < rows;      // (.. and the next unit of its row `more` fours on)
         float top = LOW; int lost = 0;
+        if constexpr (Own::SCALED) lost = own().tiny;
         for (int q = u >> lt; q < quads; q += more) {
             float m = LOW; int some = 0; float4 x = all4(0.f);
             if (here) x = own().inputs(r, q, part, m, some);
@@ -157,7 +163,7 @@ template <class Own> struct Steps {
         if (lane == 0) sL[w] = lost;
         __syncthreads();
         const int parts = most_parts(n_inputs, outs);
-        if (T.kept) sums<true>(parts); else sums<false>(parts);
+        if constexpr (Own::SCALED) own().template products<FINE>(parts); else if (T.kept) sums<true>(parts); else sums<false>(parts);
         __syncthreads();
         // the parts together, as logs, to where they go
         const int r1 = tid & (T.rows - 1); int any = 0;
@@ -173,14 +179,20 @@ template <class Own> struct Steps {
 #pragma unroll
                 for (int j = 0; j < 8; j++) x = add4(x, v[j]);
             }
-            if (__builtin_expect(any && min4(x) < SURE2, 0)) again = true;                                              // (what an input lost: terms less than 2^UP1 2^-126 each)
             auto log = [&](float y) { return y == 0.f ? NEG : lg(y) - UP1 + m1; };
+            if constexpr (Own::SCALED) {
+                const float4 z = own().besides(r1, q);
+                if (__builtin_expect(any && (x.x < SURE2 && z.x > LOW || x.y < SURE2 && z.y > LOW || x.z < SURE2 && z.z > LOW || x.w < SURE2 && z.w > LOW), 0)) again = true;
+                store4(own().row_at(r1) + out0 + 4 * q, add4(make_float4(log(x.x), log(x.y), log(x.z), log(x.w)), z));
+                continue;
+            }
+            if (__builtin_expect(any && min4(x) < SURE2, 0)) again = true;                                              // (what an input lost: terms less than 2^UP1 2^-126 each)
             store4(own().row_at(r1) + out0 + 4 * q, make_float4(log(x.x), log(x.y), log(x.z), log(x.w)));
         }
         if (__builtin_expect(__syncthreads_or(again), 0)) exactly();
     }
     // the sums over the inputs, a thread four outputs' of four rows over some of these: of K, from the CTA's own copy of the parameters
-    template <bool K> __device__ __forceinline__ void sums(int parts) const {
+    template <bool K, Factors F = PLAIN> __device__ __forceinline__ void sums(int parts) const {
         constexpr int U = K ? 4 : 8; const int groups = (rows + 3) >> 2, o = tid % outs, p = tid / outs & (parts - 1);
         int turns = 1; while (2 * turns * parts * outs <= NT && turns < groups) turns *= 2;                                         // (.. and of some fours of rows)
         const int g0 = tid / (outs * parts), stride = parts * (K ? cols : n_outputs); const bool on = g0 < turns;
@@ -198,6 +210,23 @@ template <class Own> struct Steps {
                     float4 x[4];
 #pragma unroll
                     for (int i = 0; i < 4; i++) x[i] = k + (f + i) * parts < n_inputs ? load4(x0 + 4 * (h + f + i) * parts) : all4(0.f);
+                    if constexpr (F != PLAIN) {
+                        constexpr int E = F == ONE ? 1 : 4; float4 y[4][E];                                                           // (the four rows' factors)
+#pragma unroll
+                        for (int i = 0; i < 4; i++)
+#pragma unroll
+                            for (int e = 0; e < E; e++) { const int at = k + (f + i) * parts; y[i][e] = at >= n_inputs ? all4(0.f) : F == ASKED ? own().asked(g, at, 4 * q + e) : own().factors(g, at, 4 * q + e); }
+#pragma unroll
+                        for (int i = 0; i < 4; i++) {
+                            const float t[4] = {c[f + i].x, c[f + i].y, c[f + i].z, c[f + i].w};
+#pragma unroll
+                            for (int e = 0; e < 4; e++) {
+                                const float4& w = y[i][e % E];
+                                v[e] = fmaf(t[e], x[i].x * w.x, v[e]); v[4 + e] = fmaf(t[e], x[i].y * w.y, v[4 + e]); v[8 + e] = fmaf(t[e], x[i].z * w.z, v[8 + e]); v[12 + e] = fmaf(t[e], x[i].w * w.w, v[12 + e]);
+                            }
+                        }
+                        continue;
+                    }
 #pragma unroll
                     for (int i = 0; i < 4; i++) {
                         const float z[4] = {x[i].x, x[i].y, x[i].z, x[i].w};
@@ -218,32 +247,9 @@ template <class Own> struct Steps {
         for (int q = tid >> lt; r < rows && q < outs; q += NT >> lt) {
             float y[4];
 #pragma unroll
-            for (int j = 0; j < 4; j++) y[j] = exact_sum(input(r, 0), 4, matrix + out0 + 4 * q + j, n_outputs, n_inputs);
+            for (int j = 0; j < 4; j++) if constexpr (Own::SCALED) y[j] = own().exact(r, 4 * q + j); else y[j] = exact_sum(input(r, 0), 4, matrix + out0 + 4 * q + j, n_outputs, n_inputs);
             store4(own().row_at(r) + out0 + 4 * q, make_float4(y[0], y[1], y[2], y[3]));
         }
-    }
-};
-
-// Where a session's values lie, in one block: every kind of them (a level's, or a region's, of a sample) has a room of so many units of UNIT floats. Made again of no more they go where they were, as all do
-// while evidence is only added; of more, behind all others. taken: the units so far; waste: those of these that nobody has any more
-constexpr int UNIT = 16;
-struct Rooms {
-    struct Room { int at = -1, size = 0; };
-    std::vector<Room> of; int64_t taken = 0, waste = 0;
-    static int64_t units(int64_t rows, int width) { return (rows * width + UNIT - 1) / UNIT; }
-    void clear(size_t many) { of.assign(many, Room{}); taken = waste = 0; }
-    bool worn() const { return waste > taken / 2; }                      // (better to begin anew)
-    int take(int64_t i, int64_t size) {
-        Room& r = of[i];
-        if (r.size < size) { waste += r.size; r = {(int)taken, (int)size}; taken += size; }
-        return r.at;
-    }
-    // the block, with room for all: twice as large at least where it was too small, `first` units at first; `used` of the old one's go along
-    void grow(torch::Tensor& values, int64_t used, int64_t first, const at::TensorOptions& options) const {
-        const int64_t had = values.defined() ? values.numel() / UNIT : 0;
-        if (taken <= had && had) return;
-        const torch::Tensor old = std::move(values); values = torch::empty({UNIT * std::max({taken, 2 * had, first, (int64_t)1})}, options);
-        if (used) TORCH_CHECK(cudaMemcpyAsync(values.data_ptr<float>(), old.const_data_ptr<float>(), 4 * UNIT * used, cudaMemcpyDeviceToDevice, at::cuda::getCurrentCUDAStream()) == cudaSuccess, "a session's values");
     }
 };
 

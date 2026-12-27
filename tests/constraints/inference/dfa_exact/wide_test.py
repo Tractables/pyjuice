@@ -10,10 +10,10 @@ from pyjuice.constraints.inference.dfa_exact.queries import prefix
 
 from .prefix_test import DEV, Plain, random_automaton, strings
 from .sweep_test import (Truth, ask, questions, test_a_few_latents_have_it_all, test_a_part_far_behind, test_as_the_passes, test_candidates_of_an_automaton_that_tells_every_token, test_evidence_taken_back,  # noqa: F401
-                         test_exact_zeros, test_improbable_evidence, test_longer_than_a_launch, test_many_columns, test_many_samples, test_random_questions, test_ways_far_apart)
+                         test_exact_zeros, test_improbable_evidence, test_longer_than_a_launch, test_many_columns, test_many_samples, test_random_questions, test_ways_far_apart, two_kinds)
 
 
-OWN = {"test_automata_of_many_states", "test_in_every_order", "test_parameters_that_change", "test_what_the_passes_answer", "test_variables_alike_but_for_where_their_steps_begin", "test_what_is_kept_of_a_sample", "test_what_nobody_has_any_more"}
+OWN = {"test_automata_of_many_states", "test_levels_with_nothing_observed", "test_in_every_order", "test_parameters_that_change", "test_what_the_passes_answer", "test_variables_alike_but_for_where_their_steps_begin", "test_what_is_kept_of_a_sample", "test_what_nobody_has_any_more"}
 
 
 @pytest.fixture(autouse = True)
@@ -35,6 +35,58 @@ def test_automata_of_many_states(H, S, dead):
         for x, missing, targets in questions(dfa, chain.n, 2, 9, 4):
             ask(d, truth, x, missing, targets, few = torch.randint(0, 60, (x.size(0), 20), generator = g))
             assert not d._passes
+
+
+@pytest.mark.parametrize("sizes, tied, S, dead", [([384] * 6, True, 120, 0.5), ([1024] * 5, True, 500, 0.7), ([300, 256, 1000, 64, 8, 520], False, 90, 0.4), ([512, 260, 256], False, 1500, 0.6),
+                                                  ([384] * 70, True, 90, 0.3), ([8, 268, 12, 1024], False, 1000, 0.9), ([400, 396, 404, 388, 392], False, 12, 0.2)])
+def test_levels_with_nothing_observed(sizes, tied, S, dead, monkeypatch):
+    """Of a chain of many latents they are made by a kernel of their own (``pf_free_kernel``), once a session each: those below, and those above for a later variable than the first; of sums of any sizes, tied or not,
+    under automata of as many states as a CTA has room for the token classes' masses of and of more."""
+    monkeypatch.setattr(prefix, "by_columns", lambda *args: None)
+    chain, dfa = Plain(sizes, 40, tied = tied, seed = 3), random_automaton(40, S, 16, 3, dead = dead)
+    truth, cc, n = Truth(chain, dfa), jc.compile(dfa, chain.pc), chain.n
+    x, some = strings(dfa, 2, n, 0), torch.ones(2, n, dtype = torch.bool)
+    some[1, n // 2] = False
+    for order in ([0, n - 1, n // 2], [n - 1, 0], [n // 2, n // 2 + 1, 0, n - 1]):
+        with cc.decoder(precision = "fp32") as d:
+            made = 0
+            for t in order:
+                ask(d, truth, x, torch.ones(2, n, dtype = torch.bool), (torch.arange(n) == t)[None].expand(2, n))
+                made += sum(run[3] for run in d._sweep.sweep.launched if run[0] < 0)
+                assert not d._passes
+            assert n < 5 or made >= 2 * (n - 1) - 2                     # (a level alone is another kernel's)
+            ask(d, truth, x, some, some.clone())
+            assert not d._passes
+
+
+@pytest.mark.parametrize("S", [700, 900])
+def test_levels_of_more_columns_than_threads(S, monkeypatch):
+    """... where a block of threads multiplies its tile with more columns at once than it has threads."""
+    monkeypatch.setattr(prefix, "by_columns", lambda *args: None)
+    chain, dfa = Plain([1024] * 8, 40, seed = 3), random_automaton(40, S, {700: 5, 900: 4}[S], 3, dead = 0.0)
+    truth, x, missing = Truth(chain, dfa), torch.zeros(1, 8, dtype = torch.long), torch.ones(1, 8, dtype = torch.bool)
+    with jc.compile(dfa, chain.pc).decoder(precision = "fp32") as d:
+        ask(d, truth, x, missing, torch.arange(8)[None] == 0)
+        a, _, g, *_, outputs = d._sweep.sweep.launched[0]
+        assert a < 0 and min(256 // (outputs // 8) * 8, (dfa.num_states - 100) // g) > 256
+        ask(d, truth, x, missing, torch.arange(8)[None] == 7)
+        assert not d._passes
+
+
+@pytest.mark.parametrize("H, behind", [(384, slice(1, None, 2)), (384, slice(128, 256)), (1024, slice(1000, 1004)), (512, slice(0, 300))])
+def test_levels_far_apart(H, behind):
+    """... where some latents' values are far behind the others' (:func:`.sweep_test.two_kinds`): a sum that has lost some of its terms is made again in logs."""
+    def second(N):
+        out = torch.zeros(N, dtype = torch.bool, device = DEV)
+        out[behind] = True
+        return out
+    two_kinds(Plain([H] * 5, 8, block = 8, tied = False, seed = 3, perturbation = 1.0), second, 6, 120.0)
+
+
+@pytest.mark.parametrize("zeros, far", [(0.7, False), (0.97, False), (0.9, True)])
+def test_levels_with_exact_zeros(zeros, far):
+    """... and where most parameters are 0."""
+    test_exact_zeros([400] * 5, 16, zeros, far)
 
 
 def test_in_every_order():
@@ -65,6 +117,10 @@ def test_what_is_kept_of_a_sample(H):
             ask(d, truth, x, (torch.arange(n) >= p)[None].expand(B, n), (torch.arange(n) == p)[None].expand(B, n))
             taken, waste, _ = d._sweep.sweep.units
             assert not d._passes and waste == 0 and taken <= p * B * row
+            assert d._sweep.sweep.free[0] > 0 == d._sweep.sweep.free[1]
+        wide, below = cc.backend.layout.width.tolist(), d._sweep.sweep.free[0]
+        ask(d, truth, x, torch.ones(B, n, dtype = torch.bool), (torch.arange(n) == 1)[None].expand(B, n))                                     # (what stands above with nothing observed: when it is asked for)
+        assert d._sweep.sweep.free == [below, sum((H * w + 15) // 16 * 16 for w in wide[1:n])] and not d._passes
     moved, left = False, False
     for seed in range(3):
         with cc.decoder(precision = "fp32") as d:

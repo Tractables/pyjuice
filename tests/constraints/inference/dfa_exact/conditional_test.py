@@ -959,6 +959,7 @@ def test_transitions_through_the_automaton_give_the_tables_rows(sweep, build_pc,
     import pyjuice.nodes.distributions as dists
     from pyjuice.constraints.inference.dfa_exact.compiled import program as P
     from pyjuice.constraints.inference.dfa_exact.kernels import live
+    monkeypatch.setattr(P, "FEW_CLASSES", 0)                               # (one limit, however many classes)
     monkeypatch.setattr(live, "LIVE_CUDA", sweep == "cuda")
     monkeypatch.setattr(live, "LIVE_STEPS_MIN_WIDTH", 0 if sweep == "per_boundary" else 1 << 30)
     cases = [(kind, name, pattern) for kind in ("hmm", "pd") for name in ("contains", "either") for pattern in ("mixed",)]
@@ -995,3 +996,14 @@ def test_transitions_through_the_automaton_give_the_tables_rows(sweep, build_pc,
     for a, b in zip(*outs):
         assert torch.equal(a, b)
     assert compiled == 2 * len(cases)
+
+
+def test_which_automata_keep_a_table_of_every_transition(build_pc, monkeypatch):
+    """Of many classes a small one; of few, whose kernels loop over all of them, a larger one too."""
+    from pyjuice.constraints.inference.dfa_exact.compiled import program as P
+    cc = jc.compile(CONSTRAINTS["contains"](), build_pc("hmm", KINDS["hmm"], V))
+    entries, C = KINDS["hmm"] * cc.backend.max_width * cc.backend.automaton.num_classes, cc.backend.automaton.num_classes
+    for most, few, few_most, kept in ((entries, 0, 0, True), (entries - 1, 0, 0, False), (0, C, entries, True), (0, C, entries - 1, False), (entries, C - 1, 0, True), (0, C - 1, entries, False)):
+        for name, value in (("TRANSITION_TABLE_MAX_ENTRIES", most), ("FEW_CLASSES", few), ("FEW_CLASSES_MAX_ENTRIES", few_most)):
+            monkeypatch.setattr(P, name, value)
+        assert (P.Program(cc.backend).next_col is not None) == kept, (most, few, few_most)

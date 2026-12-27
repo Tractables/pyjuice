@@ -34,11 +34,11 @@ The other inside values stay where the calls that left them laid them out (``par
 decoding left to right, the call at ``t`` reads the block after ``t`` alone of the suffixes' blocks it holds, so each
 is moved once instead of by every call.
 
-Two kinds of circuit have shorter ways, by kernels of their own, for the calls they answer; what the passes left for the next
+Three kinds of circuit have shorter ways, by kernels of their own, for the calls they answer; what the passes left for the next
 call then stays as it is. A chain of latents over a sample's slots (the Codpular HMM: :mod:`.chain`) needs no pass at all. Nor does
-a plain chain (an HMM: :mod:`.prefix`) under an automaton of few states, whatever is observed and asked for: a call walks along it
-once, over the variables between what changed since the last one and what it asks for. Under any other automaton a call about the token
-after a prefix needs what the first one, by the passes, kept once, and a few launches.
+a plain chain (an HMM: :mod:`.prefix`), whatever is observed and asked for: a call walks along it once, over the variables between what
+changed since the last one and what it asks for. Nor do trees and other circuits of products of a few sums (:mod:`.regions`): a call
+makes the intervals that what changed, or what it asks for, concerns. The last two have them under a session's gates too.
 """
 
 from __future__ import annotations
@@ -206,8 +206,8 @@ class DFAExactDecoder(Decoder):
     def _along_chain(self, data: torch.Tensor, missing: torch.Tensor, targets: Optional[torch.Tensor], precision: str, storage: str, external,
                      candidates: Optional[torch.Tensor] = None, whole: bool = True) -> Optional[tuple]:
         """A query of a plain chain, or of a circuit of few latents, by kernels of its own (:mod:`.prefix`, :mod:`.regions`; ``targets``: None for a marginal; ``whole``: whether the log marginal is wanted), or None: the passes' to answer.
-        About the token after every row's prefix, or the prefixes' own probability, where the passes left what stands below (:meth:`.prefix.Walk.ask`); about anything else, and where they have
-        not come yet, a sweep (:meth:`.prefix.Sweep.answer`)."""
+        About the token after every row's prefix, or the prefixes' own probability, where what stands below is kept, or an automaton of so many columns that no sweep takes it
+        (:meth:`.prefix.Walk.ask`); about anything else a sweep (:meth:`.prefix.Sweep.answer`)."""
         be, gates = self.cc.backend, None
         if be.by_passes or missing.dim() != 2 or data.shape != missing.shape or candidates is not None and candidates.size(2) == 0:
             return None
@@ -220,14 +220,18 @@ class DFAExactDecoder(Decoder):
                 return None
         if targets is not None and (targets.shape != missing.shape or targets.device.type != "cpu"):
             targets = torch.from_numpy(host_mask(targets, *missing.shape, "targets"))
-        p = None if self._previous is None or gates is not None or not isinstance(chain, prefix.Chain) else prefix.length_of(missing.numpy(), None if targets is None else targets.numpy(), candidates)
+        p = None
+        if gates is None and isinstance(chain, prefix.Chain):
+            least = 1 if chain.far() is None else 0                     # (of the automata that no sweep takes, the walk's first question too)
+            if self._previous is not None or not least:
+                p = prefix.length_of(missing.numpy(), None if targets is None else targets.numpy(), candidates, least)
         if p is None and not chain.sweeps(gates):
             return None
         check(be, data, precision, storage)
         out = None
         if p is not None:
             if self._walk is None:
-                self._walk = prefix.Walk(be, chain)
+                self._walk = prefix.Walk(be, chain, self._memory_budget)
             out = self._walk.ask(data, p, targets is not None, precision, candidates, whole)
         if out is None and chain.sweeps(gates):
             if self._sweep is None:

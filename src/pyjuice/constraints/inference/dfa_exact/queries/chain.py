@@ -43,7 +43,7 @@ ENABLED = True
 SMALL, SLOTS, RANK, COLUMNS, ENTRIES = 64, 1024, 128, 64, 1 << 25
 #: The most columns of a wider automaton (16 bits number them)
 WIDE = (1 << 16) - 1
-#: The share of the device's memory that what stands under the latents may take for a batch, every column of a wider automaton's
+#: The share of the device's memory that what stands under the latents may take for a batch, under a wider automaton, did every sample's slots lead to all of its columns
 SHARE = 1 / 8
 LN2 = math.log(2.0)
 _READ = ("sum_external_params", "soft_evidence_cat_ids")            # (the inputs the kernels read)
@@ -188,7 +188,7 @@ class Chain:
         wide = [torch.from_numpy(moves[k]) for k in ("columns", "steps", "first", "classes", "to", "place")] if self.wide else []
         self.kernels = mod.Chain(circuit.up, circuit.emit, tables, wide, backend.token_classes.token_class, tr.num_values)
         self.backend = weakref.proxy(backend)
-        size = 4 * SMALL * automaton.most_columns(backend.layout) * len(circuit.levels)           # (bytes a sample)
+        size = 4 * SMALL * int(moves["levels"][:, 1].sum())                                       # (bytes a sample, did its slots lead to every column)
         self.most_batch = int(SHARE * torch.cuda.get_device_properties(self.dev).total_memory) // size if self.wide else None
 
     def session(self, inputs: dict) -> Optional["Session"]:
@@ -273,7 +273,7 @@ def _moves(layout, circuit: Sums, device) -> Optional[dict]:
     :returns: :func:`~.automaton.moves_by_column`'s tables, and ``levels`` (:func:`_level_table`) -- or None: too large for :func:`~.automaton.live_moves`
     """
     n, W, width = layout.n, automaton.most_columns(layout), np.append(layout.width[:layout.n].numpy(), 1)
-    table = automaton.live_moves(layout, device)
+    table = automaton.live_moves(layout)
     if table is None:
         return None
     nxt, fmove, cptr, clist, eoff, fcol = automaton.moves_by_column(*(a.numpy() for a in table), width, W, layout.num_classes)
@@ -291,7 +291,7 @@ def _wide_moves(layout, circuit: Sums, device) -> Optional[dict]:
         ``classes``, ``to`` and ``place`` (:func:`~.automaton.live_moves`) -- or None: too large for them
     """
     n, W, C, width = layout.n, automaton.most_columns(layout), layout.num_classes, np.append(layout.width[:layout.n].numpy(), 1)
-    table = automaton.live_moves(layout, device)
+    table = automaton.live_moves(layout)
     if table is None:
         return None
     first, classes, to, place, state_id = (a.numpy() for a in table)

@@ -26,6 +26,7 @@ def by_the_walks(monkeypatch):
     """(The sweeps, which answer any question, have tests of their own: ``sweep_test``, ``wide_test``.)"""
     monkeypatch.setattr(prefix, "TABLES", 0)
     monkeypatch.setattr(wide, "COLUMNS", 0)
+    monkeypatch.setattr(prefix.Chain, "far", lambda self: None)                                                      # (:mod:`.far_test`)
 
 
 # -------------------------------------------------------------------------------------------------

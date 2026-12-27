@@ -38,6 +38,7 @@ def as_said(scored, cc):
 def test_token_by_token(scored, V, B, precision, monkeypatch):
     monkeypatch.setattr(prefix, "TABLES", 0)
     monkeypatch.setattr(wide, "COLUMNS", 0)                                                                               # (the walks')
+    monkeypatch.setattr(prefix.Chain, "far", lambda self: None)
     chain = Plain([8, 132, 12, 260], V, seed = V)
     dfa = random_automaton(V, 9, 7, V)
     x, cc = strings(dfa, B, chain.n, V), jc.compile(dfa, chain.pc)

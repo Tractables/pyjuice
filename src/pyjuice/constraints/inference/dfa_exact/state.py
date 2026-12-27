@@ -590,23 +590,34 @@ class State:
         session that asks for it (``bf16_tokens``, see :class:`~.queries.decoder.DFAExactDecoder`; "auto": for a
         query whose ``precision`` is "tf32" or "bf16").
         """
-        dtype = self._token_dtype(precision)
-        key = (group, dtype)
+        key = (group, self._token_dtype(precision))
         if self._token_tables is not None and key in self._token_tables:
             return self._token_tables[key]
+        table, copy = self.new_token_table(rows, precision)
+        copy(0, len(rows))
+        return self.keep_token_table(group, table)
+
+    def new_token_table(self, rows: np.ndarray, precision: str = "fp32") -> tuple:
+        """``(table, copy)``: what :meth:`token_table` makes, empty, and what fills it: ``copy(a, b)`` for the rows ``rows[a:b]``, once for each."""
         firsts, num_rows, _ = self.class_mass_rows()
         layers = list(self._backend.pc.input_layer_group)
         V = lookup(layers[0].dist).num_values(layers[0].dist)
-        table = torch.empty(V, len(rows), dtype = dtype, device = self._device)
-        for layer, first, end in zip(layers, firsts, firsts[1:] + [num_rows]):
-            k0, k1 = (int(k) for k in np.searchsorted(rows, [first, end]))
-            if k1 > k0:                                             # the layer's rows: consecutive columns
-                lookup(layer.dist).token_probs(layer, rows[k0:k1] - first, table[:, k0:k1])
+        table = torch.empty(V, len(rows), dtype = self._token_dtype(precision), device = self._device)
+
+        def copy(a: int, b: int):
+            for layer, first, end in zip(layers, firsts, firsts[1:] + [num_rows]):
+                k0, k1 = (a + int(k) for k in np.searchsorted(rows[a:b], [first, end]))
+                if k1 > k0:                                         # the layer's rows: consecutive columns
+                    lookup(layer.dist).token_probs(layer, rows[k0:k1] - first, table[:, k0:k1])
+        return table, copy
+
+    def keep_token_table(self, group: int, table: torch.Tensor) -> torch.Tensor:
+        """``table``, kept as :meth:`token_table` keeps row group ``group``'s."""
         if param_copies_allowed():
             if self._token_tables is None:
                 self._token_tables = {}
                 register_layer(self)                                # its exit calls `_release_fast_inference_params`
-            self._token_tables[key] = table
+            self._token_tables[(group, table.dtype)] = table
         return table
 
     def has_token_table(self, group: int, precision: str = "fp32") -> bool:

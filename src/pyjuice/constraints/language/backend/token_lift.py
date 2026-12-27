@@ -1287,7 +1287,7 @@ def _first_moves_of_run(copies, first_moves, r):
 class TableToCome:
     """The dense table of a token automaton, as :func:`_table_of_rows` leaves it, not made until it is wanted: most of a large automaton's cost and memory. :meth:`dense`
     writes it once on the host. :meth:`on_device` makes it where it is wanted, in int32, what the kernels read, none of it on the host: a tenth of the time, the moves being
-    few and the rest a scatter, and not at the mercy of how fast the kernel supplies the host's memory. :meth:`pairs_on` is what a layout needs of it, without it."""
+    few and the rest a scatter, and not at the mercy of how fast the kernel supplies the host's memory. :meth:`pairs_on` and :meth:`moves_on` are what a layout needs of it, without it."""
 
     def __init__(self, moves, row_at, row_len, copies, order, first_moves, K, pad, T, C):
         self.parts = (moves, row_at, row_len, copies, order, first_moves, K, pad, T)
@@ -1340,7 +1340,7 @@ class TableToCome:
             yield first + (k - 1) * u + local, torch.where(fixed, v, ahead)
 
     def _written_on(self, device) -> tuple:
-        """The moves of the states written out on ``device`` (:func:`_written_moves`), for :meth:`on_device` and :meth:`pairs_on`, which a layout calls after it."""
+        """The moves of the states written out on ``device`` (:func:`_written_moves`): :meth:`pairs_on` leaves them for :meth:`moves_on`, which a layout calls after it."""
         moves, row_at, row_len, K = self.parts[0], self.parts[1], self.parts[2], self.parts[6]
         return tuple(torch.from_numpy(x).to(device) for x in _written_moves(moves, row_at, row_len, K + 2))
 
@@ -1350,25 +1350,50 @@ class TableToCome:
         places = self._places_on(device)
         values = places.to(torch.int32)
         out = torch.full((self.rows + 1, self.classes), int(places[K]), dtype = torch.int32, device = device)
-        self.written_on = self._written_on(device)
-        states, classes, targets = self.written_on
-        out[places[states], classes] = values[targets]
+        for states, classes, targets in self._every_move(device, self._written_on(device)):
+            out[places[states], classes] = values[targets]
+        return out[:self.rows]
+
+    def _every_move(self, device, written):
+        """The moves, some at a time: from which states, of which classes, to which: first those ``written`` out, then the copies'."""
+        copies = self.parts[3]
+        yield written
         for r in range(copies.u.size):
             at, u = int(copies.row_of[r]), int(copies.u[r])
             lo, hi = int(copies.row_at[at]), int(copies.row_at[at + u])
             local = torch.from_numpy(np.repeat(np.arange(u, dtype = np.int64), np.diff(copies.row_at[at:at + u + 1]))).to(device)
             cls, g, v = (torch.from_numpy(x[lo:hi]).to(device).long() for x in (copies.cls, copies.g, copies.v))
             for states, targets in self._moves_of_copies(device, r, local, g, v):
-                out[places[states], cls.expand_as(states)] = values[targets]
-        return out[:self.rows]
+                yield states, cls.expand_as(states), targets
+
+    def moves_on(self, device, among: torch.Tensor) -> tuple:
+        """``(state, class, succ)``, int64, int32, int64: the moves from one of the states ``among`` (bool [rows], on ``device``) to another, by state, then class, on ``device``, without the table."""
+        places = self._places_on(device)
+        own, K, pad = places.clone(), self.parts[6], self.parts[7]
+        if pad != K + 1:
+            own[K + 1] = -1                                     # (it stands for the padding's state, whose moves are its own row's)
+        among = torch.cat([among, among.new_zeros(1)])          # (a state of no place, -1: the last)
+        written, self.written_on = self.written_on, None
+        if written is None or written[0].device != torch.device(device):
+            written = self._written_on(device)
+        found = [[], [], []]
+        for states, classes, targets in self._every_move(device, written):
+            states, targets = own[states], places[targets]
+            keep = among[states] & among[targets]
+            for out, x in zip(found, (states, classes, targets)):
+                out.append(x[keep])
+        del written
+        state, cls, succ = (torch.cat(x) for x in found)
+        by = torch.argsort(state * self.classes + cls)
+        return state[by], cls[by].to(torch.int32), succ[by]
 
     def pairs_on(self, device) -> tuple:
         """``(state, succ)``, int64: the pairs of states a token joins, but those into the dead state, on ``device``, without the table. A pair may come twice, from
         a copy where a move on through the chain and one out of it meet; nearly all of the table's moves do not come, a state's classes leading to some ten states."""
         copies, first_moves = self.parts[3], self.parts[5]
         places = self._places_on(device)
-        written, self.written_on = self.written_on, None
-        states, _, targets = written if written is not None and written[0].device == torch.device(device) else self._written_on(device)
+        self.written_on = self._written_on(device)
+        states, _, targets = self.written_on
         keys = torch.unique(places[states] * self.rows + places[targets])
         state, succ = [torch.div(keys, self.rows, rounding_mode = "floor")], [torch.remainder(keys, self.rows)]
         for r in range(copies.u.size):

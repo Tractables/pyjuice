@@ -12,13 +12,9 @@ from __future__ import annotations
 from typing import Optional
 
 import numpy as np
-import torch
 from numba import njit
 
-#: The most moves of an automaton's live states (the pairs of a state and a class that leads on), and the most states times boundaries whose columns the host keeps
-MOVES, PLACES = 1 << 25, 1 << 27
-#: The entries of the automaton's table (a state's next one by class) that are looked through at once for its moves, where the device has it
-TABLE = 1 << 24
+from ..compiled.layout import MOVES, PLACES
 
 
 def most_columns(layout) -> int:
@@ -26,40 +22,16 @@ def most_columns(layout) -> int:
     return int(layout.width[:layout.n].max())
 
 
-def live_moves(layout, device) -> Optional[tuple]:
+def live_moves(layout) -> Optional[tuple]:
     """
     The automaton of the states that a string can be in and still be accepted, at any boundary, on the host: ``(first int64
     [states + 2], classes int32 [moves], to int32 [moves], place int32 [n + 1, states + 1], states int32 [n + 1, W])`` -- every
     state's moves to such states, by class in order, from ``first`` on; its column at a boundary (-1: none; at the end 0: all that
     is accepted is one column); every column's state --, the last state the dead one, which has no moves; or None: more than
-    :data:`MOVES` or :data:`PLACES`. A layout made on the host has them (:func:`~..compiled.layout._columns_of`; of a state that only
-    a whole string ends in, no moves); of one made on the device they are read off the tables there, some states at a time (few of a
-    large automaton's classes lead anywhere from a state: the host never has the whole table). They are the layout's: not to be written.
+    :data:`MOVES` or :data:`PLACES`. (Of a state that only a whole string ends in the layout may have no moves.) They are the layout's: not to be written.
     """
-    if layout.moves is not None:
-        return None if layout.moves[3].numel() > PLACES or int(layout.moves[0][-1]) > MOVES else layout.moves
-    tr = layout.transitions(device)
-    at = (tr.col_of_state >= 0).any(dim = 0).nonzero()[:, 0]
-    S = at.numel()
-    if (layout.n + 1) * (S + 1) > PLACES:
-        return None
-    number = torch.full((tr.K + 1,), S, dtype = torch.int32, device = device)         # (the last: a padded column's)
-    number[at] = torch.arange(S, dtype = torch.int32, device = device)
-    count, classes, to, total = [], [], [], 0
-    for some in at.split(max(1, TABLE // tr.C)):
-        nxt = number[tr.delta[some].long()]
-        q, c = (nxt < S).nonzero(as_tuple = True)
-        total += q.numel()
-        if total > MOVES:
-            return None
-        count.append(torch.bincount(q, minlength = some.numel()))
-        classes.append(c.to(torch.int32))
-        to.append(nxt[q, c])
-    first = torch.nn.functional.pad(torch.cat(count).cumsum(0), (1, 1), value = 0)
-    first[-1] = total
-    place = torch.nn.functional.pad(tr.col_of_state[:, at].to(torch.int32), (0, 1), value = -1)
-    place[-1].clamp_(max = 0)
-    return first.cpu(), torch.cat(classes).cpu(), torch.cat(to).cpu(), place.cpu(), number[tr.state_id.long()].cpu()
+    moves = layout.moves
+    return None if moves is None or moves[3].numel() > PLACES or int(moves[0][-1]) > MOVES else moves
 
 
 # -------------------------------------------------------------------------------------------------

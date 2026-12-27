@@ -432,10 +432,10 @@ template <bool PAIRS> struct Answer_ {
         sR = sJ + (ways1 - min(ways1, g0)) * na;
         t0 = mass(address<const float>(c.x, c.y), c.z, g0 + w); t1 = mass(address<const float>(c.x, c.y), c.z, g0 + w + WARPS);      // (a warp a way)
         const short* const jump = A.jump + (long)d.w * A.signs * A.W + (token >= 0 ? (long)c.w * A.W : 0);
-        for (int g = g0 + w; g < ways1; g += WARPS) for (int j = lane; j < na; j += 32) sJ[(g - g0) * na + j] = __ldg(jump + (long)(own ? own[g] : g) * A.W + ca[j]);
+        for (int g = g0 + w; g < ways1; g += WARPS) for (int j = lane; j < na; j += 32) sJ[(g - g0) * na + j] = __ldg(jump + (long)(own ? own[g] : g) * A.W + (ca[j] & 0xffff));
         for (int q = tid; q < A.W; q += NT) sR[q] = -1;
         __syncthreads();
-        if (tid < nb) sR[cb[tid]] = tid;
+        if (tid < nb) sR[cb[tid] & 0xffff] = tid;
         if constexpr (PAIRS) {
             __syncthreads();
             for (int i = tid; i < (ways1 - min(ways1, g0)) * na; i += NT) { const int q = sJ[i]; sJ[i] = q < 0 || sR[q] < 0 ? -1 : (short)row(i % na, q); }
@@ -452,7 +452,7 @@ template <bool PAIRS> struct Answer_ {
 #pragma unroll
             for (int u = 0; u < 4; u++) {
                 const int j = (i + u * NT) >> lq, q = 4 * ((i + u * NT) & (quads - 1));
-                x[u] = j >= rows || q >= n ? all4(NEG) : j < na ? load4(above + (long)ca[j] * A.K + q) : below ? load4(below + (long)ca[j] * A.K + q) : all4(0.f);
+                x[u] = j >= rows || q >= n ? all4(NEG) : j < na ? load4(above + (long)((unsigned)ca[j] >> 16) * A.K + q) : below ? load4(below + (long)((unsigned)ca[j] >> 16) * A.K + q) : all4(0.f);
             }
 #pragma unroll
             for (int u = 0; u < 4; u++) if (i + u * NT < rows << lq) store4(sA + 4 * (i + u * NT), x[u]);
@@ -721,7 +721,8 @@ struct Columns {
 // A session's questions of any kind: what stands above and below the latents under the last one's evidence
 struct Sweep {
     std::shared_ptr<const Chain> c; std::shared_ptr<const Columns> a;
-    torch::Tensor above, below, free, root;
+    torch::Tensor values, free, root;                                    // values: the samples' (`Rooms`), here those above and below, rows of K
+    Rooms rooms;                                                         // where they lie [above, below][n][B]
     std::map<std::array<int64_t, 3>, torch::Tensor> sets;                // a layer's distributions from one on, of so many latents: their sets' masses
     std::map<std::pair<const int*, bool>, torch::Tensor> matrices;       // a sum's parameters, up or down
     std::vector<int64_t> held; std::vector<Mask> over, under;            // the tokens [B][n] (-1: missing) the values are of; the columns they are there for [n][B]
@@ -740,7 +741,7 @@ struct Sweep {
         theta = std::move(theta1); probs = std::move(probs1); masses = std::move(masses1); rows_of = std::move(rows1); group = std::move(group1); large = large1; most = most1; room = room1;
     }
     void limit(double large1, double room1) { large = large1; room = room1; }
-    void forget() { above = below = free = root = torch::Tensor(); theta = masses = gates = open = norm = torch::Tensor(); probs.clear(); rows_of.clear(); sets.clear(); matrices.clear(); held.clear(); seen.clear(); B = 0; }
+    void forget() { values = free = root = torch::Tensor(); rooms.clear(0); theta = masses = gates = open = norm = torch::Tensor(); probs.clear(); rows_of.clear(); sets.clear(); matrices.clear(); held.clear(); seen.clear(); B = 0; }
 
     // Of samples [B][n] (int64), which of their variables are missing, and which are asked for (bool; undefined: only p(evidence, constraint)); on the host: (p(evidence, constraint) by sample,
     // or by row, natural logs, if `whole`; natural log conditionals of the tokens of every variable asked for [rows][V], a sample's after another's, or of `cand` [B][n][k] there; what
@@ -840,7 +841,7 @@ struct Question {
     virtual bool all_columns() const { return false; }                   // whether it reads what is live at every boundary
     // what stands beside the target variable l of sample b, as a target is told it
     virtual void beside(std::array<int, HEAD>& d, int64_t b, int l) {
-        tell(&d[4], l ? above_at + l * level + b * level1 : root_of(b)); tell(&d[6], l + 1 == n ? nullptr : l + 1 < end ? below_at + (l + 1) * level + b * level1 : free_at + (l + 1) * level1);
+        tell(&d[4], l ? above_at + (int64_t)s.rooms.of[place_of(0, l, b)].at * K : root_of(b)); tell(&d[6], l + 1 == n ? nullptr : l + 1 < end ? below_at + (int64_t)s.rooms.of[place_of(1, l + 1, b)].at * K : free_at + (l + 1) * level1);
     }
 
     // ---- what it says; false: it asks for nothing, or for what is observed
@@ -899,7 +900,7 @@ struct Question {
     }
     // ---- the values of the evidence that did not change, at the columns that are asked for now; then what is to be made
     void reuse() {
-        fits = B == s.B && s.above.defined(); high = fits ? s.high : 0; low = fits ? s.low : end; freed = s.free.defined() ? s.freed : n;
+        fits = B == s.B && s.values.defined() && !s.rooms.worn(); high = fits ? s.high : 0; low = fits ? s.low : end; freed = s.free.defined() ? s.freed : n;
         if (fits) {
             int one = n, other = -1;                                     // the first variable that changed, and the last
             for (int64_t b = 0; b < B; b++) for (int t = 0; t < n; t++) if (x[b * n + t] != s.held[b * n + t]) { one = std::min(one, t); other = std::max(other, t); }
@@ -918,7 +919,8 @@ struct Question {
         bottom = first + 1; need = std::max(end, bottom); level1 = (int64_t)W * K; level = B * level1;
     }
     bool small_enough() {
-        double size = 8. * n * level + 4. * n * level1;
+        lay_out();
+        double size = 4. * K * s.rooms.taken + 4. * n * level1;
         std::map<const int*, double> sums;
         for (int l = 1; l < n; l++) sums[rd<int>(h.levels[l].first)] = 8. * h.levels[l].M * h.levels[l].N;
         for (const auto& [k, bytes] : sums) size += bytes;
@@ -934,15 +936,23 @@ struct Question {
         for (int l = need; l < freed; l++) if (!ok(l, true)) return false;
         return true;
     }
+    // Where the values of level l of sample b lie, above (0) or below (1): the first of its rows, those of the columns it was made for, in order (`Sweep::over`, `under`, or, of what is made here, `live`)
+    int64_t rows_kept = 0;                                               // (of the last question's)
+    int64_t place_of(int way, int l, int64_t b) const { return ((int64_t)way * n + l) * B + b; }
+    const Mask& made_for(int way, int l, int64_t b) { const bool here = way ? l < low && l >= bottom : l > high && l <= last; return here ? at(l, b) : (way ? s.under : s.over)[l * B + b]; }
+    int row_of(int way, int l, int64_t b, int q) { return s.rooms.of[place_of(way, l, b)].at + before(made_for(way, l, b), q); }
+    void lay_out() {
+        if (!fits) s.rooms.clear(2 * n * B, K);
+        rows_kept = s.rooms.taken; s.B = 0;                              // (what is kept counts again when this question is answered)
+        auto take = [&](int way, int l) { for (int64_t b = 0; b < B; b++) s.rooms.take(place_of(way, l, b), count(at(l, b))); };
+        for (int l = high + 1; l <= last; l++) take(0, l);
+        for (int l = low - 1; l >= bottom; l--) take(1, l);
+    }
     void allocate() {
-        s.B = 0;                                                         // (what is kept counts again when this question is answered)
-        if (!fits) {
-            s.above = s.below = torch::Tensor();
-            s.above = torch::empty({(int64_t)n, B, (int64_t)W, (int64_t)K}, s.f32()); s.below = torch::empty_like(s.above);
-        }
+        s.rooms.grow(s.values, rows_kept, std::min<int64_t>(4 * n * B, 1 << 16), s.f32());
         if (!s.free.defined()) { s.free = torch::empty({(int64_t)n, (int64_t)W, (int64_t)K}, s.f32()); s.freed = n; }
         if (!s.root.defined()) { if (GATED && s.gates.defined()) s.norms(K); else s.root = s.matrix_of(0, false, true)[0]; }
-        above_at = s.above.data_ptr<float>(); below_at = s.below.data_ptr<float>(); free_at = s.free.data_ptr<float>();
+        above_at = below_at = s.values.data_ptr<float>(); free_at = s.free.data_ptr<float>();
     }
 
     // ---- the steps
@@ -966,7 +976,7 @@ struct Question {
         Team m;
         auto open = [&](int other, const float* start) {                 // (a program that starts from boundary `other`)
             m = Team{}; m.rank = rank; m.from = start;
-            for (size_t i = 0; i < samples; i++) { prev[i] = m.first; each(here(other, i), [&](int q) { m.tables.push_back((int)((by_sample ? of[i] * W : 0) + q)); m.first++; }); }
+            for (size_t i = 0; i < samples; i++) { prev[i] = m.first; each(here(other, i), [&](int q) { m.tables.push_back(by_sample ? row_of(!down, other, of[i], q) : q); m.first++; }); }
             m.rows = m.first;
         };
         open(down ? l0 - 1 : l0 + 1, from);
@@ -994,7 +1004,7 @@ struct Question {
                             const std::vector<int64_t>& starts = down ? f.back : f.at; const std::vector<int>& steps = down ? f.in : f.out; const int64_t k = (int64_t)t * (W + 1) + q;
                             for (int64_t e = starts[k]; e < starts[k + 1]; e++) if (holds(there, steps[e] >> 16)) edge(steps[e] >> 16, steps[e] & 0xffff);
                         }
-                        lines.push_back((int)(b * W + q)); lines.push_back(e0 | ((int)edges.size() - e0) << 16);
+                        lines.push_back(alone ? q : row_of(!down, l, b, q)); lines.push_back(e0 | ((int)edges.size() - e0) << 16);
                     });
                 }
                 for (int z : weights) if (z >= 0) slot[z] = -1;
@@ -1003,13 +1013,13 @@ struct Question {
             if (m.steps() && m.size() + (int)(weights.size() + lines.size() + edges.size()) + RECORD + 4 > PROGRAM) {        // (another launch goes on, from the values of the last step)
                 teams.push_back(std::move(m));
                 rank++; by_sample = !alone;
-                open(other, values + other * each_level);
+                open(other, alone ? values + other * each_level : values);
                 make();
             }
             m.tables.resize((m.tables.size() + 1) & ~size_t(1));         // (a row is two ints)
             const int rows = lines.size() / 2, a_rows = m.tables.size(), a_weights = a_rows + lines.size(), a_edges = a_weights + weights.size();
             int r[RECORD] = {down ? v.M : v.N, down ? v.N : v.M, rows, (int)weights.size()};
-            tell(r + 4, s.matrix(l, !down)); tell(r + 6, values + l * each_level); tell(r + 8, rd<float>(s.probs[u.layer]) + u.at); tell(r + 10, s.masses_of(t));
+            tell(r + 4, s.matrix(l, !down)); tell(r + 6, alone ? values + l * each_level : values); tell(r + 8, rd<float>(s.probs[u.layer]) + u.at); tell(r + 10, s.masses_of(t));
             r[12] = (int)u.step; r[13] = a_weights; r[14] = a_rows; r[15] = a_edges;
             if constexpr (GATED) {
                 const bool on = s.gates.defined() && s.on[l]; const int64_t b = apart ? of[0] : 0; const int lo = !on ? 16 : down ? v.lgc : v.lgn, li = !on ? 16 : down ? v.lgn : v.lgc;
@@ -1039,9 +1049,9 @@ struct Question {
     void walks() {
         slot.assign(f.sets, -1);
         int rank = 0;
-        if (high < last) for (const auto& of : by_team(high + 1, last)) walk(0, of, true, high + 1, last, high ? above_at + high * level : root_of(of[0]), high > 0);
+        if (high < last) for (const auto& of : by_team(high + 1, last)) walk(0, of, true, high + 1, last, high ? above_at : root_of(of[0]), high > 0);
         if (need < freed) rank = walk(0, {}, false, freed - 1, need, freed < n ? free_at + freed * level1 : nullptr, false) + 1;
-        if (bottom < low) for (const auto& of : by_team(bottom, low - 1)) walk(rank, of, false, low - 1, bottom, low == n ? nullptr : low == end ? free_at + low * level1 : below_at + low * level, low < end);
+        if (bottom < low) for (const auto& of : by_team(bottom, low - 1)) walk(rank, of, false, low - 1, bottom, low == n ? nullptr : low == end ? free_at + low * level1 : below_at, low < end);
         std::stable_sort(teams.begin(), teams.end(), [](const Team& p, const Team& q) { return p.rank < q.rank; });
     }
 
@@ -1107,6 +1117,10 @@ struct Question {
             if (!edges) q.push_back(0);
             if (entry >= 0) map_of.push_back(map);
         } else if (entry >= 0) map_of.push_back(0);
+        if (!all_columns()) for (int i = 0; i < nc; i++) {                // (the root's one row; with nothing observed a row is one of every column)
+            const int c0 = q[i], l1 = i < na ? l : l + 1;
+            q[i] = c0 | (i < na ? l ? before(made_for(0, l1, b), c0) : 0 : l1 < end ? before(made_for(1, l1, b), c0) : c0) << 16;
+        }
         tell(&d[12], reinterpret_cast<const void*>(to)); d[14] = (int)entry; d[15] = l; d[16] = row; d[17] = ways; d[18] = edges;
         most_columns = std::max(most_columns, nc); most_told = std::max<int>(most_told, q.size()); most_ways = std::max(most_ways, ways);
         heads.push_back(d); columns.push_back(std::move(q));
@@ -1174,8 +1188,8 @@ struct Question {
         return true;
     }
 
-    // ---- all of it in one copy, with what the scores are told; one block for that and for all that the kernels leave one another
-    torch::Tensor block, ln, cand; int64_t a_few = 0, a_row = 0, a_place = 0, a_from = 0, a_maps = 0, a_of = 0; bool in_order = true, any_few = false, handed = false; int* told = nullptr; float *total = nullptr, *logs = nullptr, *vec = nullptr, *top = nullptr, *sums = nullptr;
+    // ---- all of it in one copy, with what the scores are told; one block for that and for all that the kernels leave one another (`pair`: the vectors, logs and exponentials, which another's kernel is handed; else in the block)
+    torch::Tensor block, pair, ln, cand; int64_t a_few = 0, a_row = 0, a_place = 0, a_from = 0, a_maps = 0, a_of = 0; bool in_order = true, any_few = false, handed = false; int* told = nullptr; float *total = nullptr, *logs = nullptr, *vec = nullptr, *top = nullptr, *sums = nullptr;
     // the tokens that can come at every target, where each has a class of its own and they are FEWEST at most (else -2)
     virtual std::vector<int> few() {
         std::vector<int> out;
@@ -1228,11 +1242,12 @@ struct Question {
 
         int64_t used = 0;
         auto take = [&](int64_t size) { const int64_t at = used; used += (size + 63) & ~63ll; return at; };
-        const int64_t b_ints = take(ints), b_total = take(sums_of), b_logs = take(floats), b_vec = take(floats), b_top = take(entries), b_part = take(blocks > 1 ? (int64_t)count_of * blocks + entries : 0), b_moved = take(hold),
+        const int64_t b_ints = take(ints), b_total = take(sums_of), b_logs = take(handed ? 0 : floats), b_vec = take(handed ? 0 : floats), b_top = take(entries), b_part = take(blocks > 1 ? (int64_t)count_of * blocks + entries : 0), b_moved = take(hold),
                       b_sums = take(has(cand) ? R : (int64_t)R * h.tile_count);
-        block = torch::empty({used}, s.f32()); ln = whole ? torch::empty({(int64_t)sums_of}, s.f32()) : torch::Tensor();
+        block = torch::empty({used}, s.f32()); pair = handed ? torch::empty({2 * ((floats + 63) & ~63ll)}, s.f32()) : torch::Tensor(); ln = whole ? torch::empty({(int64_t)sums_of}, s.f32()) : torch::Tensor();
         float* const o = block.data_ptr<float>();
         told = reinterpret_cast<int*>(o + b_ints); total = o + b_total; logs = o + b_logs; vec = o + b_vec; top = o + b_top; sums = o + b_sums;
+        if (handed) { logs = pair.data_ptr<float>(); vec = logs + pair.numel() / 2; }
         float* const part = o + b_part;
         std::vector<RowsOf> all;
         if (!handed) for (const auto& [g, now] : groups) {
@@ -1305,8 +1320,10 @@ struct Question {
             }
         }
         if (!entries) return {ln, torch::full({1, (int64_t)now.N}, NEG, s.f32()), of.to(s.theta.device(), torch::kInt, true)};
-        const torch::Tensor v = block.narrow(0, logs - block.data_ptr<float>(), floats).mul(LN2).view({entries, (int64_t)now.N});
-        return {ln, alone ? torch::cat({v, v}) : v, of.to(s.theta.device(), torch::kInt, true)};
+        // (the exponentials nobody reads any more: the vectors again in their place, or let go of)
+        const torch::Tensor first = pair.narrow(0, 0, floats), v = alone ? first.mul_(LN2) : first.mul(LN2);
+        if (alone) pair.narrow(0, floats, floats).copy_(v);
+        return {ln, (alone ? pair.narrow(0, 0, 2 * floats) : v).view({alone ? 2 * entries : entries, (int64_t)now.N}), of.to(s.theta.device(), torch::kInt, true)};
     }
     Sweep::Answer score() {
         if (!R) return {ln, {}, {}};

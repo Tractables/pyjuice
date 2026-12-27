@@ -33,7 +33,8 @@
 #include "logs.cuh"
 #include "automaton.cuh"
 
-// This file is four modules (`..c.get_prefix_module`): a plain chain's; the sweeps under a session's gates; any circuit's (`regions.cuh`); a plain chain's sweeps under an automaton of many columns (`wide.cuh`)
+// This file is several modules (`..c.get_prefix_module`): a plain chain's; the sweeps under a session's gates; any circuit's (`regions.cuh`); a plain chain's sweeps under an automaton of many columns (`wide.cuh`);
+// any circuit's under one (`regions_wide.cuh`); and any circuit's under gates
 #ifndef PJ_GATED
 #define PJ_GATED 0
 #endif
@@ -46,7 +47,7 @@
 
 namespace {
 
-constexpr bool GATED = PJ_GATED;         // whether the sweeps take a session's gates (`sweep.cuh`), so that the others cost nothing more
+constexpr bool GATED = PJ_GATED;         // whether the sweeps take a session's gates (`sweep.cuh`; `regions.cuh`), so that the others cost nothing more
 using u16 = unsigned short;
 constexpr int NT = 256, WARPS = NT / 32;
 constexpr int KIDS = WARPS;              // children a CTA of ADVANCE makes: a warp one
@@ -80,7 +81,7 @@ __device__ __forceinline__ float dot4(float4 a, float4 b, float c) { return fmaf
 struct AboveArgs {
     const float* before; const float* probs; const long long* pid; const int* tokens; const float* below; const int* column;
     float* logs; float* vec; float* top; float* total; float* ln;        // [B][M], [B][M], [B]; [B] or none; the same in natural logs, or none
-    int M, width;
+    int M, width, across; float unit;                                    // how far on the next latent's lies in `below`, the next column's; what makes them log2
 };
 __global__ void __launch_bounds__(NT) pf_above_kernel(const AboveArgs A) {                                      // CTA (sample)
     extern __shared__ __align__(16) float raw[];                         // the logs [M], the warps' [WARPS]
@@ -95,7 +96,7 @@ __global__ void __launch_bounds__(NT) pf_above_kernel(const AboveArgs A) {      
 #pragma unroll
         for (int u = 0; u < 4; u++) {
             const int i = i0 + u * NT; const bool on = i < M;
-            a[u] = on ? __ldg(A.before + b * M + i) : NEG; at[u] = on ? __ldg(A.pid + i) : 0; f[u] = on && c >= 0 && A.below ? __ldg(A.below + (long)i * A.width + c) : 0.f;
+            a[u] = on ? __ldg(A.before + b * M + i) : NEG; at[u] = on ? __ldg(A.pid + i) : 0; f[u] = on && c >= 0 && A.below ? __ldg(A.below + (long)i * A.width + (long)c * A.across) : 0.f;
         }
 #pragma unroll
         for (int u = 0; u < 4; u++) p[u] = i0 + u * NT < M ? __ldg(A.probs + at[u] + x) : 0.f;
@@ -103,7 +104,7 @@ __global__ void __launch_bounds__(NT) pf_above_kernel(const AboveArgs A) {      
         for (int u = 0; u < 4; u++) {
             const float e = a[u] + logp(p[u]);
             if (i0 + u * NT < M) { raw[i0 + u * NT] = e; A.logs[b * M + i0 + u * NT] = e; }
-            m = fmaxf(m, e); whole.add(e + f[u] * LOG2E);
+            m = fmaxf(m, e); whole.add(e + f[u] * A.unit);
         }
     }
     m = wmax(m);
@@ -211,7 +212,7 @@ __global__ void __launch_bounds__(NT) pf_root_kernel(const RootArgs A) {        
 }
 
 // entry e: a sample and a column after its next token [entries][2]; per: the warps an entry takes, 1, 2, 4 or 8
-struct CombineArgs { const float* after; const float* below; const int* entry; float* vec; float* logs; float* top; int N, width, entries, per; };                                    // vec, logs [entries][N], top [entries]
+struct CombineArgs { const float* after; const float* below; const int* entry; float* vec; float* logs; float* top; int N, width, entries, per, across; float unit; };                                    // vec, logs [entries][N], top [entries]
 __global__ void __launch_bounds__(NT) pf_combine_kernel(const CombineArgs A) {                                  // CTA (WARPS / per entries)
     extern __shared__ __align__(16) float raw[];                         // the entries' logs [WARPS / per][N], the warps' largest [WARPS]
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, N = A.N, per = A.per, mine = w / per, k1 = 32 * (w - mine * per) + lane, step = 32 * per;
@@ -223,9 +224,9 @@ __global__ void __launch_bounds__(NT) pf_combine_kernel(const CombineArgs A) {  
     for (int k0 = k1; k0 < (on ? N : 0); k0 += 8 * step) {
         float a[8], f[8];
 #pragma unroll
-        for (int u = 0; u < 8; u++) { const int k = k0 + u * step; a[u] = k < N ? __ldg(A.after + (long)at.x * N + k) : NEG; f[u] = k < N && A.below ? __ldg(A.below + (long)k * A.width + at.y) : 0.f; }
+        for (int u = 0; u < 8; u++) { const int k = k0 + u * step; a[u] = k < N ? __ldg(A.after + (long)at.x * N + k) : NEG; f[u] = k < N && A.below ? __ldg(A.below + (long)k * A.width + (long)at.y * A.across) : 0.f; }
 #pragma unroll
-        for (int u = 0; u < 8; u++) { const int k = k0 + u * step; const float v = a[u] + f[u] * LOG2E; m = fmaxf(m, v); if (k < N) { sL[k] = v; A.logs[e * N + k] = v; } }
+        for (int u = 0; u < 8; u++) { const int k = k0 + u * step; const float v = a[u] + f[u] * A.unit; m = fmaxf(m, v); if (k < N) { sL[k] = v; A.logs[e * N + k] = v; } }
     }
     m = wmax(m);
     if (lane == 0) sW[w] = m;
@@ -605,10 +606,16 @@ struct Walk {
     // SCORE reads the table again and again, over `most` numbers after the first time: in place of the conditionals COMBINE's
     // vectors, natural logs [rows][N], and [2][B][classes] of int32: every sample's and class's row (-1: none), and the class it is told of by. For
     // `score_group`: that makes exponentials of a stored class's row in its place, and reads the enumerated ones' as logs, so these have rows of their own
+    // p 0: `start` is log2 p(the constraint) [1]. `width` empty: what is kept is `far.cuh`'s, a row a column, log2, a level's at `offset` [levels]
     template <class X> using Host = pybind11::array_t<X, pybind11::array::c_style | pybind11::array::forcecast>;
     std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> ask(const Host<int64_t>& data, int p, const torch::Tensor& mars, const Host<int64_t>& offset, const Host<int64_t>& width, bool score, const torch::Tensor& table,
-                                                                torch::Tensor cand, double large, double most, bool whole) {
-        const Chain& h = *c;
+                                                                torch::Tensor cand, double large, double most, bool whole, const torch::Tensor& start) {
+        const Chain& h = *c; const bool rows_first = !width.size();
+        // what is kept below level l's latents, whose number is `latents`
+        auto under = [&](auto& A, int l, int latents) {
+            if (rows_first) { A.below = rd<float>(mars) + offset.data()[l]; A.width = 1; A.across = latents; A.unit = 1.f; return; }
+            const int r = h.levels[l].region; A.below = rd<float>(mars) + offset.data()[r]; A.width = width.data()[r]; A.across = 1; A.unit = LOG2E;
+        };
         const int n = h.n, C = h.C;
         const int64_t rows = data.shape(0);
         std::vector<int64_t> tokens(data.data(), data.data() + rows * n);
@@ -705,10 +712,10 @@ struct Walk {
             }
             const Level& u = h.levels[l - 1];
             const int M = u.N;
-            AboveArgs A{rd<float>(outside), rd<float>(probs[u.layer]), reinterpret_cast<const long long*>(rd<int64_t>(u.pid)), at_token, nullptr, columns, o + b_logs, o + b_vec, o + b_top, nullptr, nullptr, M, 1};
+            AboveArgs A{rd<float>(outside), rd<float>(probs[u.layer]), reinterpret_cast<const long long*>(rd<int64_t>(u.pid)), at_token, nullptr, columns, o + b_logs, o + b_vec, o + b_top, nullptr, nullptr, M, 1, 1, 1.f};
             if (columns) {
                 total = torch::empty({rows}, f); A.total = total.data_ptr<float>(); A.ln = whole ? ln.data_ptr<float>() : nullptr;
-                if (v) { A.below = rd<float>(mars) + offset.data()[v->region]; A.width = width.data()[v->region]; }
+                if (v) under(A, l, M);
             }
             launch(pf_above_kernel, 4 * (M + WARPS), dim3(rows), A);
             if (!v) return;
@@ -724,13 +731,14 @@ struct Walk {
         torch::Tensor q;
         const bool again = from > p;                                     // (the same prefix: its probability is there)
         for (int l = from; l <= p; l++) advance(l, d + (int64_t)(l - from) * rows, l == p ? d + (int64_t)steps * rows : nullptr);
-        const torch::Tensor whole_ln = !whole ? torch::Tensor() : again ? total.mul(LN2) : ln;
+        if (!p) { TORCH_CHECK(has(start), "a walk: p(the constraint)"); total = start.expand({rows}).contiguous(); }
+        const torch::Tensor whole_ln = !whole ? torch::Tensor() : again || !p ? total.mul(LN2) : ln;
         held = std::move(tokens); state = std::move(after); B = rows; at = last;
         if (done) { total = torch::Tensor(); return {whole_ln, q, q}; }  // (the outsides kept are of the last level's children, their total not known)
         if (!score) return {whole_ln, q, q};
         const Level& v = h.levels[p];
-        CombineArgs M{rd<float>(outside), nullptr, d + a2, o + b_mvec, o + b_mlogs, o + b_mtop, v.N, 0, entries, v.N <= 256 ? 1 : v.N <= 512 ? 2 : v.N <= 1024 ? 4 : 8};
-        if (p + 1 < n) { const int r = h.levels[p + 1].region; M.below = rd<float>(mars) + offset.data()[r]; M.width = width.data()[r]; }
+        CombineArgs M{rd<float>(outside), nullptr, d + a2, o + b_mvec, o + b_mlogs, o + b_mtop, v.N, 0, entries, v.N <= 256 ? 1 : v.N <= 512 ? 2 : v.N <= 1024 ? 4 : 8, 1, 1.f};
+        if (p + 1 < n) under(M, p + 1, v.N);
         const int each = WARPS / M.per;
         launch(pf_combine_kernel, 4 * (each * v.N + WARPS), dim3((entries + each - 1) / each), M);
         if (handed) {
@@ -768,12 +776,19 @@ struct Walk {
 };
 
 }  // namespace
+#include "rooms.cuh"
 #include "sweep.cuh"
 #if PJ_CIRCUITS
 #include "regions.cuh"
 #endif
 #if PJ_WIDE
 #include "wide.cuh"
+#endif
+#if PJ_WIDE && !PJ_CIRCUITS
+#include "far.cuh"
+#endif
+#if PJ_CIRCUITS && PJ_WIDE
+#include "regions_wide.cuh"
 #endif
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -800,21 +815,31 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("sweep", [](std::shared_ptr<Chain> c, std::shared_ptr<Columns> a) { Sweep w; w.c = c; w.a = a; return w; });
     py::class_<Columns, std::shared_ptr<Columns>>(m, "Columns", local())
         .def(py::init<const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, torch::Device>());
+    m.def("large_from", [](int64_t bytes) { std::swap(bytes, Rooms::LARGE); return bytes; });             // (what it was; for tests)
     m.attr("COLUMNS") = (int)COLUMNS; m.attr("INPUTS") = (int)INPUTS;
-    py::class_<Sweep>(m, "Sweep", local()).def("bind", &Sweep::bind).def("gate", &Sweep::gate).def("limit", &Sweep::limit).def("answer", &Sweep::answer).def("forget", &Sweep::forget).def_readonly("launched", &Sweep::launched);
+    py::class_<Sweep>(m, "Sweep", local()).def("bind", &Sweep::bind).def("gate", &Sweep::gate).def("limit", &Sweep::limit).def("answer", &Sweep::answer).def("forget", &Sweep::forget).def_readonly("launched", &Sweep::launched)
+        .def_property_readonly("units", [](const Sweep& s) { return s.rooms.told(s.values); });         // (of the samples' values, rows: taken, of these nobody's any more, all there are)
 #if PJ_CIRCUITS
-    py::class_<Circuit, std::shared_ptr<Circuit>>(m, "Circuit", local())
-        .def(py::init([](const std::vector<std::tuple<int, int, int, int, int, torch::Tensor, int, int, int, int64_t, int64_t>>& regions, const std::vector<std::array<int, 5>>& terms, std::vector<int> width, int W, std::shared_ptr<const Columns> a, torch::Device dev) {
-            std::vector<Circuit::Region> r; std::vector<Circuit::Term> t;
+#if PJ_WIDE
+    using K = WideCircuit; using S = WideRegions; using T = Table;
+#else
+    using K = Circuit; using S = Regions; using T = Columns;
+#endif
+    py::class_<K, std::shared_ptr<K>>(m, "Circuit", local())
+        .def(py::init([](const std::vector<std::tuple<int, int, int, int, int, torch::Tensor, int, int, int, int64_t, int64_t>>& regions, const std::vector<std::array<int, 5>>& terms, std::vector<int> width, int W, std::shared_ptr<const T> a, torch::Device dev) {
+            std::vector<Net::Region> r; std::vector<Net::Term> t;
             for (const auto& [i, j, N, C, kind, first, block, ch_block, layer, at, step] : regions) r.push_back({i, j, N, C, kind, first, block, ch_block, layer, at, step});
             for (const auto& k : terms) t.push_back({k[0], k[1], k[2], k[3], k[4]});
-            return std::make_shared<Circuit>(std::move(r), std::move(t), std::move(width), W, *a, dev);
+            return std::make_shared<K>(std::move(r), std::move(t), std::move(width), W, *a, dev);
         }))
-        .def("session", [](std::shared_ptr<Circuit> k, std::shared_ptr<Chain> c, std::shared_ptr<Columns> a) { Regions w; w.c = c; w.a = a; w.k = k; return w; });
-    py::class_<Regions>(m, "Regions", local()).def("bind", [](Regions& r, torch::Tensor a, std::vector<torch::Tensor> b, torch::Tensor c, std::vector<torch::Tensor> d, std::vector<int> e, double f, double g, double h) { r.bind(a, b, c, d, e, f, g, h); })
-        .def("answer", &Regions::answer).def("forget", &Regions::forget).def_readonly("levels", &Regions::levels).def_readonly("steps", &Regions::steps).def_readonly("work", &Regions::work).def_property_readonly("launched", [](const Regions& r) { return r.launched; })
-        .def_property_readonly("made", [](const Regions& r) { return std::array<int64_t, 2>{(int64_t)r.works.size(), (int64_t)r.members.size()}; })                                              // (what the last question made, and that times the samples it was made for)
-        .def_property_readonly("units", [](const Regions& r) { return std::array<int64_t, 3>{r.rooms.taken, r.rooms.waste, r.values.defined() ? r.values.numel() / UNIT : 0}; });       // (as Wide's)
+        .def_readonly("fits", &K::fits)
+        .def("gate", [](K& k, int r, int64_t cell, int grid, int nodes, int children, torch::Tensor map) { k.gates.at(r) = {cell, grid, k.regions.at(r).N < 4 ? 2 : __builtin_ctz(nodes), __builtin_ctz(children), map}; })         // (of fewer than four nodes, the root: as of four)
+        .def("session", [](std::shared_ptr<K> k, std::shared_ptr<Chain> c, std::shared_ptr<T> a) { S w; w.begin_with(k, c, a); return w; });
+    py::class_<S>(m, "Regions", local()).def("bind", [](S& r, torch::Tensor a, std::vector<torch::Tensor> b, torch::Tensor c, std::vector<torch::Tensor> d, std::vector<int> e, double f, double g, double h) { r.bind(a, b, c, d, e, f, g, h); })
+        .def("gate", [](S& r, torch::Tensor gates, std::vector<bool> on) { r.gate(std::move(gates), std::move(on)); })
+        .def("answer", &S::answer).def("forget", &S::forget).def_readonly("levels", &S::levels).def_readonly("steps", &S::steps).def_readonly("work", &S::work).def_property_readonly("launched", [](const S& r) { return r.launched; })
+        .def_property_readonly("made", [](const S& r) { return std::array<int64_t, 2>{std::count_if(r.works.begin(), r.works.end(), [](const WorkT& w) { return w.region >= 0; }), (int64_t)r.members.size()}; })                                                    // (what the last question made, and that times the samples it was made for)
+        .def_property_readonly("units", [](const S& r) { return r.rooms.told(r.values); });             // (as Wide's)
 #endif
 #if PJ_WIDE
     m.attr("MANY") = (int)MANY;
@@ -823,6 +848,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("session", [](std::shared_ptr<Table> t, std::shared_ptr<Chain> c) { Wide w; w.c = c; w.a = t; w.t = t; return w; });
     py::class_<Wide>(m, "Wide", local()).def("bind", [](Wide& w, torch::Tensor a, std::vector<torch::Tensor> b, torch::Tensor c, std::vector<torch::Tensor> d, std::vector<int> e, double f, double g, double h) { w.bind(a, b, c, d, e, f, g, h); })
         .def("answer", &Wide::answer).def("forget", &Wide::forget).def_readonly("levels", &Wide::levels).def_readonly("steps", &Wide::steps).def_readonly("work", &Wide::work).def_property_readonly("launched", [](const Wide& w) { return w.launched; })
-        .def_property_readonly("units", [](const Wide& w) { return std::array<int64_t, 3>{w.rooms.taken, w.rooms.waste, w.values.defined() ? w.values.numel() / UNIT : 0}; });          // (of 64 bytes: taken, of these nobody's any more, all there are)
+        .def_property_readonly("free", [](const Wide& w) { return std::array<int64_t, 2>{w.blank.defined() ? w.blank.numel() : 0, w.blank_above.defined() ? w.blank_above.numel() : 0}; })       // (floats, with nothing observed: below the levels, and above)
+        .def_property_readonly("units", [](const Wide& w) { return w.rooms.told(w.values); });          // (of 64 bytes: taken, of these nobody's any more, all there are)
+#endif
+#if PJ_WIDE && !PJ_CIRCUITS
+    using T1 = const torch::Tensor&;
+    py::class_<States, std::shared_ptr<States>>(m, "States", local()).def(py::init<T1, T1, T1, T1, T1, T1, T1, T1, torch::Device>())
+        .def("session", [](std::shared_ptr<States> t, std::shared_ptr<Chain> c) { Far w; w.c = c; w.a = t; w.t = t; return w; });
+    py::class_<Far>(m, "Far", local()).def("bind", [](Far& w, torch::Tensor a, std::vector<torch::Tensor> b, torch::Tensor c, std::vector<torch::Tensor> d, std::vector<int> e, double f, double g, double h) { w.bind(a, b, c, d, e, f, g, h); })
+        .def("make", &Far::make).def("forget", &Far::forget).def_readonly("cut", &Far::cut_as);
 #endif
 }

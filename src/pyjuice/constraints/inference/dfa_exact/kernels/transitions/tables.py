@@ -208,7 +208,7 @@ class BoundaryGroups:
         s = tr.col_of_state[firsts[g] + 1, self.succ[at]]
         live = s >= 0
         at = at[live]
-        out = g[live], q[live], self.cls[at].long(), s[live]
+        out = g[live], q[live], self.cls[at].long(), s[live].long()
         if out[0].numel() <= BOUNDARY_ENTRIES_KEPT:
             self._kept[(k, end)] = out
         return out
