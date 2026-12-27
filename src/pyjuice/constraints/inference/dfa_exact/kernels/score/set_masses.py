@@ -25,6 +25,8 @@ SHORT, TOLD = 8, 32
 SETS, ENTRIES = 1 << 11, 1 << 13
 #: A tile of tokens, and the tiles of a chunk, as the kernels have them (``SM_TILE``, ``SM_TILES``)
 TILE, TILES = 32, 16
+#: The parameters that are read twice in a row take this share of the GPU's L2 cache, those of a multiple of TURN rows (:func:`rows_at_once`)
+CACHED, TURN = 0.6, 64
 
 
 class ClassSets:
@@ -93,13 +95,38 @@ class SetMasses:
         self.chunks, self.rows, self.groups, self.chunk_first, self.token, self.first, self.slots, self.blocks = one_copy(
             [chunks, np.concatenate(score.rows) - np.repeat(firsts[layer], many), np.stack([layer, start, many, np.zeros_like(many)], 1), chunk_first, sets.tokens, sets.first, sets.slots, sets.blocks], dev)
         self.rows_of = list(torch.arange(int(many.sum()), dtype = torch.int64, device = dev).split(many.tolist()))
+        self._of_group = list(zip(chunk_first[:, 0].tolist(), chunk_first[:, -1].tolist(), many.tolist()))
+        self._turn = rows_at_once(self.V, dev)
 
-    def __call__(self, params: list) -> torch.Tensor:
-        """fp32 [rows, columns], natural logs, under the input layers' parameters ``params``."""
-        mod, rows = get_class_weights_module(), self.most[0]
-        part = torch.empty(self.chunks.size(0), rows, dtype = torch.float32, device = self.chunks.device)
-        mod.set_masses_tokens(params, self.chunks, self.rows, self.tokens, part, self.V, 0, rows)
+    def __call__(self, params: list, copies: Optional[dict] = None) -> torch.Tensor:
+        """
+        fp32 [rows, columns], natural logs, under the input layers' parameters ``params``. ``copies``: {group of variables: what else reads the parameters of its rows ``a .. b - 1``, called as ``(a, b)`` for all
+        of them, some at a time, each time right after these kernels read them}.
+        """
+        mod, most, done = get_class_weights_module(), self.most[0], 0
+        part = torch.empty(self.chunks.size(0), most, dtype = torch.float32, device = self.chunks.device)
+
+        def tokens(first: int, end: int, a: int, rows: int):
+            if end > first:
+                mod.set_masses_tokens(params, self.chunks[first:end], self.rows, self.tokens, part[first:end], self.V, a, rows)
+        if not copies:                                                  # (one launch for all: nothing to cut)
+            mod.set_masses_tokens(params, self.chunks, self.rows, self.tokens, part, self.V, 0, most)
+            done = self.chunks.size(0)
+        for g in sorted(copies or ()):
+            first, end, rows = self._of_group[g]
+            tokens(done, first, 0, most)
+            for a in range(0, rows, self._turn or rows):
+                b = min(a + self._turn, rows) if self._turn else rows
+                tokens(first, end, a, b - a)
+                copies[g](a, b)
+            done = end
+        tokens(done, self.chunks.size(0), 0, most)
         return mod.set_masses_sets(params, self.rows, self.groups, self.chunk_first, self.token, self.first, self.slots, self.blocks, part, self.V, *self.most[1:])
+
+
+def rows_at_once(V: int, device) -> int:
+    """Of how many rows of ``V`` parameters (fp32) the GPU's L2 cache still has all when they are read again, 0: too few to go by, or not known."""
+    return int(CACHED * getattr(torch.cuda.get_device_properties(device), "L2_cache_size", 0) / (4 * V)) // TURN * TURN
 
 
 @njit(cache = True)

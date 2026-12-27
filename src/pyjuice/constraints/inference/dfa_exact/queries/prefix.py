@@ -330,17 +330,21 @@ class Tokens:
 
     def __init__(self, backend, score):
         self.backend, self.score, self.sizes, self.asked = backend, score, np.bincount(score.group_of, minlength = len(score.rows)), {}
+        self.few = [len(rows) <= STRAIGHT for rows in score.rows]
 
     def of(self, g: int, precision: str, even: bool = True) -> torch.Tensor:
-        """Group ``g``'s table, or :data:`_NONE`: straight from the parameters (``even``: whether those of its latents lie evenly; :data:`STRAIGHT`), unless the session asks for a bf16 table."""
-        state, rows = self.backend.state, self.score.rows[g]
-        if even and state.bf16_tokens is not True:
-            if len(rows) <= STRAIGHT or not param_copies_allowed():
-                return _NONE
-            if self.sizes[g] == 1 and self.asked.get(g, 0) < OFTEN and not state.has_token_table(g, precision):
+        """Group ``g``'s table, or :data:`_NONE`: straight from the parameters (``even``: whether those of its latents lie evenly; else never)."""
+        if even and not self.copied(g, precision):
+            if not self.few[g]:
                 self.asked[g] = self.asked.get(g, 0) + 1
-                return _NONE
+            return _NONE
         return self.table(g, precision)
+
+    def copied(self, g: int, precision: str) -> bool:
+        """Whether the kernels read a table of group ``g``'s, though the parameters of its latents lie evenly: :data:`STRAIGHT`, or the session asks for a bf16 one."""
+        state = self.backend.state
+        return state.bf16_tokens is True or not self.few[g] and param_copies_allowed() and \
+            (self.sizes[g] > 1 or self.asked.get(g, 0) >= OFTEN or state.has_token_table(g, precision))
 
     def table(self, g: int, precision: str) -> torch.Tensor:
         """Its table in any case."""
@@ -363,36 +367,44 @@ class Sweep:
         self.sweep.forget()
         self.masses = self.rows = self.classes = None
 
-    def _bind(self):
+    def _bind(self, groups: list, precision: str):
         score, pc = self.chain.score, self.backend.pc
-        self.masses, self.rows = self._set_masses()
+        self.masses, self.rows = self._set_masses(groups, precision)
         self.sweep.bind(pc.params, [layer.params for layer in pc.input_layer_group], self.masses, self.rows, score.group_of.tolist(), self.chain.large(self.gates), SCORE_MOST, self.room)
         if self.gates is not None:
             self.sweep.gate(self.gates.values, [gate is not None and bool(self.gates.layers[gate[0]]) for gate in self.chain.gates])
 
-    def _set_masses(self) -> tuple:
-        """What the kernels sum the masses of the automaton's class sets from, natural logs, and its rows by group of variables: :class:`~..kernels.score.SetMasses`' table, or the passes' class masses."""
+    def _set_masses(self, groups: list, precision: str) -> tuple:
+        """What the kernels sum the masses of the automaton's class sets from, natural logs, and its rows by group of variables: :class:`~..kernels.score.SetMasses`' table (the token tables that a question
+        about variables of ``groups`` needs are made on the way), or the passes' class masses."""
         be, score, kept = self.backend, self.chain.score, self.chain.__dict__.setdefault("set_masses", {})
         kind = "wide" if self.gates is None and self.chain.columns is None else "few"
         if kind not in kept:                                            # (what of it is the automaton's and the circuit's: once)
             sets = be.token_classes.class_sets[kind]
             kept[kind] = None if sets is None else SetMasses(sets, be.token_classes, score, be.state.class_mass_rows()[0])
-        made = kept[kind]
-        return (be.state.masses(None).table, score.rows_t) if made is None else (made([layer.params for layer in be.pc.input_layer_group]), made.rows_of)
+        made, state = kept[kind], be.state
+        if made is None:
+            return state.masses(None).table, score.rows_t
+        tables = {g: state.new_token_table(score.rows[g], precision) for g in groups if self.tokens.copied(g, precision) and param_copies_allowed() and not state.has_token_table(g, precision)}
+        masses = made([layer.params for layer in be.pc.input_layer_group], {g: copy for g, (_, copy) in tables.items()})
+        for g, (table, _) in tables.items():
+            state.keep_token_table(g, table)
+        return masses, made.rows_of
 
-    def _tables(self, asked: torch.Tensor, precision: str) -> list:
-        """The token tables of the groups of variables that are asked for (:data:`_NONE`: another's, or one read straight from the parameters)."""
+    def _tables(self, groups: list, precision: str) -> list:
+        """The token tables of ``groups`` of variables, by group (:data:`_NONE`: another's, or one read straight from the parameters)."""
         tables = [_NONE] * self.groups
-        for g in (0,) if self.groups == 1 else np.unique(self.chain.score.group_of[asked.numpy().any(axis = 0)]).tolist():
+        for g in groups:
             tables[g] = self.tokens.of(g, precision)
         return tables
 
     def answer(self, data: torch.Tensor, missing: torch.Tensor, asked: Optional[torch.Tensor], precision: str, candidates: Optional[torch.Tensor] = None, whole: bool = True) -> Optional[tuple]:
         """``(log p(evidence, constraint) by row, the natural logs of the tokens of every variable that is asked for)`` (``missing``, ``asked``: bool [batch, n], on the host, or None for a
         marginal: a row a sample, and no logs; ``whole``: whether the first is wanted), or None: too large a question, or one about what is observed."""
+        groups = [] if asked is None else [0] if self.groups == 1 else np.unique(self.chain.score.group_of[asked.numpy().any(axis = 0)]).tolist()
         if self.masses is None:
-            self._bind()
-        tables = [] if asked is None else self._tables(asked, precision)
+            self._bind(groups, precision)
+        tables = [] if asked is None else self._tables(groups, precision)
         out = self.sweep.answer(data, missing, _NONE if asked is None else asked, tables, _NONE if candidates is None else candidates, whole)
         if out is None:
             return None

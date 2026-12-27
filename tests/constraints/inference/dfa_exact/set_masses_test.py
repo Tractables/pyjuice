@@ -15,6 +15,7 @@ from pyjuice.constraints.inference.dfa_exact.kernels.c import get_class_weights_
 from pyjuice.constraints.inference.dfa_exact.kernels.score import set_masses
 from pyjuice.constraints.inference.dfa_exact.queries import prefix
 
+from .conftest import categorical_probs
 from .prefix_test import DEV, INF, Plain, random_automaton
 from .regions_test import halves, pd
 from .regions_test import ask as ask_any
@@ -122,6 +123,30 @@ def test_masses_of_lists_cut_anywhere(short, sets, entries, monkeypatch):
         assert Case(V = 900, classes = 60, one = 30, sets = 20, most = 50, seed = seed).check().blocks.size > 2
 
 
+@pytest.mark.parametrize("turn", [0, 8, 24, 64])
+def test_copies_on_the_way(turn, monkeypatch):
+    """What else reads the rows of some groups is called for all of them, once, some at a time; the masses are the same."""
+    monkeypatch.setattr(set_masses, "rows_at_once", lambda V, device: turn)
+    case = Case(V = 900, classes = 50, one = 45, sets = 9, most = 40, layers = 3, groups = 5, sizes = (4, 12, 32, 100))
+    params, sets = [p.view(-1) for p in case.params], set_masses.ClassSets.of(case.classes, case.columns, case.steps, case.ptr, case.items)
+    made = set_masses.SetMasses(sets, case.classes, case.score, case.firsts)
+    whole = made(params)
+    for groups in ([0], [4], [3, 1], [0, 1, 2, 3, 4]):
+        seen = {g: [] for g in groups}
+        assert torch.equal(made(params, {g: lambda a, b, g = g: seen[g].append((a, b)) for g in groups}), whole)
+        for g in groups:
+            rows, step = len(case.rows[g]), turn or 1000
+            assert seen[g] == [(a, min(a + step, rows)) for a in range(0, rows, step)]
+
+
+def test_rows_at_once():
+    """As many as the cache holds, by the parameters of one."""
+    cache = getattr(torch.cuda.get_device_properties(DEV), "L2_cache_size", 0)
+    for V in (2, 80, 32000, 151936, 1 << 26):
+        rows = set_masses.rows_at_once(V, DEV)
+        assert rows % 64 == 0 and 4 * V * rows <= 0.6 * cache < 4 * V * (rows + 64)
+
+
 def test_masses_of_small_numbers():
     """Probabilities that no normal number holds add up as others do; a NaN stays one, a number past all is one."""
     case = Case(V = 1500, classes = 12, one = 6, sets = 6, most = 12, seed = 3)
@@ -139,7 +164,7 @@ def test_masses_of_small_numbers():
 def kernels_of(seen, monkeypatch):
     """What a first question takes its masses from."""
     make = set_masses.SetMasses.__call__
-    monkeypatch.setattr(set_masses.SetMasses, "__call__", lambda self, params: (seen.append(self), make(self, params))[1])
+    monkeypatch.setattr(set_masses.SetMasses, "__call__", lambda self, *args: (seen.append(self), make(self, *args))[1])
 
 
 @pytest.mark.parametrize("short", [0, 2, 8, None])
@@ -168,6 +193,25 @@ def test_sessions(short, monkeypatch):
                 ask_any(d, ref, x, missing, targets, few = torch.randint(0, 80, (x.size(0), 9), generator = g))
                 assert not d._passes
     assert len(seen) == (0 if short is None else 5)
+
+
+@pytest.mark.parametrize("bf16, precision, dtype", [(False, "fp32", torch.float32), ("auto", "tf32", torch.bfloat16), ("auto", "fp32", torch.float32), (True, "fp32", torch.bfloat16)])
+def test_token_tables_made_on_the_way(bf16, precision, dtype, monkeypatch):
+    """A first question that has a token table made: the table is the parameters by token, whether they are read some rows at a time or all at once, and the answers are the same."""
+    V, dfa, calls = 80, random_automaton(80, 7, 40, 3, dead = 0.2), []
+    copy = set_masses.SetMasses.__call__
+    monkeypatch.setattr(set_masses.SetMasses, "__call__", lambda self, params, copies = None: (calls.append(sorted(copies or ())), copy(self, params, copies))[1])
+    for chain, tables in ((Plain([256] * 4, V, seed = 1), [0]), (Plain([192, 256, 256], V, tied = False, seed = 2), [0, 1, 2] if bf16 is True else [])):
+        cc, x, missing, seen = jc.compile(dfa, chain.pc), torch.zeros(2, chain.n, dtype = torch.long), torch.ones(2, chain.n, dtype = torch.bool), []
+        for turn in (0, 64):
+            monkeypatch.setattr(set_masses, "rows_at_once", lambda V, device: turn)
+            with cc.decoder(precision = precision, bf16_token_table = bf16) as d:
+                seen.append(d.conditional(x, missing))
+                assert not d._passes and calls.pop() == tables and not calls
+                for g in tables:
+                    t = int(np.nonzero(d._sweep.chain.score.group_of == g)[0][0])
+                    assert torch.equal(cc.backend.state._token_tables[(g, dtype)], categorical_probs(chain.pc, chain.leaves[t]).t().to(dtype))
+        assert torch.equal(*seen)
 
 
 def test_what_is_not_read(monkeypatch):
