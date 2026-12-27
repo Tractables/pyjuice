@@ -463,15 +463,40 @@ def test_refused_on_the_way(H, monkeypatch):
 
 
 def test_a_small_budget():
-    """What the sweeps keep takes no more than the session's budget: else the passes answer."""
+    """What the sweeps keep, of many samples at any column, takes no more than the session's budget: else the passes answer."""
     chain = CIRCUITS["tied"](4)
     dfa = random_automaton(chain.V, 9, 6, 4, dead = 0.1)
     truth, cc = Truth(chain, dfa), jc.compile(dfa, chain.pc)
     for budget, kept in ((1 << 26, True), (1 << 13, False)):
         with cc.decoder(precision = "fp32", memory_budget = budget) as d:
-            for x, missing, targets in questions(dfa, chain.n, 2, 6, 1):
+            for x, missing, targets in questions(dfa, chain.n, 60, 4, 1, others = False):
+                missing[:, 0], targets = True, missing.clone()
+                targets[:, 0] = True
                 ask(d, truth, x, missing, targets)
                 assert d._passes == (not kept)
+
+
+@pytest.mark.parametrize("H", [16, 300])
+def test_what_is_kept_of_a_sample(H):
+    """Values of the columns it can be at: one or a few in a session that decodes, whatever the automaton; what a question leaves behind is let go of when it is half of all, and what is kept goes along to a larger block."""
+    chain, B, n = Plain([H] * 10, 40, seed = 2, block = 4), 3, 10
+    dfa = random_automaton(40, 60, 16, 3, dead = 0.3)
+    truth, cc, x = Truth(chain, dfa), jc.compile(dfa, chain.pc), strings(dfa, 3, n, 1)
+    with cc.decoder(precision = "fp32") as d:
+        for p in range(n):
+            ask(d, truth, x, (torch.arange(n) >= p)[None].expand(B, n), (torch.arange(n) == p)[None].expand(B, n))
+            taken, waste, _ = d._sweep.sweep.rows
+            assert not d._passes and waste == 0 and taken <= p * B
+    moved, left = False, False
+    for seed in range(4):
+        with cc.decoder(precision = "fp32") as d:
+            last = (0, 0, 0)
+            for x, missing, targets in questions(dfa, n, B, 30, seed, change = 0.1, others = False):
+                ask(d, truth, x, missing, targets)
+                now = tuple(d._sweep.sweep.rows)
+                assert not d._passes and now[1] <= now[0] <= now[2]
+                moved, left, last = moved or last[0] > 0 and now[2] > last[2], left or now[1] > 0, now
+    assert moved and left
 
 
 def test_parameters_of_a_session():

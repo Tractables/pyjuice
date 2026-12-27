@@ -815,7 +815,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     py::class_<Columns, std::shared_ptr<Columns>>(m, "Columns", local())
         .def(py::init<const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, torch::Device>());
     m.attr("COLUMNS") = (int)COLUMNS; m.attr("INPUTS") = (int)INPUTS;
-    py::class_<Sweep>(m, "Sweep", local()).def("bind", &Sweep::bind).def("gate", &Sweep::gate).def("limit", &Sweep::limit).def("answer", &Sweep::answer).def("forget", &Sweep::forget).def_readonly("launched", &Sweep::launched);
+    py::class_<Sweep>(m, "Sweep", local()).def("bind", &Sweep::bind).def("gate", &Sweep::gate).def("limit", &Sweep::limit).def("answer", &Sweep::answer).def("forget", &Sweep::forget).def_readonly("launched", &Sweep::launched)
+        .def_property_readonly("rows", [](const Sweep& s) { return std::array<int64_t, 3>{s.row_taken, s.row_waste, s.packed.defined() && !s.row_at.empty() ? s.packed.numel() / s.row_width : 0}; });         // (of the samples' values: taken, of these nobody's any more, all there are)
 #if PJ_CIRCUITS
 #if PJ_WIDE
     using K = WideCircuit; using S = WideRegions; using T = Table;
