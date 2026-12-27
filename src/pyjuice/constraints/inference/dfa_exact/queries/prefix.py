@@ -16,8 +16,9 @@ wherever the values it reads are held.
 Any other question, and the first one (:class:`Sweep`): what is observed and what is asked for may be any variables, others for every row.
 What stands above and below the latents under a query's evidence is made by one launch that walks along the chain both ways, over the
 variables between what changed since the session's last question and what is asked for; the rest is kept, and what stands below with nothing
-observed for the session. Under an automaton of at most :data:`NARROW` states at any boundary a few CTAs make a step of it (``kernels/c/sweep.cuh``);
-under one of more, up to :data:`.wide.COLUMNS`, many do, each some states' (``kernels/c/wide.cuh``, :mod:`.wide`).
+observed for the session. Under an automaton of at most :data:`NARROW` states at any boundary, or, of more than :data:`LIGHT` latents, of as many as
+these kernels can, a few CTAs make a step of it (``kernels/c/sweep.cuh``); under one of more, up to :data:`.wide.COLUMNS`, many do, each some states'
+(``kernels/c/wide.cuh``, :mod:`.wide`).
 
 A chain's sums may be gated (:class:`pyjuice.parameterizations.BlockScale`). A session without gates is a plain one; one with gates asks everything of sweeps (:meth:`Chain.gated`), whose
 steps weigh the sums' parameters by them, a few CTAs' under an automaton of up to 256 states at any boundary. Gates of its own make what stands below a sample's alone, with nothing observed too.
@@ -64,7 +65,9 @@ WIDE_LARGE = 1 << 37
 #: The most columns of an automaton whose sweeps a few CTAs make, a step after another; of more, many do (:mod:`.wide`): at a session's first question, which makes every level with nothing observed, they
 #: need less time by far, for a token after a prefix some 4 us more. MEASURED, 64 latents, a sample, a function call's schema (first question, a token left to right, one in any order, us): 73 columns 725, 73,
 #: 88 by the few against 467, 79, 100; 112 columns 2,439, 76, 138 against 650, 80, 162; 147 columns 3,081, 72, 631 against 559, 76, 188. 256 latents, 88 columns 1,034, 81, 124 against 673, 84, 120
-NARROW = 80
+#: Of more latents than :data:`LIGHT` a few make them all: what the many save at the first question they lose again on the tokens. 107 columns, 32 variables (first question, left to right, any order; in
+#: brackets eight samples): 512 latents 1,580, 151, 192 (1,615, 179, 285) against 1,134, 156, 201 (1,149, 186, 333); 1,024 latents 2,389, 257, 311 (2,433, 291, 473) against 2,002, 266, 349 (2,030, 321, 598)
+NARROW, LIGHT = 80, 256
 #: The most entries of the tables of an automaton that a sweep steps by (a state's or a boundary's columns times classes), and the share of the device's memory
 #: that the values of its queries may take
 TABLES, SHARE = 1 << 25, 1 / 8
@@ -205,7 +208,7 @@ class Chain:
     def columns(self):
         """The automaton by its columns, as the kernels of a plain session's sweeps read it that a few CTAs make, or None: those many do (:meth:`wide`), or none."""
         if self._columns is None:
-            few = automaton.most_columns(self._automaton[0]) <= NARROW or self.wide() is None
+            few = automaton.most_columns(self._automaton[0]) <= NARROW or max(level[5] for level in self._levels) > LIGHT or self.wide() is None
             self._columns = (self._by_columns(self._module) if few else None,)
         return self._columns[0]
 

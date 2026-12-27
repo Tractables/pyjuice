@@ -539,7 +539,7 @@ def test_masks_and_errors():
 
 def test_which_automata(monkeypatch):
     """Of at most 256 states at any boundary, or of some thousands (``wide_test``); the passes begin a session under wider ones, and the walks go on. Of more than ``NARROW`` the kernels of many CTAs, where
-    there are such; under gates always the others."""
+    there are such and the latents are at most ``LIGHT``; under gates always the others."""
     from pyjuice.constraints.inference.dfa_exact.kernels import c as modules
     chain = CIRCUITS["tied"](2)
     of = lambda dfa: jc.compile(dfa, chain.pc).backend.prefixes
@@ -553,6 +553,8 @@ def test_which_automata(monkeypatch):
             made = of(few)
             assert made.sweeps() and made.sweeps(gates = object()) and (made.columns is not None) == (narrow == columns or not wides)
             assert (made._wide is None) == (narrow == columns)          # (not looked for in vain)
+            m.setattr(prefix, "LIGHT", 4)
+            assert of(few).columns is not None
     many = random_automaton(chain.V, 1500, 30, 1, dead = 0.0)
     assert of(many) is not None and of(many).columns is None
     x, n = strings(many, 2, chain.n, 0), chain.n
