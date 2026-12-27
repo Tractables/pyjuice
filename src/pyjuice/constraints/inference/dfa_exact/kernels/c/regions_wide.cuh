@@ -343,6 +343,22 @@ struct WideCircuit : Net {
         return most1 = std::min(*std::max_element(sum[0].begin(), sum[0].end()), *std::max_element(sum[1].begin(), sum[1].end()));
     }
     int D() const { return (W + 63) / 64; }
+    // Whether a CTA has room for the largest step that any question can need, of four rows and as few outputs as a step ever makes: a region's with nothing observed. Else a question in the middle of a session would
+    // be others' to answer, who begin it all anew and hold their own values beside these
+    bool steps_fit(torch::Device dev) const {
+        c10::cuda::CUDAGuard guard(dev); Cut cut; cut.begin(std::max(most_nodes, most_children)); int in = 4, out = 4, many = 1, longest = 1;
+        auto range = [&](int r, int down) { return down ? std::array<int, 2>{down0[r], down0[r + 1]} : std::array<int, 2>{up0[r], up0[r + 1]}; };
+        auto edges = [&](int r, int down) { int e = 0; const auto [k0, k1] = range(r, down); for (int k = k0; k < k1; k++) e += sources[k].mid < 0 ? 1 : std::min(most[k], width[sources[k].mid]); return e; };                          // (at most)
+        for (int r = 0; r < (int)told.size(); r++) for (int down : {0, 1}) {
+            const RegionT& g = told[r]; const auto [k0, k1] = range(r, down); many = std::max(many, k1 - k0); longest = std::max(longest, edges(r, down));
+            if (g.kind == SUM) { in = std::max(in, fours(down ? g.N : g.C)); out = std::max(out, fours(down ? g.C : g.N)); }
+        }
+        using Kernel = void (*)(RegionsWideArgs, SweepArgs); const Kernel kernel = pf_regions_wide_kernel<false>; out = std::min(out, 1 << cut.splits.back());
+        auto fit = [&](int e) { return room_for(reinterpret_cast<const void*>(kernel), whole_kb(WideRegionStep::own(4, in, out, many, 4, e, D(), false, 0))).first > 0; };
+        if (fit(longest)) return true;
+        for (int r = 0; r < (int)told.size(); r++) for (int down : {0, 1}) if (!fit(edges(r, down)) && !fit(edges_of(r, down))) return false;
+        return true;
+    }
 
     WideCircuit(std::vector<Region> regions1, std::vector<Term> terms1, std::vector<int> width1, int W, const Table& a, torch::Device dev) : Net(std::move(regions1), std::move(terms1), std::move(width1), W) {
         const int R = regions.size(); int64_t all = 0; span.assign(R, -1);
@@ -388,6 +404,7 @@ struct WideCircuit : Net {
             for (int x : {0, 1}) if (const int r = x ? c.rb : c.ra; r >= 0) many[x] = sides[k].first[x] == 2 ? of(r).back_most : of(r).most;
             most.push_back(c.rb < 0 ? 1 : std::min({many[0], many[1], width[c.mid]}));
         }
+        if (!steps_fit(dev)) { fits = false; return; }
         // a variable's class sets, by the first column of their steps, then the next one, as those are joined
         std::vector<int> sets(a.edges[0].size()); std::vector<std::pair<int, int>> steps;
         for (int t = 0; t < n; t++) {
@@ -449,7 +466,7 @@ struct WideRegionsQuestion : NetQuestion {
     double blank_work = 0; int64_t blank_units = 0; int blank_edges = 0;
     int observed() const { int k = 0; for (int64_t b = 0; b < B; b++) k = std::max(k, (int)std::count_if(x.begin() + b * n, x.begin() + (b + 1) * n, [](int64_t y) { return y >= 0; })); return k; }
     bool patient() const { const int k = t.refused < 0 ? 0 : observed(); return t.refused >= 0 && k >= t.refused && k < t.refused + std::max(1, n / 8); }
-    std::nullopt_t none(bool cut_of = false) { t.refused = blank_work > s.large || 4. * UNIT * blank_units > s.room || cut_of && blank_edges && blank_edges == cut.edges ? observed() : -1; return std::nullopt; }
+    std::nullopt_t none(bool cut_of = false) { t.refused = blank_work > s.large || 4. * UNIT * blank_units > s.room || cut_of && blank_edges && blank_edges == cut.edges ? observed() : -1; t.drop(); return std::nullopt; }                  // (others answer, and need the memory)
 
     // ---- how many rows, in which order; false: it is too much
     std::vector<int> live, bases; std::vector<unsigned short> lists; std::vector<int2> piece;                                // (as they are told)

@@ -19,7 +19,7 @@ from .sweep_test import questions
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason = "the kernels run on a GPU")
 OWN = {"test_automata_of_many_states", "test_many_latents_at_any_column",
-       "test_in_every_order", "test_what_is_kept_of_a_sample", "test_which_automata", "test_an_automaton_of_many_states_as_the_passes", "test_a_session_that_begins_with_the_passes", "test_where_the_passes_hold_the_memory"}
+       "test_in_every_order", "test_what_is_kept_of_a_sample", "test_which_automata", "test_an_automaton_of_many_states_as_the_passes", "test_a_session_that_begins_with_the_passes", "test_steps_that_no_cta_has_room_for", "test_where_the_passes_hold_the_memory"}
 
 
 @pytest.fixture(autouse = True)
@@ -158,6 +158,20 @@ def test_a_session_that_begins_with_the_passes(monkeypatch):
     monkeypatch.setattr(regions, "LARGE_WIDE", 1)
     session()
     assert all(by) and begun > 1
+
+
+@pytest.mark.parametrize("S, ours", [(300, True), (800, False)])
+def test_steps_that_no_cta_has_room_for(S, ours):
+    """Intervals of every length, whose rows have terms for every split and column between: where the longest of them would not fit in a CTA's shared memory the passes answer all that a session asks, from its first
+    question on, not some of them in the middle of it."""
+    pc, n = pd(8, 8, 30, seed = 3, block_size = 4), 8
+    dfa = random_automaton(30, S, 14, 6, dead = 0.0)
+    ref, cc = Float64Reference(pc, dfa, n), jc.compile(dfa, pc)
+    assert cc.backend.max_width > 256 and (cc.backend.regions is not None) == ours
+    with cc.decoder(precision = "fp32") as d:
+        for x, missing, targets in questions(dfa, n, 2, 6, 7):
+            ask(d, ref, x, missing, targets)
+            assert d._passes == (not ours)
 
 
 def test_where_the_passes_hold_the_memory(monkeypatch):

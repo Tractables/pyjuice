@@ -244,6 +244,10 @@ class Chain:
         """From how large a question on it is the passes' to answer (:data:`SWEEP_LARGE`, :data:`WIDE_LARGE`)."""
         return SWEEP_LARGE if gates is not None or self.columns is not None else WIDE_LARGE
 
+    def share(self, gates = None) -> float:
+        """The share of the device's memory that the values of a session's questions may take (:data:`SHARE`)."""
+        return SHARE
+
     def sweeps(self, gates = None) -> bool:
         """Whether a session's other questions than those of a prefix are a sweep's (``gates``: under a session's)."""
         return self.gated() is not None if gates is not None else self.columns is not None or self.wide() is not None
@@ -369,7 +373,7 @@ class Sweep:
 
     def __init__(self, backend, chain: Chain, budget: Optional[int] = None, gates = None):
         self.backend, self.chain, self.sweep, self.gates = backend, chain, chain.session(gates), gates
-        self.room = SHARE * torch.cuda.get_device_properties(backend.device).total_memory
+        self.room = chain.share(gates) * torch.cuda.get_device_properties(backend.device).total_memory
         self.room = self.room if budget is None else min(self.room, budget)
         self.groups, self.masses, self.tokens = len(chain.score.rows), None, Tokens(backend, chain.score)
         self.rows = self.classes = None                                 # (of `masses`: the rows of every group of variables; the classes' own columns, as the passes' scoring kernel reads them)

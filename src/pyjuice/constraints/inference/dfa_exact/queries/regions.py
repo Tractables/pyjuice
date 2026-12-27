@@ -29,7 +29,7 @@ from pyjuice.parameterizations import BlockScale
 from ..compiled.circuit import circuit_rows
 from ..compiled.program import circuit_of
 from ..kernels.score import circuit_scores, short_lists
-from . import automaton, wide
+from . import automaton, prefix, wide
 from .chain import _first_places, _one_to_one
 from .prefix import automaton_of, by_columns, emission_of
 
@@ -40,8 +40,9 @@ ENABLED = True
 COLUMNS, REGIONS, INPUTS = 256, 1 << 14, 1 << 11
 #: The most multiply-adds of a question's sums: of more the passes, which spread a sum over the device, are as fast
 LARGE = 1 << 32
-#: ... under an automaton of more than COLUMNS columns, whose passes sum for all pairs of them, joined or not (as large a one as was measured; most larger ones have not the memory)
-LARGE_WIDE = 1 << 36
+#: ... under an automaton of more than COLUMNS columns, whose passes sum for all pairs of them, joined or not: next to none, and the values may take twice the share of the device's memory. MEASURED, a tree of
+#: 32 variables, 2,202 columns, 8 samples, every position asked for at every fourth token: questions of up to 1.6e11 multiply-adds, 1.0 s, 13 GB of values, 24 GB the most; the passes 27 s, 35 GB
+LARGE_WIDE, SHARE_WIDE = 1 << 40, 2
 
 LEAF, SUM, FOLD = range(3)
 #: The most nodes of a variable's inputs: what the kernels have room for of their vectors (``prefix.cu``)
@@ -266,6 +267,10 @@ class Circuit:
     def large(self, gates = None) -> int:
         """From how large a question on it is the passes' to answer (:data:`LARGE`, :data:`LARGE_WIDE`)."""
         return LARGE_WIDE if self._wide else LARGE
+
+    def share(self, gates = None) -> float:
+        """As :meth:`.prefix.Chain.share`."""
+        return prefix.SHARE * (SHARE_WIDE if self._wide else 1)
 
     def sweeps(self, gates = None) -> bool:
         """Whether a session's questions are these kernels' (:meth:`.prefix.Chain.sweeps`; ``gates``: under a session's)."""

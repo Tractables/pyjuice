@@ -89,3 +89,7 @@ class Far:
 
     def large(self, gates = None) -> int:
         return 0
+
+    def share(self, gates = None) -> float:
+        from .prefix import SHARE
+        return SHARE
