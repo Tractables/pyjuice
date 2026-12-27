@@ -45,10 +45,10 @@ def pack_aligned(arrays: Sequence[np.ndarray], dtype) -> Tuple[np.ndarray, np.nd
 
 
 def one_copy(arrays: Sequence[np.ndarray], device, dtype = np.int32) -> list:
-    """``arrays`` on ``device`` in one copy (every copy from the host waits for the stream), of their shapes, each as
-    :func:`pack_aligned` places it."""
+    """``arrays`` on ``device`` in one copy, of their shapes, each as :func:`pack_aligned` places it. The host does not wait for the
+    device: the copy is queued behind what the stream has to do (its source, ordinary memory, is read before the call returns)."""
     buf, starts = pack_aligned([a.reshape(-1) for a in arrays], dtype)
-    table = torch.from_numpy(buf).to(device)
+    table = torch.from_numpy(buf).to(device, non_blocking = True)
     return [table[at:at + a.size].view(a.shape) for a, at in zip(arrays, starts.tolist())]
 
 

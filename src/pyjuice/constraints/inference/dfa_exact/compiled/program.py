@@ -112,6 +112,12 @@ def entry_loop(stats: Tuple[int, int, int], C: int) -> bool:
     return live < ENTRY_LOOP_MAX_LIVE * columns * C
 
 
+def circuit_of(backend):
+    """What a :class:`Program` reads of a backend's circuit, whatever its constraint (:class:`~.circuit.CircuitTables`; kept with the circuit)."""
+    return circuit_tables(backend.pc, backend.structure, backend.device, alias_copies = ALIAS_COPIES,
+                          input_block_groups = tuple(dict.fromkeys((INPUT_BLOCK_GROUP, *INPUT_BLOCK_GROUP_ALTERNATIVES))))
+
+
 class Program:
     """Everything the lifted forward pass of one backend reads besides buffers and parameters: what the circuit alone
     says, shared with its other backends (:mod:`.circuit`), and what the constraint's layout says of it."""
@@ -119,8 +125,7 @@ class Program:
     def __init__(self, backend):
         layout = backend.layout
         dev = backend.device
-        circuit = circuit_tables(backend.pc, backend.structure, dev, alias_copies = ALIAS_COPIES,
-                                 input_block_groups = tuple(dict.fromkeys((INPUT_BLOCK_GROUP, *INPUT_BLOCK_GROUP_ALTERNATIVES))))
+        circuit = circuit_of(backend)
         self.__dict__.update(circuit.attrs)
         n = self.n
         self.width = [int(w) for w in layout.width.tolist()]
@@ -170,7 +175,6 @@ class Program:
         # every product layer's launches, what the layout says of them; gated sum layers
         # (:mod:`..external_params.block_scale`) run every node block fused, each edge with its gate
         assembly = self.assembly = circuit.assembly(self.reach)
-        self.score = assembly.score
         reach, all_slots = self.reach, self.all_iv_slots
         # what the automaton says of the launches: their parts' columns and slots, the slots of the scratch rows
         self.launch_parts = np.stack([self.entries[assembly.part_a], self.exits[assembly.part_b],

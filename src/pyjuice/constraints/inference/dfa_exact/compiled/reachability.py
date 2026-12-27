@@ -47,7 +47,7 @@ class Reachability:
         self.width = [int(w) for w in layout.width.tolist()]
         self.tile = tile
         self._layout = layout
-        self._dev = layout.on_device[0] if layout.on_device[0].type == "cuda" else None
+        self._dev = layout.device if layout.device.type == "cuda" else None
         self._occupancy: Dict[Tuple[int, int], torch.Tensor] = {}
         self._slots: Dict[Tuple[int, int], int] = {}
         self._positions: Dict[Tuple[int, int], Optional[torch.Tensor]] = {}

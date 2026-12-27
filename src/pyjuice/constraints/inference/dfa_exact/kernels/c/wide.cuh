@@ -5,7 +5,8 @@
 //
 // but a level's are made by many CTAs, each some columns' (`steps.cuh`), and what the automaton does lies on the device: its steps by the column they lead to and by the one they come from, and its class
 // sets by the signs in them. The host tells which columns a sample can be at where they are few (LIST), and else that all are made; what does not count is -inf there by itself. With nothing observed before a
-// variable, or from one on, they are every sample's, and kept for the session.
+// variable, or from one on, they are every sample's, and kept for the session: every column's. A sample's own are packed, those of the columns it can be at alone, one after the other: decoding, a sample is
+// at one column behind its last token, or at a few, of hundreds.
 //
 // A target is told in three steps more: its variable's steps of the automaton are cut into PARTS, some of one class set each; what stands beside each part, for every latent, then the sum of the parts a
 // SIGN is in (the classes that lead on alike), and the sum of all, p(evidence, constraint). Or, where few steps of the automaton lead on from where the sample is, the host tells the WAYS in which classes
@@ -29,40 +30,57 @@ struct WayT {
     int inputs, outputs, pad[2];
 };
 static_assert(sizeof(WayT) == 80);
-// What is made at once, as it is told: some columns of a level (way: its number among `ways`), for a sample, from a sample's (-1: the one with nothing observed); a token there and its sign (-1: missing), its
-// level | how many steps the level before has; its first step; its columns and those at the other end (where a list of them begins, its count first; -1: all). way < 0: a target's (b): `Phase`
-struct WideT { int way, b, from, rows, token, sign, level, before, first, mine, other, pad; };
+// What is made at once, as it is told: some columns of a level (way: its number among `ways`); where its values go, and those it starts from are (UNIT floats a unit, among the samples'; -1: those with nothing
+// observed); a token there and its sign (-1: missing), its level | how many steps the level before has; its first step; its columns and those at the other end (where a list of them begins, its count first;
+// -1: all), and whether those at the other end are all there is, a row each, in order (else there is one for every column). way < 0: a target's (`to` its number): `Phase`
+struct WideT { int way, to, from, rows, token, sign, level, before, first, mine, other, packed; };
 static_assert(sizeof(WideT) == 48);
+constexpr int FIRST = 1 << 15;           // set in a list's column: it is the first of its 32
+// Some columns, bits; and which of them, in order, a column is: by its word how many come before that
+struct Places {
+    unsigned* bits; unsigned char* before;
+    static constexpr int BYTES = MANY / 8 + MANY / 32;
+    __device__ __forceinline__ explicit Places(char* p) : bits(reinterpret_cast<unsigned*>(p)), before(reinterpret_cast<unsigned char*>(p + MANY / 8)) {}
+    __device__ __forceinline__ bool has(int q) const { return bits[q >> 5] >> (q & 31) & 1; }
+    __device__ __forceinline__ int of(int q) const { return before[q >> 5] + __popc(bits[q >> 5] & ((1u << (q & 31)) - 1)); }
+    // those of a list, whose lanes write theirs once the bits are 0
+    __device__ __forceinline__ void put(const unsigned short* list, int tid) const {
+        if (tid >= LIST || tid >= __ldg(list)) return;
+        const int e = __ldg(list + 1 + tid), q = e & (FIRST - 1); atomicOr(bits + (q >> 5), 1u << (q & 31));
+        if (e & FIRST) before[q >> 5] = (unsigned char)tid;
+    }
+};
 enum Phase { PARTS = -1, SIGNS_OF = -2, CLOSE = -3, WAYS_OF = -4 };
 
-// free: the values of the sample with nothing observed; size: those of a sample. member: which signs a class set has [sets][words]. parts {class set, its first step, how many}, whose steps are {column | the
+// free: the values with nothing observed. member: which signs a class set has [sets][words]. parts {class set, its first step, how many}, whose steps are {column | the
 // next one << 16}; by variable and sign the parts it is in, among the variable's. own: the targets' own ways, where the steps of each begin [ways + 1], and these, as a part's; and their own parts, as
 // those, but that each has its first step among `own`
 struct WideArgs : StepArgs {
-    const WideT* works; const int* work; const WayT* ways; const unsigned short* lists; float* free; long long size;
+    const WideT* works; const int* work; const WayT* ways; const unsigned short* lists; float* free;
     const unsigned* member; const int4* parts; const int* part_steps; const int* sign_first; const int* sign_parts; const int* own; int words;
 };
 // a target's ints: {the first float of what stands above it, below it}, {what its classes weigh, or its token}, {how far on the next latent's token probability is, the token (-1: missing), its sign, the
 // latents}, {its variable's first part, or -1 - where its own begin, how many, its columns, the next ones}, {where its parts' vectors go, its signs'}, {its first entry (-1: p(evidence, constraint) alone), the row of `ln`, its signs' first,
-// how many vectors it has, its ways among `own` (-1: a vector a sign)}
-struct AskedT { long long above, below, weight; int stride, token, sign, N, part0, parts, mine, other; long long scratch, to; int entry, row, signs0, vectors, own, pad[5]; };
+// how many vectors it has, its ways among `own` (-1: a vector a sign)}, {whether what stands above it, below it, is of its columns alone, packed}. The steps of its own parts and ways are {row above | row below << 16}
+struct AskedT { long long above, below, weight; int stride, token, sign, N, part0, parts, mine, other; long long scratch, to; int entry, row, signs0, vectors, own, packed[2], pad[3]; };
 static_assert(sizeof(AskedT) == 4 * TOLD);
 
 struct WideStep : Steps<WideStep> {
     static constexpr bool WEIGHED = true;
-    const WideArgs& A; int* sC; unsigned* sH; WideT h; int piece;        // the rows' edges; the columns at the other end that count, bits
-    static int own(int rows, int inputs, int outputs, int edges, bool kept) { return Steps::bytes(rows, inputs, outputs, edges, kept) + 4 * rows + MANY / 8 + 32; }
-    __device__ WideStep(const WideArgs& A, char* p, int tid) : Steps(A, p, tid), A(A), sC(reinterpret_cast<int*>(p)), sH(reinterpret_cast<unsigned*>(p + 4 * A.rows)) { sV = reinterpret_cast<float*>(p + ((4 * A.rows + MANY / 8 + 15) & ~15)); }
+    const WideArgs& A; int* sC; const Places there; WideT h; int piece; float* to;                // the rows' edges; the columns at the other end that count; where the values go, those of all rows
+    static int own(int rows, int inputs, int outputs, int edges, bool kept) { return Steps::bytes(rows, inputs, outputs, edges, kept) + 4 * rows + Places::BYTES + 32; }
+    __device__ WideStep(const WideArgs& A, char* p, int tid) : Steps(A, p, tid), A(A), sC(reinterpret_cast<int*>(p)), there(p + 4 * A.rows) { sV = reinterpret_cast<float*>(p + ((4 * A.rows + Places::BYTES + 15) & ~15)); }
 
     __device__ __forceinline__ int2 edges_of(int r, int) const { return make_int2(0, sC[r]); }
     __device__ __forceinline__ float4 inputs(int r, int q, int part, float& m, int& some) const { return gather(r, q, part, m, some); }
     __device__ __forceinline__ float4 logs_of(int r, int q) const { return in_logs(r, q); }
-    __device__ __forceinline__ float* values(int b) const { return b < 0 ? A.free : A.values + b * A.size; }
+    __device__ __forceinline__ float* row_at(int r) const { return to + (long)sQ[r].y * n_outputs; }
+    __device__ __forceinline__ float* values(int at, long long free) const { return at < 0 ? A.free + free : A.values + (long)at * UNIT; }
 
     // which it is; then what it says, and all that it takes before the values: while the steps before are being made
     __device__ __forceinline__ void head(int k) {
         const int4* const p = reinterpret_cast<const int4*>(A.works + __ldg(A.work + k)); const int4 a = __ldg(p), b = __ldg(p + 1), c = __ldg(p + 2);
-        h = WideT{a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w, c.x, c.y, c.z, 0}; level = h.level; piece = k - h.first;
+        h = WideT{a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w, c.x, c.y, c.z, c.w}; level = h.level; piece = k - h.first;
     }
     __device__ __forceinline__ void fetch() {
         WayT v; { const int4* const p = reinterpret_cast<const int4*>(A.ways + h.way); int4* const to = reinterpret_cast<int4*>(&v);
@@ -70,16 +88,16 @@ struct WideStep : Steps<WideStep> {
         for (int i = 0; i < 5; i++) to[i] = __ldg(p + i); }
         const int tiles = (h.rows + A.rows - 1) >> lt, column = piece < tiles ? 0 : piece / tiles, row0 = (piece - column * tiles) << lt;
         rows = min(A.rows, h.rows - row0); shape(v.inputs, v.outputs, column * A.outputs, v.matrix);
-        from_a = reinterpret_cast<const float4*>(values(h.from) + v.from); from_z = reinterpret_cast<const float4*>(v.masses); to = values(h.b) + v.to; weighed = h.token >= 0;
+        from_a = reinterpret_cast<const float4*>(values(h.from, v.from)); from_z = reinterpret_cast<const float4*>(v.masses); to = values(h.to, v.to); weighed = h.token >= 0;
         if (tid < A.rows) {
-            const int q = tid >= rows ? 0 : h.mine < 0 ? row0 + tid : __ldg(A.lists + h.mine + 1 + row0 + tid), e = __ldg(v.first + q);
-            sQ[tid] = make_int2(e, q); sC[tid] = tid < rows ? __ldg(v.first + q + 1) - e : 0; sM[tid] = ordered(LOW);
+            const int q = tid >= rows ? 0 : h.mine < 0 ? row0 + tid : __ldg(A.lists + h.mine + 1 + row0 + tid) & (FIRST - 1), e = __ldg(v.first + q);
+            sQ[tid] = make_int2(e, row0 + tid); sC[tid] = tid < rows ? __ldg(v.first + q + 1) - e : 0; sM[tid] = ordered(LOW);
         }
-        if (h.other >= 0 && tid < MANY / 32) sH[tid] = 0;
+        if (h.other >= 0 && tid < MANY / 32) there.bits[tid] = 0;
         if (weighed) for (int k = 4 * tid; k < v.inputs; k += 4 * NT) store4(sZ + k, logp4(across4(v.probs + h.token + k * v.step, (int)v.step)));
         copy_parameters();
         __syncthreads();
-        if (h.other >= 0 && tid < LIST) { const int n = __ldg(A.lists + h.other); if (tid < n) { const int q = __ldg(A.lists + h.other + 1 + tid); atomicOr(sH + (q >> 5), 1u << (q & 31)); } }
+        if (h.other >= 0) there.put(A.lists + h.other, tid);
         int most = 0;
 #pragma unroll 4
         for (int r = 0; r < A.rows; r++) most = max(most, sC[r]);
@@ -88,8 +106,8 @@ struct WideStep : Steps<WideStep> {
             const int r = j & (A.rows - 1), x = j >> lt;
             if (x >= sC[r]) continue;
             const int e = __ldg(v.edges + sQ[r].x + x), q = (unsigned)e >> 16, set = e & 0xffff;
-            const bool on = (h.other < 0 || sH[q >> 5] >> (q & 31) & 1) && (h.token < 0 || __ldg(A.member + (long)set * A.words + (h.sign >> 5)) >> (h.sign & 31) & 1);
-            sE[r * A.edges + x] = on ? make_int2((int)((long)q * v.inputs >> 2), h.token < 0 ? (int)((long)set * v.inputs >> 2) : NONE) : make_int2(NONE, NONE);
+            const bool on = (h.other < 0 || there.has(q)) && (h.token < 0 || __ldg(A.member + (long)set * A.words + (h.sign >> 5)) >> (h.sign & 31) & 1);
+            sE[r * A.edges + x] = on ? make_int2((int)((long)(h.packed ? there.of(q) : q) * v.inputs >> 2), h.token < 0 ? (int)((long)set * v.inputs >> 2) : NONE) : make_int2(NONE, NONE);
         }
         share(most);
         __syncthreads();
@@ -98,18 +116,10 @@ struct WideStep : Steps<WideStep> {
 
 // A target's steps, each a warp's parts or signs, for some latents
 struct WideAsked {
-    const WideArgs& A; const SweepArgs& Q; const int tid, lane, w; AskedT a; int* sP; unsigned* sA; unsigned* sB; float* sW;
+    const WideArgs& A; const SweepArgs& Q; const int tid, lane, w; AskedT a; const Places above, below; float* const sW; int* const sP;     // (its columns, and the next ones; the steps of the warps' parts that count)
     int r, k0, k, turn, first, many, set; bool on;
-    static constexpr int own() { return 4 * TOLD + 2 * MANY / 8 + 4 * WARPS + 64; }
-    __device__ WideAsked(const WideArgs& A, const SweepArgs& Q, char* raw, int tid) : A(A), Q(Q), tid(tid), lane(tid & 31), w(tid >> 5) {
-        sP = reinterpret_cast<int*>(raw); sA = reinterpret_cast<unsigned*>(raw + 4 * TOLD); sB = sA + MANY / 32; sW = reinterpret_cast<float*>(sB + MANY / 32);
-    }
-    __device__ __forceinline__ static bool has(const unsigned* bits, int q) { return bits[q >> 5] >> (q & 31) & 1; }
-    __device__ __forceinline__ void put(unsigned* bits, int list) const {
-        if (list < 0 || tid >= LIST) return;
-        const int n = __ldg(A.lists + list);
-        if (tid < n) { const int q = __ldg(A.lists + list + 1 + tid); atomicOr(bits + (q >> 5), 1u << (q & 31)); }
-    }
+    static constexpr int own() { return 2 * Places::BYTES + 4 * WARPS + 4 * PART * WARPS + 64; }
+    __device__ WideAsked(const WideArgs& A, const SweepArgs& Q, char* raw, int tid) : A(A), Q(Q), tid(tid), lane(tid & 31), w(tid >> 5), above(raw), below(raw + Places::BYTES), sW(reinterpret_cast<float*>(raw + 2 * Places::BYTES)), sP(reinterpret_cast<int*>(sW + WARPS)) {}
     __device__ __forceinline__ void fetch(int target, int phase, int piece) {
         r = target; const int4* const p = reinterpret_cast<const int4*>(Q.asked + (long)r * TOLD); int4* const to = reinterpret_cast<int4*>(&a);
 #pragma unroll
@@ -119,9 +129,10 @@ struct WideAsked {
             const int i = WARPS * turn + w; const int* const p = A.own - 1 - a.part0 + 3 * i;
             if (i < a.parts) { set = __ldg(p); first = __ldg(p + 1); many = __ldg(p + 2); on = true; }
         } else if (phase == PARTS) {
-            if (tid < MANY / 32) { sA[tid] = a.mine < 0 ? ~0u : 0u; sB[tid] = a.other < 0 ? ~0u : 0u; }
+            if (tid < MANY / 32) { above.bits[tid] = a.mine < 0 ? ~0u : 0u; below.bits[tid] = a.other < 0 ? ~0u : 0u; }
             __syncthreads();
-            put(sA, a.mine); put(sB, a.other);
+            if (a.mine >= 0) above.put(A.lists + a.mine, tid);
+            if (a.other >= 0) below.put(A.lists + a.other, tid);
             const int i = WARPS * turn + w;
             if (i < a.parts) {
                 const int4 x = __ldg(A.parts + a.part0 + i); set = x.x; first = x.y; many = x.z;
@@ -136,24 +147,39 @@ struct WideAsked {
         }
         __syncthreads();
     }
-    // what stands beside `many` steps of the automaton from `steps` on, for the lane's latents; ALL: those between columns that count alone
-    template <bool ALL> __device__ __forceinline__ float4 beside(const int* steps) const {
+    // a part's steps, all the automaton takes across the variable by its class set: those between columns that count, by the rows of these, one after the other
+    __device__ __forceinline__ void steps_that_count() {
+        static_assert(PART <= 32);
+        if (!on) return;
+        const int e = lane < many ? __ldg(A.part_steps + first + lane) : 0; int q = e & 0xffff, q1 = (unsigned)e >> 16;
+        const bool is = lane < many && above.has(q) && below.has(q1); const unsigned live = __ballot_sync(FULL, is);
+        if (is) {
+            if (a.packed[0]) q = above.of(q);
+            if (a.packed[1]) q1 = below.of(q1);
+            sP[PART * w + __popc(live & ((1u << lane) - 1))] = q | q1 << 16;
+        }
+        many = __popc(live);
+        __syncwarp();
+    }
+    // what stands beside `many` steps of the automaton from `steps` on ({row above | row below << 16}; HERE: in shared memory), for the lane's latents
+    template <bool HERE> __device__ __forceinline__ float4 beside(const int* steps) const {
         const bool mine = on && k < a.N; Acc4 v; v.clear();
-        const float* const above = reinterpret_cast<const float*>(a.above) + k; const float* const below = reinterpret_cast<const float*>(a.below) + k;
+        const float* const x0 = reinterpret_cast<const float*>(a.above) + k; const float* const y0 = reinterpret_cast<const float*>(a.below) + k;
         for (int j = 0; mine && j < many; j += 8) {
             int e[8]; float4 x[8], y[8];
 #pragma unroll
-            for (int u = 0; u < 8; u++) e[u] = j + u < many ? __ldg(steps + j + u) : -1;
+            for (int u = 0; u < 8; u++) e[u] = j + u < many ? HERE ? steps[j + u] : __ldg(steps + j + u) : -1;
 #pragma unroll
-            for (int u = 0; u < 8; u++) { const int q = e[u] & 0xffff, q1 = (unsigned)e[u] >> 16; const bool is = e[u] >= 0 && (!ALL || has(sA, q) && has(sB, q1)); x[u] = is ? load4(above + (long)q * a.N) : all4(NEG); y[u] = is ? load4(below + (long)q1 * a.N) : all4(0.f); }
+            for (int u = 0; u < 8; u++) { const bool is = j + u < many; x[u] = is ? load4(x0 + (long)(e[u] & 0xffff) * a.N) : all4(NEG); y[u] = is ? load4(y0 + (long)((unsigned)e[u] >> 16) * a.N) : all4(0.f); }
 #pragma unroll
             for (int h = 0; h < 8; h += 4) { const float4 z[4] = {add4(x[h], y[h]), add4(x[h + 1], y[h + 1]), add4(x[h + 2], y[h + 2]), add4(x[h + 3], y[h + 3])}; v.add(z); }
         }
         return mine ? v.log() : all4(NEG);
     }
     // of the parts, their vectors; and what they are of p(evidence, constraint)
-    __device__ __forceinline__ void parts(int piece) const {
-        const bool mine = on && k < a.N; const float4 y = a.part0 < 0 ? beside<false>(A.own + first) : beside<true>(A.part_steps + first); Acc all; all.clear();
+    __device__ __forceinline__ void parts(int piece) {
+        if (a.part0 >= 0) steps_that_count();
+        const bool mine = on && k < a.N; const float4 y = a.part0 < 0 ? beside<false>(A.own + first) : beside<true>(sP + PART * w); Acc all; all.clear();
         if (k < a.N) {
             if (a.entry >= 0 && a.own < 0 && WARPS * turn + w < a.parts) store4(Q.moved + a.scratch + (long)(WARPS * turn + w) * a.N + k, y);
             const float* const weight = reinterpret_cast<const float*>(a.weight);
@@ -217,7 +243,7 @@ __global__ void __launch_bounds__(NT, 2) pf_wide_kernel(const WideArgs A, const 
         s.head(k);
         if (s.h.way >= 0) { s.fetch(); s.wait(s.h.level, s.h.before); s.run(); }
         else {
-            t.fetch(s.h.b, s.h.way, s.piece); s.wait(s.h.level, s.h.before);
+            t.fetch(s.h.to, s.h.way, s.piece); s.wait(s.h.level, s.h.before);
             if (s.h.way == PARTS) t.parts(s.piece); else if (s.h.way == SIGNS_OF) t.signs(); else if (s.h.way == WAYS_OF) t.ways(); else t.close(s.piece);
         }
         s.tell_done();
@@ -262,13 +288,18 @@ struct Table : Columns {
         std::vector<int> size(W + 1), by(sets + 1), many(signs + 1), all_parts, part_steps, sign_first, sign_parts; std::vector<std::array<int, 2>> own;
         for (int t = 0; t < n; t++) {
             const int* const a = &first[0][(int64_t)t * (W + 1)]; int* const b = &first[1][(int64_t)t * (W + 1)]; const int e0 = a[0], e1 = a[W];
+            if (t && e0 == a[-(W + 1)] && e1 == a[-1]) {
+                std::copy(b - (W + 1), b, b); for (int k : {0, 1}) most[k][t] = most[k][t - 1];
+                part0.push_back(part0.back()); parts.push_back(parts.back()); signs0.push_back(signs0.back());
+                continue;
+            }
             std::fill(size.begin(), size.end(), 0);
             for (int e = e0; e < e1; e++) size[edges[0][e] >> 16]++;
             b[0] = e0;
             for (int q = 0; q < W; q++) { b[q + 1] = b[q] + size[q]; most[1][t] = std::max(most[1][t], size[q]); most[0][t] = std::max(most[0][t], a[q + 1] - a[q]); size[q] = b[q]; }
             for (int q = 0; q < W; q++) for (int e = a[q]; e < a[q + 1]; e++) edges[1][size[edges[0][e] >> 16]++] = q << 16 | (edges[0][e] & 0xffff);
-            if (t) {                                                     // (as the last variable's: most are)
-                const int* const z = a - (W + 1); bool same = e1 - e0 == a[0] - z[0] && std::equal(edges[0].begin() + e0, edges[0].begin() + e1, edges[0].begin() + z[0]);
+            if (t) {                                                     // (as the last variable's: most are; those may be its own steps: `..queries.automaton.column_steps`)
+                const int* const z = a - (W + 1); bool same = e0 != z[0] && e1 - e0 == a[0] - z[0] && std::equal(edges[0].begin() + e0, edges[0].begin() + e1, edges[0].begin() + z[0]);
                 for (int q = 0; same && q <= W; q++) same = a[q] - e0 == z[q] - z[0];
                 if (same) { part0.push_back(part0.back()); parts.push_back(parts.back()); signs0.push_back(signs0.back()); continue; }
             }
@@ -289,10 +320,10 @@ struct Table : Columns {
             sign_parts.resize(z0 + many[signs]);
             for (const auto& [p, k] : own) for (int i : of[k]) sign_parts[z0 + many[i]++] = p;
         }
-        auto put = [&](auto& v) { using T = typename std::decay_t<decltype(v)>::value_type; static_assert(sizeof(T) == 4); return torch::from_blob(v.data(), {(int64_t)v.size()}, torch::kInt).to(dev); };
-        for (int k : {0, 1}) { d_first[k] = put(first[k]); d_edges[k] = put(edges[k]); }
-        d_member = put(member); d_parts = put(all_parts); d_part_steps = put(part_steps); d_sign_first = put(sign_first); d_sign_parts = put(sign_parts);
-        d_sign = sign1.to(dev); d_ptr = ptr.to(dev); d_items = items.to(dev);
+        Parcel p;
+        for (int k : {0, 1}) { p.add(d_first[k], first[k]); p.add(d_edges[k], edges[k]); }
+        p.add(d_member, member); p.add(d_parts, all_parts); p.add(d_part_steps, part_steps); p.add(d_sign_first, sign_first); p.add(d_sign_parts, sign_parts); p.add(d_sign, sign1); p.add(d_ptr, ptr); p.add(d_items, items);
+        p.send(dev);
     }
     int next(int t, int sign, int q) const { return place[(int64_t)(t + 1) * S + after[(int64_t)sign * S + state[(int64_t)t * W + q]]]; }
 };
@@ -300,12 +331,13 @@ struct Table : Columns {
 // A session's questions of any kind
 struct Wide : Sweep {
     std::shared_ptr<const Table> t;
-    torch::Tensor values, blank, ways;                                   // the last question's samples' [samples][size], those with nothing observed [size]; `WideArgs::ways`
-    std::vector<int64_t> above_at, below_at; int64_t size = 0;           // where a level's values begin among a sample's, floats
+    torch::Tensor values, blank, ways;                                   // the last question's samples', those with nothing observed [size]; `WideArgs::ways`
+    std::vector<int64_t> above_at, below_at; int64_t size = 0;           // where a level's values begin among those with nothing observed, floats
+    Rooms rooms;                                                         // where the samples' are [ways][B], a row a column
     std::vector<Few> front, back, over, under; std::vector<int> far;     // the columns a sample's strings can be at, by what is before a boundary, as far as boundary `far`, and by what is after [n + 1][B]; those the values are there for
     std::vector<int> highs, lows; int blank_high = 0, blank_low = 0;     // above: up to level `high` of a sample, below: from `low` on; with nothing observed
     int levels = 0, steps = 0; double work = 0;                          // the last question's, for tests
-    void forget() { Sweep::forget(); values = blank = ways = torch::Tensor(); size = 0; }
+    void forget() { Sweep::forget(); values = blank = ways = torch::Tensor(); size = 0; rooms.clear(0); }
     std::optional<Answer> answer(const torch::Tensor& data, const torch::Tensor& missing, const torch::Tensor& asked, const std::vector<torch::Tensor>& tokens, torch::Tensor cand, bool whole);
 
     void places() {
@@ -367,7 +399,7 @@ struct WideQuestion : Question {
         if (!same) { w.front.assign((n + 1) * B, Few{}); w.back.assign((n + 1) * B, Few{}); w.far.assign(B, 0); }
         far.assign(B, R ? 0 : n);
         for (const auto& [g, ts] : targets) for (const Target& o : ts) far[o.b] = std::max(far[o.b], o.t + 1);
-        fits = B == w.B && w.values.defined(); live1.resize((n + 1) * B); one.assign(B, n); other.assign(B, -1); seen0.assign(B, n); seen1.assign(B, -1);
+        fits = B == w.B && !w.rooms.worn(); live1.resize((n + 1) * B); one.assign(B, n); other.assign(B, -1); seen0.assign(B, n); seen1.assign(B, -1);
         for (int64_t b = 0; b < B; b++) {
             const int64_t* const y = x.data() + b * n; const int64_t* const z = same ? w.seen.data() + b * n : nullptr;
             int a = 0, c = n - 1;
@@ -388,17 +420,33 @@ struct WideQuestion : Question {
     }
 
     // ---- what is to be made, and after which level
-    std::vector<WideT> made, works; std::vector<int> from_level; std::vector<int> lists_at; std::vector<uint16_t> lists;       // (lists_at [n + 1][B]: where a list begins; -1: all; -2: not told yet)
-    std::vector<Target> asks1; std::vector<int> ready; std::vector<std::array<char, 2>> own;                                        // the targets in the groups' order; after which level a target's two sides are there; whether these are the sample's own
+    Rooms rooms;                                                         // (as `Wide` has them once this question is answered)
+    struct Step { WideT t; int64_t b; };                                 // (b: the sample; -1: none)
+    struct Side { int list, packed; };                                   // the columns of some values that count, a list (-1: all); whether a row is one of these, in order (else one of every column)
+    std::vector<Step> made; std::vector<WideT> works; std::vector<int> from_level; std::vector<int> lists_at; std::vector<uint16_t> lists;       // (lists_at [n + 1][B]: where a list begins; -1: all; -2: not told yet)
+    std::vector<Target> asks1; std::vector<int> ready; std::vector<std::array<char, 2>> own; std::vector<std::array<Side, 2>> sides;               // the targets in the groups' order; after which level a target's two sides are there; whether these are the sample's own; their columns
     std::vector<int> highs, lows; int blank_high = 0, blank_low = 0, levels = 0;                                                   // (what is there after it)
+    int list(const Few& q) { const int at = lists.size(); lists.push_back(q.size); for (int i = 0; i < q.size; i++) lists.push_back(q.at[i] | (!i || q.at[i - 1] >> 5 != q.at[i] >> 5 ? FIRST : 0)); return at; }
     int list_of(int l, int64_t b) {
         int& at = lists_at[l * B + b];
-        if (at == -2) { const Few& q = live_at(l, b); at = -1; if (q.size >= 0) { at = lists.size(); lists.push_back(q.size); lists.insert(lists.end(), q.at.begin(), q.at.begin() + q.size); } }
+        if (at == -2) { const Few& q = live_at(l, b); at = q.size >= 0 ? list(q) : -1; }
         return at;
     }
-    void add(int way, int64_t b, int64_t from, int rows, int token, int sign, int level, int mine, int other1) { made.push_back({way, (int)b, (int)from, rows, token, sign, level, 0, 0, mine, other1, 0}); levels = std::max(levels, level); }
+    // Which columns of some values count, and whether these are packed: with nothing observed (all are there), as a sample's are made here, and as they were kept (of the columns they were made of, of which
+    // some may not count any more: nothing comes of these)
+    Side side_of(int l, int64_t b, bool mine) { const int at = list_of(l, b); return {at, mine && at >= 0}; }
+    Side side_kept(int way1, int64_t b) {
+        const Few& q = (way1 >= n ? w.over : w.under)[(int64_t)(way1 % n) * B + b];
+        if (q.size < 0) return {list_of(way1 % n, b), 0};
+        if (q == live_at(way1 % n, b)) return {list_of(way1 % n, b), 1};
+        return {list(q), 1};
+    }
+    int width_of(int way1) const { const Level& v = h.levels[way1 % n]; return way1 >= n ? v.N : v.M; }                             // (the latents a level's values are of)
+    int take(int way1, int64_t b, int rows) { const int64_t i = (int64_t)way1 * B + b; return rooms.take(i, Rooms::units(rows, width_of(way1))); }
+    void add(int way, int64_t b, int to, int from, int rows, int token, int sign, int level, int mine, Side other1) { made.push_back({{way, to, from, rows, token, sign, level, 0, 0, mine, other1.list, other1.packed}, b}); levels = std::max(levels, level); }
     void plan() {
         lists_at.assign((n + 1) * B, -2); std::vector<int> lo(B, n), hi(B, -1);
+        if (fits) rooms = w.rooms; else rooms.clear((int64_t)2 * n * B);
         for (auto& [g, ts] : targets) for (const Target& o : ts) { asks1.push_back(o); lo[o.b] = std::min(lo[o.b], o.t); hi[o.b] = std::max(hi[o.b], o.t); }
         highs.resize(B); lows.resize(B); std::vector<int> start_high(B), start_low(B); int want_high = 0, want_low = n;
         for (int64_t b = 0; b < B; b++) {
@@ -423,16 +471,22 @@ struct WideQuestion : Question {
         // with nothing observed; then the samples', from theirs or their own
         blank_high = std::max(w.blank_high, want_high); blank_low = std::min(w.blank_low, want_low);
         auto when_high = [&](int l) { return std::max(l - w.blank_high, 0); }; auto when_low = [&](int l) { return std::max(w.blank_low - l, 0); };
-        for (int l = w.blank_high + 1; l <= blank_high; l++) add(n + l, -1, -1, t.width[l], -1, 0, when_high(l), -1, -1);
-        for (int l = w.blank_low - 1; l >= blank_low; l--) add(l, -1, -1, t.width[l], -1, 0, when_low(l), -1, -1);
+        for (int l = w.blank_high + 1; l <= blank_high; l++) add(n + l, -1, -1, -1, t.width[l], -1, 0, when_high(l), -1, {-1, 0});
+        for (int l = w.blank_low - 1; l >= blank_low; l--) add(l, -1, -1, -1, t.width[l], -1, 0, when_low(l), -1, {-1, 0});
         auto rows = [&](int l, int64_t b) { const int k = live_at(l, b).size; return k < 0 ? t.width[l] : k; };
         for (int64_t b = 0; b < B; b++) if (hi[b] >= 0) {
             const int s0 = start_high[b], s1 = start_low[b], w0 = s0 == seen0[b] ? when_high(s0) : 0, w1 = s1 == seen1[b] + 1 ? when_low(s1) : 0;
-            for (int l = s0 + 1; l <= hi[b]; l++) add(n + l, b, l - 1 <= seen0[b] ? -1 : b, rows(l, b), x[b * n + l - 1], sign_of(b, l - 1), w0 + l - s0, list_of(l, b), list_of(l - 1, b));
-            for (int l = s1 - 1; l > lo[b]; l--) add(l, b, l + 1 > seen1[b] ? -1 : b, rows(l, b), x[b * n + l], sign_of(b, l), w1 + s1 - l, list_of(l, b), list_of(l + 1, b));
+            // a level from the one before: the sample's own, kept or made here, or with nothing observed
+            auto make = [&](int way1, int way0, int l0, bool mine, bool kept, int variable, int level) {
+                const int at = mine ? rooms.of[(int64_t)way0 * B + b].at : -1; const Side of = mine && kept ? side_kept(way0, b) : side_of(l0, b, mine); const int l = way1 % n, many = rows(l, b);
+                add(way1, b, take(way1, b, many), at, many, x[b * n + variable], sign_of(b, variable), level, list_of(l, b), of);
+            };
+            for (int l = s0 + 1; l <= hi[b]; l++) make(n + l, n + l - 1, l - 1, l - 1 > seen0[b], l == s0 + 1, l - 1, w0 + l - s0);
+            for (int l = s1 - 1; l > lo[b]; l--) make(l, l + 1, l + 1, l + 1 <= seen1[b], l == s1 - 1, l, w1 + s1 - l);
         }
         for (const Target& o : asks1) {
             const int l = o.t, s0 = start_high[o.b], s1 = start_low[o.b]; const bool above = l > seen0[o.b], below = l + 1 <= seen1[o.b];
+            sides.push_back({above && l <= s0 ? side_kept(n + l, o.b) : side_of(l, o.b, above), below && l + 1 >= s1 ? side_kept(l + 1, o.b) : side_of(l + 1, o.b, below)});
             const int a = !above ? when_high(l) : l > s0 ? (s0 == seen0[o.b] ? when_high(s0) : 0) + l - s0 : 0, z = !below ? when_low(l + 1) : l + 1 < s1 ? (s1 == seen1[o.b] + 1 ? when_low(s1) : 0) + s1 - l - 1 : 0;
             ready.push_back(std::max(a, z)); own.push_back({above, below});
         }
@@ -444,14 +498,20 @@ struct WideQuestion : Question {
     static int eights(int k) { return (k + WARPS - 1) / WARPS; }
     std::vector<int> vectors, own_at, own1, parts0, parts1;              // by target: how many vectors, its ways among `own1` (`WideArgs::own`; -1: a vector a sign); its first part, as it is told, how many
     std::vector<int> way, last_of, next_of, first_of; int64_t sorting = 0;                                                         // (scratch: a sign's way; by way the last step it took, and what it became then, its first sign's number)
+    // The row of a column of one side of a target
+    int row_of(const Side& of, int q) const {
+        if (!of.packed) return q;
+        const uint16_t* const at = lists.data() + of.list + 1; return std::lower_bound(at, at + at[-1], q, [](int e, int q1) { return (e & (FIRST - 1)) < q1; }) - at;
+    }
     // The ways of a target, where few steps lead on: signs that take the same ones are of one
-    void ways_of(const Target& o) {
+    void ways_of(const Target& o, const std::array<Side, 2>& of) {
         const Few& from = live_at(o.t, o.b); const Few& to = live_at(o.t + 1, o.b); const int64_t base = (int64_t)o.t * (W + 1); vectors.push_back(f.signs); own_at.push_back(-1); map_of.push_back(0); parts0.push_back(t.part0[o.t]); parts1.push_back(t.parts[o.t]);
         if (from.size < 0) return;
         std::vector<std::array<int, 3>> takes; int64_t many = 0;         // {the step, as a part's; its class set; its number: at the end several sets lead on alike}
         for (int i = 0; i < from.size; i++) for (int e = t.first[0][base + from.at[i]]; e < t.first[0][base + from.at[i] + 1]; e++) {
-            const int q = t.edges[0][e] >> 16, set = t.edges[0][e] & 0xffff, step = from.at[i] | q << 16;
+            const int q = t.edges[0][e] >> 16, set = t.edges[0][e] & 0xffff;
             if (to.size >= 0 && !std::binary_search(to.at.begin(), to.at.begin() + to.size, (uint16_t)q)) continue;
+            const int step = row_of(of[0], from.at[i]) | row_of(of[1], q) << 16;
             if ((many += t.signs_of[set].size()) + sorting > FEW_WAYS) return;
             takes.push_back({step, set, takes.empty() ? 0 : takes.back()[2] + (takes.back()[0] != step)});
         }
@@ -482,31 +542,31 @@ struct WideQuestion : Question {
     int pieces(int phase, int r) const { return phase == PARTS ? across * eights(R ? parts1[r] : t.parts[asks1[r].t]) : phase != CLOSE || across > 1 && R ? std::max<int>(phase == CLOSE, across * eights(vectors[r])) : 1; }
     // by level; false: it is too much
     bool measure() {
-        for (const Target& o : asks1) { latents = std::max(latents, h.levels[o.t].N); if (R) ways_of(o); parts_most = std::max(parts_most, R ? parts1.back() : t.parts[o.t]); }
+        for (size_t r = 0; r < asks1.size(); r++) { const Target& o = asks1[r]; latents = std::max(latents, h.levels[o.t].N); if (R) ways_of(o, sides[r]); parts_most = std::max(parts_most, R ? parts1.back() : t.parts[o.t]); }
         for (size_t r = 0; r < vectors.size(); r++) if (own_at[r] < 0) scratch += (int64_t)t.parts[asks1[r].t] * h.levels[asks1[r].t].N;
         across = (latents + WIDE - 1) / WIDE; wide = WIDE; blocks = std::max(2, across * eights(parts_most));                              // (.. so that there is room for what they leave of p(evidence, constraint))
         for (size_t r = 0; r < asks1.size(); r++) {
             const bool signs = R && own_at[r] < 0;                       // (from its parts' vectors)
-            add(PARTS, r, 0, 0, 0, 0, ready[r] + 1, 0, 0);
-            if (R) add(signs ? SIGNS_OF : WAYS_OF, r, 0, 0, 0, 0, ready[r] + (signs ? 2 : 1), 0, 0);
-            add(CLOSE, r, 0, 0, 0, 0, ready[r] + (signs ? 3 : 2), 0, 0);
+            add(PARTS, -1, r, 0, 0, 0, 0, ready[r] + 1, 0, {});
+            if (R) add(signs ? SIGNS_OF : WAYS_OF, -1, r, 0, 0, 0, 0, ready[r] + (signs ? 2 : 1), 0, {});
+            add(CLOSE, -1, r, 0, 0, 0, 0, ready[r] + (signs ? 3 : 2), 0, {});
         }
         from_level.assign(levels + 1, 0);
-        for (const WideT& m : made) from_level[m.level]++;
+        for (const Step& m : made) from_level[m.t.level]++;
         for (int l = 0; l < levels; l++) from_level[l + 1] += from_level[l];
         works.resize(made.size()); std::vector<int> place1 = from_level;
-        for (const WideT& m : made) works[place1[m.level - 1]++] = m;
+        for (const Step& m : made) works[place1[m.t.level - 1]++] = m.t;
         cut.begin(K);
         for (int l = 0; l < levels; l++) {
             for (int i = from_level[l]; i < from_level[l + 1]; i++) {
                 const WideT& m = works[i];
-                if (m.way < 0) { cut.add_steps(pieces(m.way, m.b)); continue; }
+                if (m.way < 0) { cut.add_steps(pieces(m.way, m.to)); continue; }
                 const Level& v = h.levels[m.way % n]; const bool down = m.way >= n; const int in = down ? v.M : v.N, out = down ? v.N : v.M;
                 cut.add_sum(in, out, m.rows); cut.edges = std::max(cut.edges, down ? t.most[1][m.way - n - 1] : t.most[0][m.way]); work += (double)m.rows * in * out;
             }
             cut.level();
         }
-        double bytes = 4. * (B + 1) * w.size + 4. * scratch;
+        double bytes = 4. * w.size + 4. * UNIT * rooms.taken + 4. * scratch;
         for (size_t r = 0; r < vectors.size(); r++) bytes += 8. * vectors[r] * h.levels[asks1[r].t].N;
         return bytes <= s.room && work <= s.large;
     }
@@ -518,7 +578,7 @@ struct WideQuestion : Question {
             const int begun = steps; const int before1 = ending, level1 = count_of;
             for (int i = from_level[l]; i < from_level[l + 1]; i++) {
                 WideT m = works[i]; const Level& v = h.levels[m.way < 0 ? 0 : m.way % n];
-                const int many = m.way < 0 ? pieces(m.way, m.b) : cut.steps_of(m.rows, m.way >= n ? v.N : v.M);
+                const int many = m.way < 0 ? pieces(m.way, m.to) : cut.steps_of(m.rows, m.way >= n ? v.N : v.M);
                 if (!many) continue;
                 m.level = level1; m.before = before1; m.first = steps; steps += many; works[k++] = m;
             }
@@ -529,7 +589,10 @@ struct WideQuestion : Question {
     }
     void allocate_wide() {
         if (!w.blank.defined()) w.begin();
-        if (!fits) { w.B = 0; w.values = torch::Tensor(); w.values = torch::empty({B * w.size}, s.f32()); }
+        w.B = 0;                                                         // (what is kept counts again when this question is answered)
+        int64_t first = 0;                                               // (at first four rows a level)
+        for (int l = 0; l < n; l++) first += Rooms::units(4, width_of(l));
+        rooms.grow(w.values, fits ? w.rooms.taken : 0, std::min<int64_t>(first * B, (int64_t)(s.room / (8. * UNIT))), s.f32());
     }
 
     // ---- the targets
@@ -541,9 +604,10 @@ struct WideQuestion : Question {
         const float* const all = w.blank.const_data_ptr<float>(); const float* const mine = w.values.const_data_ptr<float>(); int64_t used = 0; size_t r = 0;
         auto tell1 = [&](const Target& o, int64_t entry, int64_t to) {
             const Level& v = h.levels[o.t]; const int64_t y = x[o.b * n + o.t]; AskedT a{};
-            a.above = (long long)((own[r][0] ? mine + o.b * w.size : all) + w.above_at[o.t]); a.below = (long long)((own[r][1] ? mine + o.b * w.size : all) + w.below_at[o.t + 1]);
+            auto values = [&](int k, int way1, int64_t free) { return (long long)(own[r][k] ? mine + (int64_t)rooms.of[(int64_t)way1 * B + o.b].at * UNIT : all + free); };
+            a.above = values(0, n + o.t, w.above_at[o.t]); a.below = values(1, o.t + 1, w.below_at[o.t + 1]); a.packed[0] = sides[r][0].packed; a.packed[1] = sides[r][1].packed;
             a.weight = (long long)(y >= 0 ? rd<float>(s.probs[v.layer]) + v.at + y : s.masses_of(o.t)); a.stride = v.step; a.token = y; a.sign = y >= 0 ? f.sign[h.kind[y]] : 0; a.N = v.N;
-            a.part0 = R ? parts0[r] : t.part0[o.t]; a.parts = R ? parts1[r] : t.parts[o.t]; a.mine = list_of(o.t, o.b); a.other = list_of(o.t + 1, o.b); a.scratch = used; a.to = to; a.entry = entry; a.row = o.row; a.signs0 = t.signs0[o.t]; a.vectors = R ? vectors[r] : 0; a.own = R ? own_at[r] : -1;
+            a.part0 = R ? parts0[r] : t.part0[o.t]; a.parts = R ? parts1[r] : t.parts[o.t]; a.mine = sides[r][0].list; a.other = sides[r][1].list; a.scratch = used; a.to = to; a.entry = entry; a.row = o.row; a.signs0 = t.signs0[o.t]; a.vectors = R ? vectors[r] : 0; a.own = R ? own_at[r] : -1;
             if (R && a.own < 0) used += (int64_t)a.parts * v.N;
             told1.push_back(a); r++;
         };
@@ -573,7 +637,7 @@ struct WideQuestion : Question {
         if (across > 1 && entries) TORCH_CHECK(cudaMemsetAsync(S.peak, 0x80, 4 * entries, stream) == cudaSuccess, "a chain's vectors");              // (as `ordered` numbers: less than any)
         S.G = cut.G;
         WideArgs A{{w.values.data_ptr<float>(), const_cast<int*>(told2) + a_done, steps, count_of, ending, cut.tile, cut.inputs, cut.outputs, cut.edges, cut.kept, (int)cut.G},
-                   reinterpret_cast<const WideT*>(told2), told2 + a_work, reinterpret_cast<const WayT*>(w.ways.const_data_ptr()), reinterpret_cast<const unsigned short*>(told2 + a_lists), w.blank.data_ptr<float>(), w.size,
+                   reinterpret_cast<const WideT*>(told2), told2 + a_work, reinterpret_cast<const WayT*>(w.ways.const_data_ptr()), reinterpret_cast<const unsigned short*>(told2 + a_lists), w.blank.data_ptr<float>(),
                    reinterpret_cast<const unsigned*>(rd<int>(t.d_member)), reinterpret_cast<const int4*>(rd<int>(t.d_parts)), rd<int>(t.d_part_steps), rd<int>(t.d_sign_first), rd<int>(t.d_sign_parts), told2 + a_own, t.words};
         void* args[] = {&A, &S};
         const cudaError_t e = cudaLaunchCooperativeKernel(reinterpret_cast<const void*>(pf_wide_kernel), dim3(cut.G), dim3(NT), args, cut.smem, stream);
@@ -581,7 +645,8 @@ struct WideQuestion : Question {
     }
     void keep_wide() {
         if (!fits) { w.over.assign(n * B, Few{}); w.under.assign(n * B, Few{}); }
-        for (const WideT& m : made) if (m.way >= 0 && m.b >= 0) (m.way >= n ? w.over : w.under)[(int64_t)(m.way % n) * B + m.b] = live_at(m.way % n, m.b);
+        for (const Step& m : made) if (m.b >= 0) (m.t.way >= n ? w.over : w.under)[(int64_t)(m.t.way % n) * B + m.b] = live_at(m.t.way % n, m.b);
+        w.rooms = std::move(rooms);
         w.highs = highs; w.lows = lows; w.blank_high = blank_high; w.blank_low = blank_low; w.held = std::move(x); w.B = B;
     }
 };
@@ -595,8 +660,8 @@ std::optional<Sweep::Answer> Wide::answer(const torch::Tensor& data, const torch
     q.find(); q.plan();
     if (!q.measure() || !q.divide_steps()) return std::nullopt;
     q.allocate_wide(); q.ask_wide();
-    q.launches(std::move(cand), whole); q.keep_wide();
-    return q.score(tokens);
+    q.launches(std::move(cand), whole, tokens); q.keep_wide();
+    return q.score();
 }
 
 }  // namespace

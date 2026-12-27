@@ -34,6 +34,56 @@ def bfs_order(delta, initial):
 
 
 @njit(cache = True)
+def reached_moves(delta, accept, initial, n, most):
+    """
+    What a complete DFA does in ``n`` tokens: ``(states int32 [R], ptr int64 [R + 1], classes int32, to int32)`` -- the states that a string of at most ``n`` tokens leads to, as a breadth-first search finds
+    them, and from ``ptr`` on the moves of each, by class in order, to such a state's number; those to a state that never accepts and never leaves itself are left out, and the states only ``n`` tokens
+    lead to have none. Nothing (no states) if that takes a look at more than ``8 most`` entries of the table.
+    """
+    K, C = delta.shape
+    number, gone = np.full(K, -1, dtype = np.int32), np.zeros(K, dtype = np.int8)      # (gone: 0 not looked at, 1 no, 2 yes)
+    states, ptr = np.empty(K, dtype = np.int32), np.zeros(K + 1, dtype = np.int64)
+    classes, to = np.empty(4 * C, dtype = np.int32), np.empty(4 * C, dtype = np.int32)
+    states[0], number[initial], R, done, total, last = initial, 0, 1, 0, 0, -1
+    for _ in range(n):
+        end = R
+        if done == end:
+            break
+        most -= (end - done) * C / 8
+        if most < 0:
+            return states[:0].copy(), ptr[:1].copy(), classes[:0].copy(), to[:0].copy()
+        for i in range(done, end):
+            if total + C > classes.size:
+                more = np.empty(2 * classes.size, dtype = np.int32)
+                more[:total] = classes[:total]
+                also = np.empty(2 * classes.size, dtype = np.int32)
+                also[:total] = to[:total]
+                classes, to = more, also
+            for c in range(C):
+                t = delta[states[i], c]
+                if t == last:                                           # (the state most moves of most states lead to)
+                    continue
+                if gone[t] == 0:
+                    gone[t] = 1 if accept[t] else 2
+                    for k in range(C):
+                        if delta[t, k] != t:
+                            gone[t] = 1
+                            break
+                if gone[t] == 2:
+                    last = t
+                    continue
+                if number[t] < 0:
+                    number[t], states[R] = R, t
+                    R += 1
+                classes[total], to[total] = c, number[t]
+                total += 1
+            ptr[i + 1] = total
+        done = end
+    ptr[done + 1:R + 1] = total
+    return states[:R].copy(), ptr[:R + 1].copy(), classes[:total].copy(), to[:total].copy()
+
+
+@njit(cache = True)
 def _renumbered_rows(delta, order, remap, out, lo, hi):
     C = delta.shape[1]
     for i in range(lo, hi):

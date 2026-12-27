@@ -81,6 +81,18 @@ class PCStructure:
                 counts[info.shape] += 1
         return counts
 
+    def kept(self, name: str, device, make):
+        """What ``make()`` makes of the circuit alone, on a device: once, for all of its constraints. It lives as long as the circuit does, and must not hold it
+        (:func:`analyze_structure`)."""
+        kept = self.__dict__.setdefault("_kept", {}).setdefault(str(device), {})
+        if name not in kept:
+            kept[name] = make()
+        return kept[name]
+
+    def forget(self, device):
+        """Let go of what is :meth:`kept` for a device the circuit has left (what still reads it has it)."""
+        self.__dict__.get("_kept", {}).pop(str(device), None)
+
     def node(self, ns: CircuitNodes) -> NodeInfo:
         """The :class:`NodeInfo` of a node group."""
         for info in self.nodes:

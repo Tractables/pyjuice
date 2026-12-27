@@ -1196,6 +1196,57 @@ def _sparse_table_parallel(moves, row_at, row_len, copies, order, place, K, pad,
 
 
 @njit(cache = True)
+def _reached_rows(moves, row_at, row_len, copies, order, place, K, pad, initial, n, most):
+    """:func:`~.dfa.reached_moves` of a table to come (``place``: :func:`_places`), its states numbered as it stands: nothing after more than ``most`` moves, or as soon as it looks like twice as many (every
+    token yet to come leading on as the last one did)."""
+    number, mask = np.full(order.size, -1, dtype = np.int32), (np.int64(1) << 32) - 1
+    states, ptr = np.empty(order.size, dtype = np.int32), np.zeros(order.size + 1, dtype = np.int64)
+    classes, to = np.empty(1024, dtype = np.int32), np.empty(1024, dtype = np.int32)
+    states[0], number[initial], R, done, total, r = initial, 0, 1, 0, 0, 0
+    before = 0
+    for t in range(n):
+        end = R
+        if done == end:
+            break
+        if total + (n - t) * (total - before) > 2 * most:
+            return states[:0].copy(), ptr[:1].copy(), classes[:0].copy(), to[:0].copy()
+        before = total
+        for i in range(done, end):
+            q = np.int64(order[states[i]])
+            copy = q > K + 1
+            if copy:
+                if not copies.first[r] <= q < copies.first[r + 1]:
+                    r = np.searchsorted(copies.first, q, side = "right") - 1
+                k = (q - copies.first[r]) // copies.u[r]
+                local = copies.row_of[r] + q - copies.first[r] - k * copies.u[r]
+                lo, hi = copies.row_at[local], copies.row_at[local + 1]
+            else:
+                k, lo = np.int64(0), np.int64(row_at[q])
+                hi = lo + row_len[q]
+            if total + hi - lo > most:
+                return states[:0].copy(), ptr[:1].copy(), classes[:0].copy(), to[:0].copy()
+            if total + hi - lo > classes.size:
+                size = max(2 * classes.size, total + hi - lo)
+                more = np.empty(size, dtype = np.int32)
+                more[:total] = classes[:total]
+                also = np.empty(size, dtype = np.int32)
+                also[:total] = to[:total]
+                classes, to = more, also
+            for e in range(lo, hi):
+                t = copy_target(copies, r, k + 1, e) if copy else moves[e] & mask
+                t = place[pad if t == K + 1 else t]
+                if number[t] < 0:
+                    number[t], states[R] = R, t
+                    R += 1
+                classes[total], to[total] = copies.cls[e] if copy else np.int32(moves[e] >> 32), number[t]
+                total += 1
+            ptr[i + 1] = total
+        done = end
+    ptr[done + 1:R + 1] = total
+    return states[:R].copy(), ptr[:R + 1].copy(), classes[:total].copy(), to[:total].copy()
+
+
+@njit(cache = True)
 def _written_moves(moves, row_at, row_len, K):
     """The moves of the first ``K`` states: from which state, of which class, to which, in three arrays."""
     total = 0
@@ -1256,6 +1307,11 @@ class TableToCome:
                 _sparse_table(moves, row_at, row_len, copies, order, place, K, pad, out, 0, self.rows)
             self.made = torch.from_numpy(out)
         return self.made
+
+    def reached(self, initial: int, n: int, most: int) -> tuple:
+        """What it does in ``n`` tokens, on the host, without the table (:func:`~.dfa.reached_moves`)."""
+        moves, row_at, row_len, copies, order, _, K, pad, T = self.parts
+        return _reached_rows(moves, row_at, row_len, copies, order, _places(order, T), K, pad, initial, n, most)
 
     def _places_on(self, device) -> torch.Tensor:
         """Every state's place, the padding's state's being the padding's, -1 for a state of none."""
@@ -1392,8 +1448,8 @@ NO_BUDGET = 1 << 62
 #: the table of a token automaton of at least so many entries, minimal already, is made from its moves (:func:`_table_of_rows`,
 #: the dense table of its rows costing no more below it), in threads from :data:`THREADS_ENTRIES` on
 SPARSE_ENTRIES = 1 << 13
-#: a token automaton's table of at least so many entries is made when wanted, where it is wanted (a layout on a device makes it there, from 2^19 entries: see
-#: :data:`~...inference.dfa_exact.compiled.layout.LAYOUT_HOST_ENTRIES`; and these are numpy's 4 MB, from which it asks for huge pages: see :func:`~.counters.room_for`)
+#: a token automaton's table of at least so many entries is made when wanted, where it is wanted: a layout reads its moves (:meth:`TableToCome.reached`), or where they are many makes it on the device
+#: (:data:`~...inference.dfa_exact.compiled.layout.HOST_READS`); these are numpy's 4 MB, from which it asks for huge pages (:func:`~.counters.room_for`)
 TABLE_TO_COME = 1 << 19
 #: so many moves a time, making such a table on a device
 TABLE_ON_DEVICE_MOVES = 1 << 24

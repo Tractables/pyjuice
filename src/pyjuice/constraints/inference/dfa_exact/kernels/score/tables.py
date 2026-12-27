@@ -67,31 +67,28 @@ def score_places(prog) -> Places:
 
 
 def score_tables(prog) -> ScoreTables:
-    """The :class:`ScoreTables` of a lifted :class:`~.program.Program` (built on first use, kept on it): the input
-    operands of its product steps, by position."""
-    if getattr(prog, "score", None) is not None:
-        return prog.score
-    mass_row = prog.mass_row.cpu().numpy().astype(np.int64)
-    u, t = [], []
-    for kind, _, layers in prog.steps:
-        if kind != "prod":
-            continue
-        for stages, _, _ in layers:
-            for launches in stages:
-                for la in launches:
-                    cols = {"input_block": (1, 2), "block_input": (4, 5)}.get(la.form)
-                    if cols is not None:
-                        u.append(la.rows[:, cols[0]].numpy())
-                        t.append(la.rows[:, cols[1]].numpy())
-    u = np.concatenate(u) - prog.input_start if u else np.zeros(0, dtype = np.int64)
-    t = np.concatenate(t) if t else np.zeros(0, dtype = np.int64)
-    group_of = np.full(prog.n, -1, dtype = np.int64)
-    col_of = np.full(prog.input_end - prog.input_start, -1, dtype = np.int64)
-    groups, rows, nodes = {}, [], []
-    order = np.argsort(t, kind = "stable")
+    """The :class:`ScoreTables` of a lifted :class:`~.program.Program`: its circuit's (:func:`circuit_scores`)."""
+    if getattr(prog, "score", None) is None:
+        prog.score = circuit_scores(prog.assembly.circuit, prog.mass_row)
+    return prog.score
+
+
+def circuit_scores(circuit, mass_row: torch.Tensor) -> ScoreTables:
+    """The :class:`ScoreTables` of a circuit's :class:`~..compiled.circuit.CircuitTables` (built on first use, kept on them): the input operands of its product steps, by position (``mass_row``:
+    :meth:`~..state.State.class_mass_rows`')."""
+    if circuit.score is not None:
+        return circuit.score
+    n, (input_start, input_end), mass_row = circuit.n, circuit.rows.input_range, mass_row.cpu().numpy().astype(np.int64)
+    at = {"input_block": (1, 2), "block_input": (4, 5)}
+    found = [e.fields[:, at[e.form]] for kind, _, layers in circuit.steps if kind == "prod" for layer in layers for e in layer.emits if e.form in at]
+    u, t = np.concatenate(found).T if found else np.zeros((2, 0), dtype = np.int64)
+    u, order = u - input_start, np.lexsort((u, t))
     u, t = u[order], t[order]
-    bounds = np.searchsorted(t, np.arange(prog.n + 1))
-    for pos in range(prog.n):
+    group_of = np.full(n, -1, dtype = np.int64)
+    col_of = np.full(input_end - input_start, -1, dtype = np.int64)
+    groups, rows, nodes = {}, [], []
+    bounds = np.searchsorted(t, np.arange(n + 1))
+    for pos in range(n):
         at = u[bounds[pos]:bounds[pos + 1]]
         if at.size == 0:
             continue
@@ -99,10 +96,9 @@ def score_tables(prog) -> ScoreTables:
         g = groups.setdefault(r.tobytes(), len(rows))
         if g == len(rows):
             rows.append(r)
-            nodes.append(np.full((prog.n, len(r)), -1, dtype = np.int64))
+            nodes.append(np.full((n, len(r)), -1, dtype = np.int64))
         group_of[pos] = g
         col_of[at] = np.searchsorted(r, mass_row[at])
         nodes[g][pos, col_of[at]] = at
-    prog.score = prog.assembly.score = ScoreTables(group_of = group_of, rows = rows, col_of = col_of, nodes = nodes,
-                                                   rows_t = [torch.from_numpy(r).to(prog.dev) for r in rows])
-    return prog.score
+    circuit.score = ScoreTables(group_of = group_of, rows = rows, col_of = col_of, nodes = nodes, rows_t = [torch.from_numpy(r).to(circuit.dev) for r in rows])
+    return circuit.score

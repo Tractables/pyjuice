@@ -11,10 +11,16 @@ import pytest
 import torch
 
 import pyjuice.constraints as jc
-from pyjuice.constraints.inference.dfa_exact.queries import prefix, wide
+from pyjuice.constraints.inference.dfa_exact.queries import automaton, prefix, wide
 
 from .conftest import categorical_probs, sum_weights
 from .prefix_test import CIRCUITS, DEV, INF, Plain, close, random_automaton, strings
+
+
+@pytest.fixture(autouse = True)
+def by_few(monkeypatch):
+    """The kernels of few CTAs, whatever the columns they can take (``prefix.NARROW``: from how many on others are faster, which ``wide_test`` is about)."""
+    monkeypatch.setattr(prefix, "NARROW", 256)
 
 
 # -------------------------------------------------------------------------------------------------
@@ -532,10 +538,23 @@ def test_masks_and_errors():
 
 
 def test_which_automata(monkeypatch):
-    """Of at most 256 states at any boundary, or of some thousands (``wide_test``); the passes begin a session under wider ones, and the walks go on."""
+    """Of at most 256 states at any boundary, or of some thousands (``wide_test``); the passes begin a session under wider ones, and the walks go on. Of more than ``NARROW`` the kernels of many CTAs, where
+    there are such and the latents are at most ``LIGHT``; under gates always the others."""
+    from pyjuice.constraints.inference.dfa_exact.kernels import c as modules
     chain = CIRCUITS["tied"](2)
     of = lambda dfa: jc.compile(dfa, chain.pc).backend.prefixes
-    assert of(random_automaton(chain.V, 8, 6, 1)).columns is not None
+    few = random_automaton(chain.V, 8, 6, 1)
+    assert of(few).columns is not None
+    columns, there = automaton.most_columns(jc.compile(few, chain.pc).backend.layout), modules.get_prefix_module
+    for narrow, wides in ((columns, True), (columns - 1, True), (columns - 1, False)):
+        with monkeypatch.context() as m:
+            m.setattr(prefix, "NARROW", narrow)
+            m.setattr(modules, "get_prefix_module", lambda gated = False, circuits = False, wide = False: None if wide and not wides else there(gated, circuits, wide))
+            made = of(few)
+            assert made.sweeps() and made.sweeps(gates = object()) and (made.columns is not None) == (narrow == columns or not wides)
+            assert (made._wide is None) == (narrow == columns)          # (not looked for in vain)
+            m.setattr(prefix, "LIGHT", 4)
+            assert of(few).columns is not None
     many = random_automaton(chain.V, 1500, 30, 1, dead = 0.0)
     assert of(many) is not None and of(many).columns is None
     x, n = strings(many, 2, chain.n, 0), chain.n

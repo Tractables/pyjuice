@@ -235,6 +235,76 @@ def test_what_is_made_again():
         assert asked(some, only(4)) == 6                                # (inside x7, [7, 8), [6, 8), and beside [4, 8) at once; then beside [4, 6), [4, 5), x4)
 
 
+def test_what_is_kept_of_a_sample():
+    """The values of the pairs of columns it can be at: a few in a session that decodes, whatever the automaton, beside those with nothing observed, every sample's; of more pairs than there was room for they
+    go elsewhere, and what is there goes along where that takes a larger block."""
+    pc, dfa = halves(8, 16, 30), random_automaton(30, 40, 12, 3, dead = 0.0)
+    ref, cc, taken = Float64Reference(pc, dfa, 8), jc.compile(dfa, pc), []
+    x = strings(dfa, 40, 8, 1)
+    for B in (1, 40):
+        with cc.decoder(precision = "fp32") as d:
+            for p in range(8):
+                ask(d, ref, x[:B], (torch.arange(8) >= p)[None].expand(B, 8), (torch.arange(8) == p)[None].expand(B, 8))
+                assert not d._passes
+            taken.append(d._sweep.sweep.units[0])
+    assert (taken[1] - taken[0]) / 39 < 15 * 2 * 40 ** 2 / 100           # (a hundredth of all pairs, 40 by 40 of a unit each, inside 15 regions and beside them)
+    moved = left = False
+    for seed in range(3):
+        with cc.decoder(precision = "fp32") as d:
+            last = (0, 0, 0)
+            for x, missing, targets in questions(dfa, 8, 5, 25, seed, change = 0.1, others = False):
+                ask(d, ref, x, missing, targets)
+                now = d._sweep.sweep.units
+                assert not d._passes and now[1] <= now[0] <= now[2]
+                moved, left, last = moved or last[0] > 0 and now[2] > last[2], left or now[1] > 0, now
+    assert moved and left
+
+
+@pytest.mark.parametrize("circuit", ["halves", "intervals", "around"])
+@pytest.mark.parametrize("states, classes", [(64, 6), (65, 3), (130, 5), (250, 4)])
+def test_many_columns(circuit, states, classes):
+    """Automata whose columns take several words of bits, of which few pairs are joined by the strings of a small region and all by a large one's."""
+    pc = CIRCUITS[circuit](1)
+    n, dfa = pc.num_vars, random_automaton(30, states, classes, states, dead = 0.05)
+    ref, cc = Float64Reference(pc, dfa, n), jc.compile(dfa, pc)
+    assert cc.backend.max_width > states * 3 // 4
+    with cc.decoder(precision = "fp32") as d:
+        for x, missing, targets in questions(dfa, n, 5, 8, states):
+            ask(d, ref, x, missing, targets)
+            assert not d._passes
+
+
+def test_samples_alike():
+    """Samples that observe and ask for the same variables are made together, a step's rows of several; one that differs in what it observes, asks for or had before goes its own way, and comes back."""
+    pc, dfa, B, n = halves(8, 16, 30), random_automaton(30, 14, 6, 4, dead = 0.1), 20, 8
+    ref, cc, x = Float64Reference(pc, dfa, n), jc.compile(dfa, pc), strings(dfa, 20, n, 4)
+    order, y = [3, 6, 0, 5, 1, 7, 2, 4], strings(dfa, 20, n, 5)
+    with cc.decoder(precision = "fp32") as d:
+        def asked(x, missing, targets):
+            ask(d, ref, x, missing, targets)
+            assert not d._passes
+            return d._sweep.sweep.made
+        def one(p):
+            return (torch.arange(n) == p)[None].expand(B, n)
+        missing = torch.ones(B, n, dtype = torch.bool)
+        for p in order[:4]:
+            work, all_ = asked(x, missing.clone(), one(p))
+            missing[:, p] = False
+        assert all_ == work * B > 0                                     # (every one's together)
+        x[7], own = y[7], missing.clone()                               # another string
+        asked(x, own.clone(), one(1))
+        own[3, 0], own[4, 1] = True, False                              # one variable fewer, and one more
+        targets = one(7).clone()
+        targets[9] = own[9]                                             # all of its variables
+        work, all_ = asked(x, own.clone(), targets)
+        assert work < all_ < work * B
+        asked(x, missing.clone(), one(7))                               # as the others again
+        assert asked(x, missing.clone(), one(7)) == [0, 0]
+        for p in order[4:]:
+            asked(x, missing.clone(), one(p))
+            missing[:, p] = False
+
+
 def test_many_samples():
     """More rows and targets than there are blocks for them."""
     pc = halves(6, 16, 30)
@@ -259,7 +329,9 @@ def test_what_the_passes_answer(monkeypatch):
                 ask(d, ref, *q)
                 assert d._passes == by(k)
             return d
-    session(lambda k: True, memory_budget = 1 << 16)
+    with monkeypatch.context() as m:
+        m.setattr(prefix, "SHARE", 1e-9)
+        session(lambda k: True)
     most = []
     session(lambda k: False)
     with cc.decoder(precision = "fp32") as d:

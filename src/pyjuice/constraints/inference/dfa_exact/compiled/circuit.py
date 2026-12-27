@@ -385,6 +385,7 @@ class CircuitTables:
     :ivar flag_ivs: the intervals whose keeping every pair groups the steps into launches
     :ivar of: int32 [(n + 1) * (n + 1)] (host), the number of interval ``[a, b)`` at ``a * (n + 1) + b`` (-1 if unused)
     :ivar assemblies: pattern of those intervals -> its :class:`Assembly`
+    :ivar score: its :class:`~..kernels.score.ScoreTables`, made for the first that asks (:func:`~..kernels.score.circuit_scores`)
     """
 
     def __init__(self, pc, structure, rows: CircuitRows, dev, alias_copies: bool, input_block_groups: tuple):
@@ -551,6 +552,7 @@ class CircuitTables:
             elem_rows = np.asarray([end - first for first, end, _ in groups_p], dtype = np.int64))
         self.of_t = torch.from_numpy(self.of).to(dev)
         self.assemblies: "OrderedDict[bytes, Assembly]" = OrderedDict()
+        self.score = None
 
     def assembly(self, reach) -> "Assembly":
         """The :class:`Assembly` of the pattern ``reach`` makes of :attr:`flag_ivs`: built once, the last used kept."""
@@ -604,8 +606,8 @@ class Assembly:
     :ivar pos_steps: int64 [n] on the device, the input steps per position
     :ivar steps_host: the same on the host
     :ivar trans_job: the steps :func:`~..kernels.transitions.transition_masses` builds for, or None
-    :ivar score, top_down, forward_shape, position_classes: built for the first program that asks
-        (:func:`~..kernels.score.score_tables`, :func:`~.top_down_program.top_down_template`,
+    :ivar top_down, forward_shape, position_classes: built for the first program that asks
+        (:func:`~.top_down_program.top_down_template`,
         :func:`~.backend.planners.forward._forward_shape`, :func:`~.kernels.transitions.signatures.position_classes`)
     """
 
@@ -689,7 +691,6 @@ class Assembly:
         self.part_b = np.asarray([b for _, b in ends], dtype = np.int64)
         self.part_iv = np.asarray([number[iv] for iv in ends], dtype = np.int64)
         self.part_ptr = np.cumsum([0] + counts, dtype = np.int64)
-        self.score = None
         self.top_down = None
         self.forward_shape = None
         self.position_classes = None

@@ -7,6 +7,7 @@ Triton kernels. ``PYJUICE_DISABLE_CUDA_KERNELS=1`` turns it off with the others.
 """
 
 import os
+import platform
 import warnings
 
 import torch
@@ -16,6 +17,8 @@ from pyjuice.utils.launches import seen
 ENABLE_CUDA_KERNELS = os.environ.get("PYJUICE_DISABLE_CUDA_KERNELS", "0") != "1"
 
 _THIS_DIR = os.path.dirname(os.path.abspath(__file__))
+#: What the host's side is compiled with: the instruction that counts bits, which every x86-64 has had since 2008 but no compiler assumes (else a loop of its library's does it)
+_HOST_FLAGS = ["-Xcompiler", "-mpopcnt"] if platform.machine() in ("x86_64", "AMD64") else []
 
 _module = None
 _attempted = False
@@ -221,7 +224,7 @@ def get_prefix_module(gated: bool = False, circuits: bool = False, wide: bool = 
     name, define = f"pyjuice_dfa_exact_prefix{kind}_cuda", {"": [], "_gated": ["-DPJ_GATED=1"], "_regions": ["-DPJ_CIRCUITS=1"], "_wide": ["-DPJ_WIDE=1"]}[kind]
     try:
         _px_modules[kind] = jit_load(name, sources = [os.path.join(_THIS_DIR, "prefix.cu")],
-                                     extra_cuda_cflags = ["-O3", f"-arch=sm_{cc[0]}{cc[1]}", "-DNDEBUG"] + define, verbose = False)
+                                     extra_cuda_cflags = ["-O3", f"-arch=sm_{cc[0]}{cc[1]}", "-DNDEBUG"] + _HOST_FLAGS + define, verbose = False)
     except Exception as e:
         warnings.warn(f"pyjuice CUDA kernel '{name}' failed to compile ({type(e).__name__}: {e}). "
                       f"The dfa_exact backend answers a chain's queries as every other circuit's.", RuntimeWarning)

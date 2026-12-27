@@ -29,7 +29,7 @@ from typing import Dict, Iterable, List, Mapping, Optional, Sequence
 import numpy as np
 import torch
 
-from .backend.dfa import _column_classes, bfs_order, hopcroft, product_bfs, renumbered
+from .backend.dfa import _column_classes, bfs_order, hopcroft, product_bfs, reached_moves, renumbered
 from .base import Constraint, Matcher, Tokens
 
 
@@ -182,12 +182,21 @@ class DFA(Constraint):
         device = torch.device(device)
         if device not in self._device_tables:
             table = self._table
-            if isinstance(table, torch.Tensor) or device.type == "cpu":
-                table = self._delta.to(device)
+            if device.type == "cpu":
+                table = self._delta
+            elif isinstance(table, torch.Tensor):
+                table = table.to(device, torch.int32)           # (what the kernels read)
             else:
                 table = table.on_device(device)                 # (made there, in int32: the host's is written if something asks for it)
             self._device_tables[device] = (self._token_class.to(device), table, self._accept.to(device))
         return self._device_tables[device]
+
+    def _reached(self, n: int, most: int) -> Optional[tuple]:
+        """``(states, ptr, classes, to)``, NumPy (:func:`~.backend.dfa.reached_moves`): the states that a string of at most ``n`` tokens leads to, and their moves; None where that would be more than
+        ``most`` of them, or a look at more than eight times as many entries of the table."""
+        table = self._table
+        out = reached_moves(table.numpy(), self._accept.numpy(), self._initial, n, most) if isinstance(table, torch.Tensor) else table.reached(self._initial, n, most)
+        return out if out[0].size else None
 
     # ---------------------------------------------------------------------------------------------
     # Running the automaton

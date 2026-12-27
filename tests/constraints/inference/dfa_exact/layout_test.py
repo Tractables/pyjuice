@@ -12,6 +12,7 @@ from pyjuice.constraints.inference.dfa_exact.kernels.transitions import transiti
 from pyjuice.constraints.inference.dfa_exact.compiled import layout as layout_module
 from pyjuice.constraints.inference.dfa_exact.compiled.layout import build_layout
 from pyjuice.constraints.inference.dfa_exact.compiled.reachability import Reachability, _tile_any, interval_tables
+from pyjuice.constraints.inference.dfa_exact.queries import automaton
 
 
 def random_dfa(K, V, seed):
@@ -522,12 +523,24 @@ def test_a_layout_built_on_the_host_is_the_one_built_on_the_device(seed, monkeyp
     accept = [] if seed == 3 else torch.randperm(K, generator = g)[:max(K // 4, 1)].tolist()
     dfa = jc.DFA(C, torch.arange(C), delta, 0, accept)
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    for n in (0, 1, 3, 17):
-        monkeypatch.setattr(L, "LAYOUT_HOST_ENTRIES", 1 << 30)
-        host = L._build(dfa, n, dev)
-        monkeypatch.setattr(L, "LAYOUT_HOST_ENTRIES", 0)
-        device = L._build(dfa, n, dev) if dev.type != "cpu" else L._build_on_device(dfa, n, dev)
+    for n in (0, 1, 3, 17, 63, 64, 130):
+        host, device = L._build(dfa, n, dev), L._build_on_device(dfa, n, dev)
+        assert host.moves is not None and device.moves is None and "on_device" not in host.__dict__
         assert torch.equal(host.width, device.width) and host.satisfiable == device.satisfiable, (K, C, n)
+        assert (host.num_states, host.num_classes, host.max_width) == (device.num_states, device.num_classes, device.max_width)
         assert torch.equal(host.state_id, device.state_id) and torch.equal(host.col_of_state, device.col_of_state), (K, C, n)
-        assert torch.equal(host.on_device[2].cpu(), host.state_id) and torch.equal(host.on_device[3].cpu(), host.col_of_state)
-        assert torch.equal(host.on_device[4], device.on_device[4]), (K, C, n)                     # (the states in the order of the columns)
+        assert host.on_device[0] == device.on_device[0] and all(torch.equal(a, b) for a, b in zip(host.on_device[1:4], device.on_device[1:4])), (K, C, n)
+        live = (device.on_device[3] >= 0).any(dim = 0)                  # (the states in the order of the columns: of those that have some, the same)
+        a, b = host.on_device[4], device.on_device[4]
+        assert torch.equal(a.sort().values, b.sort().values) and torch.equal(a[live[a]], b[live[b]]), (K, C, n)
+        if host.satisfiable:                                            # the live states' moves: but for those that only a whole string ends in, which have none
+            (first, classes, to, place, states), other = host.moves, automaton.live_moves(device, dev)
+            assert torch.equal(place, other[3]) and torch.equal(states, other[4])
+            inner = (place[:-1] >= 0).any(dim = 0)
+            for q in range(first.numel() - 1):
+                own, all_ = slice(first[q], first[q + 1]), slice(other[0][q], other[0][q + 1])
+                assert own.start == own.stop and not inner[q] or torch.equal(classes[own], other[1][all_]) and torch.equal(to[own], other[2][all_]), (K, C, n, q)
+    for limit in ("HOST_READS", "HOST_STEPS"):                          # (too much for the host: the device's)
+        with monkeypatch.context() as m:
+            m.setattr(L, limit, 0)
+            assert dev.type == "cpu" or L._build(dfa, 3, dev).moves is None

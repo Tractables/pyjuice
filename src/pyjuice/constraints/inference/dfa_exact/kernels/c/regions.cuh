@@ -1,150 +1,251 @@
 // Any question about ANY circuit in one launch (prefix.cu, which this is a part of, in a module of its own: CIRCUITS), what `sweep.cuh` is for a chain. The circuit is a set of REGIONS, the groups of
 // nodes that have values: an input's (a LEAF), a sum's, or what is left of a product of more than two children when two are taken together (a FOLD); each over the variables between two boundaries.
-// Of every one, for every pair of the automaton's columns at the two:
+// Of every one, for the pairs of the automaton's columns at the two that some string between leads from one to the other (JOINED: of a schema's automaton few of all):
 //
 //   in[r][a][c][n]    what its node n makes of the strings between that lead the automaton from column a to column c
 //   out[r][a][c][n]   what stands beside those: the strings before and after, from the first column to an accepted one. Of a sum's region, what they are worth to its children, one after another
 //
-// Both follow in the STEPS of `steps.cuh`, a region's and a sample's each: MEET, for the pairs of columns (rows) and the inputs of a sum, the terms over the columns between two operands; and a SUM over the
-// inputs. Up, a region's inputs are the products of its children; down, its nodes, beside the other operands of the products it is in. Of a leaf the masses of the class sets, or its token, stand
-// for the first; of a leaf and a fold the second is not needed.
+// Both follow in the STEPS of `steps.cuh`, a region's each, for some samples: MEET, for the pairs of columns (rows) and the inputs of a sum, the terms over the columns between two operands that both are
+// joined to; and a SUM over the inputs. Up, a region's inputs are the products of its children; down, its nodes, beside the other operands of the products it is in. Of a leaf the masses of the class
+// sets, or its token, stand for the first; of a leaf and a fold the second is not needed.
 //
 //   MATRICES  once a session: every sum's parameters by [what is summed][what for], both ways, in one launch
 //   REGIONS   one cooperative launch for the rest, level by level, what follows from the levels before. Then the vectors of the targets and p(evidence, constraint), as after a sweep, from their leaves' `out`
 //
-// The circuit's own tables stay on the device: a question tells the columns its samples can be at, which regions have nothing observed, inside or beside them (these values are every sample's, and are
-// kept), and what is to be made, by level.
+// The circuit's own tables stay on the device: a question tells the columns its samples can be at, and what is to be made, by level, and where to: the CTAs note this for the questions to come. Those of
+// regions with nothing observed, inside or beside them, are every sample's, and kept: for all joined pairs. A sample's own are for those of them it can be at: a row each, in order.
 #pragma once
 #include "steps.cuh"
 
 namespace {
 
+using Word = unsigned long long;         // 64 columns, bits
 enum Kind { LEAF, SUM, FOLD };
 struct RegionT {                         // a region as the kernel reads it
-    int i, j, N, C, kind, width, up0, ups, down0, downs, var, even;      // its boundaries, its nodes, a sum's children, the columns at j; its terms, the products it is in; a leaf's variable; the inputs of a term where all have as many (else 0)
-    long long in, out;                   // where its values begin among a sample's, floats
+    int i, j, N, C, kind, up0, ups, down0, downs, var;                   // its boundaries, its nodes, a sum's children; its terms, the products it is in; a leaf's variable
+    int first, next;                     // the columns of its first boundary, how many; where the bits begin of those at the second that each is joined to (`RegionArgs::bits`)
     const float* up; const float* down;  // a sum's parameters: [children][nodes], [nodes][children], the nodes to a multiple of four
     const float* sets; const float* probs; long long step;               // a leaf's: the masses of the class sets, log2; its distributions, the next node's `step` on
     long long pad;
 };
 struct Source {                          // two operands and what they are met for
-    long long a, b;                      // where their values begin among a sample's (down: a among the outsides); b < 0: there is only one
-    int wa, wb, ax, ay, am, bx, by, bm;  // the floats of a row of theirs; the rows a column before the region is worth, one after it, one between
-    int mid, k0, K, ra, rb, pad;         // the boundary between (-1: none); the first input it gives, how many; the operands' regions
+    int ra, rb, mid, k0, K;              // the operands' regions (rb < 0: there is only one); the boundary between (-1: none); the first input it gives, how many
+    int wa, wb, skip;                    // the floats of a row of theirs; the first of a's inputs among its row's
+    int of;                              // bits, a's two, then b's: whether the column it shares with the row is the row's second; whether it is the operand's second, so that its first is the one between
+    int sa, sb, na, nb;                  // where the bits begin of the columns that an operand joins to the one it shares with the row, by that; its region's `next`
+    int pad[3];
 };
-static_assert(sizeof(RegionT) == 112 && sizeof(Source) == 72);
+static_assert(sizeof(RegionT) == 96 && sizeof(Source) == 64);
 
-// What is made of a region, down or up, for a sample (`B`: the one with nothing observed), as it is told: how many rows, the pairs of its columns, those before it by those after; a leaf's token (-1:
-// missing) and its sign; its level, how many steps the level before has: these are done first; its first step
-struct WorkT { int region, b, rows, token, sign, before, first, pad; };  // (region << 1 | down; sign | level << 16)
-static_assert(sizeof(WorkT) == 32);
-// A step of it: some rows, from `row0` on, and, of a sum, some outputs
-struct StepT { int region, down, b, row0, token, sign, before; };
+// What is made of a region, down or up, for some samples, as it is told: how many rows, those of one after those of another; past the last of these MEMBERS; its terms, or the products it is in, among the
+// sources; its level, how many steps the level before has: these are done first; its first step -- each is some rows, and, of a sum, some outputs
+struct WorkT { int region, rows, end, source, sources, level, before, first; };          // (region << 1 | down)
+// A sample of it (`B`: the one with nothing observed): the rows before its own, how many these are; where its room begins, units; a leaf's token (-1: missing) and its sign
+struct MemberT { int region, b, offset, rows, at, token, sign, pad; };
+static_assert(sizeof(WorkT) == 32 && sizeof(MemberT) == 32);
+// A room holds the two columns of every row, `first | second << 8`, then their values, from a unit on
+__host__ __device__ constexpr int pair_units(int rows) { return (rows + 2 * UNIT - 1) / (2 * UNIT); }
 
-// told: the work, level by level, whose each step is [count]; `columns` [B + 1][n + 1][W + 1], bytes: how many a sample can be at, these; `nothing` [B][2][words] bits: the regions with nothing observed,
-// then those with nothing beside them. values: [in_size] of the one with nothing observed, then `in` [B][in_size], then `out` [B + 1][out_size], its last. sources_most: the most of a step
+// told: the work, level by level, of whose steps [count] each says which it is of and the first member it has rows of (`members`: `all` of them); `live` [B + 1][n + 1][D] bits: the columns a sample can be
+// at; `nothing` [B][2][words] bits: the regions with nothing observed, then those with nothing beside them. sources_most, slots: the most sources, and members, of a step
+// blocks [B + 1][2: inside, beside][regions][stride]: of a sample's own values, from question to question, {where they lie, floats; the columns at the second boundary they are for [D]; by column at the
+// first, the rows before its, 16 bits each}
 struct RegionArgs : StepArgs {
-    const RegionT* regions; const Source* sources; const WorkT* works; const int* work; const unsigned char* columns; const unsigned* nothing;
-    const short* set_of; const short* jump;                              // [n][W][W] the set of classes between two columns (-1: none); as SweepArgs'
-    long long in_size, out_size; int B, n, W, words, signs, sources_most, root;
+    const RegionT* regions; const Source* sources; const Word* bits; const WorkT* works; const MemberT* members; const int2* step; const Word* live; const unsigned* nothing; Word* blocks;
+    const int* set_first; const int* sets; const short* jump;            // a variable's steps, by their first column, then the next one: where a column's begin [n][W + 1], the set of classes of each; as SweepArgs'
+    int all, R, B, n, W, D, stride, words, signs, sources_most, slots, root;
+    // the block that a sample reads
+    __device__ __forceinline__ Word* block(int r, int beside, int b, const unsigned* none) const { return blocks + ((2l * (b == B || none[beside * words + (r >> 5)] >> (r & 31) & 1 ? B : b) + beside) * R + r) * stride; }
+    __device__ __forceinline__ const unsigned short* before(const Word* block) const { return reinterpret_cast<const unsigned short*>(block + 1 + D); }
 };
 
 struct RegionStep : Steps<RegionStep> {
     static constexpr bool WEIGHED = false;
-    const RegionArgs& A; RegionT* sR; Source* sS; int* sF; unsigned char* sC; unsigned* sN; unsigned char* sI;
-    // the step's region, its sources, the first edge of each [sources + 1], an edge a source's operands and a column between; the sample's `columns` and `nothing`; the source of every four inputs
-    StepT s; bool sum, down; int S, held = -1;
+    const RegionArgs& A; RegionT* sR; Source* sS; MemberT* sM1; unsigned* sN; Word* sB; int* sF; Word* sW; int* sK; Word* sA; unsigned char* sO; unsigned char* sI;
+    // the step's region, its sources, its members; each one's `nothing` [slots][2][words], and of its operands where they lie and the second columns they are for [slots][sources][2][1 + D]. A row's first
+    // edge of each source [rows][sources + 1], an edge a source's operands and a column between; a row's and a source's: the columns between, and those an operand joins to a first column of the row's
+    // [rows][sources][3][D], the rows before this one's [..][2]. What a row's first column is joined to [rows][D] (a leaf's); which member a row is of; the source of every four inputs
+    WorkT s; bool sum, down; int S, from1;
 
-    static int own(int rows, int inputs, int outputs, int sources, int edges, int n, int W, int words, bool kept) {                 // bytes
-        return Steps::bytes(rows, inputs, outputs, edges, kept) + sizeof(RegionT) + sources * sizeof(Source) + 4 * (sources + 1) + (n + 1) * (W + 1) + 3 + 8 * words + inputs / 4 + 6 * 16;
+    static int own(int rows, int inputs, int outputs, int sources, int slots, int edges, int D, int words, bool kept) {             // bytes
+        return Steps::bytes(rows, inputs, outputs, edges, kept) + sizeof(RegionT) + sources * sizeof(Source) + slots * (sizeof(MemberT) + 8 * words + 16 * sources * (1 + D)) + rows * (4 * (sources + 1) + sources * (24 * D + 8) + 8 * D + 1) + inputs / 4 + 11 * 16;
     }
     __device__ RegionStep(const RegionArgs& A, char* p, int tid) : Steps(A, p, tid), A(A) {
         auto take = [&](int bytes) { char* const at = p; p += (bytes + 15) & ~15; return at; };
-        sR = reinterpret_cast<RegionT*>(take(sizeof(RegionT))); sS = reinterpret_cast<Source*>(take(A.sources_most * sizeof(Source))); sF = reinterpret_cast<int*>(take(4 * (A.sources_most + 1)));
-        sC = reinterpret_cast<unsigned char*>(take((A.n + 1) * (A.W + 1) + 3)); sN = reinterpret_cast<unsigned*>(take(8 * A.words)); sI = reinterpret_cast<unsigned char*>(take(A.inputs / 4)); sV = reinterpret_cast<float*>(p);
+        const int S1 = A.sources_most;
+        sR = reinterpret_cast<RegionT*>(take(sizeof(RegionT))); sS = reinterpret_cast<Source*>(take(S1 * sizeof(Source))); sM1 = reinterpret_cast<MemberT*>(take(A.slots * sizeof(MemberT))); sN = reinterpret_cast<unsigned*>(take(8 * A.slots * A.words));
+        sB = reinterpret_cast<Word*>(take(16 * A.slots * S1 * (1 + A.D))); sF = reinterpret_cast<int*>(take(4 * A.rows * (S1 + 1))); sW = reinterpret_cast<Word*>(take(24 * A.rows * S1 * A.D)); sK = reinterpret_cast<int*>(take(8 * A.rows * S1));
+        sA = reinterpret_cast<Word*>(take(8 * A.rows * A.D)); sO = reinterpret_cast<unsigned char*>(take(A.rows)); sI = reinterpret_cast<unsigned char*>(take(A.inputs / 4)); sV = reinterpret_cast<float*>(p);
     }
-    __device__ __forceinline__ const unsigned char* columns(int t) const { return sC + t * (A.W + 1); }
-    // where the values inside region r begin for the step's sample, and those beside it
-    __device__ __forceinline__ long long inside(int r) const { return s.b == A.B || sN[r >> 5] >> (r & 31) & 1 ? 0 : (s.b + 1) * A.in_size; }
-    __device__ __forceinline__ long long outside(int r) const { return (A.B + 1) * A.in_size + (s.b == A.B || sN[A.words + (r >> 5)] >> (r & 31) & 1 ? A.B : s.b) * A.out_size; }
-    __device__ __forceinline__ int2 edges_of(int, int q) const { if (down || !sum) return make_int2(0, sF[S]); const int one = sI[q]; return make_int2(sF[one], sF[one + 1]); }
+    __device__ __forceinline__ float* row_at(int r) const { return A.values + 4l * sQ[r].y; }
+    __device__ __forceinline__ int2 edges_of(int r, int q) const { const int* const f = sF + r * (A.sources_most + 1); if (down || !sum) return make_int2(0, f[S]); const int one = sI[q]; return make_int2(f[one], f[one + 1]); }
     __device__ __forceinline__ float4 inputs(int r, int q, int part, float& m, int& some) const {
         if (S) return gather(r, q, part, m, some);
         m = 0.f; some = 1; return make_float4(0x1p100f, 0.f, 0.f, 0.f);  // (the outside of the root, which is one node)
     }
     __device__ __forceinline__ float4 logs_of(int r, int q) const { return S ? in_logs(r, q) : make_float4(0.f, NEG, NEG, NEG); }
 
+    // The blocks of all that this question makes, before any step asks: the CTAs note some of them each, a few at a time, a lane a first column; and wait for the others
+    __device__ __forceinline__ void place(int me) const {
+        int wide = 1;                                                    // the warps of one
+        while (32 * wide < A.W) wide *= 2;
+        const int at_once = WARPS / wide, c = tid & (32 * wide - 1);
+        for (long k0 = me; k0 < A.all; k0 += (long)A.G * at_once) {
+            const long k = k0 + (long)(w / wide) * A.G; const bool on = k < A.all;
+            const int4* const h = reinterpret_cast<const int4*>(A.members + k); const int4 a = on ? __ldg(h) : make_int4(0, 0, 0, 0); const int room = on ? __ldg(h + 1).x : 0;
+            const RegionT* const g = A.regions + (a.x >> 1); const int2 ends = __ldg(reinterpret_cast<const int2*>(&g->i)), of = __ldg(reinterpret_cast<const int2*>(&g->first));
+            const Word* const first = A.live + ((long)a.y * (A.n + 1) + ends.x) * A.D; const Word* const last = A.live + ((long)a.y * (A.n + 1) + ends.y) * A.D; const Word* const next = A.bits + of.y + (long)c * A.D;
+            const bool mine = on && c < of.x && __ldg(first + (c >> 6)) >> (c & 63) & 1; int rows1 = 0; Word second = 0, some[4];
+#pragma unroll
+            for (int z = 0; z < 4; z++) { some[z] = 0; if (z < A.D) { const Word there = __ldg(last + z); if (mine) some[z] = __ldg(next + z) & there; rows1 += __popcll(some[z]); if (c == 1 + z) second = there; } }
+            int sum1 = rows1;
+#pragma unroll
+            for (int o = 1; o < 32; o *= 2) { const int y = __shfl_up_sync(FULL, sum1, o); if (lane >= o) sum1 += y; }
+            if (lane == 31) sL[w] = sum1;
+            __syncthreads();
+            sum1 -= rows1;
+            for (int i = w & ~(wide - 1); i < w; i++) sum1 += sL[i];
+            Word* const to = A.blocks + ((2l * a.y + (a.x & 1)) * A.R + (a.x >> 1)) * A.stride; unsigned short* const pairs = reinterpret_cast<unsigned short*>(A.values + (long)room * UNIT);
+            if (on && c < of.x) reinterpret_cast<unsigned short*>(to + 1 + A.D)[c] = (unsigned short)sum1;
+            if (on && c <= A.D) to[c] = c ? second : (Word)(room + pair_units(a.w)) * UNIT;
+            for (int z = 0; z < A.D; z++) for (Word x = some[z]; x; x &= x - 1) pairs[sum1++] = (unsigned short)(c | (64 * z + __ffsll(x) - 1) << 8);
+            __syncthreads();
+        }
+        __threadfence();
+        __syncthreads();
+        if (tid == 0) { int* const all = A.done + A.levels; atomicAdd(all, 1); while (*const_cast<const volatile int*>(all) < A.G); }
+        __threadfence();
+        __syncthreads();
+    }
+
+    __device__ __forceinline__ const unsigned* none_of(int slot) const { return sN + 2 * A.words * slot; }
     // What step k says, and all that it takes before the values: while the steps before are being made
     __device__ __forceinline__ void fetch(int k) {
-        const int4* const h = reinterpret_cast<const int4*>(A.works + __ldg(A.work + k)); const int4 a = __ldg(h), b = __ldg(h + 1);
-        const int at = k - b.z, tiles = (a.z + A.rows - 1) >> lt, piece = at < tiles ? 0 : at / tiles, row0 = (at - piece * tiles) << lt;
-        s = StepT{a.x >> 1, a.x & 1, a.y, row0, a.w, b.x & 0xffff, b.y};
-        down = s.down; rows = min(A.rows, a.z - row0); level = (unsigned)b.x >> 16;
-        const int* const from = reinterpret_cast<const int*>(A.regions + s.region);
-        if (tid < (int)sizeof(RegionT) / 4) reinterpret_cast<int*>(sR)[tid] = __ldg(from + tid);
-        if (held != s.b) {                                               // (the sample's: often the last step's)
-            const int size = (A.n + 1) * (A.W + 1);
-            const unsigned char* const of = A.columns + (long)s.b * size;
-            for (int i = tid; i < size; i += NT) sC[i] = __ldg(of + i);
-            for (int i = tid; i < 2 * A.words; i += NT) sN[i] = s.b < A.B ? __ldg(A.nothing + 2l * s.b * A.words + i) : 0u;
-            held = s.b;
-        }
+        const int2 told = __ldg(A.step + k); const int D = A.D, each = 1 + D, F = A.sources_most + 1; from1 = told.y;
+        for (int i = tid; i < 8 * A.slots; i += NT) reinterpret_cast<int*>(sM1)[i] = __ldg(reinterpret_cast<const int*>(A.members + from1) + i);                             // (past the last there are as many more, of nothing)
+        { const int4* const h = reinterpret_cast<const int4*>(A.works + told.x); const int4 a = __ldg(h), b = __ldg(h + 1); s = WorkT{a.x >> 1, a.y, a.z, a.w, b.x, b.y, b.z, b.w}; down = a.x & 1; level = b.y; }
+        const int piece = k - s.first, tiles = (s.rows + A.rows - 1) >> lt, column = piece < tiles ? 0 : piece / tiles, row0 = (piece - column * tiles) << lt, words = sizeof(Source) / 4;
+        rows = min(A.rows, s.rows - row0); S = s.sources;
+        if (tid < (int)sizeof(RegionT) / 4) reinterpret_cast<int*>(sR)[tid] = __ldg(reinterpret_cast<const int*>(A.regions + s.region) + tid);
+        for (int i = tid; i < S * words; i += NT) reinterpret_cast<int*>(sS)[i] = __ldg(reinterpret_cast<const int*>(A.sources + s.source) + i);
+        from_a = from_z = reinterpret_cast<const float4*>(A.values);
         __syncthreads();
-        const int first = down ? sR->down0 : sR->up0, words = sizeof(Source) / 4;
-        S = down ? sR->downs : sR->ups; sum = sR->kind == SUM;
-        const int* const of = reinterpret_cast<const int*>(A.sources + first);
-        for (int i = tid; i < S * words; i += NT) reinterpret_cast<int*>(sS)[i] = __ldg(of + i);
-        shape(((down || !sum ? sR->N : sR->C) + 3) & ~3, ((down ? sR->C : sR->N) + 3) & ~3, piece * A.outputs, down ? sR->down : sR->up);
-        from_a = from_z = reinterpret_cast<const float4*>(A.values); to = A.values + (down ? outside(s.region) + sR->out : (s.b == A.B ? 0 : (s.b + 1) * A.in_size) + sR->in);
-        if (tid < A.rows) {
-            const unsigned char *x = columns(sR->i), *y = columns(sR->j); const int at = s.row0 + tid, ny = max((int)y[0], 1);
-            const int a = x[1 + at / ny], c = y[1 + at % ny];
-            if (tid < rows) sQ[tid] = make_int2(a | c << 16, a * sR->width + c);
-            sM[tid] = ordered(LOW);
+        sum = sR->kind == SUM;
+        shape(((down || !sum ? sR->N : sR->C) + 3) & ~3, ((down ? sR->C : sR->N) + 3) & ~3, column * A.outputs, down ? sR->down : sR->up);
+        for (int i = tid; i < 2 * A.words * A.slots; i += NT) { const int u = i / (2 * A.words), b = from1 + u < s.end ? sM1[u].b : A.B; sN[i] = b < A.B ? __ldg(A.nothing + 2l * b * A.words + i - u * 2 * A.words) : 0u; }
+        if (tid < rows) {                                                // (row k: whose it is, then its columns)
+            const int at = row0 + tid; int u = 0;
+            for (int i = 1; i < A.slots; i += 4) {
+                int offset[4];
+#pragma unroll
+                for (int j = 0; j < 4; j++) offset[j] = i + j < A.slots && from1 + i + j < s.end ? sM1[i + j].offset : 1 << 30;
+#pragma unroll
+                for (int j = 0; j < 4; j++) if (offset[j] <= at) u = i + j;
+            }
+            const MemberT& m = sM1[u]; const int mine = at - m.offset, x = reinterpret_cast<const unsigned short*>(A.values + (long)m.at * UNIT)[mine];
+            sQ[tid] = make_int2(x & 255 | x >> 8 << 16, (int)(((long)(m.at + pair_units(m.rows)) * UNIT + (long)mine * (sum ? n_outputs : n_inputs)) >> 2)); sO[tid] = u;
+            if (!S && !down) {
+#pragma unroll
+                for (int z = 0; z < 4; z++) if (z < D) sA[tid * D + z] = __ldg(A.bits + sR->next + (long)(x & 255) * D + z);
+            }
         }
+        if (tid < A.rows) sM[tid] = ordered(LOW);
         if (sum) copy_parameters();
         __syncthreads();
-        int most = 0;                                                    // (the most terms of an input)
-        for (int i = 0, e = 0; i <= S; i++) {                            // (every lane the same sums)
-            if (tid == i % NT) sF[i] = e;
-            if (i == S) break;
-            const Source& c = sS[i]; const int count = c.mid < 0 ? 1 : columns(c.mid)[0];
-            const long long a = (down ? outside(c.ra) : inside(c.ra)) + c.a - (down ? 0 : c.k0), z = c.b < 0 ? 0 : inside(c.rb) + c.b - (down ? 0 : c.k0);
-            for (int j = tid; j < count << lt; j += NT) {
-                const int r = j & (A.rows - 1), x = j >> lt, m = c.mid < 0 ? 0 : columns(c.mid)[1 + x];
-                if (r >= rows) continue;
-                const int p = sQ[r].x & 0xffff, q = sQ[r].x >> 16;
-                sE[r * A.edges + e + x] = make_int2((int)((a + (long)(c.ax * p + c.ay * q + c.am * m) * c.wa) >> 2), c.b < 0 ? NONE : (int)((z + (long)(c.bx * p + c.by * q + c.bm * m) * c.wb) >> 2));
+        for (int x = tid; x < A.slots * 2 * S * each; x += NT) {
+            const int o = x / each, u = o / (2 * S), i = o - u * 2 * S; const Source& c = sS[i >> 1]; const int r = i & 1 ? c.rb : c.ra;
+            sB[(u * 2 * A.sources_most + i) * each + x - o * each] = r < 0 || from1 + u >= s.end ? 0 : A.block(r, !(i & 1) && down, sM1[u].b, none_of(u))[x - o * each];
+        }
+        for (int x = tid; x < S << lt; x += NT) if ((x & (A.rows - 1)) < rows) {
+            const int r = x & (A.rows - 1), i = x >> lt, u = sO[r], b1 = sM1[u].b; const Source& c = sS[i]; Word* const some = sW + 3 * D * x; int many = c.mid < 0;
+            const int p = c.of & 1 ? sQ[r].x >> 16 : sQ[r].x & 0xffff, q = c.of & 4 ? sQ[r].x >> 16 : sQ[r].x & 0xffff;                  // the columns that the operands share with the row
+            const unsigned short* const ha = c.of & 2 ? nullptr : A.before(A.block(c.ra, down, b1, none_of(u))); const unsigned short* const hb = c.rb < 0 || c.of & 8 ? nullptr : A.before(A.block(c.rb, 0, b1, none_of(u)));
+            const Word* const between = A.live + ((long)b1 * (A.n + 1) + max(c.mid, 0)) * D;
+#pragma unroll
+            for (int z = 0; z < 4; z++) if (z < D) {
+                const Word a = __ldg(A.bits + c.sa + (long)p * D + z), b = c.rb < 0 ? 0 : __ldg(A.bits + c.sb + (long)q * D + z), both = c.mid < 0 ? 0 : a & b & __ldg(between + z);
+                some[z] = both; some[D + z] = a; some[2 * D + z] = b; many += __popcll(both);
             }
-            e += count; most = down || !sum ? e : max(most, count);
-            if (!down && sum) for (int q = (c.k0 >> 2) + ((tid - (c.k0 >> 2)) & (NT - 1)); q < (c.k0 + c.K) >> 2; q += NT) sI[q] = i;
+            sK[2 * x] = ha ? ha[p] : 0; sK[2 * x + 1] = hb ? hb[q] : 0;
+            sF[r * F + i] = many;
+        }
+        __syncthreads();
+        if (w == 0) {                                                    // (how many edges a source has, to where they begin; the most terms of an input)
+            int most = 0;
+            if (tid < rows) {
+                int e = 0; int* const f = sF + tid * F;
+                for (int i = 0; i < S; i += 4) {
+                    int many[4];
+#pragma unroll
+                    for (int u = 0; u < 4; u++) many[u] = i + u < S ? f[i + u] : 0;
+#pragma unroll
+                    for (int u = 0; u < 4; u++) if (i + u < S) { f[i + u] = e; e += many[u]; most = max(most, many[u]); }
+                }
+                f[S] = e;
+                if (down || !sum) most = e;
+            }
+            most = __reduce_max_sync(FULL, most);
+            if (lane == 0) sL[0] = most;
+        }
+        if (!down && sum) for (int i = 0; i < S; i++) for (int q = (sS[i].k0 >> 2) + ((tid - (sS[i].k0 >> 2)) & (NT - 1)); q < (sS[i].k0 + sS[i].K) >> 2; q += NT) sI[q] = i;
+        __syncthreads();
+        const int parts = 8 * D, most = sL[0];                           // (a lane eight of the columns between, for a row and a source)
+        for (int x = tid; x < (S << lt) * parts; x += NT) {
+            const int t = x / parts, r = t & (A.rows - 1), i = t >> lt, part = x - t * parts, z = part >> 3, shift = 8 * (part & 7);
+            if (r >= rows) continue;
+            const int slot = sO[r]; const Source& c = sS[i]; const Word* const some = sW + 3 * D * t; const Word* const a = sB + 2 * (slot * A.sources_most + i) * each; const Word* const b = a + each; int2* const e = sE + r * A.edges;
+            const long long a0 = (long long)a[0] + (down ? c.skip : -c.k0), b0 = (long long)b[0] - (down ? 0 : c.k0); int at = sF[r * F + i];
+            const int shared_a = c.of & 1 ? sQ[r].x >> 16 : sQ[r].x & 0xffff, shared_b = c.of & 4 ? sQ[r].x >> 16 : sQ[r].x & 0xffff;
+            if (c.mid < 0) { if (part == 0) e[at] = make_int2((int)((a0 + (long)(sK[2 * t] + places(some + D, a + 1, sQ[r].x >> 16)) * c.wa) >> 2), NONE); continue; }
+            unsigned left = some[z] >> shift & 0xff;
+            if (!left) continue;
+#pragma unroll
+            for (int y = 0; y < 4; y++) if (y <= z) at += __popcll(some[y] & (y < z ? ~0ull : (1ull << shift) - 1));
+            const unsigned short* const u = c.of & 2 ? A.before(A.block(c.ra, down, sM1[slot].b, none_of(slot))) : nullptr; const unsigned short* const v = c.of & 8 ? A.before(A.block(c.rb, 0, sM1[slot].b, none_of(slot))) : nullptr;
+            while (left) {
+                int m[4], ha[4], hb[4]; Word wa[4][4], wb[4][4];
+#pragma unroll
+                for (int y = 0; y < 4; y++) { m[y] = left ? 8 * part + __ffs(left) - 1 : -1; left &= left - 1; }
+#pragma unroll
+                for (int y = 0; y < 4; y++) {
+                    ha[y] = u && m[y] >= 0 ? u[m[y]] : 0; hb[y] = v && m[y] >= 0 ? v[m[y]] : 0;
+#pragma unroll
+                    for (int j = 0; j < 4; j++) { wa[y][j] = u && m[y] >= 0 && j < D ? __ldg(A.bits + c.na + (long)m[y] * D + j) : 0; wb[y][j] = v && m[y] >= 0 && j < D ? __ldg(A.bits + c.nb + (long)m[y] * D + j) : 0; }
+                }
+#pragma unroll
+                for (int y = 0; y < 4; y++) if (m[y] >= 0) {
+                    const int ra = u ? ha[y] + places(wa[y], a + 1, shared_a) : sK[2 * t] + places(some + D, a + 1, m[y]), rb = v ? hb[y] + places(wb[y], b + 1, shared_b) : sK[2 * t + 1] + places(some + 2 * D, b + 1, m[y]);
+                    e[at++] = make_int2((int)((a0 + (long)ra * c.wa) >> 2), (int)((b0 + (long)rb * c.wb) >> 2));
+                }
+            }
         }
         share(most);
         __syncthreads();
     }
 
-    // the value of a leaf's four nodes from k on for a row, before the evidence beside it
-    __device__ __forceinline__ float4 leaf(int x, int y, int k) const {
-        if (s.token >= 0) {
-            if (__ldg(A.jump + ((long)sR->var * A.signs + s.sign) * A.W + x) != y) return all4(NEG);
-            const float* const p = sR->probs + s.token + k * sR->step;
+    // the value of a leaf's four nodes from k on for row r, before the evidence beside it
+    __device__ __forceinline__ float4 leaf(int r, int k) const {
+        const int x = sQ[r].x & 0xffff, y = sQ[r].x >> 16; const MemberT& m = sM1[sO[r]];
+        if (m.token >= 0) {
+            if (__ldg(A.jump + ((long)sR->var * A.signs + m.sign) * A.W + x) != y) return all4(NEG);
+            const float* const p = sR->probs + m.token + k * sR->step;
             return logp4(across4(p, (int)sR->step));
         }
-        const int set = __ldg(A.set_of + ((long)sR->var * A.W + x) * A.W + y);
-        return set < 0 ? all4(NEG) : ask4(sR->sets + (long)set * n_inputs + k);
+        const int set = __ldg(A.sets + __ldg(A.set_first + (long)sR->var * (A.W + 1) + x) + places(sA + r * A.D, sA + r * A.D, y));
+        return ask4(sR->sets + (long)set * n_inputs + k);
     }
     // a leaf's values, and a fold's: their terms alone
     __device__ __forceinline__ void terms() const {
         const int lp = lg2(P), part = tid & (P - 1), u = tid >> lp, r = u & (A.rows - 1), more = NT >> lp >> lt;
         if (r < rows) for (int q = u >> lt; q < quads; q += more) {
             float4 y;
-            if (!S) y = leaf(sQ[r].x & 0xffff, sQ[r].x >> 16, 4 * q);
+            if (!S) y = leaf(r, 4 * q);
             else {
                 float m; int some; const float4 x = gather(r, q, part, m, some); const float up = m - UP1;
                 if (__builtin_expect(!part && less_of(x, some) != 0, 0)) y = in_logs(r, q);
                 else y = make_float4(some & 1 ? lg(x.x) + up : NEG, some & 2 ? lg(x.y) + up : NEG, some & 4 ? lg(x.z) + up : NEG, some & 8 ? lg(x.w) + up : NEG);
             }
-            if (!part) store4(to + (long)sQ[r].y * n_inputs + 4 * q, y);
+            if (!part) store4(row_at(r) + 4 * q, y);
         }
     }
 };
@@ -156,31 +257,36 @@ __global__ void __launch_bounds__(NT, 2) pf_regions_kernel(const RegionArgs A, c
     const int tid = threadIdx.x, me = blockIdx.x;
     if (Q.across > 1) for (long e = (long)me * NT + tid; e < Q.entries; e += (long)A.G * NT) Q.peak[e] = ordered(LOW);
     RegionStep s(A, reinterpret_cast<char*>(raw), tid);
+    s.place(me);
     for (int k = me; k < A.count; k += A.G) {
-        s.fetch(k);
-        s.wait(s.level, s.s.before);
+        s.fetch(k); s.wait(s.level, s.s.before);
         if (s.sum) s.run(); else s.terms();
         s.tell_done();
     }
     if (Q.across > 1) grid.sync();                                       // (the largest numbers are cleared first)
     __syncthreads();
-    s.wait(A.levels, A.last);
+    int c = me; const int all = Q.targets * Q.blocks;
+    if (c < all) {                                                       // (what the first target says, while the last steps are being made)
+        Answer_<true> a(Q, raw, c / Q.blocks, c % Q.blocks, tid);
+        s.wait(A.levels, A.last);
+        a.make();
+        __syncthreads();
+        c += A.G;
+    } else s.wait(A.levels, A.last);
     if (A.root >= 0 && !tid) for (int b = me; b < A.B; b += A.G) {       // (p(evidence, constraint): what the root makes of all)
-        const float x = *const_cast<const volatile float*>(A.values + (A.nothing[2l * b * A.words + (A.root >> 5)] >> (A.root & 31) & 1 ? 0 : (b + 1) * A.in_size) + A.regions[A.root].in);
+        const float x = *const_cast<const volatile float*>(A.values + (long long)A.block(A.root, 0, b, A.nothing + 2l * b * A.words)[0]);
         Q.total[b] = x; if (Q.ln) Q.ln[b] = x * LN2;
     }
-    if (!Q.targets) return;
-    for (int c = me; c < Q.targets * Q.blocks; c += A.G) {
+    for (; c < all; c += A.G) {
         Answer_<true> a(Q, raw, c / Q.blocks, c % Q.blocks, tid);
         __syncthreads();
         a.make();
         __syncthreads();
     }
-    if (Q.blocks == 1) return;
+    if (!Q.targets || Q.blocks == 1) return;
     grid.sync();
-    for (int c = me; c < Q.targets * Q.blocks; c += A.G) close(Q, c / Q.blocks, c % Q.blocks, tid);
+    for (int k = me; k < all; k += A.G) close(Q, k / Q.blocks, k % Q.blocks, tid);
 }
-
 // Every sum's parameters as matrices [children][nodes] (`up`) and [nodes][children]: 0 where there is no edge, both sides to a multiple of four
 struct MatrixT { const int* first; float* out; int blocks, lb, lc, M, N, up, pad[2]; };                         // (its nodes, its children)
 struct MatricesArgs { const MatrixT* of; const int2* tiles; const float* theta; };
@@ -199,73 +305,123 @@ __global__ void __launch_bounds__(NT) pf_matrices_kernel(const MatricesArgs A) {
 
 int fours(int n) { return (n + 3) & ~3; }
 
+// How many pairs of a sample's columns, `first` at one boundary by `last` at another, are joined: bits [first][D]
+inline int joined(const Word* bits, const Mask& first, const Mask& last, int D) {
+    int k = 0;
+    if (D == 1) each(first, [&](int q) { k += __builtin_popcountll(bits[q] & last[0]); });
+    else if (D == 2) each(first, [&](int q) { k += __builtin_popcountll(bits[2 * q] & last[0]) + __builtin_popcountll(bits[2 * q + 1] & last[1]); });
+    else each(first, [&](int q) { for (int z = 0; z < D; z++) k += __builtin_popcountll(bits[q * D + z] & last[z]); });
+    return k;
+}
+
 // A circuit's regions, children before their parents (`..queries.regions`), and what the kernel reads of them that no question changes
 struct Circuit {
     struct Region { int i, j, N, C, kind; torch::Tensor first; int block, ch_block, layer; int64_t at, step; };         // (a sum's: where its blocks' parameters begin [node blocks][its children's], as Level's; a leaf's: its distributions, as Level's)
     struct Term { int of, left, right, k0, K; };                         // of what (a sum, or a fold) it is one, its operands (right: -1, none), the first of the children it gives and how many
-    std::vector<Region> regions; std::vector<Term> terms; std::vector<int> width; int W, n, root;
+    std::vector<Region> regions; std::vector<Term> terms; std::vector<int> width; int W, D, n, root;                      // D: the words of a boundary's columns
     std::vector<int> up0, down0, leaf;                                   // the first of a region's terms among the sources; of the products it is in; a variable's leaf
     std::vector<std::array<int, 2>> beside;                              // by source: the regions it reads -- up: inside both; down: outside the first, inside the second
-    std::vector<Source> sources; std::vector<RegionT> told; int64_t in_size = 0, out_size = 0;
-    int most_nodes = 4, most_children = 4;
-    torch::Tensor d_sources, d_sets;
+    std::vector<Source> sources; std::vector<RegionT> told; int most_nodes = 4, most_children = 4;
+    std::vector<Word> bits; std::vector<int> pairs, most;                // `RegionArgs::bits`; by region, the joined pairs of its boundaries' columns; by source, the most edges of a row, at most
+    int width_of(int r, int beside) const { return fours(beside && told[r].kind == SUM ? told[r].C : told[r].N); }                 // (the floats of a row of its values)
+    int stride() const { return (1 + D + (2 * W + 7) / 8 + 1) & ~1; }    // (`RegionArgs::stride`)
+    torch::Tensor d_sources, d_bits, d_set_first, d_sets;
 
-    Circuit(std::vector<Region> regions1, std::vector<Term> terms1, std::vector<int> width1, int W, const Columns& a, torch::Device dev) : regions(std::move(regions1)), terms(std::move(terms1)), width(std::move(width1)), W(W), n(a.n), root(regions.size() - 1) {
+    Circuit(std::vector<Region> regions1, std::vector<Term> terms1, std::vector<int> width1, int W, const Columns& a, torch::Device dev)
+        : regions(std::move(regions1)), terms(std::move(terms1)), width(std::move(width1)), W(W), D((W + 63) / 64), n(a.n), root(regions.size() - 1) {
         const int R = regions.size();
         told.resize(R); leaf.assign(n, -1);
-        auto tables = [&](int64_t& size, int64_t rows, int each) { const int64_t at = size; size += (rows * each + 15) & ~15ll; return at; };
         for (int r = 0; r < R; r++) {
-            const Region& g = regions[r]; RegionT& t = told[r]; const int64_t rows = (int64_t)width[g.i] * width[g.j];
-            t = RegionT{}; t.i = g.i; t.j = g.j; t.N = g.N; t.C = g.C; t.kind = g.kind; t.width = width[g.j]; t.var = g.i;
-            t.in = tables(in_size, rows, fours(g.N)); t.out = tables(out_size, rows, g.kind == SUM ? fours(g.C) : fours(g.N));
+            const Region& g = regions[r]; RegionT& t = told[r];
+            t = RegionT{}; t.i = g.i; t.j = g.j; t.N = g.N; t.C = g.C; t.kind = g.kind; t.var = g.i; t.first = width[g.i];
             if (g.kind == LEAF) leaf[g.i] = r;
             most_nodes = std::max(most_nodes, fours(g.N)); if (g.kind == SUM) most_children = std::max(most_children, fours(g.C));
         }
         std::vector<std::vector<int>> of(R), in(R);
         for (int k = 0; k < (int)terms.size(); k++) { const Term& t = terms[k]; of[t.of].push_back(k); in[t.left].push_back(k); if (t.right >= 0) in[t.right].push_back(k); }
-        auto each_of = [&](int r) { return told[r].kind == SUM ? fours(told[r].C) : fours(told[r].N); };
+        // which columns some string between two boundaries joins, by the first and by the second: of a variable the automaton's steps, of a region those of two that it is made of
+        struct Span { int next, back, pairs, row, column; };             // (where the bits begin; how many, the most of a first column, and of a second)
+        std::map<std::pair<int, int>, Span> spans; std::vector<const Span*> span(R);
         for (int r = 0; r < R; r++) {
-            up0.push_back(sources.size()); told[r].up0 = sources.size(); told[r].ups = of[r].size(); told[r].even = of[r].empty() ? 0 : terms[of[r][0]].K;
+            const Region& g = regions[r]; const auto [at, fresh] = spans.emplace(std::pair<int, int>{g.i, g.j}, Span{}); Span& s = at->second; span[r] = &s;
+            if (fresh) {
+                const int A = width[g.i], C = width[g.j];
+                s = Span{(int)bits.size(), (int)bits.size() + A * D, 0, 0, 0};
+                bits.resize(bits.size() + (size_t)(A + C) * D, 0);
+                Word* const next = bits.data() + s.next; Word* const back = bits.data() + s.back;
+                if (g.kind == LEAF) for (int q = 0; q < A; q++) std::copy_n(a.after[(int64_t)g.i * W + q].begin(), D, next + q * D);
+                else {
+                    const Term& t = terms[of[r][0]]; const Word* const u = bits.data() + span[t.left]->next; const Word* const v = bits.data() + span[t.right]->next; const int M = width[told[t.left].j];              // (one that is alone is over the same variables: not new)
+                    for (int q = 0; q < A; q++) for (int m = 0; m < M; m++) if (u[q * D + (m >> 6)] >> (m & 63) & 1) for (int z = 0; z < D; z++) next[q * D + z] |= v[m * D + z];
+                }
+                std::vector<int> column(C, 0);
+                for (int q = 0; q < A; q++) {
+                    int row = 0;
+                    for (int z = 0; z < D; z++) for (Word x = next[q * D + z]; x; x &= x - 1) { const int c = 64 * z + __builtin_ctzll(x); back[c * D + (q >> 6)] |= 1ull << (q & 63); column[c]++; row++; }
+                    s.pairs += row; s.row = std::max(s.row, row);
+                }
+                for (int k : column) s.column = std::max(s.column, k);
+            }
+            told[r].next = s.next; pairs.push_back(s.pairs);
+        }
+        // an operand and its columns, 0 the row's first, 1 its second, 2 the one between: the bits of `Source::of`, where those begin that it joins to the one it shares with the row, how many at most
+        struct Operand { int of, at, most; };
+        auto operand = [&](int r, int first, int last) { return first == 2 ? Operand{(last == 1) | 2, span[r]->back, span[r]->column} : Operand{first == 1, span[r]->next, last == 2 ? span[r]->row : 1}; };
+        auto add = [&](Source c, Operand x, Operand y) {
+            c.of = x.of | y.of << 2; c.sa = x.at; c.na = told[c.ra].next;
+            if (c.rb >= 0) { c.sb = y.at; c.nb = told[c.rb].next; }
+            most.push_back(c.rb < 0 ? 1 : std::min({x.most, y.most, width[c.mid]}));
+            sources.push_back(c); beside.push_back({c.ra, c.rb});
+        };
+        for (int r = 0; r < R; r++) {
+            up0.push_back(sources.size()); told[r].up0 = sources.size(); told[r].ups = of[r].size();
             for (int k : of[r]) {
-                const Term& t = terms[k]; const RegionT &x = told[t.left], &z = told[r]; Source c{}; c.k0 = t.k0; c.K = t.K; c.ra = t.left; c.rb = std::max(t.right, 0); c.a = x.in; c.wa = fours(x.N); c.b = -1; c.mid = -1;
-                if (t.K != told[r].even || t.k0 % t.K) told[r].even = 0;
-                if (t.right < 0) { c.ax = z.width; c.ay = 1; }
-                else { const RegionT& y = told[t.right]; c.mid = x.j; c.ax = width[x.j]; c.am = 1; c.b = y.in; c.wb = fours(y.N); c.by = 1; c.bm = z.width; }
-                sources.push_back(c); beside.push_back({t.left, t.right});
+                const Term& t = terms[k]; Source c{}; c.k0 = t.k0; c.K = t.K; c.ra = t.left; c.rb = t.right; c.wa = width_of(t.left, 0); c.mid = -1;
+                if (t.right >= 0) { c.mid = told[t.left].j; c.wb = width_of(t.right, 0); }
+                add(c, operand(t.left, 0, t.right >= 0 ? 2 : 1), t.right >= 0 ? operand(t.right, 2, 1) : Operand{});
             }
         }
         up0.push_back(sources.size());
         for (int r = 0; r < R; r++) {
             down0.push_back(sources.size()); told[r].down0 = sources.size(); told[r].downs = in[r].size();
             for (int k : in[r]) {
-                const Term& t = terms[k]; const RegionT &z = told[r], &p = told[t.of]; Source c{}; c.k0 = 0; c.K = z.N; c.ra = t.of; c.a = p.out + (p.kind == SUM ? t.k0 : 0); c.wa = each_of(t.of); c.b = -1; c.mid = -1;
-                int other = -1;
-                if (t.right < 0) { c.ax = z.width; c.ay = 1; }
-                else if (t.left == r) { other = t.right; c.mid = p.j; c.ax = p.width; c.am = 1; c.by = p.width; c.bm = 1; }
-                else { other = t.left; c.mid = p.i; c.am = z.width; c.ay = 1; c.bm = width[z.i]; c.bx = 1; }
-                if (other >= 0) { c.b = told[other].in; c.wb = fours(told[other].N); c.rb = other; }
-                sources.push_back(c); beside.push_back({t.of, other});
+                const Term& t = terms[k]; const RegionT& p = told[t.of]; Source c{}; c.K = told[r].N; c.ra = t.of; c.rb = -1; c.wa = width_of(t.of, 1); c.skip = p.kind == SUM ? t.k0 : 0; c.mid = -1;
+                if (t.right < 0) { add(c, operand(t.of, 0, 1), Operand{}); continue; }
+                const bool left = t.left == r;                           // (the other operand after it, or before)
+                c.rb = left ? t.right : t.left; c.wb = width_of(c.rb, 0); c.mid = left ? p.j : p.i;
+                if (left) add(c, operand(t.of, 0, 2), operand(c.rb, 1, 2)); else add(c, operand(t.of, 2, 1), operand(c.rb, 2, 0));
             }
         }
         down0.push_back(sources.size());
-        const torch::Tensor h = torch::from_blob(sources.data(), {(int64_t)(sources.size() * sizeof(Source) / 8)}, torch::kLong); d_sources = h.to(dev);
-        torch::Tensor sets = torch::full({(int64_t)n, (int64_t)W, (int64_t)W}, -1, torch::kShort); short* const m = sets.data_ptr<short>();
-        for (int t = 0; t < n; t++) for (int q = 0; q < W; q++) for (int64_t e = a.at[(int64_t)t * (W + 1) + q]; e < a.at[(int64_t)t * (W + 1) + q + 1]; e++) m[((int64_t)t * W + q) * W + (a.out[e] >> 16)] = (short)(a.out[e] & 0xffff);
-        d_sets = sets.to(dev);
+        // a variable's steps, by their first column, then the next one, as those are joined
+        std::vector<int> set_first((size_t)n * (W + 1)), sets(a.out.size()); std::vector<std::pair<int, int>> steps;
+        for (int t = 0; t < n; t++) for (int q = 0; q <= W; q++) {
+            const int64_t* const at = a.at.data() + (int64_t)t * (W + 1); set_first[t * (W + 1) + q] = (int)at[q];
+            if (q == W || t && at[0] == at[-(W + 1)] && at[W] == at[-1]) continue;                                       // (the variable before's: `Columns`)
+            steps.clear();
+            for (int64_t e = at[q]; e < at[q + 1]; e++) steps.push_back({a.out[e] >> 16, a.out[e] & 0xffff});
+            std::sort(steps.begin(), steps.end());
+            for (size_t e = 0; e < steps.size(); e++) sets[at[q] + e] = steps[e].second;
+        }
+        Parcel p;
+        p.add(d_sources, torch::from_blob(sources.data(), {(int64_t)(sources.size() * sizeof(Source) / 8)}, torch::kLong)); p.add(d_bits, torch::from_blob(bits.data(), {(int64_t)bits.size()}, torch::kLong));
+        p.add(d_set_first, set_first); p.add(d_sets, sets); p.send(dev);
     }
 };
 
-// What a question has made, inside a region or beside it, for a sample, and in which level
-struct Made { int region, down; int64_t b; int level; };
+// What a question makes, inside a region or beside it, in which level, for which samples (`RegionsQuestion::kin_from`)
+struct Made { int region, down, level, kin; };
 
 // A session's questions about it, and the values under the last one's evidence
 struct Regions : Sweep {
     std::shared_ptr<const Circuit> k;
     torch::Tensor values, matrices, d_regions;                           // `RegionArgs::values`; the sums'; the circuit's `RegionT` with where this session's lie
-    std::vector<Mask> in_for, out_for; std::vector<char> has_in, has_out, has_blank;          // the columns [regions][samples][2] the values are there for, whether any are; has_blank: with nothing observed [in, out][regions]
-    std::vector<char> wanted; std::vector<int> counted; std::vector<Made> found;                                // (scratch)
+    Rooms rooms; torch::Tensor blocks;                                   // where they lie [samples + 1][inside, beside][regions], the last those with nothing observed: a row a joined pair of columns; `RegionArgs::blocks`
+    std::vector<char> has, has_blank;                                    // whether the values are there, of a sample [samples][inside, beside][regions], and with nothing observed
+    std::vector<uint64_t> made_for; std::vector<Mask> was;               // the columns at both boundaries those of a sample are for [..][2][D]; what `Question::live` was
+    std::vector<char> says, wanted; std::vector<int> counted; std::vector<Made> found, made; std::vector<WorkT> works; std::vector<MemberT> members; std::vector<int2> step;             // (scratch)
     int levels = 0, steps = 0; double work = 0;                          // the last question's, for tests
-    void forget() { Sweep::forget(); values = matrices = d_regions = torch::Tensor(); has_blank.clear(); }
+    void forget() { Sweep::forget(); values = matrices = d_regions = blocks = torch::Tensor(); has_blank.clear(); rooms.clear(0); }
     std::optional<Answer> answer(const torch::Tensor& data, const torch::Tensor& missing, const torch::Tensor& asked, const std::vector<torch::Tensor>& tokens, torch::Tensor cand, bool whole);
 
     // The sums' parameters both ways, and the regions as this session has them
@@ -308,73 +464,107 @@ struct RegionsQuestion : Question {
 
     std::pair<int, int> room(bool, int, int smem) const override { return room_for(reinterpret_cast<const void*>(pf_regions_kernel), smem); }
     bool all_columns() const override { return true; }
+    // ---- where a sample's values lie (`B`: those with nothing observed). `Regions` has them anew from here on: what it keeps counts again when this question is answered
+    int64_t used = 0;                                                    // the units of what it has kept
+    int64_t room_of(int r, int beside, int64_t b) const { return (2 * b + beside) * R0 + r; }
     void beside(std::array<int, HEAD>& d, int64_t b, int l) override {
-        const int i = c.leaf[l]; const RegionT& r = c.told[i]; const bool blank = nothing[(2 * b + 1) * words + (i >> 5)] >> (i & 31) & 1;
-        tell(&d[4], t.values.data_ptr<float>() + (B + 1) * c.in_size + (blank ? B : b) * c.out_size + r.out); d[6] = r.width; d[7] = fours(r.N);
+        const int r = c.leaf[l];
+        tell(&d[4], t.blocks.data_ptr<int64_t>() + room_of(r, 1, nothing[(2 * b + 1) * words + (r >> 5)] >> (r & 31) & 1 ? B : b) * c.stride()); tell(&d[6], rd<int64_t>(c.d_bits) + c.told[r].next);
     }
+    int beside_bytes(int) const override { return most_columns * (8 * c.D + 4) + 8 * c.D + 8; }
     int totals() const override { return R ? heads.size() : B; }
 
     // ---- what is to be made, by level: what follows from the levels before
-    std::vector<Made> made; std::vector<int> from;                       // (a level's from `from` on [levels + 1])
+    std::vector<Made>& made = t.made; std::vector<int> from;             // (a level's from `from` on [levels + 1])
     std::vector<unsigned> nothing; int words = 0;                        // bits [B][2][words]: the regions with nothing observed, those with nothing beside them
     const Mask& columns(int t1, int64_t b) const { return b == B ? f.every[t1] : live[t1 * B + b]; }      // (every one, for the sample with nothing observed)
-    bool holds_for(const std::vector<Mask>& m, int r, int64_t b) { const RegionT& g = c.told[r]; const Mask* const q = &m[(r * B + b) * 2]; return within(at(g.i, b), q[0]) && within(at(g.j, b), q[1]); }
+    // Samples are KIN that observe and ask for the same variables, of which the same are others than they were, and have the same values still: they make the same. The first sample of each kin, whose
+    // the samples are, one kin's after another's; `kins`, one past them: the sample with nothing observed
+    std::vector<int> kin_from, kin_list; int kins = 0;
+    uint64_t* made_for(int r, int beside, int64_t b) { return t.made_for.data() + room_of(r, beside, b) * 2 * c.D; }
+    bool holds_for(int r, int beside, int64_t b) {
+        const RegionT& g = c.told[r]; const uint64_t* const q = made_for(r, beside, b);
+        for (int z = 0; z < c.D; z++) if (at(g.i, b)[z] & ~q[z] || at(g.j, b)[z] & ~q[c.D + z]) return false;
+        return true;
+    }
 
     void plan() {
-        const int R1 = R0; fits = B == t.B && t.values.defined();
-        if (!fits || t.has_blank.empty()) t.has_blank.assign(2 * R1, 0); // (one block for all: another number of samples, another block)
+        const int R1 = R0, len = 2 * n + 1; fits = B == t.B && !t.rooms.worn();
+        if (!fits || t.has_blank.empty()) t.has_blank.assign(2 * R1, 0); // (one block for all: another number of samples, all anew)
+        if (!fits) { t.rooms.clear(2 * R1 * (B + 1)); t.has.assign(2 * R1 * B, 0); t.made_for.resize(4 * R1 * B * c.D); }
+        used = t.rooms.taken; t.B = 0;
         for (int64_t b = 0; b < B; b++) if (!count(at(0, b)) || !count(at(n, b))) for (int l = 0; l <= n; l++) { at(l, b) = Mask{}; if (l == 0 || l == n) put(at(l, b), 0); }                 // (an impossible string: -inf, by what it is made of)
+        // what a sample says of every variable, bits: 1 it is observed, 2 it is other than it was, 4 it is asked for; then of every boundary: whether it can be at columns where it could not
+        std::vector<char>& says = t.says; says.assign(B * len, 0);
+        for (int64_t b = 0; b < B; b++) {
+            const int64_t* const y = x.data() + b * n; const int64_t* const z = fits ? s.held.data() + b * n : nullptr; char* const a = says.data() + b * len;
+            for (int l = 0; l < n; l++) a[l] = (y[l] >= 0) | (z && y[l] != z[l]) << 1;
+            if (fits) for (int l = 0; l <= n; l++) a[n + l] = !within(at(l, b), t.was[l * B + b]);
+        }
+        for (const auto& [g, ts] : targets) for (const Target& o : ts) says[o.b * len + o.t] |= 4;
+        std::vector<int> first, kin(B);
+        for (int64_t b = 0; b < B; b++) {
+            const char* const a = says.data() + b * len; int k = first.size();
+            if (!std::memchr(a + n, 1, n + 1)) for (int j = k - 1; j >= 0 && j >= (int)first.size() - 8; j--)            // (among the last few)
+                if (!std::memcmp(a, says.data() + (int64_t)first[j] * len, len) && !std::memcmp(&t.has[2 * R1 * b], &t.has[(int64_t)2 * R1 * first[j]], 2 * R1)) { k = j; break; }
+            if (k == (int)first.size()) first.push_back(b);
+            kin[b] = k;
+        }
+        kins = first.size(); kin_from.assign(kins + 1, 0); kin_list.resize(B);
+        for (int k : kin) kin_from[k + 1]++;
+        for (int k = 0; k < kins; k++) kin_from[k + 1] += kin_from[k];
+        { std::vector<int> to(kin_from.begin(), kin_from.end() - 1); for (int64_t b = 0; b < B; b++) kin_list[to[kin[b]]++] = (int)b; }
         words = (R1 + 31) / 32; nothing.assign(2 * B * words, 0);
-        // (scratch: what is to be made inside and beside every region [B][regions], and with nothing observed; what a sample wants of these, or some do; whose variables are asked for, by sample)
-        std::vector<char>& w = t.wanted; w.assign((2 * B + 6) * R1, 0); char* const makes_in = w.data(); char* const makes_out = makes_in + B * R1; char* const blank_in = makes_out + B * R1; char* const blank_out = blank_in + R1;
+        // (scratch: what is to be made inside and beside every region [kins][regions], and with nothing observed; what a kin wants of these, or some do)
+        std::vector<char>& w = t.wanted; w.assign((2 * kins + 6) * R1, 0); char* const makes_in = w.data(); char* const makes_out = makes_in + kins * R1; char* const blank_in = makes_out + kins * R1; char* const blank_out = blank_in + R1;
         char* const wants_in = blank_out + R1; char* const wants_out = wants_in + R1; char* const wants_blank_in = wants_out + R1; char* const wants_blank_out = wants_blank_in + R1;
         std::vector<int>& i = t.counted; i.assign(4 * R1 + 2 * (n + 1), 0); int* const when = i.data(); int* const when_out = when + R1; int* const when_blank_in = when_out + R1; int* const when_blank_out = when_blank_in + R1;
         int* const seen = when_blank_out + R1; int* const changed = seen + n + 1;
         const int* const u0 = c.up0.data(); const int* const d0 = c.down0.data(); const std::array<int, 2>* const by = c.beside.data(); const RegionT* const told = c.told.data();
-        std::vector<std::pair<int64_t, int>> asked; asked.reserve(R);
-        for (const auto& [g, ts] : targets) for (const Target& o : ts) asked.push_back({o.b, o.t});
-        if (targets.size() > 1) std::sort(asked.begin(), asked.end());
         // what region r's outside takes, its parents' and what is beside it in them; what its inside does, its children's
         auto take_out = [&](int r, char* out, char* in) { for (int k = d0[r]; k < d0[r + 1]; k++) { out[by[k][0]] = 1; if (by[k][1] >= 0) in[by[k][1]] = 1; } };
         auto take_in = [&](int r, char* in) { for (int k = u0[r]; k < u0[r + 1]; k++) { in[by[k][0]] = 1; if (by[k][1] >= 0) in[by[k][1]] = 1; } };
-        size_t next = 0;
-        for (int64_t b = 0; b < B; b++) {
-            const int64_t* const y = x.data() + b * n; const int64_t* const z = fits ? s.held.data() + b * n : nullptr;
-            for (int l = 0; l < n; l++) { seen[l + 1] = seen[l] + (y[l] >= 0); changed[l + 1] = changed[l] + (z && y[l] != z[l]); }
+        for (int k = 0; k < kins; k++) {
+            const int64_t b = first[k]; const char* const a = says.data() + b * len; char* const has_in = &t.has[2 * R1 * b]; char* const has_out = has_in + R1; bool grew = false;
+            for (int l = 0; l < n; l++) { seen[l + 1] = seen[l] + (a[l] & 1); changed[l + 1] = changed[l] + (a[l] >> 1 & 1); }
+            for (int l = 0; l <= n; l++) grew |= a[n + l];
+            // what the evidence that changed takes away, and columns that were not there
+            if (changed[n]) for (int r = 0; r < R1; r++) { const int within1 = changed[told[r].j] - changed[told[r].i]; if (within1) has_in[r] = 0; if (changed[n] - within1) has_out[r] = 0; }
+            if (grew) for (int r = 0; r < R1; r++) if (a[n + told[r].i] | a[n + told[r].j]) { if (has_in[r] && !holds_for(r, 0, b)) has_in[r] = 0; if (has_out[r] && !holds_for(r, 1, b)) has_out[r] = 0; }
             std::memset(wants_in, 0, 2 * R1);
-            for (; next < asked.size() && asked[next].first == b; next++) wants_out[c.leaf[asked[next].second]] = 1;
+            for (int l = 0; l < n; l++) if (a[l] & 4) wants_out[c.leaf[l]] = 1;
             if (!R) wants_in[c.root] = 1;
-            char* const make_in = makes_in + b * R1; char* const make_out = makes_out + b * R1; unsigned* const none_in = nothing.data() + 2 * b * words; unsigned* const none_out = none_in + words;
+            char* const make_in = makes_in + k * R1; char* const make_out = makes_out + k * R1; unsigned* const none_in = nothing.data() + 2 * b * words; unsigned* const none_out = none_in + words;
             for (int r = 0; r < R1; r++) {                               // (from the leaves up)
                 const RegionT& g = told[r]; const int within1 = seen[g.j] - seen[g.i];
                 if (!within1) none_in[r >> 5] |= 1u << (r & 31);
                 if (within1 == seen[n]) none_out[r >> 5] |= 1u << (r & 31);
                 if (!wants_out[r]) continue;
                 if (within1 == seen[n]) { wants_blank_out[r] = 1; continue; }
-                if (fits && t.has_out[r * B + b] && changed[n] == changed[g.j] - changed[g.i] && holds_for(t.out_for, r, b)) continue;
+                if (has_out[r]) continue;
                 make_out[r] = 1; take_out(r, wants_out, wants_in);
             }
             for (int r = R1 - 1; r >= 0; r--) if (wants_in[r]) {
-                const RegionT& g = told[r];
-                if (seen[g.j] == seen[g.i]) { wants_blank_in[r] = 1; continue; }
-                if (fits && t.has_in[r * B + b] && changed[g.j] == changed[g.i] && holds_for(t.in_for, r, b)) continue;
+                if (seen[told[r].j] == seen[told[r].i]) { wants_blank_in[r] = 1; continue; }
+                if (has_in[r]) continue;
                 make_in[r] = 1; take_in(r, wants_in);
             }
+            for (int j = kin_from[k] + 1; j < kin_from[k + 1]; j++) { std::memcpy(&t.has[(int64_t)2 * R1 * kin_list[j]], has_in, 2 * R1); std::memcpy(nothing.data() + (int64_t)2 * words * kin_list[j], none_in, 8 * words); }
         }
         const char *const has_in = t.has_blank.data(), *const has_out = has_in + R1;
         for (int r = 0; r < R1; r++) if (wants_blank_out[r] && !has_out[r]) { blank_out[r] = 1; take_out(r, wants_blank_out, wants_blank_in); }
         for (int r = R1 - 1; r >= 0; r--) if (wants_blank_in[r] && !has_in[r]) { blank_in[r] = 1; take_in(r, wants_blank_in); }
         // when: after which level it is there (0: it is)
         std::vector<Made>& all = t.found; all.clear(); int levels = 0;
-        auto add = [&](int r, int down, int64_t b, int level) { all.push_back({r, down, b, level}); levels = std::max(levels, level); return level; };
+        auto add = [&](int r, int down, int kin1, int level) { all.push_back({r, down, level, kin1}); levels = std::max(levels, level); return level; };
         auto in_after = [&](int r, const int* in) { int m = 0; for (int k = u0[r]; k < u0[r + 1]; k++) { m = std::max(m, in[by[k][0]]); if (by[k][1] >= 0) m = std::max(m, in[by[k][1]]); } return m + 1; };
         auto out_after = [&](int r, const int* out, const int* in) { int m = 0; for (int k = d0[r]; k < d0[r + 1]; k++) { m = std::max(m, out[by[k][0]]); if (by[k][1] >= 0) m = std::max(m, in[by[k][1]]); } return m + 1; };
-        for (int r = 0; r < R1; r++) if (blank_in[r]) when_blank_in[r] = add(r, 0, B, in_after(r, when_blank_in));
-        for (int r = R1 - 1; r >= 0; r--) if (blank_out[r]) when_blank_out[r] = add(r, 1, B, out_after(r, when_blank_out, when_blank_in));
-        for (int64_t b = 0; b < B; b++) {
-            const char* const make_in = makes_in + b * R1; const char* const make_out = makes_out + b * R1; const unsigned* const none_in = nothing.data() + 2 * b * words; const unsigned* const none_out = none_in + words;
-            for (int r = 0; r < R1; r++) when[r] = none_in[r >> 5] >> (r & 31) & 1 ? when_blank_in[r] : make_in[r] ? add(r, 0, b, in_after(r, when)) : 0;
-            for (int r = R1 - 1; r >= 0; r--) when_out[r] = none_out[r >> 5] >> (r & 31) & 1 ? when_blank_out[r] : make_out[r] ? add(r, 1, b, out_after(r, when_out, when)) : 0;
+        for (int r = 0; r < R1; r++) if (blank_in[r]) when_blank_in[r] = add(r, 0, kins, in_after(r, when_blank_in));
+        for (int r = R1 - 1; r >= 0; r--) if (blank_out[r]) when_blank_out[r] = add(r, 1, kins, out_after(r, when_blank_out, when_blank_in));
+        for (int k = 0; k < kins; k++) {
+            const char* const make_in = makes_in + k * R1; const char* const make_out = makes_out + k * R1; const unsigned* const none_in = nothing.data() + (int64_t)2 * first[k] * words; const unsigned* const none_out = none_in + words;
+            for (int r = 0; r < R1; r++) when[r] = none_in[r >> 5] >> (r & 31) & 1 ? when_blank_in[r] : make_in[r] ? add(r, 0, k, in_after(r, when)) : 0;
+            for (int r = R1 - 1; r >= 0; r--) when_out[r] = none_out[r >> 5] >> (r & 31) & 1 ? when_blank_out[r] : make_out[r] ? add(r, 1, k, out_after(r, when_out, when)) : 0;
         }
         from.assign(levels + 1, 0);
         for (const Made& m : all) from[m.level]++;
@@ -385,92 +575,109 @@ struct RegionsQuestion : Question {
     }
 
     // ---- how it is cut: into steps by level, some rows of a region's, some outputs of a sum's
-    Cut cut; std::vector<WorkT> works; int steps = 0, count_of = 0, ending = 0, sources_most = 1; double work = 0;
-    std::vector<int> many;                                               // the columns of a boundary [B + 1][n + 1]
-    int64_t rows_of(const Made& m) const { const RegionT& r = c.told[m.region]; const int* const q = &many[m.b * (n + 1)]; return (int64_t)q[r.i] * q[r.j]; }
+    Cut cut; std::vector<WorkT>& works = t.works; std::vector<MemberT>& members = t.members; std::vector<int2>& step = t.step; std::vector<int> work_from;               // (a level's work from `work_from` on)
+    int steps = 0, count_of = 0, ending = 0, sources_most = 1, slots = 1, most_members = 1; double work = 0;
     // false: it is too much
     bool measure() {
-        many.resize((B + 1) * (n + 1)); std::vector<int> widest(B + 1, 1);
-        for (int64_t b = 0; b <= B; b++) for (int l = 0; l <= n; l++) widest[b] = std::max(widest[b], many[b * (n + 1) + l] = count(columns(l, b)));
-        cut.begin(std::max(c.most_nodes, c.most_children));
+        std::vector<int> widest(n + 1, 1);                               // (the most columns that a sample can be at)
+        for (int l = 0; l <= n; l++) for (int64_t b = 0; b < B; b++) widest[l] = std::max(widest[l], count(at(l, b)));
+        cut.begin(std::max(c.most_nodes, c.most_children)); works.clear(); members.clear(); work_from.assign(1, 0);
         for (size_t l = 0; l + 1 < from.size(); l++) {
             for (int i = from[l]; i < from[l + 1]; i++) {
-                const Made& m = made[i]; const RegionT& r = c.told[m.region]; const int64_t q = rows_of(m); const int of = m.down ? r.downs : r.ups;
-                if (r.kind == SUM) { const int in = fours(m.down ? r.N : r.C), out = fours(m.down ? r.C : r.N); cut.add_sum(in, out, q); work += (double)q * in * out; } else cut.add(q, 1);
-                sources_most = std::max(sources_most, of); cut.edges = std::max(cut.edges, of * widest[m.b]);                 // (at most)
-                if (q >= 1 << 16 || of > 255) return false;
+                const Made& m = made[i]; const RegionT& r = c.told[m.region]; const bool blank = m.kin == kins; const int of = m.down ? r.downs : r.ups, source = m.down ? r.down0 : r.up0, width = c.width_of(m.region, m.down), begin = members.size();
+                int rows = 0;
+                for (int j = blank ? 0 : kin_from[m.kin]; j < (blank ? 1 : kin_from[m.kin + 1]); j++) {
+                    const int64_t b = blank ? B : kin_list[j]; const int q = blank ? c.pairs[m.region] : joined(c.bits.data() + r.next, at(r.i, b), at(r.j, b), c.D);
+                    if (q >= (1 << 16) - 1) return false;
+                    if (!q) continue;                                    // (none: an impossible string's)
+                    const int64_t y = r.kind == LEAF && !m.down && !blank ? x[b * n + r.var] : -1;
+                    members.push_back({m.region << 1 | m.down, (int)b, rows, q, t.rooms.take(room_of(m.region, m.down, b), Rooms::units(q, width) + pair_units(q)), (int)y, y >= 0 ? f.sign[h.kind[y]] : 0, 0});
+                    rows += q;
+                }
+                if (!rows) continue;
+                int edges = 0;
+                for (int k = source; k < source + of; k++) edges += c.sources[k].mid < 0 ? 1 : std::min(c.most[k], blank ? c.width[c.sources[k].mid] : widest[c.sources[k].mid]);
+                if (r.kind == SUM) { const int in = fours(m.down ? r.N : r.C), out = fours(m.down ? r.C : r.N); cut.add_sum(in, out, rows); work += (double)rows * in * out; } else cut.add(rows, 1);
+                sources_most = std::max(sources_most, of); cut.edges = std::max(cut.edges, edges); most_members = std::max(most_members, (int)members.size() - begin);                // (edges: at most)
+                works.push_back({m.region << 1 | m.down, rows, (int)members.size(), source, of, 0, 0, 0});
             }
-            cut.level();
+            cut.level(); work_from.push_back(works.size());
         }
         return true;
     }
     bool divide() {
-        auto bytes = [&](int rows, int outs, bool kept) { return whole_kb(std::max(made.empty() ? 0 : RegionStep::own(rows, cut.inputs, outs, sources_most, cut.edges, n, W, words, kept), R ? answers(wide, share) : 0)); };
+        auto bytes = [&](int rows, int outs, bool kept) { return whole_kb(std::max(works.empty() ? 0 : RegionStep::own(rows, cut.inputs, outs, sources_most, std::min(rows, most_members), cut.edges, c.D, words, kept), R ? answers(wide, share) : 0)); };
         return cut.divide([&](int smem) { return room(false, 0, smem); }, bytes, (int64_t)heads.size() * blocks);
     }
     void write_steps() {
-        works.reserve(made.size());
-        for (size_t l = 0; l + 1 < from.size(); l++) {
+        step.clear();
+        for (size_t l = 0, k = 0; l + 1 < work_from.size(); l++) {
             const int first = steps;
-            for (int i = from[l]; i < from[l + 1]; i++) {
-                const Made& m = made[i]; const RegionT& r = c.told[m.region]; const int rows = rows_of(m); const int64_t y = r.kind == LEAF && !m.down && m.b < B ? x[m.b * n + r.var] : -1;
-                if (!rows) continue;
-                works.push_back({m.region << 1 | m.down, (int)m.b, rows, (int)y, (y >= 0 ? f.sign[h.kind[y]] : 0) | (int)((unsigned)count_of << 16), ending, steps, 0});
-                steps += cut.steps_of(rows, r.kind == SUM ? fours(m.down ? r.C : r.N) : 1);
+            for (; k < (size_t)work_from[l + 1]; k++) {
+                WorkT& v = works[k]; const RegionT& r = c.told[v.region >> 1]; const int tiles = (v.rows + cut.tile - 1) / cut.tile, many = cut.steps_of(v.rows, r.kind == SUM ? fours(v.region & 1 ? r.C : r.N) : 1);
+                v.level = count_of; v.before = ending; v.first = steps;
+                int m = k ? works[k - 1].end : 0;
+                for (int i = 0; i < tiles; i++) {                        // (the member that the first of so many rows is of, and the last one's)
+                    while (m + 1 < v.end && members[m + 1].offset <= i * cut.tile) m++;
+                    int last = m;
+                    while (last + 1 < v.end && members[last + 1].offset < (i + 1) * cut.tile) last++;
+                    step.push_back({(int)k, m}); slots = std::max(slots, last - m + 1); m = last;
+                }
+                for (int i = tiles; i < many; i++) step.push_back(step[step.size() - tiles]);                              // (.. and again for other outputs)
+                steps += many;
             }
             if (steps > first) { ending = steps - first; count_of++; }   // (a level of no rows is none: what follows waits for the one before)
         }
     }
 
     bool small_enough() {
-        double size = 4. * (B + 1) * (c.in_size + c.out_size);
+        double size = 4. * UNIT * t.rooms.taken + 16. * R0 * (B + 1) * c.stride();
         for (const auto& [g, ts] : targets) size += 8. * ts.size() * f.signs * h.levels[ts[0].t].N;
         return size <= s.room && work <= s.large;
     }
     void allocate() {
-        t.B = 0;
         if (!t.d_regions.defined()) t.begin();
-        if (!fits) { t.values = torch::Tensor(); t.values = torch::empty({(B + 1) * (c.in_size + c.out_size)}, s.f32()); }
+        t.rooms.grow(t.values, used, 0, s.f32());
+        const int64_t size = 2 * R0 * (B + 1) * c.stride();
+        if (!t.blocks.defined() || t.blocks.numel() < size) t.blocks = torch::empty({size}, s.theta.options().dtype(torch::kLong));            // (too few only where nothing is kept)
     }
 
-    int64_t a_work = 0, a_done = 0, a_nothing = 0, a_columns = 0;
-    int64_t walks_told(int64_t&) override {
-        a_work = (int64_t)works.size() * sizeof(WorkT) / 4; a_done = a_work + steps; a_nothing = a_done + count_of; a_columns = a_nothing + nothing.size();
-        return (a_columns + ((int64_t)(B + 1) * (n + 1) * (W + 1) + 3) / 4 + 3) & ~3ll;
+    int64_t a_work = 0, a_step = 0, a_done = 0, a_nothing = 0, a_live = 0;
+    int64_t walks_told(int64_t&) override {                              // (the members first, and room for as many as a step reads past the last; `done`: every level's, and how many CTAs have said where theirs lie)
+        a_work = ((int64_t)members.size() + slots) * sizeof(MemberT) / 4; a_step = a_work + (int64_t)works.size() * sizeof(WorkT) / 4; a_done = a_step + 2 * (int64_t)step.size(); a_nothing = a_done + count_of + 1;
+        a_live = (a_nothing + (int64_t)nothing.size() + 1) & ~1ll;
+        return (a_live + 2 * (B + 1) * (n + 1) * c.D + 3) & ~3ll;
     }
     void walks_write(int* w) override {
-        std::memcpy(w, works.data(), sizeof(WorkT) * works.size());
-        for (size_t k = 0; k < works.size(); k++) std::fill(w + a_work + works[k].first, w + a_work + (k + 1 < works.size() ? works[k + 1].first : steps), (int)k);
-        std::fill_n(w + a_done, count_of, 0); std::memcpy(w + a_nothing, nothing.data(), 4 * nothing.size());
-        unsigned char* p = reinterpret_cast<unsigned char*>(w + a_columns);
-        for (int64_t b = 0; b <= B; b++) for (int l = 0; l <= n; l++, p += W + 1) { int k = 0; each(columns(l, b), [&](int q) { p[++k] = (unsigned char)q; }); p[0] = (unsigned char)k; }
+        std::memcpy(w, members.data(), sizeof(MemberT) * members.size()); std::memcpy(w + a_work, works.data(), sizeof(WorkT) * works.size()); std::memcpy(w + a_step, step.data(), sizeof(int2) * step.size());
+        std::fill_n(w + a_done, count_of + 1, 0); std::memcpy(w + a_nothing, nothing.data(), 4 * nothing.size());
+        uint64_t* const bits = reinterpret_cast<uint64_t*>(w + a_live);
+        for (int64_t b = 0; b <= B; b++) for (int l = 0; l <= n; l++) std::copy_n(columns(l, b).begin(), c.D, bits + (b * (n + 1) + l) * c.D);
     }
     void walks_launch(SweepArgs S) override {
         const int* const w = S.told;
         t.levels = count_of; t.steps = steps; t.work = work;
         s.launched.push_back({0, cut.tile, cut.kept, count_of, (int)cut.G, blocks});
-        S.G = cut.G;
+        S.G = cut.G; S.values = t.values.data_ptr<float>(); S.D = c.D;
         RegionArgs A{{t.values.data_ptr<float>(), const_cast<int*>(w) + a_done, steps, count_of, ending, cut.tile, cut.inputs, cut.outputs, cut.edges, cut.kept, (int)cut.G},
-                     reinterpret_cast<const RegionT*>(t.d_regions.const_data_ptr()), reinterpret_cast<const Source*>(c.d_sources.const_data_ptr()), reinterpret_cast<const WorkT*>(w), w + a_work, reinterpret_cast<const unsigned char*>(w + a_columns),
-                     reinterpret_cast<const unsigned*>(w + a_nothing), rd<short>(c.d_sets), rd<short>(f.d_jump), c.in_size, c.out_size, (int)B, n, W, words, f.signs, sources_most, R ? -1 : c.root};
+                     reinterpret_cast<const RegionT*>(t.d_regions.const_data_ptr()), reinterpret_cast<const Source*>(c.d_sources.const_data_ptr()), reinterpret_cast<const Word*>(c.d_bits.const_data_ptr()),
+                     reinterpret_cast<const WorkT*>(w + a_work), reinterpret_cast<const MemberT*>(w), reinterpret_cast<const int2*>(w + a_step), reinterpret_cast<const Word*>(w + a_live), reinterpret_cast<const unsigned*>(w + a_nothing), reinterpret_cast<Word*>(t.blocks.data_ptr<int64_t>()),
+                     rd<int>(c.d_set_first), rd<int>(c.d_sets), rd<short>(f.d_jump), (int)members.size(), R0, (int)B, n, W, c.D, c.stride(), words, f.signs, sources_most, slots, R ? -1 : c.root};
         void* args[] = {&A, &S};
         const cudaError_t e = cudaLaunchCooperativeKernel(reinterpret_cast<const void*>(pf_regions_kernel), dim3(cut.G), dim3(NT), args, cut.smem, at::cuda::getCurrentCUDAStream());
         TORCH_CHECK(e == cudaSuccess, "a circuit's launch: ", cudaGetErrorString(e));
     }
     void keep_regions() {
-        if (!fits) { t.has_in.assign(R0 * B, 0); t.has_out.assign(R0 * B, 0); t.in_for.assign(2 * R0 * B, Mask{}); t.out_for.assign(2 * R0 * B, Mask{}); }
-        else for (int64_t b = 0; b < B; b++) {                            // (what the evidence that changed takes away)
-            std::vector<int> changed(n + 1, 0);
-            for (int l = 0; l < n; l++) changed[l + 1] = changed[l] + (x[b * n + l] != s.held[b * n + l]);
-            if (changed[n]) for (int r = 0; r < R0; r++) { const RegionT& g = c.told[r]; const int within1 = changed[g.j] - changed[g.i]; if (within1) t.has_in[r * B + b] = 0; if (changed[n] - within1) t.has_out[r * B + b] = 0; }
-        }
         for (const Made& m : made) {
+            if (m.kin == kins) { t.has_blank[m.down * R0 + m.region] = 1; continue; }
             const RegionT& g = c.told[m.region];
-            if (m.b == B) { t.has_blank[m.down * R0 + m.region] = 1; continue; }
-            const int64_t at1 = m.region * B + m.b; (m.down ? t.has_out : t.has_in)[at1] = 1;
-            Mask* const q = &(m.down ? t.out_for : t.in_for)[2 * at1]; q[0] = at(g.i, m.b); q[1] = at(g.j, m.b);
+            for (int j = kin_from[m.kin]; j < kin_from[m.kin + 1]; j++) {
+                const int64_t b = kin_list[j]; uint64_t* const q = made_for(m.region, m.down, b);
+                t.has[room_of(m.region, m.down, b)] = 1;
+                std::copy_n(at(g.i, b).begin(), c.D, q); std::copy_n(at(g.j, b).begin(), c.D, q + c.D);
+            }
         }
-        s.held = std::move(x); s.B = B;
+        t.was = std::move(live); s.held = std::move(x); s.B = B;
     }
 };
 
@@ -484,8 +691,8 @@ std::optional<Sweep::Answer> Regions::answer(const torch::Tensor& data, const to
     if (q.R) q.ask();
     if (!q.divide()) return std::nullopt;
     q.write_steps();
-    q.launches(std::move(cand), whole); q.keep_regions();
-    return q.score(tokens);
+    q.launches(std::move(cand), whole, tokens); q.keep_regions();
+    return q.score();
 }
 
 }  // namespace

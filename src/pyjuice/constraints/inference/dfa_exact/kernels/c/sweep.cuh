@@ -52,6 +52,7 @@ struct SweepArgs {
     const int* told; int* tops; float* moved; const int* asked; const short* jump;       // what a team's CTAs tell one another of a step's inputs, in turns: a row's largest, `ordered` [3][teams][R]; their logs [2][teams][R / 4][K][4]
     float* logs; float* vec; float* top; int* peak; float* part; float* total; float* ln; // the vectors, their exponentials, their largest (peak: `ordered`, while several CTAs find it); [targets][blocks]; p(evidence, constraint) by target, and by row, in natural logs (or none)
     int K, W, T, teams, seg, steps, R, Q, weights, signs, targets, wide, share, across, blocks, aseg, entries, G, gates;                    // R: the most rows of a step; Q: those of the exponentials; weights: the most of a step (0: a move asks for them itself); wide, share: latents and ways of the answers a CTA makes; blocks: CTAs a target, `across` for its latents
+    const float* values = nullptr; int D = 0;                            // PAIRS (`Answer_`): `StepArgs::values`; `RegionArgs::D`
 };
 __device__ __forceinline__ float4 load4(const float* p) { return *reinterpret_cast<const float4*>(p); }                  // (what the launch itself writes: never by __ldg)
 __device__ __forceinline__ void store4(float* p, float4 x) { *reinterpret_cast<float4*>(p) = x; }
@@ -90,19 +91,7 @@ template <int F> __device__ __forceinline__ void fold(float (&a)[16], int p, int
         for (int i = 0; i < m; i++) { const float give = up ? a[i] : a[i + m], keep = up ? a[i + m] : a[i]; a[i] = keep + shx(give, d << shift); }
     }
 }
-// log2 of the sum over k < n of 2^x[by k] c[M k], in logs
-__device__ __noinline__ float exact_sum(const float* x, int by, const float* c, int M, int n) {
-    Acc e; e.clear();
-    for (int k = 0; k < n; k += 8) {
-        float a[8], t[8];
-#pragma unroll
-        for (int u = 0; u < 8; u++) { a[u] = k + u < n ? x[(long)(k + u) * by] : NEG; t[u] = k + u < n ? __ldg(c + (long)(k + u) * M) : 0.f; }
-#pragma unroll
-        for (int u = 0; u < 8; u++) e.add(a[u] + logp(t[u]));
-    }
-    return e.log();
-}
-// ... of 2^x[by k] c[M k] times the gate of k, by the 2^li `si` apart
+// `exact_sum` of 2^x[by k] c[M k] times the gate of k, by the 2^li `si` apart
 __device__ __noinline__ float exact_sum(const float* x, int by, const float* c, int M, int n, const float* gate, int si, int li) {
     Acc e; e.clear();
     for (int k = 0; k < n; k += 8) {
@@ -400,12 +389,20 @@ template <bool SOLO, int J> struct Walker {
     }
 };
 
+// how many columns are in both and before column q (each: bits, 64 columns a word)
+__device__ __forceinline__ int places(const unsigned long long* some, const unsigned long long* those, int q) {
+    int k = 0; const int z = q >> 6;
+#pragma unroll
+    for (int i = 0; i < 4; i++) if (i <= z) k += __popcll(some[i] & those[i] & (i < z ? ~0ull : (1ull << (q & 63)) - 1));
+    return k;
+}
 // What a CTA tells of target r's latents k0 .. k0 + A.wide, for its ways g0 .. g0 + A.share: their vectors, and what they are of p(evidence, constraint). PAIRS (`regions.cuh`): what stands beside them is
-// told of every pair of columns, at once: {where [..][below][..]}, {the columns below there are, the floats of a pair's}
+// told of joined pairs of columns, a row each: {the block, `RegionArgs::blocks`}, {the bits of those that every column above is joined to}
 template <bool PAIRS> struct Answer_ {
     const SweepArgs& A; const int r, part, tid, lane, w, k0, k, g0;
     float* sW; int* sP; float* sA; float* sB; short* sJ; short* sR;      // the warps' shares; what is told; the rows above and below [..][wide]; where a sign leads a column above [signs][na]; a column's row below (-1: none) [W]
-    int na, nb, N, token, n, ways1, edges, edge0, edge1, width, each; const int* own; const int* edge; const float* masses; const float* above; const float* below; long to; int entry; float4 t0, t1;
+    unsigned long long *sN, *sD; int* sH;                                // PAIRS: the columns that one above is joined to [na][D]; those below its rows are of [D]; the rows before its own [na]. sJ: then the row
+    int na, nb, N, token, n, ways1, edges, edge0, edge1, each; const int* own; const int* edge; const float* masses; const float* above; const float* below; long to; int entry; float4 t0, t1;
 
     __device__ __forceinline__ float4 mass(const float* weigh, int stride, int g) const { return k >= n || g >= ways1 || edges ? all4(0.f) : token >= 0 ? across4(weigh + (long)(k0 + k) * stride, stride) : ask4(weigh + (long)g * N + k0 + k); }
 
@@ -419,19 +416,34 @@ template <bool PAIRS> struct Answer_ {
         na = a.x; nb = a.y; N = a.z; token = a.w; n = min(A.wide, N - k0); ways1 = min(e.y, g0 + A.share); edges = e.z;
         const int turn = part / A.across, turns = A.blocks / A.across;
         edge0 = (long)edges * turn / turns; edge1 = (long)edges * (turn + 1) / turns;
-        above = address<const float>(b.x, b.y) + k0; below = !PAIRS && b.z | b.w ? address<const float>(b.z, b.w) + k0 : nullptr; width = b.z; each = b.w;
+        above = PAIRS ? nullptr : address<const float>(b.x, b.y) + k0; below = !PAIRS && b.z | b.w ? address<const float>(b.z, b.w) + k0 : nullptr; each = (N + 3) & ~3;
         to = (long)((unsigned long long)(unsigned)d.x | (unsigned long long)(unsigned)d.y << 32) + k0 + k; entry = d.z;
         const int* const ca = sP + HEAD; const int* const cb = ca + na;
         own = e.w ? cb + nb : nullptr; edge = cb + nb + (e.w ? e.y : 0); masses = address<const float>(c.x, c.y);
-        sA = raw + WARPS + A.aseg; sB = sA + na * A.wide; sJ = reinterpret_cast<short*>(sB + nb * A.wide); sR = sJ + (ways1 - min(ways1, g0)) * na;
+        sA = raw + WARPS + A.aseg; sB = sA + na * A.wide; sJ = reinterpret_cast<short*>(sB + nb * A.wide);
+        if constexpr (PAIRS) {
+            const unsigned long long* const block = address<const unsigned long long>(b.x, b.y); const unsigned long long* const next = address<const unsigned long long>(b.z, b.w); const int D = A.D;
+            sN = reinterpret_cast<unsigned long long*>(raw + (WARPS + A.aseg + 1 & ~1)); sD = sN + na * D; sH = reinterpret_cast<int*>(sD + D); sJ = reinterpret_cast<short*>(sH + na);
+            for (int i = tid; i < na * D; i += NT) sN[i] = __ldg(next + (long)ca[i / D] * D + i % D);
+            if (tid < D) sD[tid] = block[1 + tid];
+            for (int j = tid; j < na; j += NT) sH[j] = reinterpret_cast<const unsigned short*>(block + 1 + D)[ca[j]];
+            above = A.values + (long long)block[0] + k0;
+        }
+        sR = sJ + (ways1 - min(ways1, g0)) * na;
         t0 = mass(address<const float>(c.x, c.y), c.z, g0 + w); t1 = mass(address<const float>(c.x, c.y), c.z, g0 + w + WARPS);      // (a warp a way)
         const short* const jump = A.jump + (long)d.w * A.signs * A.W + (token >= 0 ? (long)c.w * A.W : 0);
         for (int g = g0 + w; g < ways1; g += WARPS) for (int j = lane; j < na; j += 32) sJ[(g - g0) * na + j] = __ldg(jump + (long)(own ? own[g] : g) * A.W + ca[j]);
         for (int q = tid; q < A.W; q += NT) sR[q] = -1;
         __syncthreads();
         if (tid < nb) sR[cb[tid]] = tid;
+        if constexpr (PAIRS) {
+            __syncthreads();
+            for (int i = tid; i < (ways1 - min(ways1, g0)) * na; i += NT) { const int q = sJ[i]; sJ[i] = q < 0 || sR[q] < 0 ? -1 : (short)row(i % na, q); }
+        }
     }
-    __device__ __forceinline__ float4 pair(int a, int c) const { return load4(above + ((long)a * width + c) * each + k); }
+    // PAIRS: the row of column j above and column q below
+    __device__ __forceinline__ int row(int j, int q) const { return sH[j] + places(sN + j * A.D, sD, q); }
+    __device__ __forceinline__ float4 pair(int row) const { return load4(above + (long)(row & 0xffff) * each + k); }
     __device__ __forceinline__ void make() {
         if (n <= 0) return;
         const int quads = A.wide >> 2, lq = __ffs(quads) - 1, rows = na + nb; const int* const ca = sP + HEAD; const int* const cb = ca + na;
@@ -448,7 +460,7 @@ template <bool PAIRS> struct Answer_ {
         __syncthreads();
         Acc all; all.clear();
         for (int j = edge0 + w; j < edge1; j += WARPS) if (k < n) {      // (a warp an edge)
-            const int e = edge[j]; const float4 x = add4(ask4(masses + (long)((unsigned)e >> 16) * N + k0 + k), PAIRS ? pair(ca[e & 255], cb[e >> 8 & 255]) : add4(load4(sA + (e & 255) * A.wide + k), load4(sB + (e >> 8 & 255) * A.wide + k)));
+            const int e = edge[j]; const float4 x = add4(ask4(masses + (long)((unsigned)e >> 16) * N + k0 + k), PAIRS ? pair(row(e & 255, cb[e >> 8 & 255])) : add4(load4(sA + (e & 255) * A.wide + k), load4(sB + (e >> 8 & 255) * A.wide + k)));
             all.add(x.x); all.add(x.y); all.add(x.z); all.add(x.w);
         }
         for (int g = g0 + w, i = 0; g < ways1; g += WARPS, i++) {
@@ -456,9 +468,9 @@ template <bool PAIRS> struct Answer_ {
             if (k < n) for (int j = 0; j < na; j += 4) {
                 float4 x[4]; int o[4], q[4];
 #pragma unroll
-                for (int u = 0; u < 4; u++) { q[u] = j + u < na ? sJ[(g - g0) * na + j + u] : -1; o[u] = q[u] < 0 ? -1 : sR[q[u]]; }
+                for (int u = 0; u < 4; u++) { q[u] = j + u < na ? sJ[(g - g0) * na + j + u] : -1; o[u] = PAIRS || q[u] < 0 ? q[u] : sR[q[u]]; }
 #pragma unroll
-                for (int u = 0; u < 4; u++) x[u] = o[u] < 0 ? all4(NEG) : PAIRS ? pair(ca[j + u], q[u]) : add4(load4(sA + (j + u) * A.wide + k), load4(sB + o[u] * A.wide + k));
+                for (int u = 0; u < 4; u++) x[u] = o[u] == -1 ? all4(NEG) : PAIRS ? pair(o[u]) : add4(load4(sA + (j + u) * A.wide + k), load4(sB + o[u] * A.wide + k));
                 v.add(x);
             }
             const float4 y = k < n ? v.log() : all4(NEG);
@@ -647,10 +659,29 @@ inline bool meet(const Mask& a, const Mask& b) { for (int k = 0; k < WORDS; k++)
 template <class F> inline void each(const Mask& m, F f) { for (int k = 0; k < WORDS; k++) for (uint64_t x = m[k]; x; x &= x - 1) f(64 * k + __builtin_ctzll(x)); }
 inline void tell(int* to, const void* p) { const auto x = reinterpret_cast<uint64_t>(p); to[0] = (int)(uint32_t)x; to[1] = (int)(uint32_t)(x >> 32); }
 
-// An automaton of few columns, by the columns of its boundaries (`..queries.prefix._by_columns`)
+// Tables on their way to the device, in one copy the host does not wait for (its source, ordinary memory, is read before the call returns): each `add` names a tensor and what it is to hold, which stays
+// until `send`, 16 bytes into the copy
+struct Parcel {
+    std::vector<std::pair<torch::Tensor*, torch::Tensor>> parts;
+    void add(torch::Tensor& to, const torch::Tensor& from) { parts.emplace_back(&to, from.contiguous()); }
+    template <class T> void add(torch::Tensor& to, std::vector<T>& from) {
+        static_assert(sizeof(T) == 4 || sizeof(T) == 2); parts.emplace_back(&to, torch::from_blob(from.data(), {(int64_t)from.size()}, sizeof(T) == 4 ? torch::kInt : torch::kShort));
+    }
+    void send(torch::Device dev) {
+        int64_t size = 0; std::vector<int64_t> at;
+        for (const auto& [to, from] : parts) { at.push_back(size); size += ((int64_t)from.nbytes() + 15) & ~15ll; }
+        const torch::Tensor host = torch::empty({size}, torch::kByte);
+        for (size_t i = 0; i < parts.size(); i++) if (parts[i].second.nbytes()) std::memcpy(host.data_ptr<uint8_t>() + at[i], parts[i].second.const_data_ptr(), parts[i].second.nbytes());
+        const torch::Tensor there = host.to(dev, torch::kByte, true);
+        for (size_t i = 0; i < parts.size(); i++) *parts[i].first = there.narrow(0, at[i], parts[i].second.nbytes()).view(parts[i].second.scalar_type());
+        parts.clear();
+    }
+};
+
+// An automaton of few columns, by the columns of its boundaries (`..queries.prefix.by_columns`)
 struct Columns {
     int n, W, C, signs, sets;
-    std::vector<int64_t> at, back;                                       // the first step of every column of boundary t, and the first into every one of t + 1 [n][W + 1]
+    std::vector<int64_t> at, back;                                       // the first step of every column of boundary t, and the first into every one of t + 1 [n][W + 1]; a variable may share those of the one before
     std::vector<int> out, in;                                            // those: the other column << 16 | the set of classes that takes it
     std::vector<Mask> every, after;                                      // the columns of a boundary [n + 1]; the next ones of a column [n][W]
     std::vector<short> jump; std::vector<int> sign, set_ptr, set_items;  // the next column by a sign [n][signs][W] (-1: none); a class's sign [C]; the classes of the sets, then of the signs, as SETS reads them
@@ -672,6 +703,10 @@ struct Columns {
         for (int t = 0; t < n; t++) {
             std::fill(size.begin(), size.end(), 0);
             const int64_t* const a = at.data() + (int64_t)t * (W + 1); int64_t* const b = back.data() + (int64_t)t * (W + 1);
+            if (t && a[0] == a[-(W + 1)] && a[W] == a[-1]) {             // (the steps of the variable before: `..queries.automaton.column_steps`)
+                std::copy(b - (W + 1), b, b); std::copy(&after[(int64_t)(t - 1) * W], &after[(int64_t)t * W], &after[(int64_t)t * W]); every[t + 1] = every[t];
+                continue;
+            }
             for (int q = 0; q < W; q++) for (int64_t e = a[q]; e < a[q + 1]; e++) { const int to = out[e] >> 16; put(after[(int64_t)t * W + q], to); put(every[t + 1], to); size[to]++; }
             b[0] = from;
             for (int q = 0; q < W; q++) b[q + 1] = b[q] + size[q];
@@ -679,7 +714,7 @@ struct Columns {
             for (int q = 0; q < W; q++) for (int64_t e = a[q]; e < a[q + 1]; e++) in[size[out[e] >> 16]++] = q << 16 | (out[e] & 0xffff);
             from = b[W];
         }
-        d_jump = jumps.to(dev); d_sign = signs_of.to(dev); d_ptr = ptr.to(dev); d_items = items.to(dev);
+        Parcel p; p.add(d_jump, jumps.reshape(-1)); p.add(d_sign, signs_of); p.add(d_ptr, ptr); p.add(d_items, items); p.send(dev);
     }
 };
 
@@ -1077,11 +1112,12 @@ struct Question {
         heads.push_back(d); columns.push_back(std::move(q));
         return ways;
     }
+    virtual int beside_bytes(int wide) const { return 4 * most_columns * wide; }                  // (for what stands beside a target)
     // the shared memory of a CTA that makes `share` of a target's ways, of `wide` latents
     int answers(int wide, int share) const {
         int tables = 0;
         for (const auto& d : heads) tables = std::max(tables, 2 * (std::min(d[17], share) * d[0] + W));
-        return whole_kb(4 * (WARPS + aseg + most_columns * wide) + tables);
+        return whole_kb(4 * (WARPS + aseg) + beside_bytes(wide) + tables);
     }
     void ask() {
         if (!R) for (int64_t b = 0; b < B; b++) target(b, first, -1, 0, (int)b);
@@ -1139,7 +1175,7 @@ struct Question {
     }
 
     // ---- all of it in one copy, with what the scores are told; one block for that and for all that the kernels leave one another
-    torch::Tensor block, ln, cand; int64_t a_few = 0, a_row = 0, a_place = 0, a_from = 0, a_maps = 0; bool in_order = true, any_few = false; int* told = nullptr; float *total = nullptr, *logs = nullptr, *vec = nullptr, *top = nullptr, *sums = nullptr;
+    torch::Tensor block, ln, cand; int64_t a_few = 0, a_row = 0, a_place = 0, a_from = 0, a_maps = 0, a_of = 0; bool in_order = true, any_few = false, handed = false; int* told = nullptr; float *total = nullptr, *logs = nullptr, *vec = nullptr, *top = nullptr, *sums = nullptr;
     // the tokens that can come at every target, where each has a class of its own and they are FEWEST at most (else -2)
     virtual std::vector<int> few() {
         std::vector<int> out;
@@ -1162,7 +1198,7 @@ struct Question {
         }
         return out;
     }
-    void launches(torch::Tensor candidates, bool whole) {
+    void launches(torch::Tensor candidates, bool whole, const std::vector<torch::Tensor>& tokens) {
         for (int r = 0; r < R; r++) in_order = in_order && place[r] == r;
         std::vector<int> only; std::vector<int64_t> from;                // where a row's candidates begin
         if (R && has(candidates)) {
@@ -1175,7 +1211,12 @@ struct Question {
         int64_t hold = 0, ints = walks_told(hold);
         const int64_t a_asked = ints;
         a_few = a_asked + (int64_t)count_of * aseg; a_row = a_few + (any_few ? (int64_t)only.size() : 0); a_place = a_row + 2 * R; a_from = (a_place + R + 1) & ~1ll; a_maps = a_from + 2 * (int64_t)from.size();
-        ints = a_maps + ((int64_t)maps.size() + 1) / 2;
+        // which rows are scored together, with which numbers (one group's read too often for SCORE: none)
+        auto at_once = [&](const Group& now) { return has(cand) ? 1 : samples_at_once(now.count, now.N); };
+        int64_t rows_of = 0;
+        for (const auto& [g, now] : groups) { const int Q = at_once(now); rows_of += (now.count + Q - 1) / Q; handed = !has(cand) && groups.size() == 1 && (double)h.V * now.N * ((now.count + Q - 1) / Q - 1) > s.most; }
+        a_of = (a_maps + ((int64_t)maps.size() + 1) / 2 + 3) & ~3ll;
+        ints = a_of + (handed ? 0 : (int64_t)sizeof(RowsOf) / 4 * rows_of);
         s.words.resize(ints);
         int* const w = s.words.data();
         walks_write(w);
@@ -1193,6 +1234,15 @@ struct Question {
         float* const o = block.data_ptr<float>();
         told = reinterpret_cast<int*>(o + b_ints); total = o + b_total; logs = o + b_logs; vec = o + b_vec; top = o + b_top; sums = o + b_sums;
         float* const part = o + b_part;
+        std::vector<RowsOf> all;
+        if (!handed) for (const auto& [g, now] : groups) {
+            const Level& v = h.levels[targets[g][0].t]; const Numbers n = numbers_of(tokens[g], s.probs[v.layer], v); const int Q = at_once(now);            // (the group's variables are of one)
+            if (batches.empty() || (batches.back().of.apart > 0) != (n.apart > 0) || batches.back().of.half != n.half) batches.push_back({n, (int64_t)all.size(), 0, now.first, 0, 0, {}, -1});
+            Batch& b = batches.back(); const int had = all.size();
+            tell_rows(all, n, vec + now.to, logs + now.to, top + now.entry, now.first, now.count, now.N, Q); b.count += (int)all.size() - had; b.rows += now.count; b.most = std::max(b.most, Q * now.N);
+            b.at_once = b.at_once < 0 ? Q : 0; b.one = all[had]; b.one.count = now.count;
+        }
+        std::memcpy(w + a_of, all.data(), sizeof(RowsOf) * all.size());
         const auto stream = at::cuda::getCurrentCUDAStream();
         TORCH_CHECK(cudaMemcpyAsync(told, w, 4 * ints, cudaMemcpyHostToDevice, stream) == cudaSuccess, "a sweep's tables");         // (from ordinary memory: as it is at the call)
         s.launched.clear();
@@ -1235,27 +1285,8 @@ struct Question {
     }
 
     // ---- the scores
-    template <class T> void scores(const T* table, const Group& now, const torch::Tensor& out) {
-        ScoreArgs<T> P{};
-        P.table = table; P.token_class = rd<int>(h.token_class); P.map = by_way() ? reinterpret_cast<const short*>(told + a_maps) : rd<short>(f.d_sign); P.row = told + a_row + 2 * now.first; P.place = in_order ? nullptr : told + a_place + now.first;
-        P.vec = vec + now.to; P.logs = logs + now.to; P.top = top + now.entry; P.total = total + now.first; P.part = sums + (has(cand) ? now.first : (int64_t)now.first * h.tile_count);
-        P.V = h.V; P.N = now.N; P.C = h.C; P.B = now.count; P.out = out.data_ptr<float>() + (in_order ? now.first * out.size(1) : 0);
-        if (has(cand)) {
-            P.KC = cand.size(2); P.stride = cand.stride(2); P.from = reinterpret_cast<const long long*>(told + a_from) + now.first;
-            if (cand.scalar_type() == torch::kLong) P.wide = reinterpret_cast<const long long*>(rd<int64_t>(cand)); else P.tokens = rd<int>(cand);
-            if (any_few) {
-                ScoreArgs<T> F = P; F.few = told + a_few + (int64_t)now.first * FEWEST; F.out = P.part; F.place = nullptr;
-                launch(pf_few_kernel<T>, 4 * FEWEST, dim3(now.count), F);
-                P.total = F.out;
-            }
-            launch(pf_pick_kernel<T>, 0, dim3((P.KC + TILE - 1) / TILE, now.count), P);
-        } else {
-            P.tokens = rd<int>(h.tiles); P.tile_class = rd<int>(h.tile_class); P.Q = samples_at_once(now); P.tiles = h.tile_count;
-            launch(pf_score_kernel<T>, 4 * (P.Q * now.N + WARPS * EIGHT), dim3((now.count + P.Q - 1) / P.Q, h.tile_count), P);
-            launch(pf_even_kernel, 4 * WARPS, dim3((h.V + ROW - 1) / ROW, now.count), EvenArgs{P.part, P.out, P.place, h.V, h.tile_count});
-        }
-    }
-    static int samples_at_once(const Group& now) { return std::max(1, std::min(std::min(now.count, EIGHT), ROOM / now.N)); }
+    struct Batch { Numbers of; int64_t from; int count, first, rows, most; RowsOf one; int at_once; };                    // rows of one kind of numbers: how many `RowsOf` tell them, from which on; the first, how many; as `ScoreArgs`' (at_once 0: they are of several groups)
+    std::vector<Batch> batches;
     // the vectors, natural logs, and which of them a class of a row has (-1: none), for another's scoring kernel; a class of one token is its own
     Sweep::Answer vectors(const Group& now) {
         const int C = h.C;
@@ -1277,17 +1308,17 @@ struct Question {
         const torch::Tensor v = block.narrow(0, logs - block.data_ptr<float>(), floats).mul(LN2).view({entries, (int64_t)now.N});
         return {ln, alone ? torch::cat({v, v}) : v, of.to(s.theta.device(), torch::kInt, true)};
     }
-    Sweep::Answer score(const std::vector<torch::Tensor>& tokens) {
+    Sweep::Answer score() {
         if (!R) return {ln, {}, {}};
-        if (!has(cand) && groups.size() == 1) {
-            const Group& now = groups[0].second; const int Q = samples_at_once(now);
-            if ((double)h.V * now.N * ((now.count + Q - 1) / Q - 1) > s.most) return vectors(now);
-        }
+        if (handed) return vectors(groups[0].second);
         const torch::Tensor out = torch::empty({(int64_t)R, has(cand) ? cand.size(2) : (int64_t)h.V}, s.f32());
-        for (const auto& [g, now] : groups) {
-            const torch::Tensor& table = tokens[g];
-            if (table.scalar_type() == torch::kBFloat16) scores(reinterpret_cast<const u16*>(table.const_data_ptr()), now, out); else scores(rd<float>(table), now, out);
-        }
+        for (const Batch& b : batches) score_rows(b.of, h, b.count, b.first, b.rows, [&](auto& P) {
+            P.of = reinterpret_cast<const RowsOf*>(told + a_of) + b.from; P.map = by_way() ? reinterpret_cast<const short*>(told + a_maps) : rd<short>(f.d_sign); P.row = told + a_row; P.place = in_order ? nullptr : told + a_place;
+            P.total = total; P.part = sums; P.out = out.data_ptr<float>(); P.most = b.most; P.one = b.one; P.at_once = b.at_once;
+            if (!has(cand)) return;
+            P.KC = cand.size(2); P.stride = cand.stride(2); P.from = reinterpret_cast<const long long*>(told + a_from); P.few = any_few ? told + a_few : nullptr;
+            if (cand.scalar_type() == torch::kLong) P.wide = reinterpret_cast<const long long*>(rd<int64_t>(cand)); else P.tokens = rd<int>(cand);
+        });
         return {ln, out, {}};
     }
 };
@@ -1300,8 +1331,8 @@ std::optional<Sweep::Answer> Sweep::answer(const torch::Tensor& data, const torc
     c10::cuda::CUDAGuard guard(theta.device());
     q.allocate(); q.walks(); q.ask();
     if (!q.divide()) return std::nullopt;
-    q.launches(std::move(cand), whole); q.keep();
-    return q.score(tokens);
+    q.launches(std::move(cand), whole, tokens); q.keep();
+    return q.score();
 }
 
 }  // namespace

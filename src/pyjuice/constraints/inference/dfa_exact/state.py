@@ -363,9 +363,9 @@ class State:
         Where the class masses of every input node are: ``(firsts, num_rows, mass_row)``, every input layer's
         class-mass table (see :mod:`pyjuice.constraints.distributions`) being rows ``firsts[k] ..`` of the
         ``num_rows`` rows of :meth:`class_masses`, and input node ``u`` reading row ``mass_row[u - input_start]``
-        (int32, on the device). Built on first use: it depends only on the PC's structure.
+        (int32, on the device). It depends only on the PC's structure, and is kept with it.
         """
-        if self._class_rows is None:
+        def make():
             input_start, input_end = self._backend.input_range
             mass_row = torch.zeros(input_end - input_start, dtype = torch.int32, device = self._device)
             firsts, num_rows = [], 0
@@ -375,7 +375,9 @@ class State:
                 mass_row[first - input_start:end - input_start] = (num_rows + rows).to(torch.int32)
                 firsts.append(num_rows)
                 num_rows += int(rows.max()) + 1
-            self._class_rows = (firsts, num_rows, mass_row)
+            return firsts, num_rows, mass_row
+        if self._class_rows is None:
+            self._class_rows = self._backend.structure.kept("class_mass_rows", self._device, make)
         return self._class_rows
 
     def class_masses(self) -> torch.Tensor:
@@ -606,6 +608,10 @@ class State:
                 register_layer(self)                                # its exit calls `_release_fast_inference_params`
             self._token_tables[key] = table
         return table
+
+    def has_token_table(self, group: int, precision: str = "fp32") -> bool:
+        """Whether :meth:`token_table` has it already."""
+        return self._token_tables is not None and (group, self._token_dtype(precision)) in self._token_tables
 
     def _token_dtype(self, precision: str) -> torch.dtype:
         """:meth:`token_table`'s."""

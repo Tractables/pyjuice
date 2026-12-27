@@ -10,7 +10,9 @@ per row or one row for all, given to some sums only; sums over slots for a sampl
 and position; scores hundreds of nats apart; sessions, registered groups, tied tensors, parameters that change; and what
 is refused.
 """
+import gc
 import itertools
+import weakref
 
 import pytest
 import torch
@@ -393,6 +395,42 @@ def test_the_parameters_as_they_are_now():
     after = pc(data, missing_mask = missing)
     assert not torch.allclose(before, after)
     assert_close(cc.marginal(data, missing), after, n)
+
+
+@pytest.mark.usefixtures("path")
+def test_the_constraints_of_a_circuit_share_its_translation():
+    """One translated circuit for all the constraints of a circuit: sessions of two open at once, under tensors of their own, and queries without any, after the parameters changed too, against every
+    string; a circuit that moved and came back; and it goes with the user's circuit."""
+    n, H, K, B = 4, 8, 4, 3
+    pc, nodes = slot_chain(n, H, K, certain = False)
+    given = [make_tensors(pc, B, seed = s, nodes = external(nodes)) for s in range(2)]
+    dfas = [jc.DFA.contains([[1, 2]], K), jc.Not(jc.DFA.contains([[0, 3], [2]], K)).automaton()]
+    ccs, (data, missing) = [jc.compile(c, pc) for c in dfas], evidence(n, B, V = K)
+    assert ccs[0].backend.translation is ccs[1].backend.translation and ccs[0].backend.pc is ccs[1].backend.pc
+
+    def want(k, tensors):
+        every, logp = log_joint(pc, tensors, B, n, K)
+        fits = torch.tensor([dfas[k].accepts(s) for s in every.tolist()], device = DEV) & (missing[:, None] | (every[None] == data[:, None])).all(2)
+        return torch.logsumexp(torch.where(fits, logp, float("-inf")), dim = 1).float()
+    for step in range(2):
+        with ccs[0].decoder(sum_external_params = given[0], precision = "fp32") as a, ccs[1].decoder(sum_external_params = given[1], precision = "fp32") as b:
+            for _ in range(2):
+                assert_close(a.marginal(data, missing), want(0, given[0]), n)
+                assert_close(b.marginal(data, missing), want(1, given[1]), n)
+        for k in (0, 1, 0):
+            assert_close(ccs[k].marginal(data, missing), want(k, None), n)
+        with torch.no_grad():
+            pc.params.mul_(torch.exp(torch.randn(pc.params.shape, device = DEV, generator = torch.Generator(device = DEV).manual_seed(step))))
+            pc._normalize_parameters(pc.params)
+    before = ccs[0].backend.translation
+    ccs[0].to("cpu").to(DEV)
+    assert ccs[0].backend.translation is not before and ccs[1].backend.translation is before and jc.compile(dfas[0], pc).backend.translation is ccs[0].backend.translation
+    for k in (0, 1):                                                               # (the other's circuit is where its tables are, again)
+        assert_close(ccs[k].marginal(data, missing), want(k, None), n)
+    gone = [weakref.ref(x) for x in (pc, before.pc, ccs[0].backend.pc)]
+    del pc, nodes, given, ccs, before, a, b, want
+    gc.collect()
+    assert [r() for r in gone] == [None] * 3
 
 
 def test_tensors_for_some_sums_and_other_kinds():

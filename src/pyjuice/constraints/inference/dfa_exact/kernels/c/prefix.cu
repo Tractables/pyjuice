@@ -9,9 +9,10 @@
 //            cuBLAS makes the sums, LOGS their logs)
 //   COMBINE  a warp, or up to eight, a (sample, next column): the outsides times what stands below that column, as exponentials relative to
 //            their largest
-//   SCORE    a CTA TILE tokens of one class x Q samples: every token's probabilities times what its class's column gives; then EVEN, the rows
-//            less the logs of their own sums. (Where these are many, the layers' own scoring kernel, on tensor cores, takes over from COMBINE's
-//            vectors: `..queries.prefix`)
+//   SCORE    a CTA TILE tokens of one class x Q samples: every token's probabilities times what its class's column gives, from a copy of the
+//            level's by token; or STRAIGHT, from the parameters as they are, a lane a token x Q samples (which of the two, and when a copy is
+//            made: `..queries.prefix`). Then EVEN, the rows less the logs of their own sums. (Where these are many, the layers' own scoring
+//            kernel, on tensor cores, takes over from COMBINE's vectors: `..queries.prefix`)
 //   PICK     a CTA TILE candidates of a sample: the same of them alone, less log2 p(prefix, constraint); after FEW, which makes that from the
 //            tokens themselves for a sample that can go on by FEWEST at most. (p's rounding, from other tables, is not theirs: a token that
 //            is the only one would be off 1)
@@ -53,7 +54,8 @@ constexpr int TILE = 32;                 // tokens a CTA of SCORE scores
 constexpr int FEWEST = 32;               // tokens a CTA of FEW does
 constexpr int ROW = 8192;                // a row's numbers a CTA of EVEN makes
 constexpr int EIGHT = 8;                 // samples a CTA of ADVANCE or SCORE takes at most
-constexpr int AHEAD = 8;                 // fours of a matrix's row that a lane of theirs asks for at once: with large vectors few warps fit an SM, that wait for these
+constexpr int AHEAD = 8;                 // fours of a matrix's row, or of so many tokens' (TOKENS), that a lane of theirs asks for at once: with large vectors few warps fit an SM, that wait for these
+constexpr int TOKENS = 4;                // tokens a warp of SCORE scores at once
 constexpr int ROOM = 1 << 14;            // floats of shared memory for their vectors: the most latents
 
 // log2 of a parameter: any number from 0 on
@@ -235,72 +237,113 @@ __global__ void __launch_bounds__(NT) pf_combine_kernel(const CombineArgs A) {  
     if (k1 == 0) A.top[e] = m;
 }
 
+// log2 of the sum over k < n of 2^x[by k] c[M k], in logs
+__device__ __noinline__ float exact_sum(const float* x, int by, const float* c, int M, int n) {
+    Acc e; e.clear();
+    for (int k = 0; k < n; k += 8) {
+        float a[8], t[8];
+#pragma unroll
+        for (int u = 0; u < 8; u++) { a[u] = k + u < n ? x[(long)(k + u) * by] : NEG; t[u] = k + u < n ? __ldg(c + (long)(k + u) * M) : 0.f; }
+#pragma unroll
+        for (int u = 0; u < 8; u++) e.add(a[u] + logp(t[u]));
+    }
+    return e.log();
+}
 // four of a table, bf16 or fp32
 __device__ __forceinline__ float4 four_of(const u16* p) { const uint2 x = __ldg(reinterpret_cast<const uint2*>(p)); return make_float4(__uint_as_float(x.x << 16), __uint_as_float(x.x & 0xffff0000u), __uint_as_float(x.y << 16), __uint_as_float(x.y & 0xffff0000u)); }
 __device__ __forceinline__ float4 four_of(const float* p) { return __ldg(reinterpret_cast<const float4*>(p)); }
 
-// table [V][N]; tokens: in tiles of one class (their classes: tile_class), or the candidates [samples][step] of a query. map [states][classes]: the
-// class's place among a state's next columns (-1: none); row [samples][2]: a sample's state, its first entry. part [samples][tiles]: the sums of a
-// tile's tokens; few [samples][FEWEST]: all the tokens that can come (-1: no more; the first -2: too many)
+// four latents' numbers of token v, from k on: of a table [V][N], or, `apart` > 0, of the parameters [N][V], a latent's `apart` floats from the next one's
+template <class T> __device__ __forceinline__ float4 four_at(const T* table, long apart, int N, long v, int k) {
+    if constexpr (std::is_same_v<T, float>) if (apart) { const float* const p = table + k * apart + v; return make_float4(__ldg(p), __ldg(p + apart), __ldg(p + 2 * apart), __ldg(p + 3 * apart)); }
+    return four_of(table + v * N + k);
+}
+
+// Some rows, EIGHT at most, whose tokens are scored with the same numbers (`four_at`'s): from the `first` on; their entries' vectors [..][N], the logs, the largest of each
+struct RowsOf { const void* table; long long apart; const float* vec; const float* logs; const float* top; int first, count, N, pad[3]; };
+static_assert(sizeof(RowsOf) == 64);
+__device__ __forceinline__ RowsOf told_rows(const RowsOf* of) {
+    const int4* const h = reinterpret_cast<const int4*>(of); const int4 a = __ldg(h), b = __ldg(h + 1), c = __ldg(h + 2), d = __ldg(h + 3);
+    auto pointer = [](int lo, int hi) { return (unsigned long long)(unsigned)lo | (unsigned long long)(unsigned)hi << 32; };
+    return RowsOf{reinterpret_cast<const void*>(pointer(a.x, a.y)), (long long)pointer(a.z, a.w), reinterpret_cast<const float*>(pointer(b.x, b.y)), reinterpret_cast<const float*>(pointer(b.z, b.w)), reinterpret_cast<const float*>(pointer(c.x, c.y)), c.z, c.w, d.x, {}};
+}
+// of: what a CTA's rows are (PICK, FEW: one a row); tokens: in tiles of one class (their classes: tile_class), or the candidates [samples][step] of a query. map
+// [states][classes]: the class's place among a state's next columns (-1: none); row [rows][2]: a row's state, its first entry among those of `RowsOf`. part
+// [rows][tiles]: the sums of a tile's tokens; few [rows][FEWEST]: all the tokens that can come (-1: no more; the first -2: too many)
 template <class T> struct ScoreArgs {
-    const T* table; const int* tokens; const long long* wide; const int* tile_class; const int* token_class; const short* map; const int* row;
-    const float* vec; const float* logs; const float* top; const float* total; float* out; float* part; const int* few; const int* place; const long long* from;    // place [samples]: their rows of `out` (none: in order); from: where their candidates begin (none: `step` apart)
-    long step, stride; int V, N, C, B, Q, KC, tiles;
+    const RowsOf* of; RowsOf one; const int* tokens; const long long* wide; const int* tile_class; const int* token_class; const short* map; const int* row;
+    const float* total; float* out; float* part; const int* few; const int* place; const long long* from;    // place [rows]: which one of `out` a row is (none: in order); from: where its candidates begin (none: `step` apart)
+    long step, stride; int V, C, KC, tiles, at_once, most;               // one: all rows, where they are scored with the same numbers, `at_once` a CTA of SCORE; most: floats of its vectors
     __device__ __forceinline__ long to(long b) const { return place ? __ldg(place + b) : b; }
 };
-// log2 of table[v] times entry e's vector, in logs
-template <class T> __device__ float exact(const T* table, const float* logs, long v, long e, int N, int lane) {
+// log2 of token v's numbers times entry e's vector, in logs
+template <class T> __device__ float exact(const T* table, long apart, const float* logs, long v, long e, int N, int lane) {
     Acc r; r.clear();
     for (int k = 4 * lane; k < N; k += 128) {
-        const float4 p = four_of(table + v * N + k), l = __ldg(reinterpret_cast<const float4*>(logs + e * N + k));
+        const float4 p = four_at(table, apart, N, v, k), l = __ldg(reinterpret_cast<const float4*>(logs + e * N + k));
         r.add(l.x + logp(p.x)); r.add(l.y + logp(p.y)); r.add(l.z + logp(p.z)); r.add(l.w + logp(p.w));
     }
     return lanes_log(r);
 }
-template <class T> __global__ void __launch_bounds__(NT) pf_score_kernel(const ScoreArgs<T> A) {                 // CTA (Q samples, tile): those of the same tokens together
-    extern __shared__ __align__(16) float raw[];                         // the samples' vectors [Q][N], the warps' sums [WARPS][EIGHT]
-    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, N = A.N, me = lane >> 2;
-    float* const sS = raw + A.Q * N;
-    const long q0 = (long)A.Q * blockIdx.x; const int nq = min((long)A.Q, A.B - q0), c = __ldg(A.tile_class + blockIdx.y);
-    const int4 mine = __ldg(reinterpret_cast<const int4*>(A.tokens) + (long)blockIdx.y * (TILE / 4) + w);
+// MANY: of several numbers (else what they are is the launch's: read by every CTA, and kept in registers, it cost 23 us of 268 at 1,024 latents and 151,936 tokens). Three CTAs an SM: of many latents they wait for memory
+template <class T, bool MANY> __global__ void __launch_bounds__(NT, 3) pf_score_kernel(const ScoreArgs<T> A) {   // CTA (`of`, tile): rows of the same tokens together
+    extern __shared__ __align__(16) float raw[];                         // the samples' vectors [rows][N], the warps' sums [WARPS][EIGHT]
+    const RowsOf O = [&] { if constexpr (MANY) return told_rows(A.of + blockIdx.x); else return A.one; }(); const T* const table = static_cast<const T*>(O.table);
+    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, N = O.N, me = lane >> 2;
+    float* const sS = raw + A.most;
+    const int before = MANY ? 0 : A.at_once * blockIdx.x, nq = MANY ? O.count : min(A.at_once, O.count - before), c = __ldg(A.tile_class + blockIdx.y); const long q0 = O.first + before;
+    const int4 mine = __ldg(reinterpret_cast<const int4*>(A.tokens) + (long)blockIdx.y * (TILE / 4) + w); const int v[4] = {mine.x, mine.y, mine.z, mine.w};               // (padding: -1, the last ones)
     // a lane's own sample's: its total, the entry its class leads to, the largest there
     const int2 r0 = me < nq ? __ldg(reinterpret_cast<const int2*>(A.row) + q0 + me) : make_int2(0, 0);
     const float total = me < nq ? __ldg(A.total + q0 + me) : NEG;
     const long to = me < nq ? A.to(q0 + me) : 0;
     const int d0 = me < nq ? __ldg(A.map + (long)r0.x * A.C + c) : -1;
     const int entry = d0 < 0 ? -1 : r0.y + d0;
-    const float m = entry < 0 ? NEG : __ldg(A.top + entry);
+    if (!__ballot_sync(FULL, entry >= 0)) {                              // (the class can come nowhere)
+#pragma unroll
+        for (int j = 0; j < 4; j++) if (v[j] >= 0 && me < nq && !(lane & 3)) A.out[to * A.V + v[j]] = NEG;
+        if (tid < nq) A.part[(q0 + tid) * A.tiles + blockIdx.y] = 0.f;
+        return;
+    }
+    const float m = entry < 0 ? NEG : __ldg(O.top + entry);
     for (int k0 = 32 * w; k0 < nq * (N / 4); k0 += NT) {                 // (a warp's lanes together: they ask each other)
         const int k = min(k0 + lane, nq * (N / 4) - 1), q = k / (N / 4), e = __shfl_sync(FULL, entry, 4 * q);
-        const float4 x = e < 0 ? all4(0.f) : __ldg(reinterpret_cast<const float4*>(A.vec + (long)e * N) + k - q * (N / 4));
+        const float4 x = e < 0 ? all4(0.f) : __ldg(reinterpret_cast<const float4*>(O.vec + (long)e * N) + k - q * (N / 4));
         if (k == k0 + lane) reinterpret_cast<float4*>(raw)[k] = x;
     }
     __syncthreads();
-    const int v[4] = {mine.x, mine.y, mine.z, mine.w};
-    float sum = 0.f;
-#pragma unroll 1
-    for (int j = 0; j < 4; j++) {
-        if (v[j] < 0) break;                                             // (padding: the last ones)
-        float a[8];
+    constexpr int U = AHEAD / TOKENS; static_assert(TOKENS == 4 && TILE == 4 * WARPS);
+    float a[TOKENS][8];
 #pragma unroll
-        for (int q = 0; q < 8; q++) a[q] = 0.f;
-        const T* const p = A.table + (long)v[j] * N;
-        for (int k0 = 4 * lane; k0 < N; k0 += 128 * AHEAD) {
-            float4 t[AHEAD];
+    for (int j = 0; j < TOKENS; j++)
 #pragma unroll
-            for (int u = 0; u < AHEAD; u++) t[u] = k0 + 128 * u < N ? four_of(p + k0 + 128 * u) : all4(0.f);
+        for (int q = 0; q < 8; q++) a[j][q] = 0.f;
+    for (int k0 = 4 * lane; k0 < N; k0 += 128 * U) {
+        float4 t[TOKENS][U];
 #pragma unroll
-            for (int q = 0; q < 8; q++) {
-                if (q >= nq) break;
+        for (int j = 0; j < TOKENS; j++)
 #pragma unroll
-                for (int u = 0; u < AHEAD; u++) if (k0 + 128 * u < N) a[q] = dot4(t[u], *reinterpret_cast<const float4*>(raw + q * N + k0 + 128 * u), a[q]);
+            for (int u = 0; u < U; u++) t[j][u] = v[j] >= 0 && k0 + 128 * u < N ? four_of(table + (long)v[j] * N + k0 + 128 * u) : all4(0.f);
+#pragma unroll
+        for (int q = 0; q < 8; q++) {
+            if (q >= nq) break;
+#pragma unroll
+            for (int u = 0; u < U; u++) if (k0 + 128 * u < N) {
+                const float4 x = *reinterpret_cast<const float4*>(raw + q * N + k0 + 128 * u);
+#pragma unroll
+                for (int j = 0; j < TOKENS; j++) a[j][q] = dot4(t[j][u], x, a[j][q]);
             }
         }
-        const float x = eight_sums(a, lane);
+    }
+    float sum = 0.f;
+#pragma unroll
+    for (int j = 0; j < TOKENS; j++) {
+        if (v[j] < 0) break;
+        const float x = eight_sums(a[j], lane);
         float y = x == 0.f ? NEG : lg(x) - UP1 + m;
         for (unsigned on = __ballot_sync(FULL, x < SURE1 && m > LOW && !(lane & 3)); __builtin_expect(on != 0, 0); on &= on - 1) {      // (too small to be sure of)
             const int q = __ffs(on) - 1;
-            const float z = exact(A.table, A.logs, v[j], __shfl_sync(FULL, entry, q), N, lane);
+            const float z = exact(table, 0, O.logs, v[j], __shfl_sync(FULL, entry, q), N, lane);
             if (lane == q) y = z;
         }
         const float d = y == NEG || total == NEG ? NEG : y - total;
@@ -313,6 +356,54 @@ template <class T> __global__ void __launch_bounds__(NT) pf_score_kernel(const S
         float all = 0.f;
 #pragma unroll
         for (int k = 0; k < WARPS; k++) all += sS[EIGHT * k + tid];
+        A.part[(q0 + tid) * A.tiles + blockIdx.y] = all;
+    }
+}
+// ... straight from the parameters, the tokens as they come, NT a tile. Their numbers lie side by side for the lanes of a warp; the vectors are read as they are needed, by lanes of the same class the same
+template <int Q> __global__ void __launch_bounds__(NT) pf_straight_kernel(const ScoreArgs<float> A) {            // CTA (`of`, tile)
+    extern __shared__ float sS[];                                        // the warps' sums [WARPS][Q]
+    const RowsOf O = told_rows(A.of + blockIdx.x); const float* const table = static_cast<const float*>(O.table);
+    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, N = O.N, nq = O.count; const long v = (long)NT * blockIdx.y + tid, q0 = O.first;
+    const int c = v < A.V ? __ldg(A.token_class + v) : -1;
+    int entry[Q]; float a[Q]; bool any = false;
+#pragma unroll
+    for (int q = 0; q < Q; q++) {
+        const int2 r = q < nq ? __ldg(reinterpret_cast<const int2*>(A.row) + q0 + q) : make_int2(0, 0);
+        const int d = q < nq && c >= 0 ? __ldg(A.map + (long)r.x * A.C + c) : -1;
+        entry[q] = d < 0 ? -1 : r.y + d; any |= d >= 0; a[q] = 0.f;
+    }
+    constexpr int U = 8;
+    if (any) for (int k = 0; k < N; k += U) {
+        float t[U];
+#pragma unroll
+        for (int u = 0; u < U; u++) t[u] = k + u < N ? __ldg(table + (k + u) * O.apart + v) : 0.f;
+#pragma unroll
+        for (int q = 0; q < Q; q++) if (entry[q] >= 0) {
+            const float4* const x = reinterpret_cast<const float4*>(O.vec + (long)entry[q] * N + k);
+#pragma unroll
+            for (int u = 0; u < U; u += 4) if (k + u < N) a[q] = dot4(make_float4(t[u], t[u + 1], t[u + 2], t[u + 3]), __ldg(x + u / 4), a[q]);
+        }
+    }
+#pragma unroll
+    for (int q = 0; q < Q; q++) {
+        float sum = 0.f;
+        if (q < nq && v < A.V) {
+            const float total = __ldg(A.total + q0 + q), m = entry[q] < 0 ? NEG : __ldg(O.top + entry[q]);
+            float y = a[q] == 0.f ? NEG : lg(a[q]) - UP1 + m;
+            if (__builtin_expect(a[q] < SURE1 && m > LOW, 0)) y = exact_sum(O.logs + (long)entry[q] * N, 1, table + v, (int)O.apart, N);                        // (too small to be sure of)
+            const float d = y == NEG || total == NEG ? NEG : y - total;
+            A.out[A.to(q0 + q) * A.V + v] = d * LN2;
+            sum = ex2(d);
+        }
+#pragma unroll
+        for (int o = 16; o; o >>= 1) sum += shx(sum, o);
+        if (lane == 0) sS[w * Q + q] = sum;
+    }
+    __syncthreads();
+    if (tid < nq) {
+        float all = 0.f;
+#pragma unroll
+        for (int k = 0; k < WARPS; k++) all += sS[k * Q + tid];
         A.part[(q0 + tid) * A.tiles + blockIdx.y] = all;
     }
 }
@@ -346,35 +437,35 @@ __global__ void __launch_bounds__(NT) pf_even_kernel(const EvenArgs A) {        
         for (int u = 0; u < 8; u++) if (k + u * NT < n) out[k + u * NT] = x[u] > 0.f ? 0.f : x[u];
     }
 }
-// log2 of table[v] times entry e's vector, m its largest (a warp)
-template <class T> __device__ __forceinline__ float score_of(const ScoreArgs<T>& A, long v, long e, float m, int lane) {
-    const int N = A.N;
-    const T* const p = A.table + v * N; const float4* const x = reinterpret_cast<const float4*>(A.vec + e * N);
+// log2 of token v's numbers times entry e's vector, m its largest (a warp)
+template <class T> __device__ __forceinline__ float score_of(const RowsOf& O, long v, long e, float m, int lane) {
+    const int N = O.N; const T* const table = static_cast<const T*>(O.table);
+    const float4* const x = reinterpret_cast<const float4*>(O.vec + e * N);
     float a = 0.f;
     for (int i0 = lane; i0 < N / 4; i0 += 128) {
         float4 t[4], z[4];
 #pragma unroll
-        for (int u = 0; u < 4; u++) { const bool on = i0 + 32 * u < N / 4; t[u] = on ? four_of(p + 4 * (i0 + 32 * u)) : all4(0.f); z[u] = on ? __ldg(x + i0 + 32 * u) : all4(0.f); }
+        for (int u = 0; u < 4; u++) { const bool on = i0 + 32 * u < N / 4; t[u] = on ? four_at(table, O.apart, N, v, 4 * (i0 + 32 * u)) : all4(0.f); z[u] = on ? __ldg(x + i0 + 32 * u) : all4(0.f); }
 #pragma unroll
         for (int u = 0; u < 4; u++) a = dot4(t[u], z[u], a);
     }
 #pragma unroll
     for (int o = 16; o; o >>= 1) a += shx(a, o);
     float y = a == 0.f ? NEG : lg(a) - UP1 + m;
-    if (__builtin_expect(a < SURE1 && m > LOW, 0)) y = exact(A.table, A.logs, v, e, N, lane);                                         // (too small to be sure of)
+    if (__builtin_expect(a < SURE1 && m > LOW, 0)) y = exact(table, O.apart, O.logs, v, e, N, lane);                                // (too small to be sure of)
     return y;
 }
 // out: log2 p(prefix, constraint) of every sample, of those with few tokens to come the sum over these
 template <class T> __global__ void __launch_bounds__(NT) pf_few_kernel(const ScoreArgs<T> A) {                   // CTA (sample)
     extern __shared__ float sY[];                                        // the tokens' [FEWEST]
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
-    const long b = blockIdx.x;
+    const RowsOf O = told_rows(A.of + blockIdx.x); const long b = O.first;
     const int4 mine = __ldg(reinterpret_cast<const int4*>(A.few) + b * (FEWEST / 4) + w); const int2 r = __ldg(reinterpret_cast<const int2*>(A.row) + b);
     const int v[4] = {mine.x, mine.y, mine.z, mine.w};
 #pragma unroll 1
     for (int j = 0; j < 4; j++) {
         const int d = v[j] < 0 ? -1 : __ldg(A.map + (long)r.x * A.C + __ldg(A.token_class + v[j]));
-        const float y = d < 0 ? NEG : score_of(A, v[j], r.y + d, __ldg(A.top + r.y + d), lane);
+        const float y = d < 0 ? NEG : score_of<T>(O, v[j], r.y + d, __ldg(O.top + r.y + d), lane);
         if (lane == 0) sY[4 * w + j] = v[j] == -2 ? __ldg(A.total + b) : y;
     }
     __syncthreads();
@@ -384,8 +475,8 @@ template <class T> __global__ void __launch_bounds__(NT) pf_few_kernel(const Sco
     if (lane == 0) A.out[b] = y;
 }
 template <class T> __global__ void __launch_bounds__(NT) pf_pick_kernel(const ScoreArgs<T> A) {                  // CTA (TILE candidates, sample)
-    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, N = A.N, k0 = TILE * blockIdx.x + (TILE / WARPS) * w;
-    const long b = blockIdx.y;
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, k0 = TILE * blockIdx.x + (TILE / WARPS) * w;
+    const RowsOf O = told_rows(A.of + blockIdx.y); const long b = O.first;
     const int2 r = __ldg(reinterpret_cast<const int2*>(A.row) + b);
     const float total = __ldg(A.total + b);
     const long to = A.to(b), c0 = (A.from ? (long)__ldg(A.from + b) : b * A.step) + k0 * A.stride;
@@ -397,11 +488,11 @@ template <class T> __global__ void __launch_bounds__(NT) pf_pick_kernel(const Sc
 #pragma unroll
     for (int j = 0; j < 4; j++) d[j] = d[j] < 0 ? -1 : __ldg(A.map + (long)r.x * A.C + d[j]);
 #pragma unroll
-    for (int j = 0; j < 4; j++) m[j] = d[j] < 0 ? NEG : __ldg(A.top + r.y + d[j]);
+    for (int j = 0; j < 4; j++) m[j] = d[j] < 0 ? NEG : __ldg(O.top + r.y + d[j]);
 #pragma unroll 1
     for (int j = 0; j < 4; j++) {
         if (k0 + j >= A.KC) break;
-        const float y = d[j] < 0 ? NEG : score_of(A, v[j], r.y + d[j], m[j], lane), x = y == NEG || total == NEG ? NEG : (y - total) * LN2;
+        const float y = d[j] < 0 ? NEG : score_of<T>(O, v[j], r.y + d[j], m[j], lane), x = y == NEG || total == NEG ? NEG : (y - total) * LN2;
         if (lane == 0) A.out[to * A.KC + k0 + j] = x > 0.f ? 0.f : x;
     }
 }
@@ -417,6 +508,8 @@ template <class F, class A> void launch(F* k, int smem, dim3 grid, const A& args
     const cudaError_t e = cudaGetLastError();
     TORCH_CHECK(e == cudaSuccess, "prefix: ", cudaGetErrorString(e));
 }
+// the samples that SCORE reads its table once for
+int samples_at_once(int64_t rows, int N) { return std::max(1, std::min<int>(std::min<int64_t>(rows, EIGHT), ROOM / N)); }
 
 // a level: its sum (first [node blocks][child blocks]), its children's distributions (pid: where each begins among its layer's parameters), the layer,
 // the place of what is below its nodes among the regions kept; where the parameters of a sum of every pair of blocks begin, a node block's after another's
@@ -438,9 +531,44 @@ struct Chain {
     std::vector<Level> levels;
     torch::Tensor token_class, tiles, tile_class;                        // on the device: int32
     std::vector<bool> stored;                                            // whether a class is one of the class masses' (else an enumerated one: of one token)
-    std::vector<int> kind, token; Automaton automaton;                   // on the host: a token's class, an enumerated class's token; the automaton
+    torch::Tensor kinds; const int* kind; std::vector<int> token; Automaton automaton;         // on the host: a token's class, an enumerated class's token (-1: none); the automaton
     int n, V, C, tile_count;
 };
+
+// The numbers of level v's tokens (`four_at`): of a copy by token, `table`, or, where there is none, of the parameters themselves (`params`: its input layer's)
+struct Numbers { const void* at; int64_t apart; bool half; };           // (half: bf16)
+Numbers numbers_of(const torch::Tensor& table, const torch::Tensor& params, const Level& v) {
+    if (has(table)) return {table.const_data_ptr(), 0, table.scalar_type() == torch::kBFloat16};
+    TORCH_CHECK(v.step > 0, "a variable's distributions do not lie evenly: its tokens are scored from a table");
+    return {rd<float>(params) + v.at, v.step, false};
+}
+// The scores of `rows` rows from the `first` on, of every token or, where there are some (KC > 0), of their candidates, that `count` of A.of tell, of one kind of numbers (straight: the parameters
+// themselves): all of A is told but how the tokens are cut
+template <class T> void score_all(ScoreArgs<T> A, const Chain& h, bool straight, int count, int first, int rows) {
+    A.token_class = rd<int>(h.token_class); A.V = h.V; A.C = h.C;
+    if (A.KC) {
+        if (A.few) { ScoreArgs<T> F = A; F.out = A.part; launch(pf_few_kernel<T>, 4 * FEWEST, dim3(rows), F); A.total = A.part; }                 // (the totals of what is scored)
+        launch(pf_pick_kernel<T>, 0, dim3((A.KC + TILE - 1) / TILE, rows), A);
+        return;
+    }
+    if constexpr (std::is_same_v<T, float>) if (straight) {
+        A.tiles = (h.V + NT - 1) / NT;
+        if (rows == count) launch(pf_straight_kernel<1>, 4 * WARPS, dim3(count, A.tiles), A); else launch(pf_straight_kernel<EIGHT>, 4 * WARPS * EIGHT, dim3(count, A.tiles), A);
+    }
+    if (!straight) {
+        A.tokens = rd<int>(h.tiles); A.tile_class = rd<int>(h.tile_class); A.tiles = h.tile_count;
+        if (A.at_once) launch(pf_score_kernel<T, false>, 4 * (A.most + WARPS * EIGHT), dim3(count, A.tiles), A); else launch(pf_score_kernel<T, true>, 4 * (A.most + WARPS * EIGHT), dim3(count, A.tiles), A);
+    }
+    launch(pf_even_kernel, 4 * WARPS, dim3((h.V + ROW - 1) / ROW, rows), EvenArgs{A.part + (long)first * A.tiles, A.place ? A.out : A.out + (long)first * h.V, A.place ? A.place + first : nullptr, h.V, A.tiles});
+}
+// ... whatever these are: `tell` says the rest
+template <class F> void score_rows(const Numbers& n, const Chain& h, int count, int first, int rows, F tell) {
+    if (n.half) { ScoreArgs<u16> A{}; tell(A); score_all(A, h, false, count, first, rows); } else { ScoreArgs<float> A{}; tell(A); score_all(A, h, n.apart > 0, count, first, rows); }
+}
+// Rows, `count` from the `first` on, whose numbers and vectors are the same's: `at_once` a CTA, to `of`
+void tell_rows(std::vector<RowsOf>& of, const Numbers& n, const float* vec, const float* logs, const float* top, int first, int count, int N, int at_once) {
+    for (int r = 0; r < count; r += at_once) of.push_back({n.at, n.apart, vec, logs, top, first + r, std::min(at_once, count - r), N, {}});
+}
 
 // A batch's prefixes as far as they were advanced: the outsides of level `at`'s children, under the first `at` tokens
 struct Walk {
@@ -471,21 +599,20 @@ struct Walk {
         return true;
     }
 
-    // Of rows [B][n] (int64) whose first p tokens are observed (p from 1 on) and nothing after: (log p(prefix, constraint) [B], natural, if `whole`, and with a `table` [V][N] of the
-    // tokens' probabilities at variable p, the natural log conditionals of its tokens [B][V], or of `cand` [B][variables][k] there). mars: what is kept below the
+    // Of rows [B][n] (int64) whose first p tokens are observed (p from 1 on) and nothing after: (log p(prefix, constraint) [B], natural, if `whole`, and if `score` the natural log
+    // conditionals of the tokens at variable p [B][V], or of `cand` [B][variables][k] there; their probabilities: `numbers_of` `table` [V][N]). mars: what is kept below the
     // levels, a region's at `offset`, `width` floats a node. A level's product of more than `large` numbers is cuBLAS's, where its blocks allow it. Where
     // SCORE reads the table again and again, over `most` numbers after the first time: in place of the conditionals COMBINE's
     // vectors, natural logs [rows][N], and [2][B][classes] of int32: every sample's and class's row (-1: none), and the class it is told of by. For
     // `score_group`: that makes exponentials of a stored class's row in its place, and reads the enumerated ones' as logs, so these have rows of their own
     template <class X> using Host = pybind11::array_t<X, pybind11::array::c_style | pybind11::array::forcecast>;
-    std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> ask(const Host<int64_t>& data, int p, const torch::Tensor& mars, const Host<int64_t>& offset, const Host<int64_t>& width, const torch::Tensor& table,
+    std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> ask(const Host<int64_t>& data, int p, const torch::Tensor& mars, const Host<int64_t>& offset, const Host<int64_t>& width, bool score, const torch::Tensor& table,
                                                                 torch::Tensor cand, double large, double most, bool whole) {
         const Chain& h = *c;
         const int n = h.n, C = h.C;
         const int64_t rows = data.shape(0);
         std::vector<int64_t> tokens(data.data(), data.data() + rows * n);
         const int64_t* const x = tokens.data();
-        const bool score = has(table);
         for (int64_t b = 0; b < rows; b++) for (int t = 0; t < p; t++) {
             int64_t& v = tokens[b * n + t];
             if (v < -h.V || v >= h.V) throw pybind11::index_error("Token " + std::to_string(v) + " is not in the vocabulary of " + std::to_string(h.V) + " tokens.");
@@ -545,7 +672,8 @@ struct Walk {
                 for (int to : next[i->second]) { entry.push_back((int)b); entry.push_back(to); }
             }
         }
-        const int64_t a0 = any_few ? (head + 3) & ~3ll : head, a1 = (a0 + (any_few ? FEWEST * rows : 0) + 1) & ~1ll, a2 = a1 + (int64_t)row.size(), a3 = a2 + (int64_t)entry.size(), size = a3 + ((int64_t)map.size() + 1) / 2;
+        const int64_t a0 = any_few ? (head + 3) & ~3ll : head, a1 = (a0 + (any_few ? FEWEST * rows : 0) + 1) & ~1ll, a2 = a1 + (int64_t)row.size(), a3 = a2 + (int64_t)entry.size(), a4 = (a3 + ((int64_t)map.size() + 1) / 2 + 3) & ~3ll,
+                      size = a4 + (score ? (int64_t)sizeof(RowsOf) / 4 * rows : 0);
         words.resize(size);
         int* const w = words.data();
         for (int k = 0; k < steps; k++) { const int t = from + k - 1; for (int64_t b = 0; b < rows; b++) w[k * rows + b] = t >= 0 ? (int)x[b * n + t] : 0; }
@@ -562,6 +690,10 @@ struct Walk {
                       b_part = take(!score ? 0 : has(cand) ? rows : rows * h.tile_count);
         const torch::Tensor block = torch::empty({used}, f), ln = whole ? torch::empty({rows}, f) : torch::Tensor();
         float* const o = block.data_ptr<float>(); const int* const d = reinterpret_cast<const int*>(o + b_ints);
+        // (which numbers the tokens are scored with; where these are read too often for SCORE, none)
+        const int Q = !score || has(cand) ? 1 : samples_at_once(rows, N); const bool handed = score && !has(cand) && (double)h.V * N * ((rows + Q - 1) / Q - 1) > most;
+        std::vector<RowsOf> of_rows; Numbers numbers{};
+        if (score && !handed) { const Level& v = h.levels[p]; numbers = numbers_of(table, probs[v.layer], v); tell_rows(of_rows, numbers, o + b_mvec, o + b_mlogs, o + b_mtop, 0, rows, N, Q); std::memcpy(w + a4, of_rows.data(), sizeof(RowsOf) * of_rows.size()); }
         TORCH_CHECK(cudaMemcpyAsync(o + b_ints, w, 4 * size, cudaMemcpyHostToDevice, at::cuda::getCurrentCUDAStream()) == cudaSuccess, "a walk's tables");
         auto advance = [&](int l, const int* at_token, const int* columns) {                         // over level l (n: the string is done, only its probability)
             const Level* const v = l < n ? &h.levels[l] : nullptr;
@@ -601,8 +733,7 @@ struct Walk {
         if (p + 1 < n) { const int r = h.levels[p + 1].region; M.below = rd<float>(mars) + offset.data()[r]; M.width = width.data()[r]; }
         const int each = WARPS / M.per;
         launch(pf_combine_kernel, 4 * (each * v.N + WARPS), dim3((entries + each - 1) / each), M);
-        const int Q = std::max(1, std::min<int>(std::min<int64_t>(rows, EIGHT), ROOM / v.N));                                    // (the samples SCORE reads it for at once)
-        if (!has(cand) && (double)h.V * v.N * ((rows + Q - 1) / Q - 1) > most) {
+        if (handed) {
             const torch::Tensor of = at::empty({2, rows, C}, at::TensorOptions(at::kInt).pinned_memory(true));
             int* const o1 = of.data_ptr<int>(); int* const own = o1 + rows * C;
             bool apart = false;
@@ -620,32 +751,18 @@ struct Walk {
             const torch::Tensor logs = entries ? block.narrow(0, b_mlogs, (int64_t)entries * N).mul(LN2).view({(int64_t)entries, (int64_t)N}) : torch::empty({1, (int64_t)N}, f);
             return {whole_ln, apart ? torch::cat({logs, logs}) : logs, of.to(theta.device(), torch::kInt, true)};
         }
-        auto scores = [&]<class T>(const T* t) {
-            ScoreArgs<T> S{};
-            S.table = t; S.token_class = rd<int>(h.token_class); S.map = reinterpret_cast<const short*>(d + a3); S.row = d + a1;
-            S.vec = o + b_mvec; S.logs = o + b_mlogs; S.top = o + b_mtop; S.total = rd<float>(total); S.V = h.V; S.N = v.N; S.C = C; S.B = rows; S.part = o + b_part;
-            if (has(cand)) {
-                S.KC = cand.size(2); S.step = cand.stride(0); S.stride = cand.stride(2);
-                if (cand.scalar_type() == torch::kLong) S.wide = reinterpret_cast<const long long*>(rd<int64_t>(cand)) + p * cand.stride(1); else S.tokens = rd<int>(cand) + p * cand.stride(1);
-                q = torch::empty({rows, S.KC}, f); S.out = q.data_ptr<float>();
-                if (any_few) {                                           // (the totals of what is scored)
-                    ScoreArgs<T> F = S; F.few = d + a0; F.out = S.part;
-                    launch(pf_few_kernel<T>, 4 * FEWEST, dim3(rows), F);
-                    S.total = F.out;
-                }
-                launch(pf_pick_kernel<T>, 0, dim3((S.KC + TILE - 1) / TILE, rows), S);
-            } else {
-                S.tokens = rd<int>(h.tiles); S.tile_class = rd<int>(h.tile_class); S.Q = Q; S.tiles = h.tile_count;
-                q = torch::empty({rows, h.V}, f); S.out = q.data_ptr<float>();
-                launch(pf_score_kernel<T>, 4 * (S.Q * v.N + WARPS * EIGHT), dim3((rows + S.Q - 1) / S.Q, h.tile_count), S);
-                launch(pf_even_kernel, 4 * WARPS, dim3((h.V + ROW - 1) / ROW, rows), EvenArgs{S.part, S.out, nullptr, h.V, h.tile_count});
-            }
-        };
         if (has(cand)) {
             if (cand.scalar_type() != torch::kInt && cand.scalar_type() != torch::kLong) cand = cand.to(torch::kInt);
             cand = cand.to(theta.device());
         }
-        if (table.scalar_type() == torch::kBFloat16) scores(reinterpret_cast<const u16*>(table.const_data_ptr())); else scores(rd<float>(table));
+        q = torch::empty({rows, has(cand) ? cand.size(2) : (int64_t)h.V}, f);
+        score_rows(numbers, h, of_rows.size(), 0, rows, [&](auto& S) {
+            S.of = reinterpret_cast<const RowsOf*>(d + a4); S.map = reinterpret_cast<const short*>(d + a3); S.row = d + a1; S.total = rd<float>(total); S.part = o + b_part; S.out = q.data_ptr<float>(); S.most = Q * N;
+            S.one = of_rows[0]; S.one.count = rows; S.at_once = Q;
+            if (!has(cand)) return;
+            S.KC = cand.size(2); S.step = cand.stride(0); S.stride = cand.stride(2); S.few = any_few ? d + a0 : nullptr;
+            if (cand.scalar_type() == torch::kLong) S.wide = reinterpret_cast<const long long*>(rd<int64_t>(cand)) + p * cand.stride(1); else S.tokens = rd<int>(cand) + p * cand.stride(1);
+        });
         return {whole_ln, q, torch::Tensor()};
     }
 };
@@ -668,16 +785,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("gate", [](Level& v, int64_t cell, int grid, int nodes, int children) { v.cell = cell; v.grid = grid; v.lgn = __builtin_ctz(nodes); v.lgc = __builtin_ctz(children); });
     py::class_<Walk>(m, "Walk", local()).def("bind", &Walk::bind).def("ask", &Walk::ask).def("forget", &Walk::forget).def_readonly("at", &Walk::at);
     py::class_<Chain, std::shared_ptr<Chain>>(m, "Chain", local())
-        .def(py::init([](std::vector<Level> levels, torch::Tensor token_class, torch::Tensor tiles, torch::Tensor tile_class, std::vector<torch::Tensor> automaton, std::vector<bool> stored) {
+        .def(py::init([](std::vector<Level> levels, torch::Tensor kinds, torch::Tensor token_class, torch::Tensor tiles, torch::Tensor tile_class, std::vector<torch::Tensor> automaton, torch::Tensor items) {
+            for (const torch::Tensor& t : {kinds, token_class, tiles, tile_class, items}) TORCH_CHECK(t.scalar_type() == torch::kInt && t.is_contiguous() && t.dim() == 1, "a chain's tables: int32");
+            TORCH_CHECK(kinds.device().is_cpu() && items.device().is_cpu() && token_class.device().is_cuda() && token_class.numel() == kinds.numel(), "a chain's tables: the tokens' classes, there and here");
             auto c = std::make_shared<Chain>();
-            const auto dev = levels[0].first.device();
-            c->levels = std::move(levels); c->n = c->levels.size(); c->V = token_class.numel(); c->stored = std::move(stored);
-            token_class = token_class.to(torch::kInt).contiguous();
-            c->kind.assign(token_class.data_ptr<int>(), token_class.data_ptr<int>() + token_class.numel());
-            c->automaton = Automaton(automaton); c->C = c->stored.size();
-            c->token.assign(c->C, -1);
-            for (int v = 0; v < c->V; v++) if (!c->stored[c->kind[v]]) c->token[c->kind[v]] = v;
-            c->token_class = token_class.to(dev); c->tiles = tiles; c->tile_class = tile_class; c->tile_count = tile_class.numel();
+            c->levels = std::move(levels); c->n = c->levels.size(); c->V = kinds.numel(); c->C = items.numel(); c->kinds = kinds; c->kind = kinds.const_data_ptr<int>();
+            const int* const item = items.const_data_ptr<int>();
+            for (int k = 0; k < c->C; k++) { c->stored.push_back(item[k] >= 0); c->token.push_back(item[k] >= 0 ? -1 : -1 - item[k]); }
+            c->automaton = Automaton(automaton);
+            c->token_class = token_class; c->tiles = tiles; c->tile_class = tile_class; c->tile_count = tile_class.numel();
             return c;
         }))
         .def("walk", [](std::shared_ptr<Chain> c) { Walk w; w.c = c; return w; })
@@ -694,10 +810,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
             for (const auto& k : terms) t.push_back({k[0], k[1], k[2], k[3], k[4]});
             return std::make_shared<Circuit>(std::move(r), std::move(t), std::move(width), W, *a, dev);
         }))
-        .def("session", [](std::shared_ptr<Circuit> k, std::shared_ptr<Chain> c, std::shared_ptr<Columns> a) { Regions w; w.c = c; w.a = a; w.k = k; return w; })
-        .def_readonly("in_size", &Circuit::in_size).def_readonly("out_size", &Circuit::out_size);
+        .def("session", [](std::shared_ptr<Circuit> k, std::shared_ptr<Chain> c, std::shared_ptr<Columns> a) { Regions w; w.c = c; w.a = a; w.k = k; return w; });
     py::class_<Regions>(m, "Regions", local()).def("bind", [](Regions& r, torch::Tensor a, std::vector<torch::Tensor> b, torch::Tensor c, std::vector<torch::Tensor> d, std::vector<int> e, double f, double g, double h) { r.bind(a, b, c, d, e, f, g, h); })
-        .def("answer", &Regions::answer).def("forget", &Regions::forget).def_readonly("levels", &Regions::levels).def_readonly("steps", &Regions::steps).def_readonly("work", &Regions::work).def_property_readonly("launched", [](const Regions& r) { return r.launched; });
+        .def("answer", &Regions::answer).def("forget", &Regions::forget).def_readonly("levels", &Regions::levels).def_readonly("steps", &Regions::steps).def_readonly("work", &Regions::work).def_property_readonly("launched", [](const Regions& r) { return r.launched; })
+        .def_property_readonly("made", [](const Regions& r) { return std::array<int64_t, 2>{(int64_t)r.works.size(), (int64_t)r.members.size()}; })                                              // (what the last question made, and that times the samples it was made for)
+        .def_property_readonly("units", [](const Regions& r) { return std::array<int64_t, 3>{r.rooms.taken, r.rooms.waste, r.values.defined() ? r.values.numel() / UNIT : 0}; });       // (as Wide's)
 #endif
 #if PJ_WIDE
     m.attr("MANY") = (int)MANY;
@@ -705,6 +822,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def(py::init<const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, torch::Device>())
         .def("session", [](std::shared_ptr<Table> t, std::shared_ptr<Chain> c) { Wide w; w.c = c; w.a = t; w.t = t; return w; });
     py::class_<Wide>(m, "Wide", local()).def("bind", [](Wide& w, torch::Tensor a, std::vector<torch::Tensor> b, torch::Tensor c, std::vector<torch::Tensor> d, std::vector<int> e, double f, double g, double h) { w.bind(a, b, c, d, e, f, g, h); })
-        .def("answer", &Wide::answer).def("forget", &Wide::forget).def_readonly("levels", &Wide::levels).def_readonly("steps", &Wide::steps).def_readonly("work", &Wide::work).def_property_readonly("launched", [](const Wide& w) { return w.launched; });
+        .def("answer", &Wide::answer).def("forget", &Wide::forget).def_readonly("levels", &Wide::levels).def_readonly("steps", &Wide::steps).def_readonly("work", &Wide::work).def_property_readonly("launched", [](const Wide& w) { return w.launched; })
+        .def_property_readonly("units", [](const Wide& w) { return std::array<int64_t, 3>{w.rooms.taken, w.rooms.waste, w.values.defined() ? w.values.numel() / UNIT : 0}; });          // (of 64 bytes: taken, of these nobody's any more, all there are)
 #endif
 }
