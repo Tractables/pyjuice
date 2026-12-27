@@ -47,7 +47,8 @@ each step computes all of them.
 
 Samples may continue one another's rows (:meth:`Decoder.select`): a tree of continuations, its batch growing and shrinking, is
 a session whose calls are the tree's depths. There a step's factors are often the same for many samples: an external tensor
-of one row is every sample's, and ``external_params_rows`` gives each sample the row it reads. A loop whose calls say what they
+of one row is every sample's, and ``external_params_rows`` gives each sample the row it reads. Of up to 32 rows a depth, the
+likeliest ones, the whole tree is one launch (:meth:`Decoder.beam`). A loop whose calls say what they
 changed (``changed_vars``) never waits for the GPU. Where the path kernels answer all of it, it can be recorded as one CUDA graph
 (after it ran once: a call's first run prepares tables); a replay's values land in the same buffers, unknown to the session
 (`reset` before going on), which has to stay open as long as the graph is used.
@@ -87,7 +88,8 @@ from pyjuice.model.child_mass import MassedExternalParams
 from pyjuice.utils.fast_inference import fast_inference
 
 from .. import distributions
-from . import kernels
+from . import beam as beams
+from . import kernels, walk
 from .paths import Paths
 from .plan import INPUT, PROD, SUM, Planner, Structure
 
@@ -101,8 +103,9 @@ _DISCRETE = ("Categorical", "DiscreteLogistic")
 # The most targets of a conditional the path kernels answer one after the other (beyond, the layers' passes, together)
 _PATHS_MOST = 32
 
-# A draw of all missing variables goes one by one through the path kernels (`Decoder._sample_in_turn`) up to this many
-# samples, and where the circuit has at least this many inner layer groups a variable: the sampler's walk costs by those
+# A draw of several variables goes one by one through the path kernels (`Decoder._sample_in_turn`) up to this many samples, and
+# where the circuit has at least this many inner layer groups a variable: the sampler's walk costs by those (many of them in one
+# launch: `walk.SAMPLES`, `walk.LAYERS`)
 _IN_TURN_SAMPLES = 128
 _IN_TURN_LAYERS = 1
 
@@ -662,7 +665,7 @@ class Decoder:
             x, miss = x[rows], miss[rows]
             x[:, t], miss[:, t] = tokens, False
 
-        No value is copied where the path kernels answer (:mod:`.paths`): they read what was made before through the rows
+        (:meth:`beam`: this loop in one launch, the likeliest of up to 32 rows.) No value is copied where the path kernels answer (:mod:`.paths`): they read what was made before through the rows
         selected since."""
         self._check_open()
         if self._batch is None:
@@ -1287,10 +1290,11 @@ class Decoder:
         ``target_vars``: these variables alone drawn (where missing), the others as ``data`` has them. ``return_conditional``,
         for one target: ``(samples, the conditional it was drawn from)``, the latter as :meth:`conditional` returns it.
 
-        How: one target, by its conditional. All missing variables, where the path kernels take them, one after the other,
-        each from its conditional given those before -- which is a draw of them together --; else by the sampler's walk from
-        the root, after the forward it needs: the rows of the variables whose evidence changed since the last call, up to
-        the root (every node must be current -- the walk may reach any -- so no marginal's cut).
+        How: one target, by its conditional. Several, or all missing variables, where the kernels take them, one after the
+        other, each from its conditional given those before -- which is a draw of them together --, up to 32 of them in one
+        launch (:mod:`.walk`); else by the sampler's walk from the root, after the forward it needs: the rows of the variables
+        whose evidence changed since the last call, up to the root (every node must be current -- the walk may reach any -- so no
+        marginal's cut).
 
         Without ``data``: ``num_samples`` unconditional samples (``p(x)``), as many as the session's per-sample inputs
         when it has them -- one gate per drawn sample, as :func:`pyjuice.queries.sample` takes them. No forward: the
@@ -1328,8 +1332,8 @@ class Decoder:
         if return_conditional or (targets is not None and len(targets) == 1 and data.dim() == 2 and
                                   all(layer.dist_signature in _DISCRETE for layer in pc.input_layer_group)):
             return self._sample_one(data, missing_mask, miss, targets[0], return_conditional)
-        if targets is None and not options:
-            out = self._sample_in_turn(data, miss)
+        if not options:
+            out = self._sample_in_turn(data, miss, targets)
             if out is not None:
                 return out
         self._catch_up()
@@ -1346,6 +1350,41 @@ class Decoder:
                 mine[targets] = True
                 miss = miss & mine.to(miss.device)
             out = torch.where(miss, out, data.to(out.dtype))
+        return out
+
+    def beam(self, data: torch.Tensor, missing_mask: Optional[torch.Tensor] = None, *, target_vars: Sequence[int], width: int,
+             branch: int, allowed = None, step_function: Optional["beams.StepFunction"] = None,
+             sum_external_params: Optional[dict] = None, external_params: Optional[dict] = None,
+             changed_vars: Optional[Sequence[int]] = None, child_mass: Optional[dict] = None) -> "beams.Beam":
+        """The likeliest values of the variables ``target_vars`` together, given each sample's evidence and the others summed out: a
+        variable at a time in that order. Every row -- the values so far, one row to begin with -- offers its ``branch`` likeliest
+        next values, and the ``width`` likeliest of all rows' offers are the next rows: the tree of continuations that
+        :meth:`select` grows a depth a call, in one launch (:mod:`.beam`). MEASURED (an RTX PRO 6000): 15 variables of a chain of 64
+        states over 1,024 values, 31 rows: 0.26 ms against 2.1. Returns a :class:`.beam.Beam`.
+
+        ``allowed``: the values that may be taken, ``[categories]`` bool -- one tensor for every variable, or a list with one (or
+        None: all) a variable. ``step_function``: a function of the model's that makes the priors of every step's sums out of the
+        values its rows have just taken, inside the launch (:class:`.beam.StepFunction`). The others as :meth:`marginal`'s.
+
+        The session's evidence and what it has computed stay the call's. ``NotImplementedError`` for variables, sizes (rows,
+        offers, categories) or parameters the kernel does not take: `select`'s loop serves any."""
+        self._check_open()
+        miss = self._begin(data, missing_mask, self._params_of_call(sum_external_params, external_params, None, child_mass), None,
+                           changed_vars, child_mass)
+        order = [int(t) for t in target_vars]
+        if len(set(order)) < len(order) or not all(0 <= t < self._structure.num_vars for t in order):
+            raise ValueError(f"`target_vars`: each variable once, of 0 .. {self._structure.num_vars - 1}, got {order}.")
+        allowed = [allowed] * len(order) if allowed is None or torch.is_tensor(allowed) else list(allowed)
+        if len(allowed) != len(order):
+            raise ValueError(f"`allowed`: a tensor for every variable or one a variable, got {len(allowed)} for {len(order)}.")
+        out = None
+        if self._paths is not None and data.dim() == 2 and data.dtype == torch.long and \
+                (data.size(0) == 1 or not bool((miss.any(dim = 0) & (~miss).any(dim = 0)).any())):
+            out = beams.grow(self._paths, data.contiguous(), order, int(width), int(branch), allowed, step_function)
+        if out is None:
+            raise NotImplementedError("`beam`: variables missing in every sample whose conditionals the path kernels take, others observed "
+                                      "in all samples or in none, up to 32 of them, 32 rows, 8 offers a row, low-rank factors all "
+                                      "samples share. `select`'s loop over `conditional` serves the rest.")
         return out
 
     def _sample_one(self, data, missing_mask, miss, t: int, return_conditional: bool):
@@ -1365,31 +1404,54 @@ class Decoder:
             out[:, t] = torch.where(miss[:, t], drawn.to(out.dtype), data[:, t])
         return (out, probs[:, None, :]) if return_conditional else out
 
-    def _sample_in_turn(self, data, miss) -> Optional[torch.Tensor]:
-        """The missing variables drawn one after the other by the path kernels, each given those before -- nearest the root
-        first: the order in which a chain's steps are short --, or None where they do not serve it, or the sampler's walk
-        costs less (`_IN_TURN_LAYERS`): then nothing has been drawn."""
-        paths, pc = self._paths, self.pc
-        if paths is None or data.dim() != 2 or data.dtype != torch.long or data.size(0) > _IN_TURN_SAMPLES:
+    def _sample_in_turn(self, data, miss, targets: Optional[Sequence[int]] = None) -> Optional[torch.Tensor]:
+        """The missing variables (of `targets` alone where given) drawn one after the other, each from its conditional given
+        those before -- in an order whose steps are few (`_Shapes.order`) --: many in one launch
+        (:mod:`.walk`), else by the path kernels. None where neither serves them, or the sampler's walk costs less
+        (`_IN_TURN_LAYERS`): then nothing has been drawn."""
+        paths, B, groups = self._paths, data.size(0), len(self.pc.inner_layer_groups)
+        if paths is None or data.dim() != 2 or data.dtype != torch.long or B > max(_IN_TURN_SAMPLES, walk.SAMPLES):
             return None
         missing, seen = torch.stack([miss.any(dim = 0), (~miss).any(dim = 0)]).cpu().numpy()[:, :self._structure.num_vars]
-        order = paths.shapes.order(missing)
-        if order is None or (missing & seen).any() or len(order) * _IN_TURN_LAYERS > len(pc.inner_layer_groups):
+        if (missing & seen).any():
             return None
-        x, none = data.clone(), torch.zeros([1, data.size(1)], dtype = torch.bool, device = data.device).expand(data.size())
+        if targets is not None:
+            wanted = np.zeros_like(missing)
+            wanted[list(targets)] = True
+            missing = missing & wanted
+        order = paths.shapes.order(missing)
+        if order is None:
+            return None
+        single = B <= _IN_TURN_SAMPLES and len(order) * _IN_TURN_LAYERS <= groups       # (whether a launch or three a variable pay)
+        many = B <= walk.SAMPLES and len(order) <= walk.LAYERS * groups
+        if not (single or many):
+            return None
+        x = data.clone(memory_format = torch.contiguous_format)
+        none = torch.zeros([1, data.size(1)], dtype = torch.bool, device = data.device).expand(data.size())
         was = paths.seen.copy()
         paths.observe(np.zeros([0], dtype = np.int64), seen)         # (exactly the variables observed)
-        drawn = []
-        for t in order:
-            got = paths.conditional(t, x, none, rng = random.getrandbits(62))
+        numbers = [random.getrandbits(62) for _ in order]
+        drawn, tries = 0, 2 if many else 0                           # (an answer of the path kernels may leave what the walk needs)
+        while drawn < len(order):
+            some = slice(drawn, drawn + walk.MOST)
+            if tries and drawn + 1 < len(order):
+                n = walk.draw(paths, order[some], x, none, numbers[some])
+                if n:
+                    drawn += n
+                    continue
+                tries -= 1
+                if not single and drawn == 0:
+                    break
+            t = order[drawn]
+            got = paths.conditional(t, x, none, rng = numbers[drawn])
             if got is None:
                 break
             x[:, t] = got[1]
-            drawn.append(t)
+            drawn += 1
             paths.observe(np.array([t], dtype = np.int64), None)
         # (what was computed with the drawn values is not the evidence's)
-        paths.observe(np.array(sorted(drawn), dtype = np.int64), was)
-        return x if len(drawn) == len(order) else None
+        paths.observe(np.array(sorted(order[:drawn]), dtype = np.int64), was)
+        return x if drawn == len(order) else None
 
     @contextmanager
     def _as_forward(self):
