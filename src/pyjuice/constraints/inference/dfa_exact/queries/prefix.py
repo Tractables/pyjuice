@@ -67,6 +67,7 @@ WIDE_LARGE = 1 << 37
 #: 88 by the few against 467, 79, 100; 112 columns 2,439, 76, 138 against 650, 80, 162; 147 columns 3,081, 72, 631 against 559, 76, 188. 256 latents, 88 columns 1,034, 81, 124 against 673, 84, 120
 #: Of more latents than :data:`LIGHT` a few make them all: what the many save at the first question they lose again on the tokens. 107 columns, 32 variables (first question, left to right, any order; in
 #: brackets eight samples): 512 latents 1,580, 151, 192 (1,615, 179, 285) against 1,134, 156, 201 (1,149, 186, 333); 1,024 latents 2,389, 257, 311 (2,433, 291, 473) against 2,002, 266, 349 (2,030, 321, 598)
+#: (the first questions of the many as they were before ``pf_free_kernel`` of ``kernels/c/wide.cuh``)
 NARROW, LIGHT = 80, 256
 #: The most entries of the tables of an automaton that a sweep steps by (a state's or a boundary's columns times classes), and the share of the device's memory
 #: that the values of its queries may take
