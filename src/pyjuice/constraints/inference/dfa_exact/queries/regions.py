@@ -30,7 +30,7 @@ from .prefix import automaton_of, by_columns, emission_of
 ENABLED = True
 
 #: The most columns of a boundary, regions of a circuit, inputs and nodes of a sum
-COLUMNS, REGIONS, INPUTS = 64, 1 << 14, 1 << 11
+COLUMNS, REGIONS, INPUTS = 256, 1 << 14, 1 << 11
 #: The most multiply-adds of a question's sums: of more the passes, which spread a sum over the device, are as fast
 LARGE = 1 << 32
 

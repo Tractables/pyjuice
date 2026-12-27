@@ -79,6 +79,29 @@ def test_any_question_of_a_tree(scored, B):
         assert as_said(scored, cc) and not d._passes
 
 
+@pytest.mark.parametrize("precision", ["fp32", "bf16"])
+@pytest.mark.parametrize("by", ["few", "many", "regions"])
+def test_both_ways_in_one_question(by, precision, monkeypatch):
+    """Variables some of which are read from tables and others straight from the parameters, of several numbers of latents, in one question: of all their tokens and of candidates."""
+    for name, value in (("STRAIGHT", 16), ("OFTEN", 1), ("NARROW", 256 if by == "few" else 0)):
+        monkeypatch.setattr(prefix, name, value)
+    V, B = 333, 9
+    dfa = random_automaton(V, 8, 6, 9)
+    if by == "regions":
+        n, pc = 5, halves(5, 0, V, seed = 3, sizes = lambda i, j: [8, 24, 12, 20][(i + j) % 4])
+        ref, check = Float64Reference(pc, dfa, n), ask_tree
+    else:
+        chain = Plain([8, 24, 12, 20, 8], V, tied = False, seed = 3)
+        n, pc, ref, check = 5, chain.pc, Truth(chain, dfa), ask
+    x, few = strings(dfa, B, n, 3), torch.randint(0, V, (B, n, 40), generator = torch.Generator().manual_seed(3)).to(DEV)
+    cc, missing = jc.compile(dfa, pc), torch.ones(B, n, dtype = torch.bool)
+    missing[::2, 1] = missing[4:, 3] = False
+    with cc.decoder(precision = precision) as d:
+        for k in range(3):
+            check(d, ref, x, missing, missing, tol = 2e-5 if precision == "fp32" else 1e-2, few = few if k else None)
+            assert not d._passes and (0 < len(tables(cc)) < n if k else not tables(cc))
+
+
 def test_when_a_table_is_made():
     """Of few latents never; of more at once where variables share it, and for a variable alone when it is asked for again and again."""
     V, n = 301, 4

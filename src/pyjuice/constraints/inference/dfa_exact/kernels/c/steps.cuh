@@ -35,7 +35,7 @@ __device__ __noinline__ float4 terms_log(const float4* a, const float4* z, const
     return s.log();
 }
 
-// A CTA's step. `Own` says what it is: its rows, its edges, its parameters (`fetch`), which edges an input has (`edges_of`)
+// A CTA's step. `Own` says what it is: its rows, and where they go (`row_at`), its edges, its parameters (`fetch`), which edges an input has (`edges_of`)
 template <class Own> struct Steps {
     const StepArgs& T; const int tid, lane, w, lt;                       // lt: log2 of the rows
     int2* sE; int2* sQ; float* sX; float* sU; float* sV; int* sM; int* sL; float* sT; float* sZ;
@@ -43,7 +43,7 @@ template <class Own> struct Steps {
     // operand); the rows {the step's own, where among the values}. The inputs [rows / 4][inputs][4], 2^UP1 times as large: four of a row relative to the largest term of these, whose log2 is `sU`
     // [rows][inputs / 4]; then to the row's largest input, whose log2 is `sM` (`ordered`); whether a row lost one (by the warps that saw it). Parts of the sums [rows][parts][outputs]; the parameters
     // [inputs][outputs], if there is room; WEIGHED: what counts besides in the terms of an input that have one operand, log2 [inputs]
-    int rows, level, out0, n_inputs, n_outputs, cols, quads, outs, P; bool weighed = false; const float4* from_a; const float4* from_z; const float* matrix; float* to;                // n_outputs: all of the sum's; cols: the step's own
+    int rows, level, out0, n_inputs, n_outputs, cols, quads, outs, P; bool weighed = false; const float4* from_a; const float4* from_z; const float* matrix;                // n_outputs: all of the sum's; cols: the step's own
 
     __device__ __forceinline__ const Own& own() const { return static_cast<const Own&>(*this); }
     static int bytes(int rows, int inputs, int outputs, int edges, bool kept) {
@@ -175,7 +175,7 @@ template <class Own> struct Steps {
             }
             if (__builtin_expect(any && min4(x) < SURE2, 0)) again = true;                                              // (what an input lost: terms less than 2^UP1 2^-126 each)
             auto log = [&](float y) { return y == 0.f ? NEG : lg(y) - UP1 + m1; };
-            store4(to + (long)sQ[r1].y * n_outputs + out0 + 4 * q, make_float4(log(x.x), log(x.y), log(x.z), log(x.w)));
+            store4(own().row_at(r1) + out0 + 4 * q, make_float4(log(x.x), log(x.y), log(x.z), log(x.w)));
         }
         if (__builtin_expect(__syncthreads_or(again), 0)) exactly();
     }
@@ -219,23 +219,23 @@ template <class Own> struct Steps {
             float y[4];
 #pragma unroll
             for (int j = 0; j < 4; j++) y[j] = exact_sum(input(r, 0), 4, matrix + out0 + 4 * q + j, n_outputs, n_inputs);
-            store4(to + (long)sQ[r].y * n_outputs + out0 + 4 * q, make_float4(y[0], y[1], y[2], y[3]));
+            store4(own().row_at(r) + out0 + 4 * q, make_float4(y[0], y[1], y[2], y[3]));
         }
     }
 };
 
-// Where a session's values lie, in one block: every kind of them (a level's, or a region's, of a sample) has a room of UNIT floats a unit, for so many rows. Made again of no more rows they go where they
-// were, as all do while evidence is only added; of more, behind all others. taken: the units so far; waste: those of these that nobody has any more
+// Where a session's values lie, in one block: every kind of them (a level's, or a region's, of a sample) has a room of so many units of UNIT floats. Made again of no more they go where they were, as all do
+// while evidence is only added; of more, behind all others. taken: the units so far; waste: those of these that nobody has any more
 constexpr int UNIT = 16;
 struct Rooms {
-    struct Room { int at = -1, rows = 0; };
+    struct Room { int at = -1, size = 0; };
     std::vector<Room> of; int64_t taken = 0, waste = 0;
     static int64_t units(int64_t rows, int width) { return (rows * width + UNIT - 1) / UNIT; }
     void clear(size_t many) { of.assign(many, Room{}); taken = waste = 0; }
     bool worn() const { return waste > taken / 2; }                      // (better to begin anew)
-    int take(int64_t i, int rows, int width) {
+    int take(int64_t i, int64_t size) {
         Room& r = of[i];
-        if (r.rows < rows) { waste += units(r.rows, width); r = {(int)taken, rows}; taken += units(rows, width); }
+        if (r.size < size) { waste += r.size; r = {(int)taken, (int)size}; taken += size; }
         return r.at;
     }
     // the block, with room for all: twice as large at least where it was too small, `first` units at first; `used` of the old one's go along

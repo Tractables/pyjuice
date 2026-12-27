@@ -67,13 +67,14 @@ static_assert(sizeof(AskedT) == 4 * TOLD);
 
 struct WideStep : Steps<WideStep> {
     static constexpr bool WEIGHED = true;
-    const WideArgs& A; int* sC; const Places there; WideT h; int piece;  // the rows' edges; the columns at the other end that count
+    const WideArgs& A; int* sC; const Places there; WideT h; int piece; float* to;                // the rows' edges; the columns at the other end that count; where the values go, those of all rows
     static int own(int rows, int inputs, int outputs, int edges, bool kept) { return Steps::bytes(rows, inputs, outputs, edges, kept) + 4 * rows + Places::BYTES + 32; }
     __device__ WideStep(const WideArgs& A, char* p, int tid) : Steps(A, p, tid), A(A), sC(reinterpret_cast<int*>(p)), there(p + 4 * A.rows) { sV = reinterpret_cast<float*>(p + ((4 * A.rows + Places::BYTES + 15) & ~15)); }
 
     __device__ __forceinline__ int2 edges_of(int r, int) const { return make_int2(0, sC[r]); }
     __device__ __forceinline__ float4 inputs(int r, int q, int part, float& m, int& some) const { return gather(r, q, part, m, some); }
     __device__ __forceinline__ float4 logs_of(int r, int q) const { return in_logs(r, q); }
+    __device__ __forceinline__ float* row_at(int r) const { return to + (long)sQ[r].y * n_outputs; }
     __device__ __forceinline__ float* values(int at, long long free) const { return at < 0 ? A.free + free : A.values + (long)at * UNIT; }
 
     // which it is; then what it says, and all that it takes before the values: while the steps before are being made
@@ -441,7 +442,7 @@ struct WideQuestion : Question {
         return {list(q), 1};
     }
     int width_of(int way1) const { const Level& v = h.levels[way1 % n]; return way1 >= n ? v.N : v.M; }                             // (the latents a level's values are of)
-    int take(int way1, int64_t b, int rows) { const int64_t i = (int64_t)way1 * B + b; rooms.take(i, rows, width_of(way1)); return rooms.of[i].at; }
+    int take(int way1, int64_t b, int rows) { const int64_t i = (int64_t)way1 * B + b; return rooms.take(i, Rooms::units(rows, width_of(way1))); }
     void add(int way, int64_t b, int to, int from, int rows, int token, int sign, int level, int mine, Side other1) { made.push_back({{way, to, from, rows, token, sign, level, 0, 0, mine, other1.list, other1.packed}, b}); levels = std::max(levels, level); }
     void plan() {
         lists_at.assign((n + 1) * B, -2); std::vector<int> lo(B, n), hi(B, -1);
@@ -659,8 +660,8 @@ std::optional<Sweep::Answer> Wide::answer(const torch::Tensor& data, const torch
     q.find(); q.plan();
     if (!q.measure() || !q.divide_steps()) return std::nullopt;
     q.allocate_wide(); q.ask_wide();
-    q.launches(std::move(cand), whole); q.keep_wide();
-    return q.score(tokens);
+    q.launches(std::move(cand), whole, tokens); q.keep_wide();
+    return q.score();
 }
 
 }  // namespace
