@@ -604,14 +604,14 @@ struct Made { int region, down, level, kin; };
 // A session's questions about a circuit, and the values under the last one's evidence, whichever columns those of a sample are for
 struct NetSession : Sweep {
     std::shared_ptr<const Net> net;
-    torch::Tensor values, matrices, d_regions;                           // `StepArgs::values`; the sums'; the circuit's `RegionT` with where this session's lie
-    Rooms rooms;                                                         // where they lie [samples + 1][inside, beside][regions], the last those with nothing observed: a row a pair of columns
+    torch::Tensor matrices, d_regions;                                   // the sums'; the circuit's `RegionT` with where this session's lie
+    // (`values`: `StepArgs::values`; `rooms`: where they lie [samples + 1][inside, beside][regions], the last those with nothing observed: a row a pair of columns)
     std::vector<char> has, has_blank;                                    // whether the values are there, of a sample [samples][inside, beside][regions], and with nothing observed
     std::vector<char> says, wanted; std::vector<int> counted; std::vector<Made> found, made; std::vector<WorkT> works; std::vector<int2> step;             // (scratch)
     // GATED: the samples' gates and norms [samples, or 1: all theirs][floats of one]; by region the sums' (`GateT`), here and on the device, and whether what stands inside, or beside, is a sample's own whatever is observed
     torch::Tensor weights, d_gates; std::vector<GateT> gated; std::vector<char> own_in, own_out;
     int levels = 0, steps = 0; double work = 0;                          // the last question's, for tests
-    void forget_net() { Sweep::forget(); values = matrices = d_regions = weights = d_gates = torch::Tensor(); has_blank.clear(); rooms.clear(0); }
+    void forget_net() { Sweep::forget(); matrices = d_regions = weights = d_gates = torch::Tensor(); has_blank.clear(); }
 
     // The sums' parameters both ways, and the regions as this session has them
     void begin() {

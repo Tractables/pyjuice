@@ -708,15 +708,15 @@ struct Table : Columns {
 // A session's questions of any kind
 struct Wide : Sweep {
     std::shared_ptr<const Table> t;
-    torch::Tensor values, blank, blank_above, ways;                      // the last question's samples', those with nothing observed: below every level [size], and above [size_above], which decoding from left to right never asks for:
+    torch::Tensor blank, blank_above, ways;                              // the values with nothing observed: below every level [size], and above [size_above], which decoding from left to right never asks for:
                                                                          // made room for when a question does; `WideArgs::ways`
     std::vector<int64_t> above_at, below_at; int64_t size = 0, size_above = 0;                         // where a level's values begin among those with nothing observed, floats from the first of `blank` on
-    Rooms rooms;                                                         // where the samples' are [ways][B], a row a column
+    // (`values`, `rooms`: the last question's samples' [ways][B], a row a column)
     std::vector<Few> front, back, over, under; std::vector<int> far;     // the columns a sample's strings can be at, by what is before a boundary, as far as boundary `far`, and by what is after [n + 1][B]; those the values are there for
     std::vector<int> highs, lows; int blank_high = 0, blank_low = 0;     // above: up to level `high` of a sample, below: from `low` on; with nothing observed
     std::vector<WayT> told;                                              // (`ways`, on the host)
     int levels = 0, steps = 0; double work = 0;                          // the last question's, for tests
-    void forget() { Sweep::forget(); values = blank = blank_above = ways = torch::Tensor(); size = 0; rooms.clear(0); }
+    void forget() { Sweep::forget(); blank = blank_above = ways = torch::Tensor(); size = 0; }
     std::optional<Answer> answer(const torch::Tensor& data, const torch::Tensor& missing, const torch::Tensor& asked, const std::vector<torch::Tensor>& tokens, torch::Tensor cand, bool whole);
 
     void places() {

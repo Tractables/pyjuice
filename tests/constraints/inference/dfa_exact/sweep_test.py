@@ -485,7 +485,7 @@ def test_what_is_kept_of_a_sample(H):
     with cc.decoder(precision = "fp32") as d:
         for p in range(n):
             ask(d, truth, x, (torch.arange(n) >= p)[None].expand(B, n), (torch.arange(n) == p)[None].expand(B, n))
-            taken, waste, _ = d._sweep.sweep.rows
+            taken, waste, _ = d._sweep.sweep.units
             assert not d._passes and waste == 0 and taken <= p * B
     moved, left = False, False
     for seed in range(4):
@@ -493,7 +493,7 @@ def test_what_is_kept_of_a_sample(H):
             last = (0, 0, 0)
             for x, missing, targets in questions(dfa, n, B, 30, seed, change = 0.1, others = False):
                 ask(d, truth, x, missing, targets)
-                now = tuple(d._sweep.sweep.rows)
+                now = tuple(d._sweep.sweep.units)
                 assert not d._passes and now[1] <= now[0] <= now[2]
                 moved, left, last = moved or last[0] > 0 and now[2] > last[2], left or now[1] > 0, now
     assert moved and left

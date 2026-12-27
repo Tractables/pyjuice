@@ -253,29 +253,6 @@ template <class Own> struct Steps {
     }
 };
 
-// Where a session's values lie, in one block: every kind of them (a level's, or a region's, of a sample) has a room of so many units of UNIT floats. Made again of no more they go where they were, as all do
-// while evidence is only added; of more, behind all others. taken: the units so far; waste: those of these that nobody has any more
-constexpr int UNIT = 16;
-struct Rooms {
-    struct Room { int at = -1, size = 0; };
-    std::vector<Room> of; int64_t taken = 0, waste = 0;
-    static int64_t units(int64_t rows, int width) { return (rows * width + UNIT - 1) / UNIT; }
-    void clear(size_t many) { of.assign(many, Room{}); taken = waste = 0; }
-    bool worn() const { return waste > taken / 2; }                      // (better to begin anew)
-    int take(int64_t i, int64_t size) {
-        Room& r = of[i];
-        if (r.size < size) { waste += r.size; r = {(int)taken, (int)size}; taken += size; }
-        return r.at;
-    }
-    // the block, with room for all: twice as large at least where it was too small, `first` units at first; `used` of the old one's go along
-    void grow(torch::Tensor& values, int64_t used, int64_t first, const at::TensorOptions& options) const {
-        const int64_t had = values.defined() ? values.numel() / UNIT : 0;
-        if (taken <= had && had) return;
-        const torch::Tensor old = std::move(values); values = torch::empty({UNIT * std::max({taken, 2 * had, first, (int64_t)1})}, options);
-        if (used) TORCH_CHECK(cudaMemcpyAsync(values.data_ptr<float>(), old.const_data_ptr<float>(), 4 * UNIT * used, cudaMemcpyDeviceToDevice, at::cuda::getCurrentCUDAStream()) == cudaSuccess, "a session's values");
-    }
-};
-
 // How the steps of a question are cut: what they are at most, then what a CTA makes at once
 struct Cut {
     static constexpr int TILES = 3;                                      // rows at once: 4, 8 or 16

@@ -721,8 +721,8 @@ struct Columns {
 // A session's questions of any kind: what stands above and below the latents under the last one's evidence
 struct Sweep {
     std::shared_ptr<const Chain> c; std::shared_ptr<const Columns> a;
-    torch::Tensor packed, free, root;                                    // packed: the samples' values above and below, rows of K, a level's and sample's own one after the other
-    std::vector<int> row_at, row_size; int64_t row_taken = 0, row_waste = 0, row_width = 1;               // where they begin, how many [2][n][B]; the rows so far, those of these that nobody has any more, their floats
+    torch::Tensor values, free, root;                                    // values: the samples' (`Rooms`), here those above and below, rows of K
+    Rooms rooms;                                                         // where they lie [above, below][n][B]
     std::map<std::array<int64_t, 3>, torch::Tensor> sets;                // a layer's distributions from one on, of so many latents: their sets' masses
     std::map<std::pair<const int*, bool>, torch::Tensor> matrices;       // a sum's parameters, up or down
     std::vector<int64_t> held; std::vector<Mask> over, under;            // the tokens [B][n] (-1: missing) the values are of; the columns they are there for [n][B]
@@ -741,7 +741,7 @@ struct Sweep {
         theta = std::move(theta1); probs = std::move(probs1); masses = std::move(masses1); rows_of = std::move(rows1); group = std::move(group1); large = large1; most = most1; room = room1;
     }
     void limit(double large1, double room1) { large = large1; room = room1; }
-    void forget() { packed = free = root = torch::Tensor(); row_at.clear(); row_size.clear(); row_taken = row_waste = 0; theta = masses = gates = open = norm = torch::Tensor(); probs.clear(); rows_of.clear(); sets.clear(); matrices.clear(); held.clear(); seen.clear(); B = 0; }
+    void forget() { values = free = root = torch::Tensor(); rooms.clear(0); theta = masses = gates = open = norm = torch::Tensor(); probs.clear(); rows_of.clear(); sets.clear(); matrices.clear(); held.clear(); seen.clear(); B = 0; }
 
     // Of samples [B][n] (int64), which of their variables are missing, and which are asked for (bool; undefined: only p(evidence, constraint)); on the host: (p(evidence, constraint) by sample,
     // or by row, natural logs, if `whole`; natural log conditionals of the tokens of every variable asked for [rows][V], a sample's after another's, or of `cand` [B][n][k] there; what
@@ -841,7 +841,7 @@ struct Question {
     virtual bool all_columns() const { return false; }                   // whether it reads what is live at every boundary
     // what stands beside the target variable l of sample b, as a target is told it
     virtual void beside(std::array<int, HEAD>& d, int64_t b, int l) {
-        tell(&d[4], l ? above_at + (int64_t)s.row_at[place_of(0, l, b)] * K : root_of(b)); tell(&d[6], l + 1 == n ? nullptr : l + 1 < end ? below_at + (int64_t)s.row_at[place_of(1, l + 1, b)] * K : free_at + (l + 1) * level1);
+        tell(&d[4], l ? above_at + (int64_t)s.rooms.of[place_of(0, l, b)].at * K : root_of(b)); tell(&d[6], l + 1 == n ? nullptr : l + 1 < end ? below_at + (int64_t)s.rooms.of[place_of(1, l + 1, b)].at * K : free_at + (l + 1) * level1);
     }
 
     // ---- what it says; false: it asks for nothing, or for what is observed
@@ -900,7 +900,7 @@ struct Question {
     }
     // ---- the values of the evidence that did not change, at the columns that are asked for now; then what is to be made
     void reuse() {
-        fits = B == s.B && s.packed.defined() && s.row_waste <= s.row_taken / 2; high = fits ? s.high : 0; low = fits ? s.low : end; freed = s.free.defined() ? s.freed : n;
+        fits = B == s.B && s.values.defined() && !s.rooms.worn(); high = fits ? s.high : 0; low = fits ? s.low : end; freed = s.free.defined() ? s.freed : n;
         if (fits) {
             int one = n, other = -1;                                     // the first variable that changed, and the last
             for (int64_t b = 0; b < B; b++) for (int t = 0; t < n; t++) if (x[b * n + t] != s.held[b * n + t]) { one = std::min(one, t); other = std::max(other, t); }
@@ -919,8 +919,8 @@ struct Question {
         bottom = first + 1; need = std::max(end, bottom); level1 = (int64_t)W * K; level = B * level1;
     }
     bool small_enough() {
-        rooms();
-        double size = 4. * K * s.row_taken + 4. * n * level1;
+        lay_out();
+        double size = 4. * K * s.rooms.taken + 4. * n * level1;
         std::map<const int*, double> sums;
         for (int l = 1; l < n; l++) sums[rd<int>(h.levels[l].first)] = 8. * h.levels[l].M * h.levels[l].N;
         for (const auto& [k, bytes] : sums) size += bytes;
@@ -940,30 +940,19 @@ struct Question {
     int64_t rows_kept = 0;                                               // (of the last question's)
     int64_t place_of(int way, int l, int64_t b) const { return ((int64_t)way * n + l) * B + b; }
     const Mask& made_for(int way, int l, int64_t b) { const bool here = way ? l < low && l >= bottom : l > high && l <= last; return here ? at(l, b) : (way ? s.under : s.over)[l * B + b]; }
-    int row_of(int way, int l, int64_t b, int q) { return s.row_at[place_of(way, l, b)] + before(made_for(way, l, b), q); }
-    void rooms() {
-        if (!fits) { s.row_at.assign(2 * n * B, -1); s.row_size.assign(2 * n * B, 0); s.row_taken = s.row_waste = 0; }
-        rows_kept = s.row_taken; s.B = 0;                                // (what is kept counts again when this question is answered)
-        auto take = [&](int way, int l) {
-            for (int64_t b = 0; b < B; b++) {
-                const int64_t i = place_of(way, l, b); const int rows = count(at(l, b));
-                if (s.row_size[i] < rows) { s.row_waste += s.row_size[i]; s.row_at[i] = (int)s.row_taken; s.row_size[i] = rows; s.row_taken += rows; }
-            }
-        };
+    int row_of(int way, int l, int64_t b, int q) { return s.rooms.of[place_of(way, l, b)].at + before(made_for(way, l, b), q); }
+    void lay_out() {
+        if (!fits) s.rooms.clear(2 * n * B, K);
+        rows_kept = s.rooms.taken; s.B = 0;                              // (what is kept counts again when this question is answered)
+        auto take = [&](int way, int l) { for (int64_t b = 0; b < B; b++) s.rooms.take(place_of(way, l, b), count(at(l, b))); };
         for (int l = high + 1; l <= last; l++) take(0, l);
         for (int l = low - 1; l >= bottom; l--) take(1, l);
     }
     void allocate() {
-        if (!fits) s.packed = torch::Tensor();
-        const int64_t had = s.packed.defined() ? s.packed.numel() / K : 0;
-        if (s.row_taken > had || !had) {
-            const torch::Tensor old = std::move(s.packed); const int64_t most = std::max<int64_t>({s.row_taken, 2 * had, std::min<int64_t>(4 * n * B, 1 << 16), 1});
-            s.packed = torch::empty({most * K}, s.f32()); s.row_width = K;
-            if (fits && rows_kept) TORCH_CHECK(cudaMemcpyAsync(s.packed.data_ptr<float>(), old.const_data_ptr<float>(), 4 * K * rows_kept, cudaMemcpyDeviceToDevice, at::cuda::getCurrentCUDAStream()) == cudaSuccess, "a session's values");
-        }
+        s.rooms.grow(s.values, rows_kept, std::min<int64_t>(4 * n * B, 1 << 16), s.f32());
         if (!s.free.defined()) { s.free = torch::empty({(int64_t)n, (int64_t)W, (int64_t)K}, s.f32()); s.freed = n; }
         if (!s.root.defined()) { if (GATED && s.gates.defined()) s.norms(K); else s.root = s.matrix_of(0, false, true)[0]; }
-        above_at = below_at = s.packed.data_ptr<float>(); free_at = s.free.data_ptr<float>();
+        above_at = below_at = s.values.data_ptr<float>(); free_at = s.free.data_ptr<float>();
     }
 
     // ---- the steps
