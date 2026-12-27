@@ -6,8 +6,14 @@ The circuit is a set of regions: the node groups that have values, its inputs' a
 at a time). What stands inside every region and beside it under a query's evidence is made level by level by one launch (``kernels/c/regions.cuh``): the regions that what changed since the
 session's last question, or what is asked for, concerns; the rest is kept, and what stands inside one with nothing observed for the session.
 
-It serves small and middling questions, whose passes are launches of little work each (:data:`LARGE`), of sums without external parameters over products of a node of every child, Categorical
-inputs, a variable's in one group, and an automaton of few columns (:data:`COLUMNS`). The others are the passes'. The answers agree to float rounding.
+A circuit's sums may be gated (:class:`pyjuice.parameterizations.BlockScale`): under a session's gates its kernels are a module of their own (:meth:`Circuit.gated`), whose steps weigh the sums'
+parameters by them. Gates of every sample's own make what stands inside and beside the regions that they weigh a sample's own, with nothing observed too.
+
+Under an automaton of more than :data:`COLUMNS` columns at some boundary, up to :data:`.wide.COLUMNS`, the kernels are others (``kernels/c/regions_wide.cuh``), again modules of their own: a region then joins
+thousands of pairs of columns, of which a sample can be at a handful, and the host follows its columns only where they are few.
+
+It serves small and middling questions, whose passes are launches of little work each (:data:`LARGE`, :data:`LARGE_WIDE`), of sums over products of a node of every child, Categorical inputs, and a variable's in one group. The
+others are the passes'. The answers agree to float rounding.
 """
 
 from __future__ import annotations
@@ -18,28 +24,34 @@ import numpy as np
 import torch
 
 from pyjuice.nodes.distributions import Categorical
+from pyjuice.parameterizations import BlockScale
 
 from ..compiled.circuit import circuit_rows
 from ..compiled.program import circuit_of
-from ..kernels.score import circuit_scores
-from . import automaton
+from ..kernels.score import circuit_scores, short_lists
+from . import automaton, wide
 from .chain import _first_places, _one_to_one
 from .prefix import automaton_of, by_columns, emission_of
 
 #: These kernels serve where they can; off: the passes
 ENABLED = True
 
-#: The most columns of a boundary, regions of a circuit, inputs and nodes of a sum
+#: The most columns of a boundary whose pairs the kernels keep a table of, regions of a circuit, inputs and nodes of a sum
 COLUMNS, REGIONS, INPUTS = 256, 1 << 14, 1 << 11
 #: The most multiply-adds of a question's sums: of more the passes, which spread a sum over the device, are as fast
 LARGE = 1 << 32
+#: ... under an automaton of more than COLUMNS columns, whose passes sum for all pairs of them, joined or not (as large a one as was measured; most larger ones have not the memory)
+LARGE_WIDE = 1 << 36
 
 LEAF, SUM, FOLD = range(3)
+#: The most nodes of a variable's inputs: what the kernels have room for of their vectors (``prefix.cu``)
+ROOM = 1 << 14
+_NONE = torch.empty(0, dtype = torch.int32)
 
 
 def regions_of(root) -> Optional[tuple]:
     """
-    ``(regions, terms)`` of a circuit, children before their parents, or None where one of its node groups is not for these kernels.
+    ``(regions, terms)`` of a circuit, children before their parents, or None where one of its node groups is not for these kernels. A sum may be gated.
 
     A region: ``(node group or None (a fold), kind, first boundary, last, nodes, children, child blocks)``, a sum's children those of its terms that have an edge (``child blocks``: which of its
     own they are). A term: ``[region, left operand, right or -1, first child, children]``.
@@ -54,7 +66,7 @@ def regions_of(root) -> Optional[tuple]:
         if ns in seen:
             continue
         seen.add(ns)
-        if getattr(ns, "parameterization", None) is not None:
+        if type(getattr(ns, "parameterization", None)) not in (type(None), BlockScale):
             return None
         stack.append((ns, True))
         if ns.is_input():
@@ -119,10 +131,12 @@ class Shape:
     :ivar variables: per variable what the kernels' ``Level`` is told of its inputs
     :ivar regions, terms: what the kernels' ``Circuit`` is told of :func:`regions_of`'s
     :ivar score: the circuit's :class:`~..kernels.score.ScoreTables`
+    :ivar gates: per region None, or of a gated sum the number of its layer among the gated ones, where its gates begin in a session's rows of them (:class:`~..external_params.block_scale.Cells`), how many a
+        node gate has, how many nodes and children one is for, and which of these a gate of the region's children is (int32; none: in order)
     """
 
-    def __init__(self, variables: list, regions: list, terms: list, score):
-        self.variables, self.regions, self.terms, self.score = variables, regions, terms, score
+    def __init__(self, variables: list, regions: list, terms: list, score, gates: list):
+        self.variables, self.regions, self.terms, self.score, self.gates = variables, regions, terms, score, gates
 
     @staticmethod
     def of(backend, room: int) -> Optional["Shape"]:
@@ -142,8 +156,10 @@ class Shape:
         if (score.group_of < 0).any():
             return None
         none = torch.zeros(1, 1, dtype = torch.int32, device = backend.device)
-        variables, tables, told = [None] * n, {}, []
+        variables, tables, told, gates, cells = [None] * n, {}, [], [], circuit.attrs["gate_cells"]
+        layer_of, places = {ns: k for k, layer in enumerate(cells.layers) for ns in layer.nodes}, {}
         for ns, kind, i, j, N, C, blocks in found[0]:
+            gates.append(None if ns not in layer_of else (layer_of[ns], *_gate_of(ns, cells, blocks, places, backend.device)))
             if kind == LEAF:
                 emission = emission_of(ns, i, layers, score, circuit.rows.input_range[0], room)
                 if emission is None or not emission[3] or variables[i] is not None:
@@ -159,7 +175,40 @@ class Shape:
                 told.append((i, j, N, C, kind, tables[key], of.block_size, of.ch_block_size, 0, 0, 0))
             else:
                 told.append((i, j, N, 0, kind, none, 1, 1, 0, 0, 0))
-        return None if any(v is None for v in variables) else Shape(variables, told, found[1], score)
+        return None if any(v is None for v in variables) else Shape(variables, told, found[1], score, gates)
+
+
+def _gate_of(ns, cells, blocks: np.ndarray, places: dict, device) -> tuple:
+    """What :attr:`Shape.gates` says of a gated sum after its layer (``blocks``: the child blocks that its region has; ``places``: the tables of gates that are not in order, each once)."""
+    owner, (nodes, children) = ns.parameterization.storage_owner(ns), ns.parameterization.gate_sizes(ns)
+    each = ns.ch_block_size // children
+    at = (blocks[:, None] * each + np.arange(each)[None]).reshape(-1).astype(np.int32)
+    if np.array_equal(at, np.arange(at.size)):
+        of = _NONE
+    elif (of := places.get(at.tobytes())) is None:
+        of = places[at.tobytes()] = torch.from_numpy(at).to(device)
+    return cells.base[owner], cells.shape[owner][1], nodes, children, of
+
+
+def many_columns(layout, classes, moves: tuple) -> Optional[tuple]:
+    """An automaton of many columns as the kernels read it: :func:`.wide.tables_of`'s, but that the last variable's steps, which all lead to one column, are one of every column (:func:`~.automaton.one_step_at_the_end`)."""
+    first, kinds, to, place, states = (a.numpy() for a in moves)
+    n, W, C, width = layout.n, automaton.most_columns(layout), layout.num_classes, np.append(layout.width[:layout.n].numpy(), 1).astype(np.int32)
+    if W > wide.COLUMNS or C >= 1 << 15:
+        return None
+    sign, one, after, alike = automaton.signs_of(first, kinds, to, C, wide.TABLES)
+    if not alike:                                                       # (too large a table, or two of one sum: as good as impossible)
+        return None
+    ptr, nxt, number, begin, members, same = automaton.sets_of(first, kinds, to)
+    if not same or begin.size >= 1 << 16:
+        return None
+    columns, steps = automaton.column_steps(states, place, width, ptr, nxt, number, W)
+    columns, steps, begin, members, same = automaton.one_step_at_the_end(columns, steps, states, place, first, kinds, to, begin, members)
+    if not same or begin.size >= 1 << 16:
+        return None
+    tables = tuple(torch.from_numpy(np.ascontiguousarray(a)) for a in (width, columns, steps, states[:n, :W], place, after, sign.astype(np.int16), *automaton.class_lists(
+        begin, members, sign, one.size, classes.items()), automaton.signs_in(begin, members, sign, one)))
+    return (*tables[:7], *short_lists(classes, "wide", tables[1], tables[2], *tables[7:9]), *tables[9:])
 
 
 class Circuit:
@@ -170,32 +219,54 @@ class Circuit:
         """The backend's, or None where its circuit or its automaton is not one for the kernels."""
         pc, layout = backend.pc, backend.layout
         if backend.translation is not None or not backend.satisfiable or backend.device.type != "cuda" or pc.params.numel() >= 1 << 31 or layout.num_classes >= 1 << 15 or \
-                automaton.most_columns(layout) > COLUMNS or any(of.params.dtype != torch.float32 for of in (pc, *pc.input_layer_group)):
+                automaton.most_columns(layout) > max(COLUMNS, wide.COLUMNS) or any(of.params.dtype != torch.float32 for of in (pc, *pc.input_layer_group)):
             return None
-        from ..kernels.c import get_prefix_module
-        mod = get_prefix_module(circuits = True)
-        shape = None if mod is None else Shape.of(backend, mod.ROOM)
+        shape = Shape.of(backend, ROOM)
         moves = None if shape is None else automaton.live_moves(layout)
-        return None if moves is None else Circuit(backend, mod, shape, moves)
+        held = None if moves is None else Circuit(backend, shape, moves)
+        return held if held is not None and held.sweeps() else None
 
-    def __init__(self, backend, mod, shape: Shape, moves: tuple):
-        layout, rest, tables = backend.layout, automaton_of(backend, moves), by_columns(backend.layout, backend.token_classes, moves, COLUMNS)
-        self.score, self.n, self.gates = shape.score, layout.n, [None] * layout.n
-        self.columns = None if tables is None else mod.Columns(*tables, backend.device)
-        if self.columns is None:
-            return
-        self.kernels = mod.Chain([mod.Level(*v) for v in shape.variables], *rest)
-        width = np.append(layout.width[:layout.n].numpy(), 1).tolist()
-        self.circuit = mod.Circuit(shape.regions, shape.terms, width, automaton.most_columns(layout), self.columns, backend.device)
+    def __init__(self, backend, shape: Shape, moves: tuple):
+        layout = backend.layout
+        self.score, self.n, self.gates, self._shape, self._device = shape.score, layout.n, shape.gates, shape, backend.device
+        self._automaton, self._tables = automaton_of(backend, moves), by_columns(layout, backend.token_classes, moves, COLUMNS)
+        self._width, self._most, self._wide = np.append(layout.width[:layout.n].numpy(), 1).tolist(), automaton.most_columns(layout), self._tables is None
+        if self._wide:
+            self._tables = many_columns(layout, backend.token_classes, moves)
+        self._plain, self._gated = self._of(), None
+
+    def _of(self, gated: bool = False) -> Optional[tuple]:
+        """The circuit, its variables and the automaton as the kernels hold them (``gated``: those under a session's gates, a module of their own), or None: no such module, or not a circuit and an automaton for it."""
+        from ..kernels.c import get_prefix_module
+        mod = None if self._tables is None else get_prefix_module(gated = gated, circuits = True, wide = self._wide)
+        if mod is None:
+            return None
+        shape, columns = self._shape, (mod.Table if self._wide else mod.Columns)(*self._tables, self._device)
+        circuit = mod.Circuit(shape.regions, shape.terms, self._width, self._most, columns, self._device)
+        for r, gate in enumerate(self.gates if gated else ()):
+            if gate is not None:
+                circuit.gate(r, *gate[1:])
+        return (circuit, mod.Chain([mod.Level(*v) for v in shape.variables], *self._automaton), columns) if circuit.fits else None
+
+    def gated(self) -> Optional[tuple]:
+        """:meth:`_of` under a session's gates (made at the first)."""
+        if self._gated is None:
+            self._gated = (self._of(True),)
+        return self._gated[0]
+
+    def lists(self, gates = None) -> str:
+        """As :meth:`.prefix.Chain.lists`."""
+        return "wide" if self._wide else "few"
 
     def session(self, gates = None):
-        """The kernels' side of a session's questions."""
-        return self.circuit.session(self.kernels, self.columns)
+        """The kernels' side of a session's questions (``gates``: under a session's)."""
+        circuit, *rest = self._plain if gates is None else self.gated()
+        return circuit.session(*rest)
 
     def large(self, gates = None) -> int:
-        """From how large a question on it is the passes' to answer (:data:`LARGE`)."""
-        return LARGE
+        """From how large a question on it is the passes' to answer (:data:`LARGE`, :data:`LARGE_WIDE`)."""
+        return LARGE_WIDE if self._wide else LARGE
 
     def sweeps(self, gates = None) -> bool:
-        """Whether a session's questions are these kernels' (:meth:`.prefix.Chain.sweeps`): not under gates."""
-        return gates is None and self.columns is not None
+        """Whether a session's questions are these kernels' (:meth:`.prefix.Chain.sweeps`; ``gates``: under a session's)."""
+        return (self._plain if gates is None else self.gated()) is not None

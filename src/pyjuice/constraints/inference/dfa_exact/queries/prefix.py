@@ -256,6 +256,10 @@ class Chain:
             self._gated = (None if columns is None else (self._of(mod), columns),)
         return self._gated[0]
 
+    def lists(self, gates = None) -> str:
+        """Which of the automaton's lists of classes a session's kernels read (:func:`~..kernels.score.short_lists`' ``kind``)."""
+        return "wide" if gates is None and self.columns is None else "few"
+
     def wide(self) -> Optional[tuple]:
         """The kernels of sweeps that many CTAs make, and the automaton as they read it (:mod:`.wide`; a module of their own, made at the first), or None: no such module, more columns than :data:`.wide.COLUMNS`,
         or no sweeps."""
@@ -379,7 +383,7 @@ class Sweep:
         """What the kernels sum the masses of the automaton's class sets from, natural logs, and its rows by group of variables: :class:`~..kernels.score.SetMasses`' table (the token tables that a question
         about variables of ``groups`` needs are made on the way), or the passes' class masses."""
         be, score, kept = self.backend, self.chain.score, self.chain.__dict__.setdefault("set_masses", {})
-        kind = "wide" if self.gates is None and self.chain.columns is None else "few"
+        kind = self.chain.lists(self.gates)
         if kind not in kept:                                            # (what of it is the automaton's and the circuit's: once)
             sets = be.token_classes.class_sets[kind]
             kept[kind] = None if sets is None else SetMasses(sets, be.token_classes, score, be.state.class_mass_rows()[0])

@@ -33,7 +33,8 @@
 #include "logs.cuh"
 #include "automaton.cuh"
 
-// This file is four modules (`..c.get_prefix_module`): a plain chain's; the sweeps under a session's gates; any circuit's (`regions.cuh`); a plain chain's sweeps under an automaton of many columns (`wide.cuh`)
+// This file is several modules (`..c.get_prefix_module`): a plain chain's; the sweeps under a session's gates; any circuit's (`regions.cuh`); a plain chain's sweeps under an automaton of many columns (`wide.cuh`);
+// any circuit's under one (`regions_wide.cuh`); and any circuit's under gates
 #ifndef PJ_GATED
 #define PJ_GATED 0
 #endif
@@ -46,7 +47,7 @@
 
 namespace {
 
-constexpr bool GATED = PJ_GATED;         // whether the sweeps take a session's gates (`sweep.cuh`), so that the others cost nothing more
+constexpr bool GATED = PJ_GATED;         // whether the sweeps take a session's gates (`sweep.cuh`; `regions.cuh`), so that the others cost nothing more
 using u16 = unsigned short;
 constexpr int NT = 256, WARPS = NT / 32;
 constexpr int KIDS = WARPS;              // children a CTA of ADVANCE makes: a warp one
@@ -775,6 +776,9 @@ struct Walk {
 #if PJ_WIDE
 #include "wide.cuh"
 #endif
+#if PJ_CIRCUITS && PJ_WIDE
+#include "regions_wide.cuh"
+#endif
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     namespace py = pybind11;
@@ -803,18 +807,26 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.attr("COLUMNS") = (int)COLUMNS; m.attr("INPUTS") = (int)INPUTS;
     py::class_<Sweep>(m, "Sweep", local()).def("bind", &Sweep::bind).def("gate", &Sweep::gate).def("limit", &Sweep::limit).def("answer", &Sweep::answer).def("forget", &Sweep::forget).def_readonly("launched", &Sweep::launched);
 #if PJ_CIRCUITS
-    py::class_<Circuit, std::shared_ptr<Circuit>>(m, "Circuit", local())
-        .def(py::init([](const std::vector<std::tuple<int, int, int, int, int, torch::Tensor, int, int, int, int64_t, int64_t>>& regions, const std::vector<std::array<int, 5>>& terms, std::vector<int> width, int W, std::shared_ptr<const Columns> a, torch::Device dev) {
-            std::vector<Circuit::Region> r; std::vector<Circuit::Term> t;
+#if PJ_WIDE
+    using K = WideCircuit; using S = WideRegions; using T = Table;
+#else
+    using K = Circuit; using S = Regions; using T = Columns;
+#endif
+    py::class_<K, std::shared_ptr<K>>(m, "Circuit", local())
+        .def(py::init([](const std::vector<std::tuple<int, int, int, int, int, torch::Tensor, int, int, int, int64_t, int64_t>>& regions, const std::vector<std::array<int, 5>>& terms, std::vector<int> width, int W, std::shared_ptr<const T> a, torch::Device dev) {
+            std::vector<Net::Region> r; std::vector<Net::Term> t;
             for (const auto& [i, j, N, C, kind, first, block, ch_block, layer, at, step] : regions) r.push_back({i, j, N, C, kind, first, block, ch_block, layer, at, step});
             for (const auto& k : terms) t.push_back({k[0], k[1], k[2], k[3], k[4]});
-            return std::make_shared<Circuit>(std::move(r), std::move(t), std::move(width), W, *a, dev);
+            return std::make_shared<K>(std::move(r), std::move(t), std::move(width), W, *a, dev);
         }))
-        .def("session", [](std::shared_ptr<Circuit> k, std::shared_ptr<Chain> c, std::shared_ptr<Columns> a) { Regions w; w.c = c; w.a = a; w.k = k; return w; });
-    py::class_<Regions>(m, "Regions", local()).def("bind", [](Regions& r, torch::Tensor a, std::vector<torch::Tensor> b, torch::Tensor c, std::vector<torch::Tensor> d, std::vector<int> e, double f, double g, double h) { r.bind(a, b, c, d, e, f, g, h); })
-        .def("answer", &Regions::answer).def("forget", &Regions::forget).def_readonly("levels", &Regions::levels).def_readonly("steps", &Regions::steps).def_readonly("work", &Regions::work).def_property_readonly("launched", [](const Regions& r) { return r.launched; })
-        .def_property_readonly("made", [](const Regions& r) { return std::array<int64_t, 2>{(int64_t)r.works.size(), (int64_t)r.members.size()}; })                                              // (what the last question made, and that times the samples it was made for)
-        .def_property_readonly("units", [](const Regions& r) { return std::array<int64_t, 3>{r.rooms.taken, r.rooms.waste, r.values.defined() ? r.values.numel() / UNIT : 0}; });       // (as Wide's)
+        .def_readonly("fits", &K::fits)
+        .def("gate", [](K& k, int r, int64_t cell, int grid, int nodes, int children, torch::Tensor map) { k.gates.at(r) = {cell, grid, k.regions.at(r).N < 4 ? 2 : __builtin_ctz(nodes), __builtin_ctz(children), map}; })         // (of fewer than four nodes, the root: as of four)
+        .def("session", [](std::shared_ptr<K> k, std::shared_ptr<Chain> c, std::shared_ptr<T> a) { S w; w.begin_with(k, c, a); return w; });
+    py::class_<S>(m, "Regions", local()).def("bind", [](S& r, torch::Tensor a, std::vector<torch::Tensor> b, torch::Tensor c, std::vector<torch::Tensor> d, std::vector<int> e, double f, double g, double h) { r.bind(a, b, c, d, e, f, g, h); })
+        .def("gate", [](S& r, torch::Tensor gates, std::vector<bool> on) { r.gate(std::move(gates), std::move(on)); })
+        .def("answer", &S::answer).def("forget", &S::forget).def_readonly("levels", &S::levels).def_readonly("steps", &S::steps).def_readonly("work", &S::work).def_property_readonly("launched", [](const S& r) { return r.launched; })
+        .def_property_readonly("made", [](const S& r) { return std::array<int64_t, 2>{std::count_if(r.works.begin(), r.works.end(), [](const WorkT& w) { return w.region >= 0; }), (int64_t)r.members.size()}; })                                                    // (what the last question made, and that times the samples it was made for)
+        .def_property_readonly("units", [](const S& r) { return std::array<int64_t, 3>{r.rooms.taken, r.rooms.waste, r.values.defined() ? r.values.numel() / UNIT : 0}; });             // (as Wide's)
 #endif
 #if PJ_WIDE
     m.attr("MANY") = (int)MANY;
