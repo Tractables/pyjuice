@@ -12,8 +12,13 @@
 //   MATRICES  once a session: every sum's parameters by [what is summed][what for], both ways, in one launch
 //   REGIONS   one cooperative launch for the rest, level by level, what follows from the levels before. Then the vectors of the targets and p(evidence, constraint), as after a sweep, from their leaves' `out`
 //
+// GATED (a module of its own): a sum's parameters are weighed by a session's gates, one for every block of its nodes and of its children, every sample's own or all samples', and each node's add up to 1 then
+// (`...external_params.block_scale`). GATES makes what they add up to, once a session, and the gates relative to the largest of their node's, which counts for nothing. A step's sums take these as factors, a
+// row its sample's, relative to the largest of an output's; the nodes' norms are taken off where a step has the nodes: its outputs (up), or its inputs (down).
+//
 // The circuit's own tables stay on the device: a question tells the columns its samples can be at, and what is to be made, by level, and where to: the CTAs note this for the questions to come. Those of
-// regions with nothing observed, inside or beside them, are every sample's, and kept: for all joined pairs. A sample's own are for those of them it can be at: a row each, in order.
+// regions with nothing observed, inside or beside them, are every sample's, and kept: for all joined pairs. A sample's own are for those of them it can be at: a row each, in order. (GATED: what gates of its
+// own have weighed is a sample's own, whatever is observed.)
 #pragma once
 #include "steps.cuh"
 
@@ -36,6 +41,10 @@ struct Source {                          // two operands and what they are met f
     int pad[3];
 };
 static_assert(sizeof(RegionT) == 96 && sizeof(Source) == 64);
+// GATED: a sum's gates (on: it has some). Among a sample's floats: where they begin, relative to the largest of their node's, log2 [nodes' gates][grid] (NEG: shut, or of no edge); the largest of those of
+// every gate of its children, `ordered` [grid] (less than LOW: none is open); its nodes' norms, log2 [nodes] (-LOW: of a node that has nothing). log2 of the nodes, and of the children, that one is for
+struct GateT { int open, most, norm, grid, lgn, lgc, on, pad; };
+static_assert(sizeof(GateT) == 32);
 
 // What is made of a region, down or up, for some samples, as it is told: how many rows, those of one after those of another; past the last of these MEMBERS; its terms, or the products it is in, among the
 // sources; its level, how many steps the level before has: these are done first; its first step -- each is some rows, and, of a sum, some outputs
@@ -54,36 +63,105 @@ struct RegionArgs : StepArgs {
     const RegionT* regions; const Source* sources; const Word* bits; const WorkT* works; const MemberT* members; const int2* step; const Word* live; const unsigned* nothing; Word* blocks;
     const int* set_first; const int* sets; const short* jump;            // a variable's steps, by their first column, then the next one: where a column's begin [n][W + 1], the set of classes of each; as SweepArgs'
     int all, R, B, n, W, D, stride, words, signs, sources_most, slots, root;
+    const GateT* gate; const float* gates; long long apart; int factors; // GATED: by region; the samples', and how far on the next one's are (0: they are all samples'); the most gates of a step, its inputs' times its outputs' (0: no room for them)
     // the block that a sample reads
     __device__ __forceinline__ Word* block(int r, int beside, int b, const unsigned* none) const { return blocks + ((2l * (b == B || none[beside * words + (r >> 5)] >> (r & 31) & 1 ? B : b) + beside) * R + r) * stride; }
     __device__ __forceinline__ const unsigned short* before(const Word* block) const { return reinterpret_cast<const unsigned short*>(block + 1 + D); }
 };
 
 struct RegionStep : Steps<RegionStep> {
-    static constexpr bool WEIGHED = false;
+    static constexpr bool WEIGHED = false, SCALED = GATED;
     const RegionArgs& A; RegionT* sR; Source* sS; MemberT* sM1; unsigned* sN; Word* sB; int* sF; Word* sW; int* sK; Word* sA; unsigned char* sO; unsigned char* sI;
     // the step's region, its sources, its members; each one's `nothing` [slots][2][words], and of its operands where they lie and the second columns they are for [slots][sources][2][1 + D]. A row's first
     // edge of each source [rows][sources + 1], an edge a source's operands and a column between; a row's and a source's: the columns between, and those an operand joins to a first column of the row's
     // [rows][sources][3][D], the rows before this one's [..][2]. What a row's first column is joined to [rows][D] (a leaf's); which member a row is of; the source of every four inputs
     WorkT s; bool sum, down; int S, from1;
+    // GATED: whether its parameters have gates; these as factors [fours of rows][of inputs][of the step's outputs][4 rows], if there is room, and `besides` [rows][outputs]; the gates of its inputs, of its
+    // outputs, the first of these, log2 of the inputs and of the outputs that one is for; `tiny`
+    float *sG, *sH; GateT gate; bool gated; int gi, go, o0, li, lo, tiny;
 
-    static int own(int rows, int inputs, int outputs, int sources, int slots, int edges, int D, int words, bool kept) {             // bytes
-        return Steps::bytes(rows, inputs, outputs, edges, kept) + sizeof(RegionT) + sources * sizeof(Source) + slots * (sizeof(MemberT) + 8 * words + 16 * sources * (1 + D)) + rows * (4 * (sources + 1) + sources * (24 * D + 8) + 8 * D + 1) + inputs / 4 + 11 * 16;
+    static int own(int rows, int inputs, int outputs, int sources, int slots, int edges, int D, int words, bool kept, int factors) {             // bytes
+        return Steps::bytes(rows, inputs, outputs, edges, kept) + (GATED ? 4 * rows * (factors + outputs) + 32 : 0) + sizeof(RegionT) + sources * sizeof(Source) + slots * (sizeof(MemberT) + 8 * words + 16 * sources * (1 + D)) + rows * (4 * (sources + 1) + sources * (24 * D + 8) + 8 * D + 1) + inputs / 4 + 11 * 16;
     }
     __device__ RegionStep(const RegionArgs& A, char* p, int tid) : Steps(A, p, tid), A(A) {
         auto take = [&](int bytes) { char* const at = p; p += (bytes + 15) & ~15; return at; };
         const int S1 = A.sources_most;
         sR = reinterpret_cast<RegionT*>(take(sizeof(RegionT))); sS = reinterpret_cast<Source*>(take(S1 * sizeof(Source))); sM1 = reinterpret_cast<MemberT*>(take(A.slots * sizeof(MemberT))); sN = reinterpret_cast<unsigned*>(take(8 * A.slots * A.words));
         sB = reinterpret_cast<Word*>(take(16 * A.slots * S1 * (1 + A.D))); sF = reinterpret_cast<int*>(take(4 * A.rows * (S1 + 1))); sW = reinterpret_cast<Word*>(take(24 * A.rows * S1 * A.D)); sK = reinterpret_cast<int*>(take(8 * A.rows * S1));
-        sA = reinterpret_cast<Word*>(take(8 * A.rows * A.D)); sO = reinterpret_cast<unsigned char*>(take(A.rows)); sI = reinterpret_cast<unsigned char*>(take(A.inputs / 4)); sV = reinterpret_cast<float*>(p);
+        sA = reinterpret_cast<Word*>(take(8 * A.rows * A.D)); sO = reinterpret_cast<unsigned char*>(take(A.rows)); sI = reinterpret_cast<unsigned char*>(take(A.inputs / 4));
+        sG = reinterpret_cast<float*>(take(GATED ? 4 * A.rows * A.factors : 0)); sH = reinterpret_cast<float*>(take(GATED ? 4 * A.rows * A.outputs : 0)); sV = reinterpret_cast<float*>(p);
     }
     __device__ __forceinline__ float* row_at(int r) const { return A.values + 4l * sQ[r].y; }
     __device__ __forceinline__ int2 edges_of(int r, int q) const { const int* const f = sF + r * (A.sources_most + 1); if (down || !sum) return make_int2(0, f[S]); const int one = sI[q]; return make_int2(f[one], f[one + 1]); }
     __device__ __forceinline__ float4 inputs(int r, int q, int part, float& m, int& some) const {
+        if constexpr (SCALED) if (gated && down) {                       // (less its nodes' norms)
+            const float4 z = ask4(gates_of(r) + gate.norm + 4 * q), x = met(r, q, part, m, some); const float up = -min4(z);
+            m += up;
+            return make_float4(x.x * ex2(-z.x - up), x.y * ex2(-z.y - up), x.z * ex2(-z.z - up), x.w * ex2(-z.w - up));
+        }
+        return met(r, q, part, m, some);
+    }
+    __device__ __forceinline__ float4 met(int r, int q, int part, float& m, int& some) const {
         if (S) return gather(r, q, part, m, some);
         m = 0.f; some = 1; return make_float4(0x1p100f, 0.f, 0.f, 0.f);  // (the outside of the root, which is one node)
     }
-    __device__ __forceinline__ float4 logs_of(int r, int q) const { return S ? in_logs(r, q) : make_float4(0.f, NEG, NEG, NEG); }
+    __device__ __forceinline__ float4 logs_of(int r, int q) const {
+        const float4 x = S ? in_logs(r, q) : make_float4(0.f, NEG, NEG, NEG);
+        if constexpr (SCALED) if (gated && down) return less4(x, ask4(gates_of(r) + gate.norm + 4 * q));
+        return x;
+    }
+
+    // ---- GATED
+    static __device__ __forceinline__ float4 less4(float4 a, float4 b) { return make_float4(a.x - b.x, a.y - b.y, a.z - b.z, a.w - b.w); }
+    // the gates of row r's sample
+    __device__ __forceinline__ const float* gates_of(int r) const { return A.gates + A.apart * sM1[sO[r]].b; }
+    // the gate of its inputs `k`, its outputs `o`
+    __device__ __forceinline__ const float* open_at(const float* mine, int k, int o) const { return mine + gate.open + (down ? (long)k * gate.grid + o : (long)o * gate.grid + k); }
+    // Every row's gates of the step, relative to the largest of an output's, as factors: from how small a one on its product with a number of KEPT, and a parameter, may be none? less than 2^-24. And what
+    // counts besides: that largest one (down), less the nodes' norms (up: the largest of a node's is 1)
+    __device__ __forceinline__ void take_gates() {
+        if (!A.factors) tiny = ~0;
+        for (int i = tid; A.factors && i < (gi * go) << lt; i += NT) {
+            const int r = i & (A.rows - 1), e = i >> lt, k = e / go, o = e - k * go; float x = NEG;
+            if (r < rows) { const float* const mine = gates_of(r); x = __ldg(open_at(mine, k, o0 + o)) - (down ? unordered(__ldg(reinterpret_cast<const int*>(mine + gate.most + o0 + o))) : 0.f); }
+            if (x < -24.f && x > NEG) tiny |= 1 << r;
+            sG[4 * (((r >> 2) * gi + k) * go + o) + (r & 3)] = ex2(x);
+        }
+        for (int i = tid; i < outs << lt; i += NT) {
+            const int r = i & (A.rows - 1), q = i >> lt;
+            if (r >= rows) continue;
+            const float* const mine = gates_of(r); float4 y;
+            if (down) { auto of = [&](int j) { return unordered(__ldg(reinterpret_cast<const int*>(mine + gate.most + ((out0 + 4 * q + j) >> lo)))); }; y = make_float4(of(0), of(1), of(2), of(3)); }
+            else y = less4(all4(0.f), ask4(mine + gate.norm + out0 + 4 * q));
+            store4(sH + r * cols + 4 * q, y);
+        }
+    }
+    // those of four rows, for input k and output o; and from the device, where there was no room
+    __device__ __forceinline__ float4 factors(int g, int k, int o) const { return load4(sG + 4 * ((g * gi + (k >> li)) * go + (o >> lo))); }
+    __device__ __forceinline__ float4 asked(int g, int k, int o) const {
+        float v[4];
+#pragma unroll
+        for (int j = 0; j < 4; j++) { const int r = 4 * g + j; v[j] = r < rows ? ex2(__ldg(open_at(gates_of(r), k >> li, (out0 + o) >> lo)) - (down ? sH[r * cols + o] : 0.f)) : 0.f; }
+        return make_float4(v[0], v[1], v[2], v[3]);
+    }
+    __device__ __forceinline__ float4 besides(int r, int q) const { return gated ? load4(sH + r * cols + 4 * q) : all4(0.f); }
+    // (FINE: of gates finer than a thread's four outputs too, and of those there is no room for)
+    template <bool FINE> __device__ __forceinline__ void products(int parts) const {
+        if (!gated) { if (A.kept) sums<true>(parts); else sums<false>(parts); return; }
+        if constexpr (FINE) {
+            if (!A.factors) { if (A.kept) sums<true, ASKED>(parts); else sums<false, ASKED>(parts); return; }
+            if (lo < 2) { if (A.kept) sums<true, EACH>(parts); else sums<false, EACH>(parts); return; }
+        }
+        if (A.kept) sums<true, ONE>(parts); else sums<false, ONE>(parts);
+    }
+    // output o of row r, from its inputs' logs
+    __device__ __forceinline__ float exact(int r, int o) const {
+        const float* const c = matrix + out0 + o;
+        if (!gated) return exact_sum(input(r, 0), 4, c, n_outputs, n_inputs);
+        const float* const mine = gates_of(r); const float* const open = mine + gate.open;
+        if (down) return exact_sum(input(r, 0), 4, c, n_outputs, n_inputs, open + ((out0 + o) >> lo), gate.grid, li);
+        return exact_sum(input(r, 0), 4, c, n_outputs, n_inputs, open + (long)((out0 + o) >> lo) * gate.grid, 1, li) - __ldg(mine + gate.norm + out0 + o);
+    }
 
     // The blocks of all that this question makes, before any step asks: the CTAs note some of them each, a few at a time, a lane a first column; and wait for the others
     __device__ __forceinline__ void place(int me) const {
@@ -128,6 +206,7 @@ struct RegionStep : Steps<RegionStep> {
         rows = min(A.rows, s.rows - row0); S = s.sources;
         if (tid < (int)sizeof(RegionT) / 4) reinterpret_cast<int*>(sR)[tid] = __ldg(reinterpret_cast<const int*>(A.regions + s.region) + tid);
         for (int i = tid; i < S * words; i += NT) reinterpret_cast<int*>(sS)[i] = __ldg(reinterpret_cast<const int*>(A.sources + s.source) + i);
+        if constexpr (SCALED) { const int4* const h = reinterpret_cast<const int4*>(A.gate + s.region); const int4 a = __ldg(h), b = __ldg(h + 1); gate = GateT{a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w}; tiny = 0; }
         from_a = from_z = reinterpret_cast<const float4*>(A.values);
         __syncthreads();
         sum = sR->kind == SUM;
@@ -151,7 +230,12 @@ struct RegionStep : Steps<RegionStep> {
         }
         if (tid < A.rows) sM[tid] = ordered(LOW);
         if (sum) copy_parameters();
+        if constexpr (SCALED) {
+            gated = sum && gate.on; li = down ? gate.lgn : gate.lgc; lo = down ? gate.lgc : gate.lgn;
+            gi = ((n_inputs - 1) >> li) + 1; o0 = out0 >> lo; go = ((cols - 1) >> lo) + 1;                         // (its first output is a gate's first, or all of its are one's)
+        }
         __syncthreads();
+        if constexpr (SCALED) if (gated) take_gates();
         for (int x = tid; x < A.slots * 2 * S * each; x += NT) {
             const int o = x / each, u = o / (2 * S), i = o - u * 2 * S; const Source& c = sS[i >> 1]; const int r = i & 1 ? c.rb : c.ra;
             sB[(u * 2 * A.sources_most + i) * each + x - o * each] = r < 0 || from1 + u >= s.end ? 0 : A.block(r, !(i & 1) && down, sM1[u].b, none_of(u))[x - o * each];
@@ -250,8 +334,8 @@ struct RegionStep : Steps<RegionStep> {
     }
 };
 
-// CTA: steps in turn, then of the targets. While the CTAs of one level make it, those of the next already fetch what theirs say
-__global__ void __launch_bounds__(NT, 2) pf_regions_kernel(const RegionArgs A, const SweepArgs Q) {
+// CTA: steps in turn, then of the targets. While the CTAs of one level make it, those of the next already fetch what theirs say. (FINE: a kernel of its own, which needs more registers than there are)
+template <bool FINE> __global__ void __launch_bounds__(NT, 2) pf_regions_kernel(const RegionArgs A, const SweepArgs Q) {
     extern __shared__ __align__(16) float raw[];
     auto grid = cooperative_groups::this_grid();
     const int tid = threadIdx.x, me = blockIdx.x;
@@ -260,7 +344,7 @@ __global__ void __launch_bounds__(NT, 2) pf_regions_kernel(const RegionArgs A, c
     s.place(me);
     for (int k = me; k < A.count; k += A.G) {
         s.fetch(k); s.wait(s.level, s.s.before);
-        if (s.sum) s.run(); else s.terms();
+        if (s.sum) s.run<FINE>(); else s.terms();
         s.tell_done();
     }
     if (Q.across > 1) grid.sync();                                       // (the largest numbers are cleared first)
@@ -301,6 +385,59 @@ __global__ void __launch_bounds__(NT) pf_matrices_kernel(const MatricesArgs A) {
     }
 }
 
+#if PJ_GATED
+// A sum and its gates, as the host tells them: where its blocks' parameters begin [node blocks][child blocks] (-1: no edge), its matrix `up`; its cells among a sample's [nodes' gates][theirs], the one of
+// these that a gate of its children is (none: in order); where what `GateT` says goes (own: its `grid`)
+struct GateOf { const int* first; const float* up; const int* map; long long cell; int open, most, norm, blocks, lb, lc, N, C, theirs, own, lgn, lgc; };
+struct GatesArgs { const GateOf* of; const int2* tiles; const float* gates; float* out; long long cells, apart; };                       // (out: 0x80 bytes at first)
+constexpr int GATED_NODES = 64, GATED_PARTS = 4 * NT / GATED_NODES;      // the nodes a CTA of GATES does, a lane four of them; the parts of the children, whose sums meet
+// Of a sum under a sample's gates: these relative to the largest of their node's, log2, the largest of those of every gate of its children, and what a node's parameters times them add up to, log2 (`GateT`)
+__global__ void __launch_bounds__(NT) pf_gates_kernel(const GatesArgs A) {                                     // CTA (tile {sum, GATED_NODES of its nodes}, sample)
+    __shared__ int best[GATED_NODES]; __shared__ float4 sums[GATED_PARTS][GATED_NODES / 4][2]; extern __shared__ int peak[];             // (of a node's gates; of a child's [own])
+    const int2 t = __ldg(A.tiles + blockIdx.x); const GateOf g = A.of[t.x];
+    const int tid = threadIdx.x, N = (g.N + 3) & ~3, n0 = GATED_NODES * t.y, nodes = min(GATED_NODES, N - n0), g0 = n0 >> g.lgn, rows = ((nodes - 1) >> g.lgn) + 1;           // (the gates of its nodes)
+    const float* const from = A.gates + (long)blockIdx.y * A.cells + g.cell; float* const to = A.out + (long)blockIdx.y * A.apart;
+    auto cell = [&](int row, int j) { return __ldg(from + (long)row * g.theirs + (g.map ? __ldg(g.map + j) : j)); };
+    auto open = [&](int row, int j) {                                    // (of an edge)
+        const int i = row << g.lgn, k = j << g.lgc;
+        return i < g.N && __ldg(g.first + (long)(i >> g.lb) * g.blocks + (k >> g.lc)) >= 0 ? cell(row, j) : NEG;
+    };
+    if (tid < GATED_NODES) best[tid] = ordered(NEG);
+    for (int j = tid; j < g.own; j += NT) peak[j] = ordered(NEG);
+    __syncthreads();
+    for (int e = tid; e < rows * g.own; e += NT) { const float x = open(g0 + e % rows, e / rows); if (x > NEG) atomicMax(best + e % rows, ordered(x)); }
+    __syncthreads();
+    for (int e = tid; e < rows * g.own; e += NT) {
+        const int row = g0 + e % rows, j = e / rows; const float x = open(row, j), y = x > NEG ? (x - unordered(best[row - g0])) * LOG2E : NEG;
+        to[g.open + (long)row * g.own + j] = y;                          // (several CTAs the same, of one gate for more nodes than theirs)
+        if (y > NEG) atomicMax(peak + j, ordered(y));
+    }
+    const int q = tid & (GATED_NODES / 4 - 1), p = tid / (GATED_NODES / 4); Acc4 v; v.clear();
+    if (4 * q < nodes) for (int k = p; k < g.C; k += 4 * GATED_PARTS) {
+        float4 a[4], x[4];
+        auto relative = [&](int i, int j) { const int row = (n0 + i) >> g.lgn; const float m = unordered(best[row - g0]); return m > NEG ? (cell(row, j) - m) * LOG2E : NEG; };
+#pragma unroll
+        for (int u = 0; u < 4; u++) {
+            const int c = k + u * GATED_PARTS, j = c >> g.lgc; const bool on = c < g.C;
+            a[u] = on ? ask4(g.up + (long)c * N + n0 + 4 * q) : all4(0.f);
+            x[u] = !on ? all4(NEG) : g.lgn > 1 ? all4(relative(4 * q, j)) : make_float4(relative(4 * q, j), relative(4 * q + 1, j), relative(4 * q + 2, j), relative(4 * q + 3, j));
+        }
+#pragma unroll
+        for (int u = 0; u < 4; u++) a[u] = add4(logp4(a[u]), x[u]);
+        v.add(a);
+    }
+    sums[p][q][0] = make_float4(v.x.m, v.y.m, v.z.m, v.w.m); sums[p][q][1] = make_float4(v.x.a, v.y.a, v.z.a, v.w.a);
+    __syncthreads();
+    for (int j = tid; j < g.own; j += NT) if (peak[j] > ordered(NEG)) atomicMax(reinterpret_cast<int*>(to + g.most) + j, peak[j]);
+    if (tid >= nodes) return;
+    Acc s; s.clear();
+#pragma unroll 4
+    for (int i = 0; i < GATED_PARTS; i++) s.add(Acc{reinterpret_cast<const float*>(sums[i][tid >> 2])[tid & 3], reinterpret_cast<const float*>(sums[i][tid >> 2])[4 + (tid & 3)]});
+    const float y = s.log();
+    to[g.norm + n0 + tid] = y > NEG ? y : -LOW;
+}
+#endif
+
 // -------------------------------------------------------------------------------------------------
 
 int fours(int n) { return (n + 3) & ~3; }
@@ -322,6 +459,8 @@ struct Circuit {
     std::vector<int> up0, down0, leaf;                                   // the first of a region's terms among the sources; of the products it is in; a variable's leaf
     std::vector<std::array<int, 2>> beside;                              // by source: the regions it reads -- up: inside both; down: outside the first, inside the second
     std::vector<Source> sources; std::vector<RegionT> told; int most_nodes = 4, most_children = 4;
+    // GATED: a sum's gates: where they begin among a sample's cells (-1: none), how many of its children's a node's has, log2 of the nodes and of the children of one; which of these one of its children's is (none: in order)
+    struct Gate { int64_t cell = -1; int grid = 0, lgn = 0, lgc = 0; torch::Tensor map; }; std::vector<Gate> gates;
     std::vector<Word> bits; std::vector<int> pairs, most;                // `RegionArgs::bits`; by region, the joined pairs of its boundaries' columns; by source, the most edges of a row, at most
     int width_of(int r, int beside) const { return fours(beside && told[r].kind == SUM ? told[r].C : told[r].N); }                 // (the floats of a row of its values)
     int stride() const { return (1 + D + (2 * W + 7) / 8 + 1) & ~1; }    // (`RegionArgs::stride`)
@@ -330,7 +469,7 @@ struct Circuit {
     Circuit(std::vector<Region> regions1, std::vector<Term> terms1, std::vector<int> width1, int W, const Columns& a, torch::Device dev)
         : regions(std::move(regions1)), terms(std::move(terms1)), width(std::move(width1)), W(W), D((W + 63) / 64), n(a.n), root(regions.size() - 1) {
         const int R = regions.size();
-        told.resize(R); leaf.assign(n, -1);
+        told.resize(R); leaf.assign(n, -1); gates.resize(R);
         for (int r = 0; r < R; r++) {
             const Region& g = regions[r]; RegionT& t = told[r];
             t = RegionT{}; t.i = g.i; t.j = g.j; t.N = g.N; t.C = g.C; t.kind = g.kind; t.var = g.i; t.first = width[g.i];
@@ -420,8 +559,10 @@ struct Regions : Sweep {
     std::vector<char> has, has_blank;                                    // whether the values are there, of a sample [samples][inside, beside][regions], and with nothing observed
     std::vector<uint64_t> made_for; std::vector<Mask> was;               // the columns at both boundaries those of a sample are for [..][2][D]; what `Question::live` was
     std::vector<char> says, wanted; std::vector<int> counted; std::vector<Made> found, made; std::vector<WorkT> works; std::vector<MemberT> members; std::vector<int2> step;             // (scratch)
+    // GATED: the samples' gates and norms [samples, or 1: all theirs][floats of one]; by region the sums' (`GateT`), here and on the device, and whether what stands inside, or beside, is a sample's own whatever is observed
+    torch::Tensor weights, d_gates; std::vector<GateT> gated; std::vector<char> own_in, own_out;
     int levels = 0, steps = 0; double work = 0;                          // the last question's, for tests
-    void forget() { Sweep::forget(); values = matrices = d_regions = blocks = torch::Tensor(); has_blank.clear(); rooms.clear(0); }
+    void forget() { Sweep::forget(); values = matrices = d_regions = blocks = weights = d_gates = torch::Tensor(); has_blank.clear(); rooms.clear(0); }
     std::optional<Answer> answer(const torch::Tensor& data, const torch::Tensor& missing, const torch::Tensor& asked, const std::vector<torch::Tensor>& tokens, torch::Tensor cand, bool whole);
 
     // The sums' parameters both ways, and the regions as this session has them
@@ -455,14 +596,56 @@ struct Regions : Sweep {
         d_regions = torch::empty({(b2 + 63) / 64 * 8}, theta.options().dtype(torch::kLong)); char* const d = reinterpret_cast<char*>(d_regions.data_ptr<int64_t>());
         TORCH_CHECK(cudaMemcpyAsync(d, w.data(), b2, cudaMemcpyHostToDevice, stream) == cudaSuccess, "a circuit's regions");
         launch(pf_matrices_kernel, 0, dim3(tiles.size()), MatricesArgs{reinterpret_cast<const MatrixT*>(d + b0), reinterpret_cast<const int2*>(d + b1), rd<float>(theta)});
+#if PJ_GATED
+        if (gates.defined()) weigh(all);
+#endif
     }
+    // whose gates count: of every region's sum
+    void whose() {
+        const int R = k->regions.size(); own_in.assign(R, 0); own_out.assign(R, 0); gated.assign(R, GateT{});
+        if (!gates.defined()) return;
+        for (int r = 0; r < R; r++) if (on[r]) { const Circuit::Gate& a = k->gates[r]; gated[r] = GateT{0, 0, 0, k->regions[r].C >> a.lgc, a.lgn, a.lgc, 1, 0}; }
+        if (gates.size(0) == 1) return;                                  // (all samples')
+        auto some = [&](int from, int to, const std::vector<char>& first) { for (int i = from; i < to; i++) if (first[k->beside[i][0]] || k->beside[i][1] >= 0 && own_in[k->beside[i][1]]) return true; return false; };
+        for (int r = 0; r < R; r++) own_in[r] = on[r] || some(k->up0[r], k->up0[r + 1], own_in);
+        for (int r = R - 1; r >= 0; r--) own_out[r] = on[r] || some(k->down0[r], k->down0[r + 1], own_out);
+    }
+#if PJ_GATED
+    // `weights`, those of sums of the same parameters and cells once
+    void weigh(const std::vector<RegionT>& told) {
+        const int R = told.size(); std::vector<GateOf> sums; std::vector<int2> tiles; std::map<std::tuple<const int*, int64_t, const int*, int, int>, int> known; int64_t size = 0; int grid = 0;
+        for (int r = 0; r < R; r++) if (gated[r].on) {
+            const Circuit::Region& g = k->regions[r]; const Circuit::Gate& a = k->gates[r]; GateT& t = gated[r]; const int N = fours(g.N);
+            const auto [i, fresh] = known.emplace(std::tuple<const int*, int64_t, const int*, int, int>{rd<int>(g.first), a.cell, rd<int>(a.map), g.N, g.C}, r);
+            if (!fresh) { t = gated[i->second]; continue; }
+            t.open = size; t.most = t.open + fours(((N - 1 >> a.lgn) + 1) * t.grid); t.norm = t.most + fours(t.grid); size = (int64_t)t.norm + N; grid = std::max(grid, t.grid);
+            TORCH_CHECK(size < 1ll << 30, "a circuit's gates: more than a session's kernels number");
+            for (int x = 0; x * GATED_NODES < N; x++) tiles.push_back({(int)sums.size(), x});
+            sums.push_back({rd<int>(g.first), told[r].up, rd<int>(a.map), a.cell, t.open, t.most, t.norm, (int)g.first.size(1), __builtin_ctz(g.block), __builtin_ctz(g.ch_block), g.N, g.C, a.grid, t.grid, a.lgn, a.lgc});
+        }
+        const int64_t b0 = sizeof(GateT) * R, b1 = b0 + sizeof(GateOf) * sums.size(), b2 = b1 + sizeof(int2) * tiles.size(), samples = gates.size(0); size = (size + 15) & ~15ll;
+        std::vector<char> w(b2);
+        std::memcpy(w.data(), gated.data(), b0); std::memcpy(w.data() + b0, sums.data(), b1 - b0); std::memcpy(w.data() + b1, tiles.data(), b2 - b1);
+        d_gates = torch::empty({(b2 + 63) / 64 * 8}, theta.options().dtype(torch::kLong)); char* const d = reinterpret_cast<char*>(d_gates.data_ptr<int64_t>());
+        const auto stream = at::cuda::getCurrentCUDAStream(); weights = torch::empty({samples, size}, f32());
+        TORCH_CHECK(cudaMemcpyAsync(d, w.data(), b2, cudaMemcpyHostToDevice, stream) == cudaSuccess && (!size || cudaMemsetAsync(weights.data_ptr<float>(), 0x80, 4 * samples * size, stream) == cudaSuccess), "a circuit's gates");
+        launch(pf_gates_kernel, 4 * grid, dim3(tiles.size(), samples), GatesArgs{reinterpret_cast<const GateOf*>(d + b0), reinterpret_cast<const int2*>(d + b1), rd<float>(gates), weights.data_ptr<float>(), (long long)gates.size(1), (long long)size});
+    }
+#endif
 };
 
 struct RegionsQuestion : Question {
     Regions& t; const Circuit& c; const int R0;                          // R0: the regions
     RegionsQuestion(Regions& t) : Question(t), t(t), c(*t.k), R0(t.k->regions.size()) {}
 
-    std::pair<int, int> room(bool, int, int smem) const override { return room_for(reinterpret_cast<const void*>(pf_regions_kernel), smem); }
+    using Kernel = void (*)(RegionArgs, SweepArgs);
+    Kernel kernel() const {
+#if PJ_GATED
+        if (fine || !weigh) return pf_regions_kernel<true>;
+#endif
+        return pf_regions_kernel<false>;
+    }
+    std::pair<int, int> room(bool, int, int smem) const override { return room_for(reinterpret_cast<const void*>(kernel()), smem); }
     bool all_columns() const override { return true; }
     // ---- where a sample's values lie (`B`: those with nothing observed). `Regions` has them anew from here on: what it keeps counts again when this question is answered
     int64_t used = 0;                                                    // the units of what it has kept
@@ -490,6 +673,8 @@ struct RegionsQuestion : Question {
 
     void plan() {
         const int R1 = R0, len = 2 * n + 1; fits = B == t.B && !t.rooms.worn();
+        if (!t.d_regions.defined()) t.whose();
+        const char* const own_in = t.own_in.data(); const char* const own_out = t.own_out.data();
         if (!fits || t.has_blank.empty()) t.has_blank.assign(2 * R1, 0); // (one block for all: another number of samples, all anew)
         if (!fits) { t.rooms.clear(2 * R1 * (B + 1)); t.has.assign(2 * R1 * B, 0); t.made_for.resize(4 * R1 * B * c.D); }
         used = t.rooms.taken; t.B = 0;
@@ -536,16 +721,16 @@ struct RegionsQuestion : Question {
             if (!R) wants_in[c.root] = 1;
             char* const make_in = makes_in + k * R1; char* const make_out = makes_out + k * R1; unsigned* const none_in = nothing.data() + 2 * b * words; unsigned* const none_out = none_in + words;
             for (int r = 0; r < R1; r++) {                               // (from the leaves up)
-                const RegionT& g = told[r]; const int within1 = seen[g.j] - seen[g.i];
-                if (!within1) none_in[r >> 5] |= 1u << (r & 31);
-                if (within1 == seen[n]) none_out[r >> 5] |= 1u << (r & 31);
+                const RegionT& g = told[r]; const int within1 = seen[g.j] - seen[g.i]; const bool none = within1 == seen[n] && !own_out[r];
+                if (!within1 && !own_in[r]) none_in[r >> 5] |= 1u << (r & 31);
+                if (none) none_out[r >> 5] |= 1u << (r & 31);
                 if (!wants_out[r]) continue;
-                if (within1 == seen[n]) { wants_blank_out[r] = 1; continue; }
+                if (none) { wants_blank_out[r] = 1; continue; }
                 if (has_out[r]) continue;
                 make_out[r] = 1; take_out(r, wants_out, wants_in);
             }
             for (int r = R1 - 1; r >= 0; r--) if (wants_in[r]) {
-                if (seen[told[r].j] == seen[told[r].i]) { wants_blank_in[r] = 1; continue; }
+                if (none_in[r >> 5] >> (r & 31) & 1) { wants_blank_in[r] = 1; continue; }
                 if (has_in[r]) continue;
                 make_in[r] = 1; take_in(r, wants_in);
             }
@@ -577,6 +762,11 @@ struct RegionsQuestion : Question {
     // ---- how it is cut: into steps by level, some rows of a region's, some outputs of a sum's
     Cut cut; std::vector<WorkT>& works = t.works; std::vector<MemberT>& members = t.members; std::vector<int2>& step = t.step; std::vector<int> work_from;               // (a level's work from `work_from` on)
     int steps = 0, count_of = 0, ending = 0, sources_most = 1, slots = 1, most_members = 1; double work = 0;
+    // GATED: the most gates of a step, its inputs' times its outputs': of a sum of a few outputs, which a step makes all; of the others by log2 of the outputs that one is for, those of the inputs. weigh: whether
+    // there is room for them; fine: whether some are for fewer than four outputs
+    int gates_few = 0; std::array<int, 16> gates_in{}; bool weigh = true, fine = false;
+    int factors(int outs) const { int k = gates_few; for (int l = 0; l < (int)gates_in.size(); l++) k = std::max(k, gates_in[l] * ((outs - 1 >> l) + 1)); return weigh ? k : 0; }
+    void add_gates(int ins, int out, int lo) { fine |= lo < 2; if (out <= 16) gates_few = std::max(gates_few, ins * ((out - 1 >> lo) + 1)); else gates_in[lo] = std::max(gates_in[lo], ins); }
     // false: it is too much
     bool measure() {
         std::vector<int> widest(n + 1, 1);                               // (the most columns that a sample can be at)
@@ -598,6 +788,7 @@ struct RegionsQuestion : Question {
                 int edges = 0;
                 for (int k = source; k < source + of; k++) edges += c.sources[k].mid < 0 ? 1 : std::min(c.most[k], blank ? c.width[c.sources[k].mid] : widest[c.sources[k].mid]);
                 if (r.kind == SUM) { const int in = fours(m.down ? r.N : r.C), out = fours(m.down ? r.C : r.N); cut.add_sum(in, out, rows); work += (double)rows * in * out; } else cut.add(rows, 1);
+                if (const GateT& g = t.gated[m.region]; g.on) { if (m.down) add_gates((fours(r.N) - 1 >> g.lgn) + 1, r.C, g.lgc); else add_gates(g.grid, fours(r.N), g.lgn); }
                 sources_most = std::max(sources_most, of); cut.edges = std::max(cut.edges, edges); most_members = std::max(most_members, (int)members.size() - begin);                // (edges: at most)
                 works.push_back({m.region << 1 | m.down, rows, (int)members.size(), source, of, 0, 0, 0});
             }
@@ -606,8 +797,11 @@ struct RegionsQuestion : Question {
         return true;
     }
     bool divide() {
-        auto bytes = [&](int rows, int outs, bool kept) { return whole_kb(std::max(works.empty() ? 0 : RegionStep::own(rows, cut.inputs, outs, sources_most, std::min(rows, most_members), cut.edges, c.D, words, kept), R ? answers(wide, share) : 0)); };
-        return cut.divide([&](int smem) { return room(false, 0, smem); }, bytes, (int64_t)heads.size() * blocks);
+        auto bytes = [&](int rows, int outs, bool kept) { return whole_kb(std::max(works.empty() ? 0 : RegionStep::own(rows, cut.inputs, outs, sources_most, std::min(rows, most_members), cut.edges, c.D, words, kept, factors(outs)), R ? answers(wide, share) : 0)); };
+        for (;; weigh = false) {
+            if (cut.divide([&](int smem) { return room(false, 0, smem); }, bytes, (int64_t)heads.size() * blocks)) return true;
+            if (!factors(1)) return false;                               // (else without a CTA's own copy of the gates)
+        }
     }
     void write_steps() {
         step.clear();
@@ -662,9 +856,10 @@ struct RegionsQuestion : Question {
         RegionArgs A{{t.values.data_ptr<float>(), const_cast<int*>(w) + a_done, steps, count_of, ending, cut.tile, cut.inputs, cut.outputs, cut.edges, cut.kept, (int)cut.G},
                      reinterpret_cast<const RegionT*>(t.d_regions.const_data_ptr()), reinterpret_cast<const Source*>(c.d_sources.const_data_ptr()), reinterpret_cast<const Word*>(c.d_bits.const_data_ptr()),
                      reinterpret_cast<const WorkT*>(w + a_work), reinterpret_cast<const MemberT*>(w), reinterpret_cast<const int2*>(w + a_step), reinterpret_cast<const Word*>(w + a_live), reinterpret_cast<const unsigned*>(w + a_nothing), reinterpret_cast<Word*>(t.blocks.data_ptr<int64_t>()),
-                     rd<int>(c.d_set_first), rd<int>(c.d_sets), rd<short>(f.d_jump), (int)members.size(), R0, (int)B, n, W, c.D, c.stride(), words, f.signs, sources_most, slots, R ? -1 : c.root};
+                     rd<int>(c.d_set_first), rd<int>(c.d_sets), rd<short>(f.d_jump), (int)members.size(), R0, (int)B, n, W, c.D, c.stride(), words, f.signs, sources_most, slots, R ? -1 : c.root,
+                     reinterpret_cast<const GateT*>(rd<int64_t>(t.d_gates)), rd<float>(t.weights), apart ? (long long)t.weights.size(1) : 0, factors(cut.outputs)};
         void* args[] = {&A, &S};
-        const cudaError_t e = cudaLaunchCooperativeKernel(reinterpret_cast<const void*>(pf_regions_kernel), dim3(cut.G), dim3(NT), args, cut.smem, at::cuda::getCurrentCUDAStream());
+        const cudaError_t e = cudaLaunchCooperativeKernel(reinterpret_cast<const void*>(kernel()), dim3(cut.G), dim3(NT), args, cut.smem, at::cuda::getCurrentCUDAStream());
         TORCH_CHECK(e == cudaSuccess, "a circuit's launch: ", cudaGetErrorString(e));
     }
     void keep_regions() {

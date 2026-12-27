@@ -33,7 +33,8 @@
 #include "logs.cuh"
 #include "automaton.cuh"
 
-// This file is four modules (`..c.get_prefix_module`): a plain chain's; the sweeps under a session's gates; any circuit's (`regions.cuh`); a plain chain's sweeps under an automaton of many columns (`wide.cuh`)
+// This file is five modules (`..c.get_prefix_module`): a plain chain's; the sweeps under a session's gates; any circuit's (`regions.cuh`), and the same under gates; a plain chain's sweeps under an automaton of many
+// columns (`wide.cuh`)
 #ifndef PJ_GATED
 #define PJ_GATED 0
 #endif
@@ -46,7 +47,7 @@
 
 namespace {
 
-constexpr bool GATED = PJ_GATED;         // whether the sweeps take a session's gates (`sweep.cuh`), so that the others cost nothing more
+constexpr bool GATED = PJ_GATED;         // whether the sweeps take a session's gates (`sweep.cuh`; `regions.cuh`), so that the others cost nothing more
 using u16 = unsigned short;
 constexpr int NT = 256, WARPS = NT / 32;
 constexpr int KIDS = WARPS;              // children a CTA of ADVANCE makes: a warp one
@@ -810,8 +811,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
             for (const auto& k : terms) t.push_back({k[0], k[1], k[2], k[3], k[4]});
             return std::make_shared<Circuit>(std::move(r), std::move(t), std::move(width), W, *a, dev);
         }))
+        .def("gate", [](Circuit& k, int r, int64_t cell, int grid, int nodes, int children, torch::Tensor map) { k.gates.at(r) = {cell, grid, k.regions.at(r).N < 4 ? 2 : __builtin_ctz(nodes), __builtin_ctz(children), map}; })         // (of fewer than four nodes, the root: as of four)
         .def("session", [](std::shared_ptr<Circuit> k, std::shared_ptr<Chain> c, std::shared_ptr<Columns> a) { Regions w; w.c = c; w.a = a; w.k = k; return w; });
     py::class_<Regions>(m, "Regions", local()).def("bind", [](Regions& r, torch::Tensor a, std::vector<torch::Tensor> b, torch::Tensor c, std::vector<torch::Tensor> d, std::vector<int> e, double f, double g, double h) { r.bind(a, b, c, d, e, f, g, h); })
+        .def("gate", [](Regions& r, torch::Tensor gates, std::vector<bool> on) { r.gate(std::move(gates), std::move(on)); })
         .def("answer", &Regions::answer).def("forget", &Regions::forget).def_readonly("levels", &Regions::levels).def_readonly("steps", &Regions::steps).def_readonly("work", &Regions::work).def_property_readonly("launched", [](const Regions& r) { return r.launched; })
         .def_property_readonly("made", [](const Regions& r) { return std::array<int64_t, 2>{(int64_t)r.works.size(), (int64_t)r.members.size()}; })                                              // (what the last question made, and that times the samples it was made for)
         .def_property_readonly("units", [](const Regions& r) { return std::array<int64_t, 3>{r.rooms.taken, r.rooms.waste, r.values.defined() ? r.values.numel() / UNIT : 0}; });       // (as Wide's)

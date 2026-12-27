@@ -34,11 +34,11 @@ The other inside values stay where the calls that left them laid them out (``par
 decoding left to right, the call at ``t`` reads the block after ``t`` alone of the suffixes' blocks it holds, so each
 is moved once instead of by every call.
 
-Two kinds of circuit have shorter ways, by kernels of their own, for the calls they answer; what the passes left for the next
+Three kinds of circuit have shorter ways, by kernels of their own, for the calls they answer; what the passes left for the next
 call then stays as it is. A chain of latents over a sample's slots (the Codpular HMM: :mod:`.chain`) needs no pass at all. Nor does
-a plain chain (an HMM: :mod:`.prefix`) under an automaton of few states, whatever is observed and asked for: a call walks along it
-once, over the variables between what changed since the last one and what it asks for. Under any other automaton a call about the token
-after a prefix needs what the first one, by the passes, kept once, and a few launches.
+a plain chain (an HMM: :mod:`.prefix`), whatever is observed and asked for: a call walks along it once, over the variables between what
+changed since the last one and what it asks for. Nor do trees and other circuits of products of a few sums (:mod:`.regions`): a call
+makes the intervals that what changed, or what it asks for, concerns. The last two have them under a session's gates too.
 """
 
 from __future__ import annotations
