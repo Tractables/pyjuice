@@ -1068,7 +1068,7 @@ class ExternProductCategorical(Distribution):
         ) # [BLOCK_SIZE_N, BLOCK_SIZE_B]
 
         if logspace_flows:
-            flows = flows.exp()
+            flows = tl.where(mask, flows.exp(), 0.0)    # (a lane out of range loads 0: log(1), a flow of one)
 
         if compute_unnorm_logp:
             tl.atomic_add(param_flows_ptr + s_pfids[:,None] + data, flows, mask = mask)
