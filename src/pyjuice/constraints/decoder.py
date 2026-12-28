@@ -24,6 +24,7 @@ from numba import njit
 
 from pyjuice.utils.fast_inference import fast_inference
 
+from .draws import in_turn, request
 from .evidence import candidate_tensor, current_device, evidence, target_mask
 
 #: the options of the :func:`pyjuice.fast_inference` scope a decoder opens; every other option is a query default
@@ -88,7 +89,7 @@ class Decoder:
     decoder is made, and given to every call as ``external`` (the backend's
     :meth:`~.inference.base.Backend.external_inputs`). One decoder is open on a circuit at a time.
 
-    A backend's decoder reuses work between calls by overriding :meth:`_marginal` and :meth:`_conditional` (and setting
+    A backend's decoder reuses work between calls by overriding :meth:`_marginal`, :meth:`_conditional` and :meth:`_sample` (and setting
     :attr:`remembers`, to keep the last call's evidence for :meth:`_match_rows`); this one calls the backend's queries.
     """
 
@@ -176,10 +177,29 @@ class Decoder:
         self._remember(data, missing)
         return out
 
-    def sample(self, *args, **kwargs):
-        """Samples under the constraint, as :meth:`ConstrainedCircuit.sample`."""
+    def sample(self, data: Optional[torch.Tensor] = None, missing_mask: Optional[torch.Tensor] = None,
+               targets: Optional[torch.Tensor] = None, *, num_samples: Optional[int] = None,
+               mask_id: Optional[int] = None, **options) -> torch.Tensor:
+        """
+        Samples ``x ~ p(x | e, C)``, as :meth:`ConstrainedCircuit.sample` (``mask_id``: None for the decoder's default, -1
+        unless it was made with another). What the session knows of the evidence is used, and kept, as by its other queries;
+        a drawn token is none of the evidence until a later call says so::
+
+            with cc.decoder() as decoder:
+                x = decoder.sample(prompts)                             # a whole string of every row
+                block = decoder.sample(prompts, targets = range(p, p + 4))    # the next four tokens, which can be gone on from
+
+        Under per-sample inputs (see :meth:`ConstrainedCircuit.decoder`) row ``b``'s strings are drawn under row ``b``'s; without
+        ``data`` one is drawn under each, and ``num_samples`` may be left out.
+        """
+        options = self._options(options)
+        mask_id = self._defaults.get("mask_id", -1) if mask_id is None else mask_id
+        inputs = None if self._external is None else self._external.batch
+        data, missing_mask, each, shape = request(data, missing_mask, num_samples, mask_id, self.cc.n, inputs)
+        data, missing = self._evidence(data, missing_mask, mask_id)
         with current_device(self.cc._device):
-            return self.cc.backend.sample(*args, **self._options(kwargs))
+            out = self._sample(data, missing, target_mask(targets, data.size(0), self.cc.n), each, mask_id, **options)
+        return out.to(self.cc._device).view(shape)
 
     # ---------------------------------------------------------------------------------------------
     # What a backend's decoder overrides
@@ -195,6 +215,19 @@ class Decoder:
         :mod:`pyjuice.constraints.evidence`)."""
         return self.cc.backend.conditional(data, missing, targets, return_log_marginal = return_log_marginal,
                                            candidates = candidates, **options)
+
+    def _sample(self, data: torch.Tensor, missing: torch.Tensor, targets: Optional[torch.Tensor], each: int,
+                mask_id: int, **options) -> torch.Tensor:
+        """Strings int64 [B * each, n] given the canonical evidence, as :meth:`~.inference.base.Backend.sample`'s: here one
+        variable after the other, by the session's own conditionals."""
+        wanted = missing if targets is None else missing & targets.to(missing.device)
+
+        def ask(x, miss, asked):
+            out = self._conditional(x, miss, asked, False, None, **options)
+            self._remember(x, miss)
+            return out
+        inputs = 1 if self._external is None else self._external.batch
+        return in_turn(ask, data, missing, wanted, each, mask_id, self.cc.constraint.vocab_size, rows_apart = inputs > 1)
 
     def _forget(self):
         """Drop what the decoder kept for its next call (:meth:`reset`): this one keeps nothing."""

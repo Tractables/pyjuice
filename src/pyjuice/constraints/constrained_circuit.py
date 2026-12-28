@@ -9,6 +9,7 @@ from typing import Any, Dict, Optional
 
 import torch
 
+from .draws import request
 from .inference.base import Backend
 from .evidence import candidate_tensor, current_device, evidence, target_mask
 from .language.base import Constraint
@@ -185,11 +186,56 @@ class ConstrainedCircuit:
                                             return_log_marginal = return_log_marginal,
                                             candidates = candidate_tensor(candidates, B, self.n), **options)
 
-    def sample(self, *args, **kwargs):
-        """Samples from the PC conditioned on the constraint (and evidence)."""
+    def sample(self, data: Optional[torch.Tensor] = None, missing_mask: Optional[torch.Tensor] = None,
+               targets: Optional[torch.Tensor] = None, *, num_samples: Optional[int] = None, mask_id: int = -1,
+               **options) -> torch.Tensor:
+        """
+        Samples ``x ~ p(x | e, C)``: strings the PC generates, given that they satisfy the constraint and agree with the
+        observed tokens::
+
+            x = cc.sample(num_samples = 64)                             # no evidence, x ~ p(x | C): [64, n]
+            x = cc.sample(data, missing_mask)                           # one for every row of the evidence: [B, n]
+            x = cc.sample(prompts, num_samples = 16)                    # 16 for every row: [B, 16, n]
+            x = cc.sample(prompts, targets = [t, t + 1])                # these two positions alone, drawn together
+
+        Exact, up to floating point. The strings of a call are independent of each other; ``random.seed(s)`` (Python's
+        ``random``) before it makes them again. The log-probability of a string ``x`` of a row is
+        ``cc.marginal(x) - cc.marginal(data, missing_mask)``.
+
+        Many strings are best asked for in one call, and many calls inside a :meth:`decoder`: what they draw from is made
+        once.
+
+        :param data: None (no evidence), [B, n] token ids, or a prefix [B, L] (``L <= n``) whose later positions are missing;
+            a token equal to ``mask_id`` is missing
+        :type data: Optional[torch.Tensor]
+
+        :param missing_mask: None, [n] or [B, n]; True where a token is to be drawn, or summed over (as well as where
+            ``data`` holds ``mask_id``)
+        :type missing_mask: Optional[torch.Tensor]
+
+        :param targets: None (every missing position is drawn), or the missing positions to draw, as :meth:`conditional`
+            takes them: the others are summed over and hold ``mask_id`` in the answer, which some string that satisfies the
+            constraint completes
+        :type targets: Optional[torch.Tensor]
+
+        :param num_samples: how many strings: in all without ``data``; with it, of every row (None: one)
+        :type num_samples: Optional[int]
+
+        :param mask_id: the token id marking a missing position, never a real token (default -1)
+        :type mask_id: int
+
+        :param options: the backend's options (e.g. ``precision`` for ``dfa_exact``, see its ``sample``)
+
+        :returns: int64, on the PC's device: [num_samples, n] without ``data``, else [B, n], or [B, num_samples, n] where
+            ``num_samples`` is given. Observed tokens are as they were. Where no string satisfies the constraint and agrees with
+            a row's evidence (``p(C, e) = 0``), its missing positions hold ``mask_id``
+        """
         self._check_pc_unchanged()
+        data, missing_mask, each, shape = request(data, missing_mask, num_samples, mask_id, self.n)
+        data, missing = evidence(data, missing_mask, mask_id, self.n)
         with current_device(self._device):
-            return self.backend.sample(*args, **kwargs)
+            out = self.backend.sample(data, missing, target_mask(targets, data.size(0), self.n), each, mask_id, **options)
+        return out.to(self._device).view(shape)
 
     def decoder(self, **options):
         """
