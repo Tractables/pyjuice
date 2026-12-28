@@ -338,6 +338,7 @@ struct __align__(16) WalkSm {
     uint2 tk[2][QC][8];                                                   // a sample's best tickets, order and child: the tile's warps' -- of an answer and of the one before, which other CTAs may be reading still
     float w[OWN][64], u[OWN][64]; int got[WANS][OWN];                     // of the samples this CTA owns: W; the sums of the last step down; what they have drawn
     float in[64], v[64], up[USLOT][64];                                   // a sample's vectors: the insides of the variable drawn last, what a step is made from, the insides made on the way
+    const WalkArgs* args;                                                 // where the launch's arguments are, for what is out of line. (Handed on as `&A` ptxas 13.1 takes that for an address on the stack: illegal reads)
 };
 static_assert(sizeof(WalkSm) <= SMEM_MOST, "a CTA's shared memory");
 __device__ __forceinline__ void bulk_expect(unsigned long long* mb, int bytes) { asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(su(mb)), "r"(bytes) : "memory"); }
@@ -441,9 +442,9 @@ __device__ __forceinline__ void walk_steps(const WalkArgs& A, const WAnswer& a, 
     float2 lo, in = make_float2(0.f, 0.f);
     if (one) {
         lo = make_float2(j < o.M0 ? 0.f : NEG, j + 1 < o.M0 ? 0.f : NEG);
-        if (__builtin_expect(o.from != nullptr, 0)) lo = start_of(&A, &a, b);
+        if (__builtin_expect(o.from != nullptr, 0)) lo = start_of(s.args, &a, b);
         if (o.seen) {                                                     // the insides of the variable's wide sum: one child's column, over the normalizers
-            const long x = __builtin_expect(o.seen == 2, 0) ? seen_of(&A, &a, &s, b, i) : (long)x1, row = __builtin_expect(o.crow != nullptr, 0) ? o.crow[b] : b;
+            const long x = __builtin_expect(o.seen == 2, 0) ? seen_of(s.args, &a, &s, b, i) : (long)x1, row = __builtin_expect(o.crow != nullptr, 0) ? o.crow[b] : b;
             const float *const p = o.S + (x >> 6) * 4096 + j * 64 + (x & 63), *const c = o.C + row * o.cs + x;
             const float v0 = __ldg(p), v1 = __ldg(p + 64), v2 = __ldg(c) * LOG2E;
             in = make_float2(fz.x > NEG ? v0 + v2 - fz.x : NEG, fz.y > NEG ? v1 + v2 - fz.y : NEG);
@@ -457,14 +458,14 @@ __device__ __forceinline__ void walk_steps(const WalkArgs& A, const WAnswer& a, 
         const int how = T.how;
         const bool up = how & UP;
         if (__builtin_expect(how & READ, 0)) {
-            if (one) { const float2 u = read_of(&A, T.by, &s, b, i); st2(&s.up[T.slot][j], u); if (T.out) keep(T.out, u, T.outs); }
+            if (one) { const float2 u = read_of(s.args, T.by, &s, b, i); st2(&s.up[T.slot][j], u); if (T.out) keep(T.out, u, T.outs); }
             continue;
         }
         float2 by = make_float2(0.f, 0.f);
         if (how & IN) by = in;
         if (__builtin_expect(how & MORE, 0)) {
             __syncthreads();
-            if (one) { const float2 v = beside_of(&A, l, &s, b, i); by.x += v.x; by.y += v.y; }
+            if (one) { const float2 v = beside_of(s.args, l, &s, b, i); by.x += v.x; by.y += v.y; }
         }
         if (!(how & AGAIN)) {                                             // ---- the step's sums: a warp four of them, a lane two terms of each
             if (one) st2(&s.v[j], up ? level(make_float2(j < T.ins ? by.x : NEG, j + 1 < T.ins ? by.y : NEG)) : lo);      // (relative to their largest: a message is stored up to a factor)
@@ -545,7 +546,7 @@ __device__ __forceinline__ void walk_answer(const WalkArgs& A, const WAnswer& a,
             s.e[2 * lane][q] = ex2(e0 - 2.f * HEAD_Q); s.e[2 * lane + 1][q] = ex2(e1 - 2.f * HEAD_Q);
         }
     }
-    if (__builtin_expect(__syncthreads_or(far), 0)) { far_tile(&A, &a, k, q0, nq, &s, odd); return; }
+    if (__builtin_expect(__syncthreads_or(far), 0)) { far_tile(s.args, &a, k, q0, nq, &s, odd); return; }
 #pragma unroll 1
     for (int q4 = 4 * half; q4 < nq; q4 += 8) {
         float c[8];                                                       // (sample u's at the lane's two children: 2 u, 2 u + 1)
@@ -606,6 +607,7 @@ __global__ void __launch_bounds__(NTW, 1) lw_walk_kernel(const __grid_constant__
     auto norms = [&](const WAnswer& a, long b) { const float *const p = a.Zw + b * 64 + j, *const q = a.Zf + b * 64 + j; z = ldg2(p); fz = ldg2(q); };
     if (threadIdx.x < 2) asm volatile("mbarrier.init.shared::cta.b64 [%0], 1;" ::"r"(su(&s.mb[threadIdx.x])) : "memory");
     for (int i = threadIdx.x; i < (int)sizeof(Program) / 8; i += NTW) reinterpret_cast<long*>(&s.p)[i] = reinterpret_cast<const long*>(&A.p)[i];
+    if (threadIdx.x == 0) s.args = &A;
     pdl_wait();
     __syncthreads();
     tile_ask(A, s.p.a[0], k, q0, nq, s);

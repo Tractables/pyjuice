@@ -45,8 +45,8 @@ MODULES, by when they take effect
 * ``compiled/`` -- built once per (constraint, PC): :mod:`.compiled.layout` (the automaton over the positions),
   :mod:`.compiled.tables` (the PC's rows, the buffers' layout), :mod:`.compiled.program` and
   :mod:`.compiled.top_down_program` (the launch tables of the forward and top-down passes).
-* ``queries/`` -- run by every query: :mod:`.queries.marginal`, :mod:`.queries.conditional` and a decoder's session
-  (:mod:`.queries.decoder`); what they share, in ``queries/backend/``: what a query computes,
+* ``queries/`` -- run by every query: :mod:`.queries.marginal`, :mod:`.queries.conditional`, :mod:`.queries.sample` and a
+  decoder's session (:mod:`.queries.decoder`); what they share, in ``queries/backend/``: what a query computes,
   :mod:`.queries.backend.plans` (built by :mod:`.queries.backend.planners`), and the passes,
   :mod:`.queries.backend.forward` and :mod:`.queries.backend.top_down`.
 * ``kernels/`` -- the Triton kernels with their launchers: products (:mod:`.kernels.prod`, :mod:`.kernels.transitions`)

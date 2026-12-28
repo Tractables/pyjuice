@@ -718,6 +718,7 @@ struct Columns {
     }
 };
 
+struct Drawer;                                                           // (`draws.cuh`)
 // A session's questions of any kind: what stands above and below the latents under the last one's evidence
 struct Sweep {
     std::shared_ptr<const Chain> c; std::shared_ptr<const Columns> a;
@@ -741,13 +742,24 @@ struct Sweep {
         theta = std::move(theta1); probs = std::move(probs1); masses = std::move(masses1); rows_of = std::move(rows1); group = std::move(group1); large = large1; most = most1; room = room1;
     }
     void limit(double large1, double room1) { large = large1; room = room1; }
-    void forget() { values = free = root = torch::Tensor(); rooms.clear(0); theta = masses = gates = open = norm = torch::Tensor(); probs.clear(); rows_of.clear(); sets.clear(); matrices.clear(); held.clear(); seen.clear(); B = 0; }
+    std::shared_ptr<Drawer> drawer;                                      // what it keeps to draw strings with
+    // Of one row whose tokens are weighed, and what it observes, as a circuit with nothing observed (`weighed.cuh`): `told` its variables' sets' masses, each from told_at[t] on. After `bind`, by which a variable is a group of its own; norm: log Z by
+    // row of the masses (none: 0); logw: log w [rows][tokens], or of the tokens `ids`, a variable's row of these (-1: none); alone: the only tokens' [rows][..]; given: the classes and the tokens observed (-1: missing), their log w [n], and by
+    // variable whether over Z; lists: ptr, slots, the only tokens, the tiles of tokens, every stored class's {first, how many}, every token's stored class: int32, on the device
+    torch::Tensor told; std::vector<int64_t> told_at;
+    void weigh(const torch::Tensor& norm, const torch::Tensor& logw, const torch::Tensor& ids, const std::vector<int64_t>& row, const torch::Tensor& alone, const std::vector<int>& given, const std::vector<int>& tokens,
+               const torch::Tensor& given_w, const std::vector<bool>& over, const std::vector<torch::Tensor>& lists);
+    void forget() { drawer.reset(); told = torch::Tensor(); values = free = root = torch::Tensor(); rooms.clear(0); theta = masses = gates = open = norm = torch::Tensor(); probs.clear(); rows_of.clear(); sets.clear(); matrices.clear(); held.clear(); seen.clear(); B = 0; }
 
     // Of samples [B][n] (int64), which of their variables are missing, and which are asked for (bool; undefined: only p(evidence, constraint)); on the host: (p(evidence, constraint) by sample,
     // or by row, natural logs, if `whole`; natural log conditionals of the tokens of every variable asked for [rows][V], a sample's after another's, or of `cand` [B][n][k] there; what
     // `Walk::ask` says comes in place of them), or none, where it is too large, or asks for what is observed. tokens: the tokens' probabilities by group [V][N]
     using Answer = std::tuple<torch::Tensor, torch::Tensor, torch::Tensor>;
     std::optional<Answer> answer(const torch::Tensor& data, const torch::Tensor& missing, const torch::Tensor& asked, const std::vector<torch::Tensor>& tokens, torch::Tensor cand, bool whole);
+    // Strings [rows * each][n] (int64, on the device), `each` of a row of the evidence: its variables that are missing and `wanted` (bool [rows][n], on the host) drawn together from p(. | what it observes, constraint), the others
+    // summed over and `mask`; a row that no string goes on from: as it is given. key: of the random numbers. None: as `answer`
+    std::optional<torch::Tensor> draw(const torch::Tensor& data, const torch::Tensor& missing, const torch::Tensor& wanted, int64_t each, uint64_t key, int64_t mask);
+    Drawer& drawing();
 
     at::TensorOptions f32() const { return theta.options().dtype(torch::kFloat); }
     torch::Tensor matrix_of(int l, bool up, bool logs) const {
@@ -782,6 +794,7 @@ struct Sweep {
     }
     // the masses of the class sets, and of the signs, under the latents of variable t [sets + signs][N]
     const float* masses_of(int t) {
+        if (told.defined()) return rd<float>(told) + told_at[t];
         const Level& v = c->levels[t]; const int many = a->sets + a->signs;
         torch::Tensor& m = sets[{v.layer, v.at, v.N}];
         if (!m.defined()) {
@@ -1292,6 +1305,16 @@ struct Question {
         }
     }
     virtual int totals() const { return asks(); }                        // how many sums there are to tell
+    // the walks alone, of a question without targets of its own
+    void walk_only() {
+        if (teams.empty()) return;
+        int64_t hold = 0; const int64_t ints = walks_told(hold), head = (ints + 63) & ~63ll;
+        s.words.resize(ints); walks_write(s.words.data());
+        block = torch::empty({head + hold}, s.f32()); told = reinterpret_cast<int*>(block.data_ptr<float>());
+        TORCH_CHECK(cudaMemcpyAsync(told, s.words.data(), 4 * ints, cudaMemcpyHostToDevice, at::cuda::getCurrentCUDAStream()) == cudaSuccess, "a sweep's tables");
+        s.launched.clear();
+        walks_launch(SweepArgs{told, told, block.data_ptr<float>() + head, told, rd<short>(f.d_jump), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, K, W, 0, 0, 0, 0, 0, 0, 0, f.signs, 0, wide, share, across, blocks, aseg, 0, 0, 0});
+    }
     void keep() {
         if (!fits) { s.over.assign(n * B, Mask{}); s.under.assign(n * B, Mask{}); }
         for (int l = high + 1; l <= last; l++) std::copy_n(&at(l, 0), B, &s.over[l * B]);

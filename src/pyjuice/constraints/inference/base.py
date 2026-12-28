@@ -28,6 +28,8 @@ class Backend(ABC):
     ``candidates`` None or [B, n, k] token ids (a view where shared; an id outside the vocabulary pads).
     """
 
+    #: the constraint it serves (an instance's)
+    constraint: Any
     #: the name ``pyjuice.constraints.compile(..., backend = name)`` selects it by
     name: ClassVar[str]
     #: whether its queries are exact (up to floating point)
@@ -68,9 +70,16 @@ class Backend(ABC):
         :meth:`~pyjuice.constraints.ConstrainedCircuit.conditional`)."""
         raise NotImplementedError(f"The {self.name} backend does not serve `conditional`.")
 
-    def sample(self, *args, **kwargs):
-        """Samples from the PC conditioned on the constraint (and evidence)."""
-        raise NotImplementedError(f"The {self.name} backend does not serve `sample`.")
+    def sample(self, data: torch.Tensor, missing_mask: torch.Tensor, targets: Optional[torch.Tensor] = None, each: int = 1,
+               mask_id: int = -1, **options) -> torch.Tensor:
+        """
+        Strings from ``p(x | e, C)`` (see :meth:`~pyjuice.constraints.ConstrainedCircuit.sample`): int64 [B * each, n],
+        ``each`` of a row after another's, the missing variables that are targets drawn (None: all), the others
+        ``mask_id``. This one draws them one after the other from the backend's conditionals.
+        """
+        from ..draws import in_turn
+        wanted = missing_mask if targets is None else missing_mask & targets.to(missing_mask.device)
+        return in_turn(lambda x, miss, asked: self.conditional(x, miss, asked, **options), data, missing_mask, wanted, each, mask_id, self.constraint.vocab_size)
 
     def external_inputs(self, inputs: Dict[str, Any]):
         """The per-sample inputs of a decoder's session (``inputs``: keyword -> value, as ``pc(x, ...)`` takes them,

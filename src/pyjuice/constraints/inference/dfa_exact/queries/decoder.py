@@ -59,6 +59,8 @@ from ..kernels.live import Liveness
 from . import chain, prefix
 from .conditional import check, conditional, host_mask
 from .marginal import marginal
+from .sample import Strings, by_slots
+from . import weighed
 
 
 @njit(cache = True)
@@ -172,6 +174,8 @@ class DFAExactDecoder(Decoder):
         self._aranges = {}                          # batch size -> its rows' identity parents (see `_identity`)
         self._walk = None                           # a plain chain's prefixes, as far as its queries came (`_along_chain`)
         self._sweep = None                          # ... and what is kept for its other questions
+        self._strings = Strings(cc.backend, memory_budget)              # ... and what draws its samples, by these two
+        self._weighed = None                                            # ... or, under soft evidence, by its weights
         self._passes = True                         # whether the passes over the layers answered the last call
 
     def __enter__(self) -> "DFAExactDecoder":
@@ -198,6 +202,9 @@ class DFAExactDecoder(Decoder):
             self._walk.forget()
         if self._sweep:
             self._sweep.forget()
+        self._strings.forget()
+        if self._weighed is not None:
+            self._weighed.forget()
 
     def _remember(self, data: torch.Tensor, missing: torch.Tensor):
         if self._passes:                                        # (what kernels of their own answered is no call to continue)
@@ -309,6 +316,34 @@ class DFAExactDecoder(Decoder):
                 raise
         report.clear()                                  # (out of the handler: the old rows are gone with the traceback)
         return call(None, None, report), None, None
+
+    def _sample(self, data: torch.Tensor, missing: torch.Tensor, targets: Optional[torch.Tensor], each: int, mask_id: int,
+                precision: str = "bf16", storage: str = "auto", external = None) -> torch.Tensor:
+        be = self.cc.backend
+        check(be, data, precision, storage)
+        gates, wanted = getattr(external, "gates", None), missing if targets is None else missing & targets.cpu()
+        session = external if isinstance(external, chain.Session) else be.chain.plain() if external is None and be.chain is not None else None
+        if session is not None:
+            out = by_slots(session, data, missing, wanted, each, mask_id)
+            if out is not None:
+                return out
+        elif external is None or gates is not None and not external.layers and external.batch in (1, data.size(0)):
+            strings = self._strings
+            strings.sweep, strings.walk = self._sweep, self._walk
+            out = strings.draw(data, missing, wanted, each, mask_id, gates)
+            self._sweep, self._walk = strings.sweep, strings.walk
+            if out is not None:
+                return out
+        elif external.layers and gates is None:
+            self._weighed = self._weighed or weighed.Strings(be, external, self._strings.budget)
+            out = self._weighed.draw(data, missing, wanted, each, mask_id)
+            if out is not None:
+                return out
+        if getattr(external, "free", None) is not None and bool((wanted.sum(dim = 1) > 1).any()):
+            raise NotImplementedError("Several positions of a row cannot be drawn together here under a soft evidence's `soft_evidence_value_mask` (beside gates or low-rank tensors, or on a circuit that is no "
+                                      "chain under an automaton of many states): one after another, a token drawn where the mask is False would not count for the others.")
+        options = {} if external is None else dict(external = external)
+        return super()._sample(data, missing, targets, each, mask_id, precision = precision, storage = storage, **options)
 
     # ---------------------------------------------------------------------------------------------
 

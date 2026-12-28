@@ -28,6 +28,11 @@
 //   WIDE     makes F: a launch a level, from the last one up, a CTA WARPS of its columns, over the automaton's moves of each
 //   PREFIX, SCORES  only what decoding asks, one column: of a sample that has a prefix and nothing after it, its first missing token
 //
+// Strings are drawn (`draws_slots.cuh`) from the root, or from where PREFIX leaves a sample at its first missing token, by what SUFFIX and WIDE then leave of their sums besides F: those over the moves of a column alone (`over`):
+//
+//   WALK     a warp a string: a level's state, then a move under it
+//   SLOTS    a warp a string's variable: a slot of the move's classes, and its token
+//
 // Ranges. A string's tokens may be improbable by hundreds of bits, and so may a constraint's: every sum is relative to its own
 // largest term. The large ones (over latents and columns; over slots) add exponentials relative to a column's largest, or to a
 // node's sum, and are made again in logs where one is so small that what fp32 lost would count.
@@ -554,6 +559,7 @@ struct ChainArgs {
     const Level* lv; const signed char* nxt; const int* rows; const int* tokens; const u16* spots;                                      // rows, tokens, spots: ORDER's
     const float* W; const float* U; const float* D; const float* L; const float* Z; const float* T; const float* F; const int* ask;     // F: below, with nothing observed
     float* below; float* out; float* total; int* head;
+    float* over;                                                         // SUFFIX: over[l][q][z], beside below[l]: the sum over column q's moves at level l under its child z, log2 (none: nobody draws)
     int NL, E, B, QS, sW, sT, sF, own, words;                            // sW, sT, sF, own: 1 where a sample has its own; QS: columns of a table in shared memory
     int cols, outs;                                                      // columns of a boundary: of F, of below; that `out` has room for
     const int* columns; const unsigned* steps;                           // a wide automaton's: a boundary's columns' first moves [variables][cols + 1]; the moves, next column << 16 | set
@@ -828,7 +834,8 @@ __global__ void __launch_bounds__(NM) ch_suffix_kernel(const ChainArgs A) {
             const float top = wmax(fmaxf(a.x.m, a.y.m)), z = top - UP2;
             if (lane == 0) s.M[i] = top;
             s.E[2 * lane * QS + i] = a.x.a * ex2(a.x.m - z); s.E[(2 * lane + 1) * QS + i] = a.y.a * ex2(a.y.m - z);
-            X[i * 32 + lane] = a.log();
+            const float2 x2 = a.log(); X[i * 32 + lane] = x2;
+            if (A.over && i < n) reinterpret_cast<float2*>(A.over + (b * NL + l) * stored)[Q[i] * 32 + lane] = x2;
         }
         g = ahead(l - 1);
         __syncthreads();
@@ -976,7 +983,7 @@ __global__ void __launch_bounds__(NM) ch_reach_kernel(const ReachArgs A) {
 
 // F[l] of WARPS of a level's columns, a warp each: over a column's live moves, the mass of the move's set times what is below its next
 // column; then up through the level's weights
-struct WideArgs { ChainArgs c; float* F; const u16* lists; int l, t, up, under, place, next, n; };      // the level, its variable and nodes; whether something is below it; its place (`Rows`) and the next one's; its columns, where F has them all
+struct WideArgs { ChainArgs c; float* F; float* over; const u16* lists; int l, t, up, under, place, next, n; };      // the level, its variable and nodes; whether something is below it; its place (`Rows`) and the next one's; its columns, where F has them all
 __host__ __device__ __forceinline__ int wide_words(int QS, int sets) { return 64 * PAD + 3 * 64 * QS + QS + PARTS * 64 + (sets + 2) / 2; }
 template <bool ALL> __global__ void __launch_bounds__(NM) ch_wide_kernel(const WideArgs V) {                                        // CTA (WARPS columns, b)
     extern __shared__ __align__(16) float raw[];
@@ -1028,7 +1035,8 @@ template <bool ALL> __global__ void __launch_bounds__(NM) ch_wide_kernel(const W
     const float top = wmax(fmaxf(a.x.m, a.y.m)), z = top - UP2;          // relative to the column's largest
     if (lane == 0) s.M[w] = top;
     s.E[2 * lane * QS + w] = a.x.a * ex2(a.x.m - z); s.E[(2 * lane + 1) * QS + w] = a.y.a * ex2(a.y.m - z);
-    reinterpret_cast<float2*>(s.X)[w * 32 + lane] = a.log();
+    const float2 x2 = a.log(); reinterpret_cast<float2*>(s.X)[w * 32 + lane] = x2;
+    if (V.over && c0 + w < n) reinterpret_cast<float2*>(V.over)[(long)(row0 + c0 + w) * 32 + lane] = x2;
     __syncthreads();
     const unsigned nodes[2] = {V.up < 32 ? (1u << V.up) - 1u : FULL, V.up < 33 ? 0u : V.up < 64 ? (1u << (V.up - 32)) - 1u : FULL};
     product<true>(A, A.W + A.weights(b, l), s, s.X, s.Y, V.F + (long)(row0 + c0) * 64, nullptr, min(WARPS, n - c0), nodes, tid);
@@ -1372,6 +1380,10 @@ template <bool WIDE> __global__ void __launch_bounds__(NT) ch_scores_kernel(cons
     }
 }
 
+}  // namespace
+#include "draws_slots.cuh"
+namespace {
+
 // -------------------------------------------------------------------------------------------------
 
 bool has(const torch::Tensor& t) { return t.defined() && t.numel() > 0; }                          // (from Python, none: an empty one)
@@ -1404,6 +1416,7 @@ int record_words(int nv, int NL) { return RECORD + 3 * nv + 1 + NL; }
 // Under a wide automaton F has a row for every column where it would have so many, and so many more a sample with slots of its own: REACH, some 60 us and 3 a sample, would take longer than their rows do, 1.3 ns
 // each (RTX PRO 6000; JSON schemas over 151,936 tokens, 15 variables: 250 to 2,194 columns, 1 and 16 samples)
 int FEW_ROWS = 46000, FEW_EACH = 2300;
+int64_t TURN = 32;                       // from how many strings a row on the slots' weights are turned round for them: 64 states of 8 bytes, read and written, where a string saves 28
 
 struct Session;
 struct Chain : std::enable_shared_from_this<Chain> {
@@ -1480,6 +1493,7 @@ struct Session {
     torch::Tensor ids; Piece found, made;                                // the slots' tokens; what ORDER writes; what the parameters make
     u16* book; int* rows; int* names; int* tokens; u16* spots;
     float* W; float* U; float* D; float* L; float* part; float* Z; float* T; float* F;
+    Piece above; float* over = nullptr;                                  // of a session that strings are drawn from: beside every row of F, the sums over its column's moves alone
     Piece beneath, places; int2* marks = nullptr; u16* columns = nullptr; int* firsts = nullptr; std::vector<int> most;       // of a wide automaton: F, a row a column that the slots lead to; those, by boundary; the most of a level's
     bool every = false; int64_t held = 0;                                // or F has a row for every column: few; how many it has
     int64_t batch = 1, lists = 1;
@@ -1534,7 +1548,7 @@ struct Session {
         if (!c->wide) low = c->NL;
         begun = true;
     }
-    void forget() { begun = marked = false; low = c->NL; base.clear(); made = Piece(); beneath = Piece(); }
+    void forget() { begun = marked = false; low = c->NL; base.clear(); made = Piece(); beneath = Piece(); above = Piece(); over = nullptr; }
 
     // whether what is made serves a batch of these tokens [batch][variables]: they go on from those it was made after
     bool serves(const std::vector<int>& x) const {
@@ -1597,7 +1611,7 @@ struct Session {
             const int columns = found[(own ? b : 0) * n + h.at_[l]];
             most[l] = std::max(most[l], columns); rows += columns;
         }
-        reached = torch::Tensor(); held = rows;
+        reached = torch::Tensor(); held = rows; above = Piece(); over = nullptr;
         TORCH_CHECK(rows < (1ll << 31), "chain: too many columns");
         beneath = Piece();                                               // (what was there goes first)
         beneath.make(Piece::whole(first.size()) + rows * 64, theta.options().dtype(torch::kInt));
@@ -1605,6 +1619,12 @@ struct Session {
         TORCH_CHECK(cudaMemcpyAsync(firsts, first.data(), sizeof(int) * first.size(), cudaMemcpyHostToDevice, at::cuda::getCurrentCUDAStream()) == cudaSuccess, "chain: the levels' rows");     // (from ordinary memory: as it is at the call)
     }
 
+    // room for `over`, once strings are drawn: F is made again then, and `over` with it from then on
+    void draws(const torch::Tensor& theta) {
+        if (over) return;
+        const int64_t rows = !c->wide ? (int64_t)BF * c->NL * c->cols : every ? (int64_t)BF * c->row.back() : held;
+        above.make(rows * 64, theta.options().dtype(torch::kInt)); over = above.take<float>(rows * 64); low = c->NL;
+    }
     int place(int l) const { return every ? c->row[l] : c->word[c->at_[l]]; }
     // F from level `lo` on, for the batch whose records (`A.ask`) these are, their tokens `x` [batch][variables]: of the columns that strings with
     // the tokens it was made under reach. A query with more of them needs no other; one with others: made again, of all columns
@@ -1614,15 +1634,15 @@ struct Session {
             A.QS = column_stride(WARPS); A.parts = 1;
             for (; low > lo; low--) {
                 const int l = low - 1; const bool under = l + 1 < c->NL;
-                const WideArgs V{A, F, columns, l, c->var_of[l], c->levels[l].M, under, place(l), under ? place(l + 1) : 0, most[l]};
+                const WideArgs V{A, F, over, columns, l, c->var_of[l], c->levels[l].M, under, place(l), under ? place(l + 1) : 0, most[l]};
                 launch(every ? ch_wide_kernel<true> : ch_wide_kernel<false>, 4 * wide_words(A.QS, c->s.W), dim3((most[l] + WARPS - 1) / WARPS, BF), NM, V);
             }
             return;
         }
         if (lo >= low && serves(x)) return;
         const bool first = low == A.NL && (BF > 1 || (int64_t)x.size() == A.s.nv);
-        if (first) { base = x; A.blank = -1; low = lo; } else { base.clear(); low = 1; }
-        A.below = F; A.whole = 1; A.lo = low;
+        if (first) { base = x; A.blank = -1; low = lo; } else { base.clear(); low = std::min(lo, 1); }
+        A.below = F; A.over = over; A.whole = 1; A.lo = low;
         messages(ch_suffix_kernel, A, BF);
     }
 
@@ -1630,7 +1650,10 @@ struct Session {
     // candidates [batch, variables, k] or none -> (log2 p(evidence, constraint) [batch], the targets' natural logs [targets, V or k], the
     // targets' samples [targets])
     template <class X> using Host = pybind11::array_t<X, pybind11::array::c_style | pybind11::array::forcecast>;
-    std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> query(const torch::Tensor& theta, const Host<int64_t>& data, const Host<bool>& missing, const Host<bool>& asked, torch::Tensor cand) {
+    // Strings [batch * each][variables] (`Session::draw`), a row a sample: from the root, or from the target of the sample, its first missing position; to the last level that something is wanted at (`DrawArgs::rows`: here the first two); which
+    // variables `x` (`DrawArgs::x`)
+    struct Strings { std::vector<int4> rows; std::vector<int> x; int64_t each; uint64_t key; int64_t mask; int first, many; torch::Tensor out; };
+    std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> query(const torch::Tensor& theta, const Host<int64_t>& data, const Host<bool>& missing, const Host<bool>& asked, torch::Tensor cand, Strings* strings = nullptr) {
         const Chain& h = *c; const Shape& s = h.s;
         const int64_t B = data.shape(0), n = s.nv;
         const int NL = h.NL;
@@ -1679,11 +1702,18 @@ struct Session {
             if (h.wide) { int t = 0; while (t < n && !miss[t]) t++; starts[b] = make_int2(t, path[t]); }
             for (int* i = row - 4; some && i >= all + at && i[0] == b; i -= 4) i[3] = !h.wide ? seen : i[1] + 1 < NL ? place(i[1] + 1) : -1;
             while (walk < NL - 1 && (h.var_of[walk] < 0 || path[h.var_of[walk] + 1] >= -1)) walk++;                                                    // (the levels along the first tokens)
-            r[SEEN] = seen; r[LAST] = last; r[FROM] = first + 1; r[WALK] = walk;
+            int from = last < 0 ? NL + 1 : first + 1;                    // the first level whose `below`, or `over`, it reads
+            if (strings) {
+                int4& w = strings->rows[b];
+                w.w = seen; w.z = path[h.at_[w.x]];
+                if (w.z < 0) w.y = -1;                                   // (no string goes on)
+                from = w.y < 0 ? NL + 1 : w.x;
+            }
+            r[SEEN] = seen; r[LAST] = last; r[FROM] = from; r[WALK] = walk;
             std::copy(token, token + n, seen_tokens.data() + b * n);
-            if (last < 0) continue;
-            need = std::min(need, std::max(seen, first) + 1);
-            below = below || seen > first;
+            if (from > NL) continue;
+            need = std::min(need, std::max(seen + 1, from));
+            below = below || seen >= from;
         }
         int* const blank = all + B * words;
         std::fill(blank, all + at, 0);
@@ -1697,6 +1727,7 @@ struct Session {
         mark(seen_tokens, starts, reinterpret_cast<const int2*>(rd<int>(dev) + room));
         begin(theta);
         number(theta);
+        if (strings) draws(theta);
         ChainArgs A = args();
         A.ask = rd<int>(dev); A.words = words; A.blank = B;
         reach(A, need, seen_tokens);
@@ -1704,11 +1735,12 @@ struct Session {
         torch::Tensor total = torch::empty({B}, f), q, which;
         const int64_t columns = B * NL * A.outs * 64, heads = B * NL * (A.outs + 1);
         Piece work;                                                      // (of the query alone: freed as it returns, in the stream's order)
-        if (below || some) work.make((below ? columns : 0) + (some ? columns + Piece::whole(heads) : 0), f.dtype(torch::kInt));
-        if (below) { A.below = work.take<float>(columns); messages(ch_suffix_kernel, A, B); }
+        if (below || some) work.make((below ? strings ? 2 * columns : columns : 0) + (some ? columns + Piece::whole(heads) : 0), f.dtype(torch::kInt));
+        if (below) { A.below = work.take<float>(columns); A.over = strings ? work.take<float>(columns) : nullptr; messages(ch_suffix_kernel, A, B); }
         A.total = total.data_ptr<float>();
         if (some) { A.out = work.take<float>(columns); A.head = work.take<int>(heads); }
-        messages(h.wide ? ch_prefix_kernel<true> : ch_prefix_kernel<false>, A, B);
+        if (!strings || M) messages(h.wide ? ch_prefix_kernel<true> : ch_prefix_kernel<false>, A, B);                         // (strings all from the root need none)
+        if (strings) { walk(A, *strings, theta.options()); return {total, q, which}; }
         if (!some) return {total, q, which};
         ScoreArgs S{A, book, names, rd<int>(h.token_class), rd<int>(dev) + at, rd<int>(dev) + at + 4 * M};
         S.listed = 1; S.KC = s.K;
@@ -1725,6 +1757,46 @@ struct Session {
         launch(h.wide ? ch_scores_kernel<true> : ch_scores_kernel<false>, 0, dim3(M * S.tiles), NT, S);
         which = dev.narrow(0, at, 4 * M).view({M, 4}).select(1, 0);
         return {total, q, which};
+    }
+    void walk(const ChainArgs& A, Strings& w, const at::TensorOptions& options) const {
+        const Chain& h = *c; const int NL = h.NL; const int64_t B = w.rows.size(), n = h.s.nv, strings = B * w.each, ints = 4 * B + B * (NL + 2) + B * n, at = (ints + 1) & ~1ll;
+        std::vector<int> all(ints, -2); std::memcpy(all.data(), w.rows.data(), sizeof(int4) * B); int* const what = all.data() + 4 * B;
+        for (int64_t b = 0; b < B; b++) for (int64_t t = 0; t < n; t++) { const int v = w.x[b * n + t]; what[b * (NL + 2) + h.level_of[t]] = v < 0 ? -1 : h.kind[v]; }
+        std::copy(w.x.begin(), w.x.end(), what + B * (NL + 2));
+        const int64_t K = h.s.K, sets = own || BT > 1 ? B : 1;           // the rows whose slots, or their weights, are their own
+        const bool turn = strings >= TURN * sets && w.many;
+        const int64_t picks = (at + 2 * strings * n + 3) & ~3ll;
+        const torch::Tensor block = torch::empty({picks + (turn ? sets * n * 64 * K : 0)}, options.dtype(torch::kInt)); int* const d = block.data_ptr<int>();
+        TORCH_CHECK(cudaMemcpyAsync(d, all.data(), 4 * ints, cudaMemcpyHostToDevice, at::cuda::getCurrentCUDAStream()) == cudaSuccess, "chain: a draw's rows");             // (from ordinary memory: as it is at the call)
+        w.out = torch::empty({strings, n}, options.dtype(torch::kLong));
+        auto spread = [&](int64_t warps) { return (int)std::clamp<int64_t>((warps + h.sms - 1) / h.sms, 1, NT / 32); };        // warps a CTA: as few as there is room for (what one core loads takes turns)
+        const DrawArgs a{A, over, A.over, book, names, reinterpret_cast<const int4*>(d), d + 4 * B, d + 4 * B + B * (NL + 2), reinterpret_cast<int2*>(d + at), reinterpret_cast<long long*>(w.out.data_ptr<int64_t>()), w.key, w.mask,
+                         (int)strings, (int)w.each, spread(strings), turn ? reinterpret_cast<float*>(d + picks) : nullptr, sets > 1};
+        const SlotArgs p{a, w.first, w.many, spread(strings * w.many)};
+        if (turn) launch(ch_turn_kernel, 0, dim3(K / 64, w.many, sets), NT, p);
+        launch(h.wide ? ch_draw_kernel<true> : ch_draw_kernel<false>, 0, dim3((strings + a.warps - 1) / a.warps), 32 * a.warps, a);
+        if (w.many) launch(turn ? ch_draw_slots_kernel<true> : ch_draw_slots_kernel<false>, 0, dim3((strings * w.many + p.warps - 1) / p.warps), 32 * p.warps, p);
+    }
+    // `each` strings of every row of the evidence [rows * each][variables]: its missing variables that are `wanted` drawn together given what it observes and the constraint, the others summed over and `mask`; a row that no string goes on
+    // from is as it was given. Under a wide automaton rows whose first missing position has nothing observed behind it
+    torch::Tensor draw(const torch::Tensor& theta, const Host<int64_t>& data, const Host<bool>& missing, const Host<bool>& wanted, int64_t each, uint64_t key, int64_t mask) {
+        const int64_t B = data.shape(0), n = c->s.nv; const int64_t* const x = data.data(); const bool* const miss = missing.data(); const bool* const wants = wanted.data();
+        Strings w{std::vector<int4>(B, make_int4(0, -1, 0, -1)), std::vector<int>(B * n), each, key, mask, (int)n, 0, {}}; Host<bool> asked({B, n}); bool* const ask = asked.mutable_data(); int last = -1;
+        std::fill(ask, ask + B * n, false);
+        for (int64_t b = 0; b < B; b++) {
+            int first = -1, end = -1;
+            for (int64_t t = 0; t < n; t++) {
+                const int64_t v = x[b * n + t]; const bool on = miss[b * n + t] && wants[b * n + t];
+                w.x[b * n + t] = miss[b * n + t] ? on ? -2 : -1 : (int)(v < 0 ? v + c->s.V : v);
+                if (miss[b * n + t] && first < 0) first = t;
+                if (on) { end = t; w.first = std::min(w.first, (int)t); last = std::max(last, (int)t); }
+            }
+            if (end < 0) continue;
+            ask[b * n + first] = first > 0; w.rows[b] = make_int4(first ? c->level_of[first] : 0, c->level_of[end], 0, -1);                    // (its first tokens are given, or it starts at the root)
+        }
+        w.many = std::max(last - w.first + 1, 0);
+        query(theta, data, missing, asked, torch::Tensor(), &w);
+        return w.out;
     }
 };
 
@@ -1782,8 +1854,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.attr("COLUMNS") = (int)QW;
     m.def("fits", &Chain::fits);
     m.def("few", [](int rows, int each) { const auto was = std::make_pair(FEW_ROWS, FEW_EACH); FEW_ROWS = rows; FEW_EACH = each; return was; });         // (for the tests: fewer, or more)
+    m.def("turn_from", [](int64_t strings) { const int64_t was = TURN; TURN = strings; return was; });
     py::class_<Spec>(m, "Sum").def(py::init([](torch::Tensor first, int block, int ch_block, std::vector<std::tuple<int, int, torch::Tensor>> terms, bool prior, int M, int N, int place) { return Spec{first, block, ch_block, terms, prior, M, N, place}; }));
-    py::class_<Session, std::shared_ptr<Session>>(m, "Session").def("begin", &Session::begin).def("query", &Session::query).def("forget", &Session::forget)
+    py::class_<Session, std::shared_ptr<Session>>(m, "Session").def("begin", &Session::begin).def("query", [](Session& s, const torch::Tensor& theta, const Session::Host<int64_t>& data, const Session::Host<bool>& missing, const Session::Host<bool>& asked, torch::Tensor cand) { return s.query(theta, data, missing, asked, std::move(cand)); }).def("draw", &Session::draw).def("forget", &Session::forget)
         .def_readonly("rows", &Session::held)                            // (of what stands below the columns of a wide automaton)
         .def_property_readonly("batch", [](const Session& s) { return std::max<int64_t>(s.batch, s.own ? s.lists / s.c->s.nv : 1); });
     py::class_<Chain, std::shared_ptr<Chain>>(m, "Chain")

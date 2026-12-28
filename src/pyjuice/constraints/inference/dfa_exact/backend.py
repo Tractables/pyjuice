@@ -75,7 +75,7 @@ class DFAExactBackend(Backend):
                  token_classes: Optional[distributions.TokenClasses] = None, translation = None):
         self.pc = pc
         self.translation = translation
-        self._chain = self._prefixes = self._regions = None     # (see `chain`, `prefixes`, `regions`)
+        self._chain = self._prefixes = self._regions = self._nets = self._weighed = None  # (see `chain`, `prefixes`, `regions`, `nets`, `weighed`)
         self._no_inputs = None                      # what a query without inputs reads on a translated PC (see `no_inputs`)
         self.device = pc.params.device
         pc.free_activation_buffers()                # queries use buffers of their own
@@ -163,7 +163,7 @@ class DFAExactBackend(Backend):
 
     def to(self, device) -> None:
         device = torch.device(device)
-        self._chain = self._prefixes = self._regions = self._no_inputs = None
+        self._chain = self._prefixes = self._regions = self._nets = self._weighed = self._no_inputs = None
         user = self.pc if self.translation is None else self.translation.source              # (which has moved already)
         if device != self.device:
             analyze_structure(user).forget(self.device)
@@ -356,6 +356,23 @@ class DFAExactBackend(Backend):
         return self._regions[0]
 
     @property
+    def nets(self) -> Optional[regions.Circuit]:
+        """:attr:`regions`, of a plain chain too: by these, strings are drawn under a session's gates (:mod:`.queries.sample`)."""
+        if self.prefixes is None:
+            return self.regions
+        if self._nets is None:
+            self._nets = (regions.Circuit.of(self),) if regions.ENABLED else (None,)
+        return self._nets[0]
+
+    @property
+    def weighed(self):
+        """:attr:`prefixes`, or else :attr:`regions`, of a circuit some of whose inputs' tokens a session weighs (soft evidence): by these its strings are drawn (:mod:`.queries.weighed`)."""
+        if self._weighed is None:
+            made = prefixes.Chain.of(self, prefixes.WEIGHED) if prefixes.ENABLED else None
+            self._weighed = (regions.Circuit.of(self, prefixes.WEIGHED) if made is None and prefixes.ENABLED and regions.ENABLED else made,)
+        return self._weighed[0]
+
+    @property
     def by_passes(self) -> bool:
         """Whether :attr:`prefixes` and :attr:`regions` were found to be None: every query is the passes'."""
         return self._prefixes is not None and self._prefixes[0] is None and self._regions is not None and self._regions[0] is None
@@ -416,6 +433,21 @@ class DFAExactBackend(Backend):
         return conditional(self, data, missing_mask, targets, precision = precision,
                            return_log_marginal = return_log_marginal, candidates = candidates, storage = storage,
                            external = external)
+
+    def sample(self, data: torch.Tensor, missing_mask: torch.Tensor, targets: Optional[torch.Tensor] = None, each: int = 1,
+               mask_id: int = -1, precision: str = "bf16", storage: str = "auto") -> torch.Tensor:
+        """
+        ``each`` strings of every row of the evidence from ``p(x | e, C)`` (see
+        :meth:`~pyjuice.constraints.ConstrainedCircuit.sample`), int64 [B * each, n]: of a plain chain by kernels of their own
+        (:mod:`.queries.sample`), else one variable after the other from its conditional.
+
+        :param precision: of these conditionals (see :meth:`conditional`); the kernels' numbers are fp32
+        :param storage: as :meth:`conditional`'s
+        """
+        from .queries.sample import sample
+        wanted = missing_mask if targets is None else missing_mask & targets.to(missing_mask.device)
+        out = sample(self, data, missing_mask, wanted, each, mask_id, precision, storage)
+        return super().sample(data, missing_mask, targets, each, mask_id, precision = precision, storage = storage) if out is None else out
 
     def decoder(self, cc, **options):
         """A decoding session over ``cc`` whose queries reuse what the previous one computed where the evidence did

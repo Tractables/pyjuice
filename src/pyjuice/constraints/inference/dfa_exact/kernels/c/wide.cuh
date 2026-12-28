@@ -718,6 +718,7 @@ struct Wide : Sweep {
     int levels = 0, steps = 0; double work = 0;                          // the last question's, for tests
     void forget() { Sweep::forget(); blank = blank_above = ways = torch::Tensor(); size = 0; }
     std::optional<Answer> answer(const torch::Tensor& data, const torch::Tensor& missing, const torch::Tensor& asked, const std::vector<torch::Tensor>& tokens, torch::Tensor cand, bool whole);
+    std::optional<torch::Tensor> draw(const torch::Tensor& data, const torch::Tensor& missing, const torch::Tensor& wanted, int64_t each, uint64_t key, int64_t mask);              // (as `Sweep::draw`)
 
     void places() {
         const int n = c->n; above_at.assign(n + 1, 0); below_at.assign(n + 1, 0); size = 0;
@@ -775,7 +776,7 @@ struct Wide : Sweep {
 };
 
 struct WideQuestion : Question {
-    Wide& w; const Table& t;
+    Wide& w; const Table& t; bool bare = false;                          // (bare: only what stands beside its targets is made)
     WideQuestion(Wide& w) : Question(w), w(w), t(*w.t) {}
 
     // ---- the columns a sample can be at
@@ -963,10 +964,10 @@ struct WideQuestion : Question {
     int pieces(int phase, int r) const { return phase == PARTS ? across * eights(R ? parts1[r] : t.parts[asks1[r].t]) : phase != CLOSE || across > 1 && R ? std::max<int>(phase == CLOSE, across * eights(vectors[r])) : 1; }
     // by level; false: it is too much
     bool measure() {
-        for (size_t r = 0; r < asks1.size(); r++) { const Target& o = asks1[r]; latents = std::max(latents, h.levels[o.t].N); if (R) ways_of(o, sides[r]); parts_most = std::max(parts_most, R ? parts1.back() : t.parts[o.t]); }
+        for (size_t r = 0; r < asks1.size() && !bare; r++) { const Target& o = asks1[r]; latents = std::max(latents, h.levels[o.t].N); if (R) ways_of(o, sides[r]); parts_most = std::max(parts_most, R ? parts1.back() : t.parts[o.t]); }
         for (size_t r = 0; r < vectors.size(); r++) if (own_at[r] < 0) scratch += (int64_t)t.parts[asks1[r].t] * h.levels[asks1[r].t].N;
         across = (latents + WIDE - 1) / WIDE; wide = WIDE; blocks = std::max(2, across * eights(parts_most));                              // (.. so that there is room for what they leave of p(evidence, constraint))
-        for (size_t r = 0; r < asks1.size(); r++) {
+        for (size_t r = 0; r < asks1.size() && !bare; r++) {
             const bool signs = R && own_at[r] < 0;                       // (from its parts' vectors)
             add(PARTS, -1, r, 0, 0, 0, 0, ready[r] + 1, 0, {});
             if (R) add(signs ? SIGNS_OF : WAYS_OF, -1, r, 0, 0, 0, 0, ready[r] + (signs ? 2 : 1), 0, {});
@@ -1076,6 +1077,66 @@ struct WideQuestion : Question {
         w.highs = highs; w.lows = lows; w.blank_high = blank_high; w.blank_low = blank_low; w.held = std::move(x); w.B = B;
     }
 };
+
+#if !PJ_CIRCUITS
+std::optional<torch::Tensor> Wide::draw(const torch::Tensor& data, const torch::Tensor& missing, const torch::Tensor& wanted, int64_t each, uint64_t key, int64_t mask) {
+    const int n = c->n; const int64_t B = data.size(0); const Chain& h = *c; const Table& f = *t;
+    const DrawnRows r(missing, wanted, B, n);
+    WideQuestion q(*this); q.bare = true;
+    const DrawKernels kernels = draw_kernels<COLUMNS_MANY>(q.K);
+    if (!kernels.walk || !q.read(data, missing, r.asked)) return std::nullopt;
+    c10::cuda::CUDAGuard guard(theta.device());
+    if (!size) places();
+    if (!blank.defined()) { blank_high = 0; blank_low = n; }
+    q.find(); q.plan();
+    if (!q.measure() || !q.divide_steps()) return std::nullopt;
+    q.allocate_wide();
+    if (q.steps) {
+        int64_t hold = 0; const int64_t ints = q.walks_told(hold);
+        words.resize(ints); q.walks_write(words.data());
+        q.block = torch::empty({ints}, f32()); int* const there = reinterpret_cast<int*>(q.block.data_ptr<float>());
+        TORCH_CHECK(cudaMemcpyAsync(there, words.data(), 4 * ints, cudaMemcpyHostToDevice, at::cuda::getCurrentCUDAStream()) == cudaSuccess, "a sweep's tables");
+        launched.clear(); SweepArgs S{}; S.told = there; S.K = q.K; S.W = f.W; S.blocks = q.blocks;
+        q.walks_launch(S);
+    }
+    ChainDrawer& d = chain_drawer(*this);
+    TORCH_CHECK(d.tokens.ptr, "a draw: the tokens of the automaton's classes");
+    if (!d.pool.defined()) {
+        std::vector<int> base(1, 0); std::vector<int64_t> ways;
+        for (int l = 0; l < n; l++) { base.push_back(base.back() + f.width[l]); ways.push_back(f.first[0][(int64_t)l * (f.W + 1) + f.W] - f.first[0][(int64_t)l * (f.W + 1)]); }
+        d.begin(std::move(base), std::move(ways), kernels.bytes, theta.options());
+    }
+    std::vector<DrawLevel> levels(n + 1, DrawLevel{}); std::vector<DrawMore> more(n, DrawMore{}); std::vector<DrawRow> rows(B); std::vector<DrawOwn> own; std::vector<uint16_t> lists; const std::vector<int> x = r.told(q.x);
+    const float* const all = blank.const_data_ptr<float>();
+    for (int l = r.least; l < n; l++) {
+        const Level& v = h.levels[l];
+        levels[l] = {l > r.least ? matrix(l, false) : nullptr, v.N, d.base[l]};
+        more[l] = {masses_of(l), l + 1 < n ? all + below_at[l + 1] : nullptr, rd<float>(probs[v.layer]) + v.at, v.step, l * (f.W + 1), 0, v.N, l + 1 == n};
+    }
+    const std::vector<int> seen1 = q.seen1; std::vector<int> column(B, -1), row(B, 0);
+    { size_t k = 0; for (const Question::Target& o : q.asks1) { const Few& at = q.live_at(o.t, o.b); if (at.size > 0) { column[o.b] = at.at[0]; row[o.b] = q.row_of(q.sides[k][0], at.at[0]); } k++; } }
+    q.keep_wide();
+    for (int64_t b = 0; b < B; b++) if (r.to[b] >= 0 && seen1[b] > r.from[b]) {                             // (evidence behind it: what is below is its own up to there)
+        own.resize(B * n);
+        for (int l = r.from[b]; l <= seen1[b]; l++) {
+            DrawOwn& o = own[b * n + l]; const int y = x[b * n + l];
+            o.token = std::max(y, -1); o.sign = y >= 0 ? f.sign[h.kind[y]] : 0; o.at = -1;
+            if (l + 1 > seen1[b]) continue;
+            const Few& there = under[(int64_t)(l + 1) * B + b];
+            o.at = (int64_t)rooms.of[(int64_t)(l + 1) * B + b].at * UNIT; o.there[0] = lists.size(); o.there[1] = (unsigned long long)(long long)there.size;
+            for (int i = 0; i < there.size; i++) lists.push_back(there.at[i]);
+        }
+    }
+    const float* const mine = values.defined() ? values.const_data_ptr<float>() : nullptr;
+    for (int64_t b = 0; b < B; b++) {
+        const int l = r.from[b];
+        rows[b] = {nullptr, l, r.to[b], r.to[b] < 0 ? -1 : column[b], std::max(seen1[b] + 1, 0), 0};
+        if (rows[b].column >= 0) rows[b].start = l ? mine + (int64_t)rooms.of[(int64_t)(n + l) * B + b].at * UNIT + (int64_t)row[b] * h.levels[l].N : all + above_at[0];
+    }
+    DrawArgs A{}; A.first = rd<int>(f.d_first[0]); A.edges = rd<int>(f.d_edges[0]); A.member = reinterpret_cast<const unsigned*>(rd<int>(f.d_member)); A.words = f.words; A.values = mine; A.key = key; A.mask = mask; A.each = (int)each; A.signs = f.signs; A.W = f.W;
+    return d.draw(kernels, A, h, levels, more, rows, own, x, group, f32(), lists);
+}
+#endif
 
 std::optional<Sweep::Answer> Wide::answer(const torch::Tensor& data, const torch::Tensor& missing, const torch::Tensor& asked, const std::vector<torch::Tensor>& tokens, torch::Tensor cand, bool whole) {
     WideQuestion q(*this);

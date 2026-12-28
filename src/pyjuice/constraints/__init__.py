@@ -22,6 +22,10 @@ The package is conventionally imported as ``jc``::
     with cc.decoder() as decoder:
         for t in range(12):
             logp = decoder.conditional(x[:, :t], targets = [t])    # log p(x_t = v | x_<t, C), [batch, V]
+
+    # whole strings from p(x | C), or given evidence (in a session: `decoder.sample`)
+    y = cc.sample(num_samples = 64)                                # [64, 12]
+    y = cc.sample(x[:, :4], num_samples = 16)                      # 16 that go on from every row's first 4 tokens, [batch, 16, 12]
 """
 
 from .language import (Constraint, Matcher, And, Or, Not, Concat, OPTIONAL_CAPABILITIES, DFA, DFAMatcher, Vocabulary,
