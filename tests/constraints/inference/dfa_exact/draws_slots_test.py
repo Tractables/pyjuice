@@ -255,6 +255,27 @@ def test_many_slots(K, weights):
                 as_likely_as(torch.bincount(out[b, :, t], minlength = V).double(), want[b])
 
 
+@pytest.mark.parametrize("K, V, states", [(300, 300, 1511), (512, 700, 3001)])
+def test_columns_of_hundreds_of_moves(K, V, states, reached, weights):                                  # noqa: F811
+    """Under a wide automaton, more of them than a warp looks at at once: tokens as often as the conditional says, wherever the class of each leads."""
+    chain, B, S = Chain([32, 8, 64], [True] * 3, K, ["prior", "rank", "terms"], ["terms", "rank", "rank"], seed = 12), 2, 60000
+    ids, given = None if K == V else some_slots(chain, B, V, 6), chain.tensors(B, 6)
+    g = torch.Generator().manual_seed(4)
+    delta = (7 * torch.arange(states)[:, None] + 5 * torch.arange(V)[None] + 1) % states                # (every class of a state's leads to another one)
+    dfa = jc.DFA(V, torch.randperm(V, generator = g), delta, 0, (torch.rand(states, generator = g) < 0.6).nonzero()[:, 0].tolist())
+    cc = jc.compile(dfa, chain.pc)
+    assert cc.backend.chain.wide
+    with cc.decoder(precision = "fp32", **inputs(given, ids)) as d:
+        x = d.sample().cpu()
+        for t in range(3):
+            missing = torch.arange(3)[None].expand(B, 3) >= t
+            want = d.conditional(x, missing, targets = [t]).double().exp().cpu()
+            out = d.sample(x, missing, num_samples = S).cpu()
+            assert accepted(dfa, out.reshape(-1, 3)).all()
+            for b in range(B):
+                as_likely_as(torch.bincount(out[b, :, t], minlength = V).double(), want[b])
+
+
 def test_between_other_questions():
     """Draws leave what a session's other questions answer as it is, and these leave the draws; after ``reset`` they are of the parameters as they are then. The same seeds, the same strings, whatever came between."""
     chain, B, S = Chain([16, 8, 32, 12], [True] * 4, 8, ["prior", "rank", "plain", "terms"], ["terms"] * 4, seed = 8), 3, 20000
