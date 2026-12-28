@@ -839,7 +839,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     py::class_<Sweep>(m, "Sweep", local()).def("bind", &Sweep::bind).def("gate", &Sweep::gate).def("limit", &Sweep::limit).def("answer", &Sweep::answer).def("forget", &Sweep::forget).def_readonly("launched", &Sweep::launched)
         .def_property_readonly("units", [](const Sweep& s) { return s.rooms.told(s.values); })          // (of the samples' values, rows: taken, of these nobody's any more, all there are)
 #if !PJ_CIRCUITS && !PJ_GATED && !PJ_WIDE
-        .def("tokens", [](Sweep& s, const DrawnTables& t) { s.drawing().take(t, s); }).def("draw", &Sweep::draw)
+        .def("tokens", [](Sweep& s, const DrawnTables& t) { s.drawing().take(t, s); }).def("draw", &Sweep::draw).def("weigh", &Sweep::weigh)
 #endif
         ;
 #if PJ_CIRCUITS
@@ -861,7 +861,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     py::class_<S>(m, "Regions", local()).def("bind", [](S& r, torch::Tensor a, std::vector<torch::Tensor> b, torch::Tensor c, std::vector<torch::Tensor> d, std::vector<int> e, double f, double g, double h) { r.bind(a, b, c, d, e, f, g, h); })
         .def("gate", [](S& r, torch::Tensor gates, std::vector<bool> on) { r.gate(std::move(gates), std::move(on)); })
 #if !PJ_WIDE
-        .def("tokens", [](S& r, const DrawnTables& t) { r.drawing().take(t, r); }).def("draw", &S::draw)
+        .def("tokens", [](S& r, const DrawnTables& t) { r.drawing().take(t, r); }).def("draw", &S::draw).def("weigh", &S::weigh)
 #endif
         .def("answer", &S::answer).def("forget", &S::forget).def_readonly("levels", &S::levels).def_readonly("steps", &S::steps).def_readonly("work", &S::work).def_property_readonly("launched", [](const S& r) { return r.launched; })
         .def_property_readonly("made", [](const S& r) { return std::array<int64_t, 2>{std::count_if(r.works.begin(), r.works.end(), [](const WorkT& w) { return w.region >= 0; }), (int64_t)r.members.size()}; })                                                    // (what the last question made, and that times the samples it was made for)
@@ -877,7 +877,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def_property_readonly("free", [](const Wide& w) { return std::array<int64_t, 2>{w.blank.defined() ? w.blank.numel() : 0, w.blank_above.defined() ? w.blank_above.numel() : 0}; })       // (floats, with nothing observed: below the levels, and above)
         .def_property_readonly("units", [](const Wide& w) { return w.rooms.told(w.values); })           // (of 64 bytes: taken, of these nobody's any more, all there are)
 #if !PJ_CIRCUITS
-        .def("tokens", [](Wide& s, const DrawnTables& t) { s.drawing().take(t, s); }).def("draw", &Wide::draw)
+        .def("tokens", [](Wide& s, const DrawnTables& t) { s.drawing().take(t, s); }).def("draw", &Wide::draw).def("weigh", &Wide::weigh)
 #endif
         ;
 #endif
@@ -887,6 +887,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("session", [](std::shared_ptr<States> t, std::shared_ptr<Chain> c) { Far w; w.c = c; w.a = t; w.t = t; return w; });
     py::class_<Far>(m, "Far", local()).def("bind", [](Far& w, torch::Tensor a, std::vector<torch::Tensor> b, torch::Tensor c, std::vector<torch::Tensor> d, std::vector<int> e, double f, double g, double h) { w.bind(a, b, c, d, e, f, g, h); })
         .def("make", &Far::make).def("forget", &Far::forget).def_readonly("cut", &Far::cut_as)
-        .def("tokens", [](Far& s, const DrawnTables& t) { s.drawing().take(t, s); }).def("draw", &Far::draw);
+        .def("tokens", [](Far& s, const DrawnTables& t) { s.drawing().take(t, s); }).def("draw", &Far::draw).def("weigh", &Far::weigh);
 #endif
 }

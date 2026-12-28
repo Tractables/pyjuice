@@ -18,6 +18,8 @@ __device__ __forceinline__ uint4 philox4(unsigned long long key, unsigned c0, un
     }
     return make_uint4(x0, x1, x2, x3);
 }
+// 2^64 x
+__device__ __forceinline__ float up64(float x) { float y; asm("mul.f32 %0, %1, 0f5F800000;" : "=f"(y) : "f"(x)); return y; }              // (numbers under 2^-126 too, whatever the compiler's flags)
 __device__ __forceinline__ float rcp(float x) { float y; asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x)); return y; }
 // one over a waiting time, -log2(1 - u), u = (k + 1/2) 2^-32: the short ones, that win, with all their digits; none is longer than 24 (a u that is rounded to 1 would be for ever)
 __device__ __forceinline__ float hurry_of(unsigned k) {

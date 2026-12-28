@@ -37,7 +37,7 @@ from typing import Optional
 import numpy as np
 import torch
 
-from pyjuice.nodes.distributions import Categorical
+from pyjuice.nodes.distributions import Categorical, SoftEvidenceCategorical
 from pyjuice.parameterizations import BlockScale
 from pyjuice.utils.fast_inference import param_copies_allowed
 
@@ -78,10 +78,12 @@ TABLES, SHARE = 1 << 25, 1 / 8
 #: possible, us, straight / from a bf16 copy, which takes 37 to make at 64 latents): 64 latents 10 / 27, eight samples 19 / 37; 128 latents 14 / 27, 31 / 39; 256 latents 106 / 31, 176 / 52
 STRAIGHT, OFTEN = 128, 3
 _NONE, _EMPTY = torch.Tensor(), np.empty(0, dtype = np.int64)
+#: The input nodes whose tokens a session may weigh, among others (:mod:`.weighed`): their parameters are a Categorical's
+WEIGHED = (Categorical, SoftEvidenceCategorical)
 
 
-def levels_of(root, n: int) -> Optional[list]:
-    """``[(sum, the input nodes beside the next one)]`` from the root down, or None where the circuit is no such chain. A sum may be gated."""
+def levels_of(root, n: int, dists: tuple = (Categorical,)) -> Optional[list]:
+    """``[(sum, the input nodes beside the next one)]`` from the root down, or None where the circuit is no such chain (of inputs of ``dists``). A sum may be gated."""
     out, ns = [], root
     for t in range(n):
         if not ns.is_sum() or type(getattr(ns, "parameterization", None)) not in (type(None), BlockScale) or len(ns.chs) != 1 or \
@@ -100,7 +102,7 @@ def levels_of(root, n: int) -> Optional[list]:
                     below = c
                 else:
                     return None
-        if leaf is None or type(leaf.dist) is not Categorical or getattr(leaf, "parameterization", None) is not None or \
+        if leaf is None or type(leaf.dist) not in dists or getattr(leaf, "parameterization", None) is not None or \
                 leaf.scope.to_list() != [t] or (below is None) != (t == n - 1):
             return None
         out.append((ns, leaf))
@@ -145,14 +147,14 @@ class Levels:
     """
 
     @staticmethod
-    def of(backend, room: int) -> Optional["Levels"]:
-        """The backend's, or None where its circuit is not one for the kernels (of groups of at most ``room`` latents)."""
-        return backend.structure.kept("plain chain", backend.device, lambda: Levels._made(backend, room))
+    def of(backend, room: int, dists: tuple = (Categorical,)) -> Optional["Levels"]:
+        """The backend's, or None where its circuit is not one for the kernels (of groups of at most ``room`` latents, of inputs of ``dists``)."""
+        return backend.structure.kept("plain chain" if len(dists) == 1 else "weighed chain", backend.device, lambda: Levels._made(backend, room, dists))
 
     @staticmethod
-    def _made(backend, room: int) -> Optional["Levels"]:
+    def _made(backend, room: int, dists: tuple) -> Optional["Levels"]:
         pc, n = backend.pc, backend.n
-        found = levels_of(pc.root_ns, n)
+        found = levels_of(pc.root_ns, n, dists)
         if found is None or found[0][0].num_nodes != 1:
             return None
         circuit, rows, layers = circuit_of(backend), circuit_rows(backend.structure, pc).sum_rows, list(pc.input_layer_group)
@@ -187,15 +189,15 @@ class Chain:
     """A backend's circuit (its :class:`Levels`, whose attributes are this one's) and automaton as the kernels read them."""
 
     @staticmethod
-    def of(backend) -> Optional["Chain"]:
-        """The backend's, or None where its circuit or its automaton is not one for the kernels."""
+    def of(backend, dists: tuple = (Categorical,)) -> Optional["Chain"]:
+        """The backend's, or None where its circuit (of inputs of ``dists``) or its automaton is not one for the kernels."""
         pc, layout = backend.pc, backend.layout
         if backend.translation is not None or not backend.satisfiable or backend.device.type != "cuda" or pc.params.numel() >= 1 << 31 or layout.num_classes >= 1 << 15 or \
                 any(of.params.dtype != torch.float32 for of in (pc, *pc.input_layer_group)):
             return None
         from ..kernels.c import get_prefix_module
         mod = get_prefix_module()
-        circuit = None if mod is None else Levels.of(backend, mod.ROOM)
+        circuit = None if mod is None else Levels.of(backend, mod.ROOM, dists)
         moves = None if circuit is None else automaton.live_moves(layout)
         return None if moves is None else Chain(backend, mod, circuit, moves)
 

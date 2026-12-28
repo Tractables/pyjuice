@@ -50,9 +50,9 @@ ROOM = 1 << 14
 _NONE = torch.empty(0, dtype = torch.int32)
 
 
-def regions_of(root) -> Optional[tuple]:
+def regions_of(root, dists: tuple = (Categorical,)) -> Optional[tuple]:
     """
-    ``(regions, terms)`` of a circuit, children before their parents, or None where one of its node groups is not for these kernels. A sum may be gated.
+    ``(regions, terms)`` of a circuit, children before their parents, or None where one of its node groups is not for these kernels (an input of others than ``dists``). A sum may be gated.
 
     A region: ``(node group or None (a fold), kind, first boundary, last, nodes, children, child blocks)``, a sum's children those of its terms that have an edge (``child blocks``: which of its
     own they are). A term: ``[region, left operand, right or -1, first child, children]``.
@@ -106,7 +106,7 @@ def regions_of(root) -> Optional[tuple]:
     for ns in order:
         i, j = ends(ns)
         if ns.is_input():
-            if type(ns.dist) is not Categorical or j != i + 1:
+            if type(ns.dist) not in dists or j != i + 1:
                 return None
             number[ns] = len(regions)
             regions.append((ns, LEAF, i, j, ns.num_nodes, 0, None))
@@ -140,15 +140,15 @@ class Shape:
         self.variables, self.regions, self.terms, self.score, self.gates = variables, regions, terms, score, gates
 
     @staticmethod
-    def of(backend, room: int) -> Optional["Shape"]:
-        """The backend's, or None where its circuit is not one for the kernels (of groups of at most ``room`` latents)."""
-        return backend.structure.kept("regions", backend.device, lambda: Shape._made(backend, room))
+    def of(backend, room: int, dists: tuple = (Categorical,)) -> Optional["Shape"]:
+        """The backend's, or None where its circuit is not one for the kernels (of groups of at most ``room`` latents, of inputs of ``dists``)."""
+        return backend.structure.kept("regions" if len(dists) == 1 else "weighed regions", backend.device, lambda: Shape._made(backend, room, dists))
 
     @staticmethod
-    def _made(backend, room: int) -> Optional["Shape"]:
+    def _made(backend, room: int, dists: tuple) -> Optional["Shape"]:
         pc, n, found = backend.pc, backend.n, None
         if pc.root_ns.num_nodes == 1 and pc.root_ns.is_sum():
-            found = regions_of(pc.root_ns)
+            found = regions_of(pc.root_ns, dists)
         if found is None:
             return None
         circuit_rows(backend.structure, pc)                             # (its node groups' rows are this circuit's still)
@@ -216,13 +216,13 @@ class Circuit:
     """A backend's circuit (its :class:`Shape`) and automaton as the kernels read them."""
 
     @staticmethod
-    def of(backend) -> Optional["Circuit"]:
-        """The backend's, or None where its circuit or its automaton is not one for the kernels."""
+    def of(backend, dists: tuple = (Categorical,)) -> Optional["Circuit"]:
+        """The backend's, or None where its circuit (of inputs of ``dists``) or its automaton is not one for the kernels."""
         pc, layout = backend.pc, backend.layout
         if backend.translation is not None or not backend.satisfiable or backend.device.type != "cuda" or pc.params.numel() >= 1 << 31 or layout.num_classes >= 1 << 15 or \
                 automaton.most_columns(layout) > max(COLUMNS, wide.COLUMNS) or any(of.params.dtype != torch.float32 for of in (pc, *pc.input_layer_group)):
             return None
-        shape = Shape.of(backend, ROOM)
+        shape = Shape.of(backend, ROOM, dists)
         moves = None if shape is None else automaton.live_moves(layout)
         held = None if moves is None else Circuit(backend, shape, moves)
         return held if held is not None and held.sweeps() else None

@@ -449,17 +449,22 @@ class State:
             self._prow = torch.arange(self.class_mass_rows()[1], dtype = torch.int32, device = self._device)
         return self._prow
 
-    def masses(self, external: Optional[ExternalInputs] = None) -> ClassMasses:
+    def masses(self, external: Optional[ExternalInputs] = None, alone: bool = False) -> ClassMasses:
         """
         The class masses of a query's input nodes (:class:`ClassMasses`): :meth:`class_masses`, the same for every
         sample -- and under a decoder session's per-sample ``external`` inputs, those the inputs give the nodes that
         read them, per sample (their distributions' ``sample_inputs``), in a table of the session's: built by its
         first query (the other nodes' rows copied in), kept until its scope exits. With enumerated classes, their
-        tokens' probabilities (:meth:`enumerated_probs`) and per-sample weights besides.
+        tokens' probabilities (:meth:`enumerated_probs`) and per-sample weights besides. ``alone``: what the inputs
+        make is all that is asked for (drawing strings, where they reweigh every input node): unless the session has
+        the whole already, the rows that every sample shares hold whatever, there is nothing of the enumerated classes
+        besides, and it is not kept.
         """
-        table = self.class_masses()
-        _, _, mass_row = self.class_mass_rows()
-        enum = self._backend.token_classes.num_enumerated > 0
+        firsts, shared, mass_row = self.class_mass_rows()
+        if alone and self._session is not None and self._session[0] is external and self._session[1] == self._class_mars_at:
+            return self._session[2]
+        table = None if alone else self.class_masses()
+        enum = self._backend.token_classes.num_enumerated > 0 and not alone
         eprobs = self.enumerated_probs() if enum else None
         if external is None:
             return ClassMasses(table, mass_row, None, 1, self._class_mars_at, {}, prow = self._shared_rows(),
@@ -476,18 +481,18 @@ class State:
             return masses
         be, Be, C = self._backend, external.evidence_batch, self._backend.token_classes.num_stored
         input_start = be.input_range[0]
-        firsts = self.class_mass_rows()[0]
         layers = [be.pc.input_layer_group[k] for k in external.layers]
         sizes = [lookup(layer.dist).sample_rows(layer, external.inputs) for layer in layers]
-        full = torch.empty(table.size(0) + Be * sum(sizes), C, dtype = table.dtype, device = self._device)
-        full[:table.size(0)] = table                                    # the other nodes' rows first
+        full = torch.empty(shared + Be * sum(sizes), C, dtype = torch.float32, device = self._device)
+        if not alone:
+            full[:shared] = table                                       # the other nodes' rows first
         row, stride = mass_row.clone(), torch.zeros_like(mass_row)
         lognorm = torch.zeros(full.size(0), dtype = torch.float32, device = self._device)
         prow = torch.empty(full.size(0), dtype = torch.int32, device = self._device)
-        prow[:table.size(0)] = self._shared_rows()
+        prow[:shared] = self._shared_rows()
         token_row = torch.full(mass_row.shape, -1, dtype = torch.int64, device = self._device)
         enum_logw = self._enumerated_weights(Be) if enum else None
-        num_rows, sample, logw, ids, num_wrows, tables = table.size(0), {}, [], [], 0, None
+        num_rows, sample, logw, ids, num_wrows, tables = shared, {}, [], [], 0, None
         for k, layer, rows_s in zip(external.layers, layers, sizes):
             out = full[num_rows:num_rows + Be * rows_s].view(Be, rows_s, C)
             si = lookup(layer.dist).sample_inputs(layer, be.token_classes, external.inputs, out)
@@ -518,6 +523,8 @@ class State:
                              token_row_host = token_row.cpu().numpy(), token_stride = num_wrows if Be > 1 else 0,
                              token_width = logw[0].size(2), token_ids = None if ids[0] is None else cat(ids),
                              prow = prow, enum_probs = eprobs, enum_logw = enum_logw, tables = tables)
+        if alone:
+            return masses
         self._session = (external, self._class_mars_at, masses)
         if is_active():
             register_layer(self)                                # its exit calls `_release_fast_inference_params`

@@ -175,10 +175,9 @@ def _dense_masses(layer, classes, ev, shift, st, out, logz):
     dev = ev.device
     cols, tiles = _columns(st, Be, dev)
     tc, TV = MASS_TILES, MASS_TILES["TV"]
-    tokens, tile_rank, class_rank, rank_stored, stored_rank = _class_runs(classes, TV)
+    tokens, tile_rank, class_rank, rank_stored, stored_rank, present = _class_runs(classes, TV)
     T = tile_rank.numel()
     R_s = st["num_pairs"]
-    present = int(class_rank.max()) + 1
     splits = max(1, min(host_cdiv(MASS_PROGRAMS, tiles.size(0)), T, MASS_PARTIAL_BUDGET // max(1, Be * R_s) - present))
     split_len = host_cdiv(T, splits)
     splits = host_cdiv(T, split_len)
@@ -194,7 +193,7 @@ def _dense_masses(layer, classes, ev, shift, st, out, logz):
         layer.dist.num_cats, K, Vl, Be, R_s, C, splits, split_len, T, DIRECT = direct, TU = tc["TU"], TN = tc["TN"],
         TV = TV, num_warps = 4)
     if not direct:
-        seg_lo, seg_hi = _segments(tile_rank, class_rank, split_len, dev)
+        seg_lo, seg_hi = _segments(classes, TV, split_len)
         TS, TC = 32, max(16, min(64, host_next_power_of_2(max(C, 1))))
         if C > 0:
             _combine_kernel[(host_cdiv(R_s, TS) * host_cdiv(C, TC), Be)](
@@ -450,8 +449,9 @@ def _columns(st: dict, Be: int, dev):
 def _class_runs(classes, TV: int):
     """The tokens in class order (every class's, the enumerated ones' too: ``log Z`` sums them all), every class's
     run padded to whole tiles of ``TV`` (:meth:`TokenClasses.class_tiles`), every tile's class's rank among the
-    classes with a token, every class's rank (-1 for none), every rank's stored column (-1: an enumerated class) and
-    every stored column's rank (-1: a stored class without a token); kept with the classes."""
+    classes with a token, every class's rank (-1 for none), every rank's stored column (-1: an enumerated class),
+    every stored column's rank (-1: a stored class without a token) and how many ranks there are; kept with the
+    classes."""
     key = ("softevi_runs", TV)
     found = classes._class_tiles.get(key)
     if found is None:
@@ -465,21 +465,27 @@ def _class_runs(classes, TV: int):
         i32 = lambda t: t.to(torch.int32).contiguous()
         found = classes._class_tiles[key] = (tokens, i32(rank[tc]), class_rank,
                                              i32(classes.stored_of_class[rank_class]),
-                                             i32(class_rank[classes.class_of_stored]))
+                                             i32(class_rank[classes.class_of_stored]), rank_class.numel())
     return found
 
 
-def _segments(tile_rank: torch.Tensor, class_rank: torch.Tensor, split_len: int, dev):
-    """Every class rank's first and last partial sum: split ``j``'s piece of the class of rank ``r`` is segment ``r +
-    j`` (distinct, as classes do not interleave), so a class's pieces are the segments ``lo .. hi``."""
+def _segments(classes, TV: int, split_len: int):
+    """Every class rank's first and last partial sum (of :func:`_class_runs`' ranks and tiles): split ``j``'s piece of
+    the class of rank ``r`` is segment ``r + j`` (distinct, as classes do not interleave), so a class's pieces are the
+    segments ``lo .. hi``; kept with the classes."""
+    key = ("softevi_segments", TV, split_len)
+    if key in classes._class_tiles:
+        return classes._class_tiles[key]
+    _, tile_rank, *_, num = _class_runs(classes, TV)
     tr = tile_rank.long()
     k = torch.arange(tr.numel(), device = tr.device)
-    num = int(class_rank.max()) + 1
     lo = torch.full((num,), tr.numel(), dtype = torch.long, device = tr.device).scatter_reduce(
         0, tr, k, reduce = "amin")
     hi = torch.zeros(num, dtype = torch.long, device = tr.device).scatter_reduce(0, tr, k, reduce = "amax")
     r = torch.arange(num, device = tr.device)
-    return (r + lo // split_len).to(torch.int32).contiguous(), (r + hi // split_len).to(torch.int32).contiguous()
+    found = (r + lo // split_len).to(torch.int32).contiguous(), (r + hi // split_len).to(torch.int32).contiguous()
+    classes._class_tiles[key] = found
+    return found
 
 
 # -------------------------------------------------------------------------------------------------

@@ -4,8 +4,9 @@ Strings from ``p(x | e, C)`` (:func:`sample`; a decoder's session: :meth:`~.deco
 They are drawn by kernels of their own, all of a call in two or three launches, once what the session's conditionals read too is there, and kept. Of a plain chain (an HMM: :mod:`.prefix`) a sample goes from
 latent to latent (``kernels/c/draws_chain.cuh``), of any other circuit from the root to the inputs (:mod:`.regions`, ``kernels/c/draws_net.cuh``), under a session's gates of a chain as well; of every sum on its way
 it reads the parameters of one node, whatever their number. Then the tokens (``kernels/c/draws.cuh``). A chain of low-rank sums over slots, the Codpular HMM's, is drawn under its samples' own parameters by its
-session (:mod:`.chain`, ``kernels/c/draws_slots.cuh``). Where no such kernels serve -- other external parameters, soft evidence; trees under automata of more than 256 columns; under the largest automata (over slots:
-of more than 64 columns) something observed behind the first missing variable -- a variable after the other is drawn from its conditional (:func:`~pyjuice.constraints.draws.in_turn`).
+session (:mod:`.chain`, ``kernels/c/draws_slots.cuh``). Under a session's soft evidence every row is a circuit of its own, drawn by the same (:mod:`.weighed`). Where no such kernels serve -- other
+external tensors, soft evidence beside gates or of too many rows; trees under automata of more than 256 columns; under the largest automata (over slots: of more than 64 columns) something observed behind the
+first missing variable -- a variable after the other is drawn from its conditional (:func:`~pyjuice.constraints.draws.in_turn`).
 """
 
 from __future__ import annotations

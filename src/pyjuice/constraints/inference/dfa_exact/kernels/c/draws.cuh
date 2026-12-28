@@ -9,6 +9,7 @@
 //   TOKENS  a warp a sample and variable: a class of the set; of a class of many tokens a super of 8,192, a chunk of 512 of them (as `class_weights.cu` summed them), a tile of 32, once these have sums too; one token
 #pragma once
 #include "racing.cuh"
+#include "weighed.cuh"
 
 namespace {
 
@@ -27,7 +28,6 @@ static_assert(sizeof(DrawMore) == 64);
 // each tile too
 struct DrawTokens { const int* ptr; const int* slots; const int* alone; const int* tiles; const float* by_tile; int stored, sums, supers, width, across; };
 constexpr int CHUNK = 16;
-__device__ __forceinline__ float up64(float x) { float y; asm("mul.f32 %0, %1, 0f5F800000;" : "=f"(y) : "f"(x)); return y; }              // (numbers under 2^-126 too, whatever the compiler's flags)
 
 // ROWS, once a session: groups {its latents' distributions, `step` apart; its first row of the masses (natural logs [rows][columns]), how many; its first chunk of `part` [chunks][latents], how many; its first super}, supers {the
 // first chunk among the group's, how many}
@@ -177,6 +177,7 @@ struct Drawer {
     static inline double OFTEN = 2e-3; static constexpr int64_t LARGE = 1 << 26;            // TILES is made once so many tokens were drawn, by the numbers it reads (1.4 to 3 ps each; of many tokens at once it saves each 0.9 ns); the most
                                                                                             // bytes it may take
     std::vector<int> words;
+    std::unique_ptr<Weighed> weighed;                                     // of a row whose tokens are weighed: in place of all that
     void clear(int64_t first, int64_t slots) const { TORCH_CHECK(cudaMemsetAsync(static_cast<char*>(pool.data_ptr()) + first * stride, 0xff, slots * stride, at::cuda::getCurrentCUDAStream()) == cudaSuccess, "a session's records"); }
     // what it goes from a set to a token by, under a session's parameters
     void take(const DrawnTables& t, const Sweep& s) {
@@ -200,9 +201,14 @@ struct Drawer {
         keep = {ptr, slots, alone, tiles};
     }
     // of variable l: its group's classes, its first latent's row
-    void tell(DrawMore& m, int g) const { m.classes = reinterpret_cast<const int4*>(rd<int>(classes)) + (int64_t)g * tokens.stored; m.row = (int)starts[g]; }
+    void tell(DrawMore& m, int g) const { if (weighed) return; m.classes = reinterpret_cast<const int4*>(rd<int>(classes)) + (int64_t)g * tokens.stored; m.row = (int)starts[g]; }
     // the tokens of `warps` (sample, variable)s; the sum of every tile, once so many were drawn that it pays
     void choose(int64_t warps, TokenArgs A, const at::TensorOptions& f32) {
+        if (weighed) {
+            WeighedArgs a = weighed->a; a.x = A.x; a.picked = A.picked; a.out = A.out; a.key = A.key; a.n = A.n; a.strings = A.samples; a.each = A.each; a.first = A.first; a.many = A.many;
+            launch(pf_weighed_tokens_kernel, 0, dim3(warps), a);
+            return;
+        }
         drawn += (double)warps;
         if (!by_tile.defined() && tokens.across && drawn > OFTEN * all && 4 * weights.size(0) * (int64_t)tokens.across <= LARGE) {
             by_tile = torch::empty({weights.size(0), (int64_t)tokens.across}, f32);
@@ -214,6 +220,33 @@ struct Drawer {
         if (tokens.by_tile) launch(pf_tokens_kernel<true>, 0, grid, A); else launch(pf_tokens_kernel<false>, 0, grid, A);
     }
 };
+
+void Sweep::weigh(const torch::Tensor& norm, const torch::Tensor& logw, const torch::Tensor& ids, const std::vector<int64_t>& row, const torch::Tensor& alone, const std::vector<int>& given, const std::vector<int>& tokens,
+                  const torch::Tensor& given_w, const std::vector<bool>& over, const std::vector<torch::Tensor>& lists) {
+    const int n = c->n, count = a->sets + a->signs; auto w = std::make_unique<Weighed>(); WeighedArgs& A = w->a; std::vector<WeighedVar> vars(n); const int64_t width = has(logw) ? logw.size(1) : 0;
+    TORCH_CHECK(lists.size() == 6 && (int)row.size() == n && (int)given.size() == n && (int)tokens.size() == n && (int)over.size() == n && (int)group.size() == n, "weighed tokens: what is told of them");
+    for (const torch::Tensor& x : lists) TORCH_CHECK(x.scalar_type() == torch::kInt && x.is_contiguous() && x.device().is_cuda(), "weighed tokens: the lists: int32");
+    for (const torch::Tensor& x : {masses, norm, logw, alone, given_w}) TORCH_CHECK(!has(x) || (x.scalar_type() == torch::kFloat && x.is_contiguous() && x.device().is_cuda()), "weighed tokens: the weights: fp32");
+    TORCH_CHECK(lists[0].numel() == count + 1 && (!has(ids) || (ids.scalar_type() == torch::kInt && ids.is_contiguous() && ids.sizes() == logw.sizes())), "weighed tokens: the automaton's lists, or the weights' tokens");
+    c10::cuda::CUDAGuard guard(theta.device());
+    int64_t used = 0, most = 0; told_at.resize(n);
+    for (int t = 0; t < n; t++) { told_at[t] = used; const int64_t each = (int64_t)count * c->levels[t].N; used += (each + 31) & ~31ll; most = std::max(most, each); }
+    TORCH_CHECK(most < (1ll << 31), "weighed tokens: too many sets");
+    told = torch::empty({used}, f32());
+    for (int t = 0; t < n; t++) {
+        const Level& l = c->levels[t]; WeighedVar& v = vars[t]; const int64_t r = row[t];
+        v = {rd<float>(probs[l.layer]) + l.at, l.step, reinterpret_cast<const long long*>(rd<int64_t>(rows_of[group[t]])), r < 0 ? nullptr : rd<float>(logw) + r * width, r < 0 || !has(ids) ? nullptr : rd<int>(ids) + r * width,
+             r < 0 || !has(alone) ? nullptr : rd<float>(alone) + r * alone.size(1), r < 0 || !has(given_w) ? nullptr : rd<float>(given_w) + t, told.data_ptr<float>() + told_at[t], l.N, (int)width, given[t], tokens[t], over[t], 0};
+        TORCH_CHECK(rows_of[group[t]].numel() == l.N, "weighed tokens: a variable's rows");
+    }
+    const torch::Tensor there = torch::empty({(int64_t)(sizeof(WeighedVar) * n)}, f32().dtype(torch::kByte));
+    TORCH_CHECK(cudaMemcpyAsync(there.data_ptr(), vars.data(), sizeof(WeighedVar) * n, cudaMemcpyHostToDevice, at::cuda::getCurrentCUDAStream()) == cudaSuccess, "weighed tokens: the variables");
+    A.vars = static_cast<const WeighedVar*>(there.const_data_ptr()); A.mass = rd<float>(masses); A.norm = rd<float>(norm); A.ptr = rd<int>(lists[0]); A.slots = rd<int>(lists[1]); A.alone = rd<int>(lists[2]); A.tiles = rd<int>(lists[3]);
+    A.classes = reinterpret_cast<const int2*>(rd<int>(lists[4])); A.kind = rd<int>(lists[5]); A.columns = masses.size(1); A.lists = count; A.stored = (int)(lists[4].numel() / 2); A.n = n;
+    launch(pf_weighed_sets_kernel, 0, dim3((unsigned)((most + NT * LISTED - 1) / (NT * LISTED)), n), A);
+    w->keep = {there, norm, logw, ids, alone, given_w}; w->keep.insert(w->keep.end(), lists.begin(), lists.end());
+    Drawer& d = drawing(); d.tokens.ptr = A.ptr; d.weighed = std::move(w);
+}
 
 // The rows of a draw [B][n]: their first missing variable and the last wanted one (-1: none); `asked`: of every such row, the first, which stands behind given ones alone: at one column; `x`, as `DrawArgs` has it, given the tokens
 struct DrawnRows {

@@ -75,7 +75,7 @@ class DFAExactBackend(Backend):
                  token_classes: Optional[distributions.TokenClasses] = None, translation = None):
         self.pc = pc
         self.translation = translation
-        self._chain = self._prefixes = self._regions = self._nets = None                 # (see `chain`, `prefixes`, `regions`, `nets`)
+        self._chain = self._prefixes = self._regions = self._nets = self._weighed = None  # (see `chain`, `prefixes`, `regions`, `nets`, `weighed`)
         self._no_inputs = None                      # what a query without inputs reads on a translated PC (see `no_inputs`)
         self.device = pc.params.device
         pc.free_activation_buffers()                # queries use buffers of their own
@@ -163,7 +163,7 @@ class DFAExactBackend(Backend):
 
     def to(self, device) -> None:
         device = torch.device(device)
-        self._chain = self._prefixes = self._regions = self._nets = self._no_inputs = None
+        self._chain = self._prefixes = self._regions = self._nets = self._weighed = self._no_inputs = None
         user = self.pc if self.translation is None else self.translation.source              # (which has moved already)
         if device != self.device:
             analyze_structure(user).forget(self.device)
@@ -363,6 +363,14 @@ class DFAExactBackend(Backend):
         if self._nets is None:
             self._nets = (regions.Circuit.of(self),) if regions.ENABLED else (None,)
         return self._nets[0]
+
+    @property
+    def weighed(self):
+        """:attr:`prefixes`, or else :attr:`regions`, of a circuit some of whose inputs' tokens a session weighs (soft evidence): by these its strings are drawn (:mod:`.queries.weighed`)."""
+        if self._weighed is None:
+            made = prefixes.Chain.of(self, prefixes.WEIGHED) if prefixes.ENABLED else None
+            self._weighed = (regions.Circuit.of(self, prefixes.WEIGHED) if made is None and prefixes.ENABLED and regions.ENABLED else made,)
+        return self._weighed[0]
 
     @property
     def by_passes(self) -> bool:
