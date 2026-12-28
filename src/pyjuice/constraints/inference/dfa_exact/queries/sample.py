@@ -1,10 +1,10 @@
 """
 Strings from ``p(x | e, C)`` (:func:`sample`; a decoder's session: :meth:`~.decoder.DFAExactDecoder._sample`).
 
-A plain chain's (an HMM: :mod:`.prefix`) are drawn by kernels of their own, all of a call in two launches (``kernels/c/draws.cuh``): once what stands below the latents is there -- which a session's
-conditionals read too, and keep -- a sample goes from latent to latent, of whose parameters it reads one row, whatever their number. Of the other circuits, and where those kernels do not serve (gates or
-soft evidence of a session; under an automaton of more columns than sweeps take, something observed behind the first missing variable), a variable after the other is drawn from its conditional
-(:func:`~pyjuice.constraints.draws.in_turn`).
+They are drawn by kernels of their own, all of a call in two or three launches, once what the session's conditionals read too is there, and kept. Of a plain chain (an HMM: :mod:`.prefix`) a sample goes from
+latent to latent (``kernels/c/draws_chain.cuh``), of any other circuit from the root to the inputs (:mod:`.regions`, ``kernels/c/draws_net.cuh``), under a session's gates of a chain as well; of every sum on its way
+it reads the parameters of one node, whatever their number. Then the tokens (``kernels/c/draws.cuh``). Where those kernels do not serve -- external parameters but gates, soft evidence; trees under automata of
+more than 256 columns; of the largest automata, something observed behind the first missing variable -- a variable after the other is drawn from its conditional (:func:`~pyjuice.constraints.draws.in_turn`).
 """
 
 from __future__ import annotations
@@ -19,26 +19,34 @@ from . import prefix
 
 
 class Strings:
-    """What draws a circuit's strings by kernels of their own, for a session or one call: a :class:`~.prefix.Sweep`, or of more columns than sweeps take a :class:`~.prefix.Walk` (either made when first asked
-    for; ``budget``: the bytes that what it keeps may take, or None)."""
+    """What draws a circuit's strings by kernels of their own, for a session or one call: a :class:`~.prefix.Sweep`, or of more columns than sweeps take a :class:`~.prefix.Walk`; ``net``: a sweep over a gated
+    chain as a circuit (each made when first asked for; ``budget``: the bytes that what it keeps may take, or None)."""
 
     def __init__(self, backend, budget: Optional[int] = None):
-        self.backend, self.budget, self.sweep, self.walk = backend, budget, None, None
+        self.backend, self.budget, self.sweep, self.walk, self.net = backend, budget, None, None, None
 
-    def draw(self, data: torch.Tensor, missing: torch.Tensor, wanted: torch.Tensor, each: int, mask_id: int) -> Optional[torch.Tensor]:
-        """Int64 [B * each, n]: ``each`` strings of a row after another's (``data``, ``missing``, ``wanted``: [B, n], on the host; wanted: some of the missing ones), or None: another way has to."""
+    def forget(self):
+        """Drop what was made with the parameters as they were (``sweep``, ``walk``: a session's own to drop)."""
+        if self.net is not None:
+            self.net.forget()
+
+    def draw(self, data: torch.Tensor, missing: torch.Tensor, wanted: torch.Tensor, each: int, mask_id: int, gates = None) -> Optional[torch.Tensor]:
+        """Int64 [B * each, n]: ``each`` strings of a row after another's (``data``, ``missing``, ``wanted``: [B, n], on the host; wanted: some of the missing ones; ``gates``: None, or the session's, of one
+        row or of all), or None: another way has to."""
         be = self.backend
         if not each or not wanted.any():
             return as_given(data, missing, each, mask_id)               # (nothing is to be drawn)
-        chain = None if be.by_passes else be.prefixes
+        chain = None if be.by_passes else be.prefixes or be.regions if gates is None else be.nets
         if chain is None:
             return None
         key, data = random.getrandbits(64), data.long().contiguous()
         missing, wanted = missing.contiguous(), wanted.contiguous()
-        if chain.sweeps():
-            self.sweep = self.sweep or prefix.Sweep(be, chain, self.budget)
-            return self.sweep.draw(data, missing, wanted, each, key, mask_id)
-        if chain.far() is None:
+        if chain.sweeps(gates):
+            of = "sweep" if gates is None or be.prefixes is None else "net"                                                 # (a gated chain's own sweeps draw no strings)
+            if getattr(self, of) is None:
+                setattr(self, of, prefix.Sweep(be, chain, self.budget, gates))
+            return getattr(self, of).draw(data, missing, wanted, each, key, mask_id)
+        if not isinstance(chain, prefix.Chain) or chain.far() is None:
             return None
         self.walk = self.walk or prefix.Walk(be, chain, self.budget)
         return self.walk.draw(data, missing, wanted, each, key, mask_id)

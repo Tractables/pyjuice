@@ -200,6 +200,7 @@ class DFAExactDecoder(Decoder):
             self._walk.forget()
         if self._sweep:
             self._sweep.forget()
+        self._strings.forget()
 
     def _remember(self, data: torch.Tensor, missing: torch.Tensor):
         if self._passes:                                        # (what kernels of their own answered is no call to continue)
@@ -316,10 +317,11 @@ class DFAExactDecoder(Decoder):
                 precision: str = "bf16", storage: str = "auto", external = None) -> torch.Tensor:
         be = self.cc.backend
         check(be, data, precision, storage)
-        if external is None:
+        gates = getattr(external, "gates", None)
+        if external is None or gates is not None and not external.layers and external.batch in (1, data.size(0)):
             strings = self._strings
             strings.sweep, strings.walk = self._sweep, self._walk
-            out = strings.draw(data, missing, missing if targets is None else missing & targets.cpu(), each, mask_id)
+            out = strings.draw(data, missing, missing if targets is None else missing & targets.cpu(), each, mask_id, gates)
             self._sweep, self._walk = strings.sweep, strings.walk
             if out is not None:
                 return out

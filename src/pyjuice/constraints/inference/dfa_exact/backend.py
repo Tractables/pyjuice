@@ -75,7 +75,7 @@ class DFAExactBackend(Backend):
                  token_classes: Optional[distributions.TokenClasses] = None, translation = None):
         self.pc = pc
         self.translation = translation
-        self._chain = self._prefixes = self._regions = None     # (see `chain`, `prefixes`, `regions`)
+        self._chain = self._prefixes = self._regions = self._nets = None                 # (see `chain`, `prefixes`, `regions`, `nets`)
         self._no_inputs = None                      # what a query without inputs reads on a translated PC (see `no_inputs`)
         self.device = pc.params.device
         pc.free_activation_buffers()                # queries use buffers of their own
@@ -163,7 +163,7 @@ class DFAExactBackend(Backend):
 
     def to(self, device) -> None:
         device = torch.device(device)
-        self._chain = self._prefixes = self._regions = self._no_inputs = None
+        self._chain = self._prefixes = self._regions = self._nets = self._no_inputs = None
         user = self.pc if self.translation is None else self.translation.source              # (which has moved already)
         if device != self.device:
             analyze_structure(user).forget(self.device)
@@ -354,6 +354,15 @@ class DFAExactBackend(Backend):
         if self._regions is None:
             self._regions = (regions.Circuit.of(self),)
         return self._regions[0]
+
+    @property
+    def nets(self) -> Optional[regions.Circuit]:
+        """:attr:`regions`, of a plain chain too: by these, strings are drawn under a session's gates (:mod:`.queries.sample`)."""
+        if self.prefixes is None:
+            return self.regions
+        if self._nets is None:
+            self._nets = (regions.Circuit.of(self),) if regions.ENABLED else (None,)
+        return self._nets[0]
 
     @property
     def by_passes(self) -> bool:

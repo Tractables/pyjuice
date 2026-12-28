@@ -776,10 +776,11 @@ struct Walk {
 };
 
 }  // namespace
+#define PJ_DRAWS (PJ_CIRCUITS ? !PJ_WIDE : !PJ_GATED)                      // (whether a module draws strings: `draws.cuh`)
 #include "rooms.cuh"
 #include "sweep.cuh"
 #if !PJ_CIRCUITS && !PJ_GATED
-#include "draws.cuh"
+#include "draws_chain.cuh"
 #endif
 #if PJ_CIRCUITS
 #include "regions.cuh"
@@ -792,6 +793,9 @@ struct Walk {
 #endif
 #if PJ_CIRCUITS && PJ_WIDE
 #include "regions_wide.cuh"
+#endif
+#if PJ_CIRCUITS && !PJ_WIDE
+#include "draws_net.cuh"
 #endif
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -821,11 +825,15 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     py::class_<Columns, std::shared_ptr<Columns>>(m, "Columns", local())
         .def(py::init<const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, torch::Device>());
     m.def("large_from", [](int64_t bytes) { std::swap(bytes, Rooms::LARGE); return bytes; });             // (what it was; for tests)
-#if !PJ_CIRCUITS && !PJ_GATED
+#if PJ_DRAWS
     m.def("records_of", [](int64_t bytes) { std::swap(bytes, Drawer::BYTES); return bytes; });            // (as that)
     m.def("tiles_from", [](double often) { std::swap(often, Drawer::OFTEN); return often; });
-    m.def("records_ahead", [](double bytes) { std::swap(bytes, Drawer::AHEAD); return bytes; });
-    m.def("quick_from", [](double times) { std::swap(times, Drawer::QUICK_FROM); return times; });
+#if !PJ_CIRCUITS
+    m.def("records_ahead", [](double bytes) { std::swap(bytes, ChainDrawer::AHEAD); return bytes; });
+    m.def("quick_from", [](double times) { std::swap(times, ChainDrawer::QUICK_FROM); return times; });
+#else
+    m.def("quick_from", [](double times) { std::swap(times, NetDrawer::QUICK_FROM); return times; });
+#endif
 #endif
     m.attr("COLUMNS") = (int)COLUMNS; m.attr("INPUTS") = (int)INPUTS;
     py::class_<Sweep>(m, "Sweep", local()).def("bind", &Sweep::bind).def("gate", &Sweep::gate).def("limit", &Sweep::limit).def("answer", &Sweep::answer).def("forget", &Sweep::forget).def_readonly("launched", &Sweep::launched)
@@ -852,6 +860,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("session", [](std::shared_ptr<K> k, std::shared_ptr<Chain> c, std::shared_ptr<T> a) { S w; w.begin_with(k, c, a); return w; });
     py::class_<S>(m, "Regions", local()).def("bind", [](S& r, torch::Tensor a, std::vector<torch::Tensor> b, torch::Tensor c, std::vector<torch::Tensor> d, std::vector<int> e, double f, double g, double h) { r.bind(a, b, c, d, e, f, g, h); })
         .def("gate", [](S& r, torch::Tensor gates, std::vector<bool> on) { r.gate(std::move(gates), std::move(on)); })
+#if !PJ_WIDE
+        .def("tokens", [](S& r, const DrawnTables& t) { r.drawing().take(t, r); }).def("draw", &S::draw)
+#endif
         .def("answer", &S::answer).def("forget", &S::forget).def_readonly("levels", &S::levels).def_readonly("steps", &S::steps).def_readonly("work", &S::work).def_property_readonly("launched", [](const S& r) { return r.launched; })
         .def_property_readonly("made", [](const S& r) { return std::array<int64_t, 2>{std::count_if(r.works.begin(), r.works.end(), [](const WorkT& w) { return w.region >= 0; }), (int64_t)r.members.size()}; })                                                    // (what the last question made, and that times the samples it was made for)
         .def_property_readonly("units", [](const S& r) { return r.rooms.told(r.values); });             // (as Wide's)

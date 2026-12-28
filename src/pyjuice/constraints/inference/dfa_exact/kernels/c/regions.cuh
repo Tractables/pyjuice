@@ -605,6 +605,7 @@ struct Made { int region, down, level, kin; };
 struct NetSession : Sweep {
     std::shared_ptr<const Net> net;
     torch::Tensor matrices, d_regions;                                   // the sums'; the circuit's `RegionT` with where this session's lie
+    std::vector<const float*> by_node;                                   // by region, a sum's parameters [nodes][children, to a multiple of four] on the device
     // (`values`: `StepArgs::values`; `rooms`: where they lie [samples + 1][inside, beside][regions], the last those with nothing observed: a row a pair of columns)
     std::vector<char> has, has_blank;                                    // whether the values are there, of a sample [samples][inside, beside][regions], and with nothing observed
     std::vector<char> says, wanted; std::vector<int> counted; std::vector<Made> found, made; std::vector<WorkT> works; std::vector<int2> step;             // (scratch)
@@ -632,11 +633,13 @@ struct NetSession : Sweep {
         }
         matrices = torch::empty({size}, f32());
         for (size_t m = 0; m < made.size(); m++) made[m].out = matrices.data_ptr<float>() + at[m];
+        by_node.clear();
         std::vector<RegionT> all = net->told;
         for (size_t r = 0; r < all.size(); r++) {
             const Net::Region& g = net->regions[r]; RegionT& t = all[r];
             if (g.kind == SUM) { t.up = made[of[r]].out; t.down = made[of[r] + 1].out; }
             if (g.kind == LEAF) { t.sets = masses_of(g.i); t.probs = rd<float>(probs[g.layer]) + g.at; t.step = g.step; }
+            by_node.push_back(all[r].down);
         }
         const int64_t b0 = sizeof(RegionT) * all.size(), b1 = b0 + sizeof(MatrixT) * made.size(), b2 = b1 + sizeof(int2) * tiles.size();
         std::vector<char> w(b2);
@@ -699,6 +702,9 @@ struct NetQuestion : Question {
     int64_t used = 0;                                                    // the units of what it has kept
     int64_t room_of(int r, int beside, int64_t b) const { return (2 * b + beside) * R0 + r; }
 
+    // (a draw: which variables of its rows are to be drawn [B][n]; then what stands inside the regions they are in, and inside their operands, is wanted, and no more)
+    const bool* drawn = nullptr;
+
     // ---- what is to be made, by level: what follows from the levels before
     std::vector<Made>& made = t.made; std::vector<int> from;             // (a level's from `from` on [levels + 1])
     std::vector<unsigned> nothing; int words = 0;                        // bits [B][2][words]: the regions with nothing observed, those with nothing beside them
@@ -722,6 +728,7 @@ struct NetQuestion : Question {
         }
         if (fits) others(says.data() + n, len);
         for (const auto& [g, ts] : targets) for (const Target& o : ts) says[o.b * len + o.t] |= 4;
+        if (drawn) for (int64_t b = 0; b < B; b++) for (int l = 0; l < n; l++) if (drawn[b * n + l] && x[b * n + l] < 0) says[b * len + l] |= 8;
         std::vector<int> first, kin(B);
         for (int64_t b = 0; b < B; b++) {
             const char* const a = says.data() + b * len; int k = first.size();
@@ -738,15 +745,15 @@ struct NetQuestion : Question {
         // (scratch: what is to be made inside and beside every region [kins][regions], and with nothing observed; what a kin wants of these, or some do)
         std::vector<char>& w = t.wanted; w.assign((2 * kins + 6) * R1, 0); char* const makes_in = w.data(); char* const makes_out = makes_in + kins * R1; char* const blank_in = makes_out + kins * R1; char* const blank_out = blank_in + R1;
         char* const wants_in = blank_out + R1; char* const wants_out = wants_in + R1; char* const wants_blank_in = wants_out + R1; char* const wants_blank_out = wants_blank_in + R1;
-        std::vector<int>& i = t.counted; i.assign(4 * R1 + 2 * (n + 1), 0); int* const when = i.data(); int* const when_out = when + R1; int* const when_blank_in = when_out + R1; int* const when_blank_out = when_blank_in + R1;
-        int* const seen = when_blank_out + R1; int* const changed = seen + n + 1;
+        std::vector<int>& i = t.counted; i.assign(4 * R1 + 3 * (n + 1), 0); int* const when = i.data(); int* const when_out = when + R1; int* const when_blank_in = when_out + R1; int* const when_blank_out = when_blank_in + R1;
+        int* const seen = when_blank_out + R1; int* const changed = seen + n + 1; int* const drawn_to = changed + n + 1;
         const int* const u0 = net.up0.data(); const int* const d0 = net.down0.data(); const std::array<int, 2>* const by = net.beside.data(); const RegionT* const told = net.told.data();
         // what region r's outside takes, its parents' and what is beside it in them; what its inside does, its children's
         auto take_out = [&](int r, char* out, char* in) { for (int k = d0[r]; k < d0[r + 1]; k++) { out[by[k][0]] = 1; if (by[k][1] >= 0) in[by[k][1]] = 1; } };
         auto take_in = [&](int r, char* in) { for (int k = u0[r]; k < u0[r + 1]; k++) { in[by[k][0]] = 1; if (by[k][1] >= 0) in[by[k][1]] = 1; } };
         for (int k = 0; k < kins; k++) {
             const int64_t b = first[k]; const char* const a = says.data() + b * len; char* const has_in = &t.has[2 * R1 * b]; char* const has_out = has_in + R1; bool grew = false;
-            for (int l = 0; l < n; l++) { seen[l + 1] = seen[l] + (a[l] & 1); changed[l + 1] = changed[l] + (a[l] >> 1 & 1); }
+            for (int l = 0; l < n; l++) { seen[l + 1] = seen[l] + (a[l] & 1); changed[l + 1] = changed[l] + (a[l] >> 1 & 1); drawn_to[l + 1] = drawn_to[l] + (a[l] >> 3 & 1); }
             for (int l = 0; l <= n; l++) grew |= a[n + l];
             // what the evidence that changed takes away, and columns that were not there
             if (changed[n]) for (int r = 0; r < R1; r++) { const int within1 = changed[told[r].j] - changed[told[r].i]; if (within1) has_in[r] = 0; if (changed[n] - within1) has_out[r] = 0; }
@@ -754,6 +761,7 @@ struct NetQuestion : Question {
             std::memset(wants_in, 0, 2 * R1);
             for (int l = 0; l < n; l++) if (a[l] & 4) wants_out[net.leaf[l]] = 1;
             if (!R) wants_in[net.root] = 1;
+            if (drawn) for (int r = 0; r < R1; r++) if (drawn_to[told[r].j] > drawn_to[told[r].i]) { wants_in[r] = 1; take_in(r, wants_in); }
             char* const make_in = makes_in + k * R1; char* const make_out = makes_out + k * R1; unsigned* const none_in = nothing.data() + 2 * b * words; unsigned* const none_out = none_in + words;
             for (int r = 0; r < R1; r++) {                               // (from the leaves up)
                 const RegionT& g = told[r]; const int within1 = seen[g.j] - seen[g.i]; const bool none = within1 == seen[n] && !own_out[r];
@@ -849,6 +857,7 @@ struct Regions : NetSession {
     void begin_with(std::shared_ptr<const Circuit> k1, std::shared_ptr<const Chain> c1, std::shared_ptr<const Columns> a1) { net = k = k1; c = c1; a = a1; }
     void forget() { forget_net(); blocks = torch::Tensor(); }
     std::optional<Answer> answer(const torch::Tensor& data, const torch::Tensor& missing, const torch::Tensor& asked, const std::vector<torch::Tensor>& tokens, torch::Tensor cand, bool whole);
+    std::optional<torch::Tensor> draw(const torch::Tensor& data, const torch::Tensor& missing, const torch::Tensor& wanted, int64_t each, uint64_t key, int64_t mask);              // (as a chain's, `Sweep::draw`)
 };
 
 struct RegionsQuestion : NetQuestion {
@@ -944,7 +953,7 @@ struct RegionsQuestion : NetQuestion {
         RegionArgs A{{t.values.data_ptr<float>(), const_cast<int*>(w) + a_done, steps, count_of, ending, cut.tile, cut.inputs, cut.outputs, cut.edges, cut.kept, (int)cut.G},
                      reinterpret_cast<const RegionT*>(t.d_regions.const_data_ptr()), reinterpret_cast<const Source*>(c.d_sources.const_data_ptr()), reinterpret_cast<const Word*>(c.d_bits.const_data_ptr()),
                      reinterpret_cast<const WorkT*>(w + a_work), reinterpret_cast<const MemberT*>(w), reinterpret_cast<const int2*>(w + a_step), reinterpret_cast<const Word*>(w + a_live), reinterpret_cast<const unsigned*>(w + a_nothing), reinterpret_cast<Word*>(t.blocks.data_ptr<int64_t>()),
-                     rd<int>(c.d_set_first), rd<int>(c.d_sets), rd<short>(f.d_jump), (int)members.size(), R0, (int)B, n, W, c.D, c.stride(), words, f.signs, sources_most, slots, R ? -1 : net.root,
+                     rd<int>(c.d_set_first), rd<int>(c.d_sets), rd<short>(f.d_jump), (int)members.size(), R0, (int)B, n, W, c.D, c.stride(), words, f.signs, sources_most, slots, R || drawn ? -1 : net.root,
                      reinterpret_cast<const GateT*>(rd<int64_t>(t.d_gates)), rd<float>(t.weights), apart ? (long long)t.weights.size(1) : 0, factors(cut.outputs)};
         void* args[] = {&A, &S};
         const cudaError_t e = cudaLaunchCooperativeKernel(reinterpret_cast<const void*>(kernel()), dim3(cut.G), dim3(NT), args, cut.smem, at::cuda::getCurrentCUDAStream());

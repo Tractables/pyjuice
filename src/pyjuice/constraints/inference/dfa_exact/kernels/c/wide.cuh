@@ -1099,7 +1099,7 @@ std::optional<torch::Tensor> Wide::draw(const torch::Tensor& data, const torch::
         launched.clear(); SweepArgs S{}; S.told = there; S.K = q.K; S.W = f.W; S.blocks = q.blocks;
         q.walks_launch(S);
     }
-    Drawer& d = drawing();
+    ChainDrawer& d = chain_drawer(*this);
     TORCH_CHECK(d.tokens.ptr, "a draw: the tokens of the automaton's classes");
     if (!d.pool.defined()) {
         std::vector<int> base(1, 0); std::vector<int64_t> ways;

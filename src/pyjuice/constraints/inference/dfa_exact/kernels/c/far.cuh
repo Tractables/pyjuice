@@ -159,7 +159,7 @@ torch::Tensor Far::draw(const torch::Tensor& data, const torch::Tensor& missing,
     const DrawnRows r(missing, wanted, B, n); const DrawKernels kernels = draw_kernels<STATES>(K);
     TORCH_CHECK(kernels.walk && (int64_t)columns.size() == B && starts.dim() == 2 && starts.size(0) == B && starts.is_contiguous(), "a draw's starts");
     c10::cuda::CUDAGuard guard(theta.device());
-    Drawer& d = drawing();
+    ChainDrawer& d = chain_drawer(*this);
     TORCH_CHECK(d.tokens.ptr, "a draw: the tokens of the automaton's classes");
     if (!d.pool.defined()) {                                             // (how many steps the states of a level have: about as many as all)
         std::vector<int64_t> ways; for (int l = 0; l < n; l++) ways.push_back((double)f.width[l] * f.d_next.numel() / f.S);
