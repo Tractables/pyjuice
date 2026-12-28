@@ -361,7 +361,7 @@ template <int P, int F, int T, int BY> __device__ __noinline__ int3 slow_step(co
     if (how == NO_STEP) to.x = -1;
     if (to.x >= 0 && (!o || o->token < 0)) d.tell(l, x.latent, to.y & 0xffff);
     if (to.x >= 0 && o && o->at >= 0) to.x = d.own_column(*o, to.x);
-    if (d.seen == 1u) reinterpret_cast<volatile unsigned*>(sT)[0] = 1u;  // (somebody reads it)
+    keep(d.seen);
     return make_int3(to.x, x.latent, d.turn);
 }
 
@@ -384,7 +384,7 @@ template <int P, int F, int T, int BY, bool QUICK> __global__ void __launch_boun
     if (s >= A.samples) return;
     Drawing<P, F, T, BY> d(A, sL, tid, s, sT, sC, sM);
     d.template run<QUICK>(*arguments(A, sL), tid);
-    if (d.seen == 1u) reinterpret_cast<volatile unsigned*>(sL)[0] = 1u;  // (somebody reads it)
+    keep(d.seen);
 }
 
 struct RecordsArgs { DrawArgs A; int first, columns; };
@@ -399,7 +399,7 @@ template <int P, int F, int T, int BY> __global__ void __launch_bounds__(NT) pf_
     for (int left = R.A.n; left > 1;) { const int half = left >> 1; const bool on = sL[l + half].base <= g; l += on ? half : 0; left = on ? left - half : half; }                // (the last level that begins there or before)
     Drawing<P, F, T, BY> d(R.A, sL, tid, 0, sT, sC, sM);
     d.write_all(g, l);
-    if (d.seen == 1u) reinterpret_cast<volatile unsigned*>(sL)[0] = 1u;
+    keep(d.seen);
 }
 
 struct DrawKernels { void (*walk)(DrawArgs) = nullptr; void (*quick)(DrawArgs) = nullptr; void (*all)(RecordsArgs) = nullptr; int bytes = 0; };          // WALK, QUICK, RECORDS; a record's bytes

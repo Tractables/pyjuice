@@ -160,7 +160,7 @@ template <bool TILES> __global__ void __launch_bounds__(NT, TILES ? 8 : 4) pf_to
             }) < 0) return;
     }
     if (lane == 0) A.out[(long long)s * A.n + l] = token;
-    if (P.seen == 1u) A.out[(long long)s * A.n + l] = token;             // (somebody reads it)
+    keep(P.seen);
 }
 
 // -------------------------------------------------------------------------------------------------

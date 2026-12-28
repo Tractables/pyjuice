@@ -30,6 +30,9 @@ __device__ __forceinline__ float uniform_of(unsigned k) { return ((float)(k >> 9
 // A winner's x lies between these, as bits, where its sums have lost nothing: more than infinity is NaN
 constexpr unsigned LEAST = 0x32000000u, MOST = 0x7f800000u;              // 2^-27: some thread's sum is 2^-60 then at least (a waiting time is under 2^5, and none is under 2^-33)
 
+// Reads a Racing's `seen`, which keeps its loads together: into a word that nobody else looks at. (It is 1 once in some 30,000 times, clocks being alike: no word in use would do.)
+__device__ __forceinline__ void keep(unsigned seen) { __shared__ unsigned nobody; if (seen == 1u) *const_cast<volatile unsigned*>(&nobody) = seen; }
+
 // How a step goes: a record does not tell; to one of its likeliest terms; to one of the others
 enum { NO_STEP, TOP_STEP, OTHER_STEP };
 // The threads of a sample as they choose one of many things by what they weigh. P: its warps, 1 or 8; F: floats of a row a thread; T: a record's likeliest terms
@@ -40,7 +43,7 @@ template <int P, int F, int T> struct Racing {
     __device__ __forceinline__ Racing(int tid, unsigned (*sT)[8], int2 (*sC)[8], float (*sM)[8]) : me(P == 1 ? tid & 31 : tid), lane(tid & 31), w(tid >> 5), sT(sT), sC(sC), sM(sM) {}
     template <class X> __device__ __forceinline__ static X get(const X* p) { return __ldg(p); }
 
-    // Nothing is moved across it, neither a load to behind the first use of another nor a use to before the last load, as long as somebody reads `seen`: a step's loads then make one round trip
+    // Nothing is moved across it, neither a load to behind the first use of another nor a use to before the last load, as long as somebody reads `seen` (`keep`): a step's loads then make one round trip
     __device__ __forceinline__ void fence() { unsigned c; asm volatile("mov.u32 %0, %%clock;" : "=r"(c)); seen ^= c; }
     // a thread's latent k; whether its q-th four, or its two, is one of N; a row's floats of these (past N: some others)
     __device__ __forceinline__ int latent(int k) const { return F == 2 ? 2 * me + k : 4 * (me + ME * (k >> 2)) + (k & 3); }

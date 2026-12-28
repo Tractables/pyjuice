@@ -445,7 +445,7 @@ template <int P, int F, int T> __device__ __noinline__ void slow_walk(const NetA
             if (tid == 0) { for (long long y : next) if (y != NOBODY) Q.task[k++] = y; if (!on) { Q.lost = 1; k = 0; } Q.tail = k; }
         }
     }
-    if (d.seen == 1u) reinterpret_cast<volatile unsigned*>(sT)[0] = 1u;  // (somebody reads it)
+    keep(d.seen);
 }
 
 // Shared memory: the places [R]; the queue's tasks [R], those that wait [R]; the row's `blank` and `wants` [words] each; the arguments
@@ -495,7 +495,7 @@ template <int P, int F, int T> __global__ void __launch_bounds__(NT) pf_net_kern
         __syncthreads();
         if (Q.lost) for (int k = tid; k < A.n; k += NT) A.picked[(long)s * A.n + k] = (int)NOTHING;                         // (no string: as it is given)
     }
-    if (d.seen == 1u) reinterpret_cast<volatile unsigned*>(sT)[0] = 1u;  // (somebody reads it)
+    keep(d.seen);
 }
 // (its places; every warp's queue, `blank` and `wants`)
 constexpr int quick_bytes(int R, int words) { return (int)sizeof(NetPlace) * R + 8 * WARPS * (R + ((words + 1) & ~1)); }
@@ -513,7 +513,7 @@ template <int F, int T> __global__ void __launch_bounds__(NT) pf_net_quick_kerne
     const long long y = d.start();
     if (lane == 0) task[0] = y;
     d.template quick<F == 2 ? 8 : F == 4 ? 4 : 2>(task, y != NOBODY, A.left + (long)s * (A.R + 1));
-    if (d.seen == 1u) reinterpret_cast<volatile unsigned*>(sN)[0] = 1u;  // (somebody reads it)
+    keep(d.seen);
 }
 
 // -------------------------------------------------------------------------------------------------
