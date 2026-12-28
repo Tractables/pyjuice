@@ -251,6 +251,12 @@ void dense_expected_flow(torch::Tensor params, c10::optional<torch::Tensor> para
 
 #define FW_LOG_SCALE 44.3614195558365f   // log(2^64), subtracted back off at the end
 
+// A node's value from its scaled normalizer. A node with no mass on the evidence's tokens (Z = 0) gives every token
+// probability 0, where the difference of the two logs would be NaN or +inf.
+static __device__ __forceinline__ float fw_log_value(float log_in_p, float log_ex_p, float Z) {
+    return Z == 0.0f ? -INFINITY : log_in_p + log_ex_p - (__logf(Z) - FW_LOG_SCALE);
+}
+
 template <int U>
 __global__ void softevi_forward_kernel(
         const float* __restrict__ params, float* __restrict__ node_mars,
@@ -314,8 +320,7 @@ __global__ void softevi_forward_kernel(
     }
 
     const float log_in_p = __logf(__ldg(params + pbase + obs));
-    node_mars[(long)(n + node_offset) * batch_size + b] =
-        log_in_p + log_ex_p - (__logf(Z) - FW_LOG_SCALE);
+    node_mars[(long)(n + node_offset) * batch_size + b] = fw_log_value(log_in_p, log_ex_p, Z);
 }
 
 void softevi_forward(torch::Tensor params, torch::Tensor node_mars, torch::Tensor data,
@@ -446,8 +451,7 @@ __global__ void softevi_fw_epilogue(const float* __restrict__ params, float* __r
 
     const float z = Z[(lvid * batch_size + b) * num_latents + lat];
     node_mars[(long)(n + node_offset) * batch_size + b] =
-        __logf(__ldg(params + s_pids[n] + obs)) + log_ex_p[lvid * batch_size + b]
-        - (__logf(z) - FW_LOG_SCALE);
+        fw_log_value(__logf(__ldg(params + s_pids[n] + obs)), log_ex_p[lvid * batch_size + b], z);
 }
 
 void softevi_forward_dense(torch::Tensor params, torch::Tensor node_mars, torch::Tensor Z,

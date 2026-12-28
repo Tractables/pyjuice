@@ -195,7 +195,9 @@ class SoftEvidenceIndicator(Distribution):
             offsets_b[:,None] * (ext_num_vars * num_states) + \
             lvids[None,:] * num_states + \
             lits[None,:] # [BLOCK_SIZE_B, TILE_SIZE_N]
-        ext_evi = tl.load(ext_evi_ptr, mask = (mask_b[:,None] & mask_n[None,:]), other = 0)
+        # (a state past the evidence's has no weight: its address would be the next variable's)
+        has_weight = mask_n & (lits < num_states)
+        ext_evi = tl.load(ext_evi_ptr, mask = (mask_b[:,None] & has_weight[None,:]), other = -float("inf"))
 
         # Store results
         node_offsets = offsets_n + node_offset
@@ -239,4 +241,4 @@ class SoftEvidenceIndicator(Distribution):
             offsets_b[:,None] * (ext_num_vars * num_states) + \
             lvids[None,:] * num_states + \
             lits[None,:] # [BLOCK_SIZE_B, TILE_SIZE_N]
-        tl.store(ext_evi_ptr, nflows, mask = (mask_b[:,None] & mask_n[None,:]))
+        tl.store(ext_evi_ptr, nflows, mask = (mask_b[:,None] & (mask_n & (lits < num_states))[None,:]))

@@ -407,6 +407,13 @@ def _prep_args_sample_kernel(layer, kwargs):
 
     target_kwargs["categorical_evidence_logp_ptr"] = categorical_evidence_logp
 
+    # (Optional) soft_evidence_cat_ids
+    soft_evidence_cat_ids = kwargs.get("soft_evidence_cat_ids", None)
+    if soft_evidence_cat_ids is not None:
+        assert categorical_evidence_logp.size() == soft_evidence_cat_ids.size()
+    target_kwargs["soft_evidence_cat_ids_ptr"] = soft_evidence_cat_ids
+    target_kwargs["has_ext_ids"] = soft_evidence_cat_ids is not None
+
     target_kwargs["var_idmapping_ptr"] = layer.var_idmapping
 
     target_kwargs["ext_num_vars"] = categorical_evidence_logp.size(1)

@@ -7,6 +7,8 @@ import math
 from typing import Tuple, Optional, Any
 
 from .distributions import Distribution
+from .softevi.common import _log_scale
+from .softevi.kernels import _KernelsMixin as _softevi_kernels
 from pyjuice.utils.kernel_launcher import triton_jit
 from pyjuice.utils.util import max_power_of_2_factor
 
@@ -560,7 +562,10 @@ def _prep_args_sample_kernel(layer, kwargs):
 
     assert kwargs["batch_size"] == external_categorical_logps.size(0), "Batch size doesn't match."
 
-    target_kwargs["external_categorical_logps_ptr"] = external_categorical_logps
+    # (`SoftEvidenceCategorical`'s sampler: it draws from the same product of two distributions)
+    target_kwargs["categorical_evidence_logp_ptr"] = external_categorical_logps
+    target_kwargs["soft_evidence_cat_ids_ptr"] = None
+    target_kwargs["has_ext_ids"] = False
 
     target_kwargs["var_idmapping_ptr"] = layer.var_idmapping
 
@@ -643,7 +648,7 @@ class ExternProductCategorical(Distribution):
         ]
 
         self.sampling_fns = [
-            (self.sample_kernel, _condition_sample_kernel, _prep_args_sample_kernel),
+            (_softevi_kernels.sample_kernel, _condition_sample_kernel, _prep_args_sample_kernel),
             (self.sample_set_hard_context_kernel, _condition_sample_set_hard_context_kernel, _prep_args_sample_set_hard_context_kernel)
         ]
 
@@ -771,7 +776,7 @@ class ExternProductCategorical(Distribution):
                     expar = tl.load(expars_ptr + i * TILE_SIZE_K, mask = cat_mask, other = 0.0)
 
                 addlpar = inpar.log() + expar
-                addlpar_max = tl.max(addlpar, axis = 1)
+                addlpar_max = _log_scale(addlpar, axis = 1)
                 lpar = (addlpar - addlpar_max[:,None]).exp().sum(axis = 1).log() + addlpar_max
 
                 # Compute log-add-exp(logZ, lpar)
@@ -806,10 +811,11 @@ class ExternProductCategorical(Distribution):
             log_ex_p = tl.zeros([BLOCK_SIZE], dtype = tl.float32)
 
         # Compute the final output
+        # (a node with no mass on the tokens that have weight -- Z = 0 -- gives every token probability 0)
         if compute_logz and not compute_unnorm_logp:
             log_p = logZ
         else:
-            log_p = log_in_p + log_ex_p - logZ
+            log_p = tl.where(logZ == -float("inf"), -float("inf"), log_in_p + log_ex_p - logZ)
 
         # Store the logprob
         node_offsets = local_offsets + node_offset
@@ -880,7 +886,7 @@ class ExternProductCategorical(Distribution):
                 expar = tl.load(expars_ptr + i * TILE_SIZE_K, mask = cat_mask, other = 0.0)
 
             addlpar = inpar.log() + expar
-            addlpar_max = tl.max(addlpar, axis = 1)
+            addlpar_max = _log_scale(addlpar, axis = 1)
             lpar = (addlpar - addlpar_max[:,None]).exp().sum(axis = 1).log() + addlpar_max
 
             # Compute log-add-exp(logZ, lpar)
@@ -903,8 +909,8 @@ class ExternProductCategorical(Distribution):
             data
         log_ex_p = tl.load(ex_p_ptr, mask = mask, other = 0.0)
 
-        if use_normalized:
-            log_p = log_in_p + log_ex_p - logZ
+        if use_normalized:                          # (Z = 0: every token of probability 0)
+            log_p = tl.where(logZ == -float("inf"), -float("inf"), log_in_p + log_ex_p - logZ)
         else:
             log_p = log_in_p + log_ex_p
 
@@ -982,7 +988,7 @@ class ExternProductCategorical(Distribution):
             else:
                 expar = tl.load(expars_ptr + i * TILE_SIZE_K, mask = (mask_b[:,None] & mask_c[None,:]), other = 0.0) # [BLOCK_SIZE_B, TILE_SIZE_K]
 
-            expar_max = tl.max(expar, axis = 1)[:,None]
+            expar_max = _log_scale(expar, axis = 1)[:,None]
             expar_sub = tl.exp(expar - expar_max)
 
             if use_tensor_core:
@@ -1011,8 +1017,8 @@ class ExternProductCategorical(Distribution):
             data
         log_ex_p = tl.load(ex_p_ptr, mask = mask_b, other = 0.0) # [BLOCK_SIZE_B]
 
-        if use_normalized:
-            log_p = log_in_p + log_ex_p[:,None] - logZ
+        if use_normalized:                          # (Z = 0: every token of probability 0)
+            log_p = tl.where(logZ == -float("inf"), -float("inf"), log_in_p + log_ex_p[:,None] - logZ)
         else:
             log_p = log_in_p + log_ex_p[:,None]
 
@@ -1074,12 +1080,13 @@ class ExternProductCategorical(Distribution):
             tl.atomic_add(param_flows_ptr + s_pfids[:,None] + data, flows, mask = mask)
 
         else:
-            # Load logZ from `node_mars`
+            # Load logZ from `node_mars` (Z = 0, a node with no mass on the tokens that have weight: no flow to any)
             logZ = tl.load(
                 node_mars_ptr + (offsets_n[:,None] + node_offset) * batch_size + offsets_b[None,:], 
                 mask = mask, 
                 other = 0
             ) # [BLOCK_SIZE_N, BLOCK_SIZE_B]
+            logZ = tl.where(logZ == -float("inf"), float("inf"), logZ)
 
             # Ptrs pointing to internal parameters
             inpars_ptr = params_ptr + s_pids[:,None] + tl.arange(0, TILE_SIZE_K)[None,:] # [BLOCK_SIZE_N, TILE_SIZE_K]
@@ -1218,12 +1225,13 @@ class ExternProductCategorical(Distribution):
         # mask_n = (mask_n & (~tl.min(val_mask, axis = 1))) # Use `tl.min` to simulate `all`
         mask = (mask & (~val_mask))
 
-        # Load logZ from `node_mars`
+        # Load logZ from `node_mars` (Z = 0, a node with no mass on the tokens that have weight: no flow to any)
         logZ = tl.load(
             node_mars_ptr + (offsets_n[:,None] + node_offset) * batch_size + offsets_b[None,:], 
             mask = mask, 
             other = 0
         ) # [BLOCK_SIZE_N, BLOCK_SIZE_B]
+        logZ = tl.where(logZ == -float("inf"), float("inf"), logZ)
 
         # Ptrs pointing to internal parameters
         inpars_ptr = params_ptr + s_pids[:,None] + tl.arange(0, TILE_SIZE_K)[None,:] # [BLOCK_SIZE_N, TILE_SIZE_K]
@@ -1296,13 +1304,6 @@ class ExternProductCategorical(Distribution):
         if logspace_flows:
             flows = flows.exp()
 
-        if compute_unnorm_logp:
-            expars_grad_ptr = external_categorical_logps_grad_ptr + \
-                offsets_b * ext_num_vars * max_num_cats + \
-                lvid * max_num_cats # [BLOCK_SIZE_B]
-
-            tl.atomic_add(expars_grad_ptr + data, tl.sum(flows, axis = 1), mask = mask_b)
-
         if compute_logz:
             # Load mars from `node_mars`
             mars = tl.load(
@@ -1311,6 +1312,18 @@ class ExternProductCategorical(Distribution):
                 other = 0
             ) # [BLOCK_SIZE_B, BLOCK_SIZE_N]
 
+            # Nodes of value 0 (the token, or every token, without weight or mass) and lanes out of range add nothing
+            has_value = mask & (mars != -float("inf"))
+            flows = tl.where(has_value, flows, 0.0)
+
+        if compute_unnorm_logp:
+            expars_grad_ptr = external_categorical_logps_grad_ptr + \
+                offsets_b * ext_num_vars * max_num_cats + \
+                lvid * max_num_cats # [BLOCK_SIZE_B]
+
+            tl.atomic_add(expars_grad_ptr + data, tl.sum(flows, axis = 1), mask = mask_b)
+
+        if compute_logz:
             if compute_unnorm_logp:
                 target_expars_ptr = external_categorical_logps_ptr + \
                     offsets_b * (ext_num_vars * max_num_cats) + \
@@ -1325,8 +1338,8 @@ class ExternProductCategorical(Distribution):
             else:
                 logZ = mars
             
-            fsublogZ = tl.log(flows) - logZ # [BLOCK_SIZE_B, BLOCK_SIZE_N]
-            fsublogZ_max = tl.max(fsublogZ, axis = 1)[:,None]
+            fsublogZ = tl.where(has_value, tl.log(flows) - logZ, -float("inf")) # [BLOCK_SIZE_B, BLOCK_SIZE_N]
+            fsublogZ_max = _log_scale(fsublogZ, axis = 1)[:,None]
             fsublogZ_sub = (fsublogZ - fsublogZ_max).exp()
 
             # Ptrs pointing to internal parameters
@@ -1413,6 +1426,17 @@ class ExternProductCategorical(Distribution):
         # Load mask
         val_mask = tl.load(external_categorical_value_mask_ptr + offsets_b * ext_num_vars + lvid, mask = mask_b, other = False) # [BLOCK_SIZE_B]
 
+        # Load mars from `node_mars`
+        mars = tl.load(
+            node_mars_ptr + (offsets_n[None,:] + node_offset) * batch_size + offsets_b[:,None],
+            mask = mask,
+            other = 0
+        ) # [BLOCK_SIZE_B, BLOCK_SIZE_N]
+
+        # Nodes of value 0 (the token, or every token, without weight or mass) and lanes out of range add nothing
+        has_value = mask & (mars != -float("inf"))
+        flows = tl.where(has_value, flows, 0.0)
+
         ## Gradients from the unnormalized part ##
 
         expars_grad_ptr = external_categorical_logps_grad_ptr + \
@@ -1422,13 +1446,6 @@ class ExternProductCategorical(Distribution):
         tl.atomic_add(expars_grad_ptr + data, tl.sum(flows, axis = 1), mask = (mask_b & val_mask))
 
         ## Gradients from the normalized part ##
-
-        # Load mars from `node_mars`
-        mars = tl.load(
-            node_mars_ptr + (offsets_n[None,:] + node_offset) * batch_size + offsets_b[:,None], 
-            mask = mask, 
-            other = 0
-        ) # [BLOCK_SIZE_B, BLOCK_SIZE_N]
 
         # Ptrs pointing to internal parameters
         inpars_ptr = params_ptr + s_pids[:,None] + tl.arange(0, TILE_SIZE_K)[None,:] # [BLOCK_SIZE_N, TILE_SIZE_K]
@@ -1447,8 +1464,8 @@ class ExternProductCategorical(Distribution):
         ## Case 1: the `val_mask = False` case ##
 
         logZ = mars
-        fsublogZ = tl.log(flows) - logZ # [BLOCK_SIZE_B, BLOCK_SIZE_N]
-        fsublogZ_max = tl.max(fsublogZ, axis = 1)[:,None]
+        fsublogZ = tl.where(has_value, tl.log(flows) - logZ, -float("inf")) # [BLOCK_SIZE_B, BLOCK_SIZE_N]
+        fsublogZ_max = _log_scale(fsublogZ, axis = 1)[:,None]
         fsublogZ_sub = (fsublogZ - fsublogZ_max).exp()
 
         for i in range(K_NUM_TILES):
@@ -1482,8 +1499,8 @@ class ExternProductCategorical(Distribution):
 
             logZ = target_inpar.log() + target_expar[:,None] - mars
 
-            fsublogZ = tl.log(flows) - logZ # [BLOCK_SIZE_B, BLOCK_SIZE_N]
-            fsublogZ_max = tl.max(fsublogZ, axis = 1)[:,None]
+            fsublogZ = tl.where(has_value, tl.log(flows) - logZ, -float("inf")) # [BLOCK_SIZE_B, BLOCK_SIZE_N]
+            fsublogZ_max = _log_scale(fsublogZ, axis = 1)[:,None]
             fsublogZ_sub = (fsublogZ - fsublogZ_max).exp()
 
             for i in range(K_NUM_TILES):
@@ -1502,88 +1519,6 @@ class ExternProductCategorical(Distribution):
                 parflows = -tl.exp(acc + expar) # [BLOCK_SIZE_B, TILE_SIZE_K]
 
                 tl.atomic_add(expars_grad_ptr + i * TILE_SIZE_K, parflows, mask = (cat_mask_ex & val_mask[:,None]))
-
-    @staticmethod
-    @triton_jit
-    def sample_kernel(samples_ptr, params_ptr, nflow_xids_ptr, nflow_yids_ptr, vids_ptr, s_pids_ptr, metadata_ptr, s_mids_ptr,
-                      num_activ_nodes, num_vars_per_node: tl.constexpr, nv_block_size: tl.constexpr, batch_size: tl.constexpr, seed, 
-                      external_categorical_logps_ptr, var_idmapping_ptr, ext_num_vars: tl.constexpr, max_num_cats: tl.constexpr,
-                      TILE_SIZE_K: tl.constexpr, K_NUM_TILES: tl.constexpr, BLOCK_S: tl.constexpr):
-        pid = tl.program_id(axis = 0)
-        block_start = pid * BLOCK_S
-
-        offsets = block_start + tl.arange(0, BLOCK_S) # [BLOCK_S]
-        mask = offsets < num_activ_nodes
-
-        # Raw batch and (local) node id
-        local_offsets = tl.load(nflow_xids_ptr + offsets, mask = mask, other = 0)
-        batch_offsets = tl.load(nflow_yids_ptr + offsets, mask = mask, other = 0)
-
-        # Load variable ids from `vids_ptr`
-        vids = tl.load(vids_ptr + local_offsets, mask = mask, other = 0)
-        lvids = tl.load(var_idmapping_ptr + vids, mask = mask, other = 0)
-
-        # Get `num_cats` from `metadata`
-        s_mids = tl.load(s_mids_ptr + local_offsets, mask = mask, other = 0)
-        num_cats = tl.load(metadata_ptr + s_mids, mask = mask, other = 0).to(tl.int64) # [BLOCK_SIZE]
-
-        # Get start parameter indices
-        s_pids = tl.load(s_pids_ptr + local_offsets, mask = mask, other = 0)
-
-        # Ptrs pointing to internal parameters
-        inpars_ptr = params_ptr + s_pids[:,None] + tl.arange(0, TILE_SIZE_K)[None,:] # [BLOCK_S, TILE_SIZE_K]
-
-        # Ptrs pointing to external parameters
-        expars_ptr = external_categorical_logps_ptr + \
-            batch_offsets[:,None] * (ext_num_vars * max_num_cats) + \
-            lvids[:,None] * max_num_cats + \
-            tl.arange(0, TILE_SIZE_K)[None,:]  # [BLOCK_S, TILE_SIZE_K]
-
-        # Compute logZ
-        logZ = tl.zeros([BLOCK_S], dtype = tl.float32) - float("inf")
-        for i in range(K_NUM_TILES):
-            cat_mask = mask[:,None] & (i * TILE_SIZE_K + tl.arange(0, TILE_SIZE_K)[None,:] < num_cats[:,None])
-
-            inpar = tl.load(inpars_ptr + i * TILE_SIZE_K, mask = cat_mask, other = 0.0)
-            expar = tl.load(expars_ptr + i * TILE_SIZE_K, mask = cat_mask, other = 0.0)
-
-            addlpar = inpar.log() + expar
-            addlpar_max = tl.max(addlpar, axis = 1)
-            lpar = (addlpar - addlpar_max[:,None]).exp().sum(axis = 1).log() + addlpar_max
-
-            # Compute log-add-exp(logZ, lpar)
-            maxval = tl.maximum(logZ, lpar)
-            minval = tl.minimum(logZ, lpar)
-            diff = minval - maxval
-
-            logZ = tl.where(logZ == -float("inf"),
-                lpar,
-                maxval + tlmath.log1p(tl.exp(diff))
-            )
-
-        # Generate random number
-        rnd_val = tl.rand(seed, offsets)
-
-        # Draw samples
-        sampled_ids = tl.zeros([BLOCK_S], dtype = tl.int64) - 1
-        for i in range(K_NUM_TILES):
-            cat_mask = mask[:,None] & (i * TILE_SIZE_K + tl.arange(0, TILE_SIZE_K)[None,:] < num_cats[:,None])
-
-            inpar = tl.load(inpars_ptr + i * TILE_SIZE_K, mask = cat_mask, other = 0.0)
-            expar = tl.load(expars_ptr + i * TILE_SIZE_K, mask = cat_mask, other = 0.0)
-
-            probs = tl.exp(tl.log(inpar) + expar - logZ[:,None]) # [BLOCK_S, TILE_SIZE_K]
-            cum_probs = tl.cumsum(probs, axis = 1) # [BLOCK_S, TILE_SIZE_K]
-
-            local_catids = tl.sum((rnd_val[:,None] >= cum_probs).to(tl.int64), axis = 1) # [BLOCK_S]
-
-            is_overflow = (local_catids == TILE_SIZE_K)
-            rnd_val = tl.where(is_overflow, rnd_val - tl.sum(probs, axis = 1), rnd_val)
-            sampled_ids = tl.where(is_overflow | (sampled_ids > -1), sampled_ids, local_catids + i * TILE_SIZE_K)
-
-        # Write back to `samples`
-        sample_offsets = vids * batch_size + batch_offsets
-        tl.store(samples_ptr + sample_offsets, sampled_ids, mask = mask)
 
     @staticmethod
     @triton_jit

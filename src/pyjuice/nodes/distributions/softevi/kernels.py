@@ -6,11 +6,25 @@ backward, the dense backward's expected-category flow (its prologue: `prologue.p
 
 from __future__ import annotations
 
+import triton
 import triton.language as tl
 
 from pyjuice.utils.kernel_launcher import triton_jit
 
-from .common import _missing_slot_mask, tlmath
+from .common import _log_scale, _missing_slot_mask, tlmath
+
+
+@triton.jit
+def _slot_log_weights(params_ptr, s_pids, inpars_ptr, expars_ptr, catids_ptr, offset, mask, has_ext_ids: tl.constexpr):
+    """`log p(v) + log w(v)` of a tile of the evidence's slots, `[nodes, slots]`, `offset` slots past the pointers': the token
+    `v` is the slot's number (its parameters from `inpars_ptr`), or the candidate it lists; -inf where `mask` is off."""
+    if has_ext_ids:
+        catids = tl.load(catids_ptr + offset, mask = mask, other = 0)
+        inpar = tl.load(params_ptr + s_pids[:,None] + catids, mask = mask, other = 0.0)
+    else:
+        inpar = tl.load(inpars_ptr + offset, mask = mask, other = 0.0)
+    expar = tl.load(expars_ptr + offset, mask = mask, other = 0.0)
+    return inpar.log() + expar
 
 
 class _KernelsMixin:
@@ -92,7 +106,7 @@ class _KernelsMixin:
                 expars = tl.load(expars_ptr + i * TILE_SIZE_K, mask = (mask_b[:,None] & mask_c[None,:]), other = 0.0) # [BLOCK_SIZE_B, TILE_SIZE_K]
 
                 params = expars[:,:,None] + tl.log(inpars)
-                params_max = tl.max(params, axis = 1)
+                params_max = _log_scale(params, axis = 1)
                 cum_params = tl.log(tl.sum(tl.exp(params - params_max[:,None,:]), axis = 1)) + params_max # [BLOCK_SIZE_B, BLOCK_SIZE_N]
 
                 # Compute logaddexp(logZ, cum_params)
@@ -120,7 +134,7 @@ class _KernelsMixin:
                 # Load the external parameters
                 expars = tl.load(expars_ptr + i * TILE_SIZE_K, mask = (mask_b[:,None] & mask_c[None,:]), other = 0.0) # [BLOCK_SIZE_B, TILE_SIZE_K]
 
-                expars_max = tl.max(expars, axis = 1)[:,None]
+                expars_max = _log_scale(expars, axis = 1)[:,None]
                 expars_sub = tl.exp(expars - expars_max)
 
                 if use_tensor_core:
@@ -187,10 +201,13 @@ class _KernelsMixin:
                 offsets_b * (ext_num_vars * num_cats) + \
                 lvid * num_cats + \
                 data
-            log_ex_p = tl.load(ex_p_ptr, mask = mask_b, other = 0.0) # [BLOCK_SIZE_B]
+            # (a token past the evidence's `num_cats` has no weight, as in `logZ`: probability 0 -- its address would be the
+            # next variable's)
+            has_weight = (data >= 0) & (data < num_cats)
+            log_ex_p = tl.load(ex_p_ptr, mask = mask_b & has_weight, other = -float("inf")) # [BLOCK_SIZE_B]
 
-        # Final output logprob
-        log_p = log_in_p + log_ex_p[:,None] - logZ
+        # Final output logprob (a node with no mass on the evidence's tokens -- Z = 0 -- gives every token probability 0)
+        log_p = tl.where(logZ == -float("inf"), -float("inf"), log_in_p + log_ex_p[:,None] - logZ)
 
         # Store results
         node_offsets = offsets_n + node_offset
@@ -299,7 +316,7 @@ class _KernelsMixin:
                     expars = tl.load(expars_ptr + i * TILE_SIZE_K, mask = (mask_b[:,None] & mask_c[None,:]), other = 0.0) # [BLOCK_SIZE_B, TILE_SIZE_K]
 
                     params = expars[:,:,None] + tl.log(inpars)
-                    params_max = tl.max(params, axis = 1)
+                    params_max = _log_scale(params, axis = 1)
                     cum_params = tl.log(tl.sum(tl.exp(params - params_max[:,None,:]), axis = 1)) + params_max # [BLOCK_SIZE_B, BLOCK_SIZE_N]
 
                     # Compute logaddexp(logZ, cum_params)
@@ -328,7 +345,7 @@ class _KernelsMixin:
                     # Load the external parameters
                     expars = tl.load(expars_ptr + i * TILE_SIZE_K, mask = (mask_b[:,None] & mask_c[None,:]), other = 0.0) # [BLOCK_SIZE_B, TILE_SIZE_K]
 
-                    expars_max = tl.max(expars, axis = 1)[:,None]
+                    expars_max = _log_scale(expars, axis = 1)[:,None]
                     expars_sub = tl.exp(expars - expars_max)
 
                     if use_tensor_core:
@@ -396,8 +413,10 @@ class _KernelsMixin:
                 offsets_b * (ext_num_vars * num_cats) + \
                 lvid * num_cats + \
                 data
-            log_ex_p = tl.load(ex_p_ptr, mask = mask_b, other = 0.0) # [BLOCK_SIZE_B]
-
+            # (a token past the evidence's `num_cats` has no weight, as in `logZ`: probability 0 -- its address would be the
+            # next variable's)
+            has_weight = (data >= 0) & (data < num_cats)
+            log_ex_p = tl.load(ex_p_ptr, mask = mask_b & has_weight, other = -float("inf")) # [BLOCK_SIZE_B]
 
         # Final output logprob: unnormalized conditional where observed, logZ where masked
         log_p = tl.where(value_mask[:,None], log_in_p + log_ex_p[:,None], logZ)
@@ -505,11 +524,15 @@ class _KernelsMixin:
 
         if logspace_flows:
             nflows = nflows.exp()
-            # `other = 0.0` is a zero flow in linear space but log(1) in log space, so an out-of-range or
-            # masked lane would come back as a flow of ONE. Force it to zero either way: `logZ` is -inf on
-            # those lanes, and `log(1) - -inf = +inf` (rather than `-inf - -inf = NaN`) is just as
-            # poisonous to the batch-reduced scatter below.
-            nflows = tl.where(mask_b[:,None] & mask_n[None,:], nflows, 0.0)
+
+        # The lanes with statistics to add; every other's flow and `logZ` are 0 from here, so that it adds nothing.
+        #   * Out of range or masked: `other = 0.0` is a zero flow in linear space but log(1) in log space -- a flow of
+        #     ONE --, and `logZ` would be -inf.
+        #   * Nodes of value 0 -- the observed token has no weight (-inf, past the evidence, no candidate) or the node
+        #     no mass on it: `logZ` = log 0 - log 0 would be NaN. One such sample's NaN in the flows was enough for the
+        #     next EM step to set every parameter of the node to its floor.
+        has_value = mask_b[:,None] & mask_n[None,:] & (nmars != -float("inf")) # [BLOCK_SIZE_B, BLOCK_SIZE_N]
+        nflows = tl.where(has_value, nflows, 0.0)
 
         # Compute unnormalized logprobs & backprop the "nominator" parts of the gradients
         data = tl.load(data_ptr + vid * batch_size + offsets_b, mask = mask_b, other = 0) # [BLOCK_SIZE_B]
@@ -519,7 +542,7 @@ class _KernelsMixin:
             # Get start parameter flow indices
             s_pfids = tl.load(s_pfids_ptr + offsets_n, mask = mask_n, other = 0) # [BLOCK_SIZE_N]
 
-            tl.atomic_add(param_flows_ptr + s_pfids[None,:] + data[:,None], nflows, mask = (mask_b[:,None] & mask_n[None,:]))
+            tl.atomic_add(param_flows_ptr + s_pfids[None,:] + data[:,None], nflows, mask = has_value)
 
         if has_ext_ids:
             # Ptrs pointing to external parameter indices
@@ -574,7 +597,10 @@ class _KernelsMixin:
                 offsets_b * (ext_num_vars * num_cats) + \
                 lvid * num_cats + \
                 data
-            log_ex_p = tl.load(ex_p_ptr, mask = mask_b, other = 0.0) # [BLOCK_SIZE_B]
+            # (a token past the evidence's `num_cats` has no weight, as in `logZ`: probability 0 -- its address would be the
+            # next variable's)
+            has_weight = (data >= 0) & (data < num_cats)
+            log_ex_p = tl.load(ex_p_ptr, mask = mask_b & has_weight, other = -float("inf")) # [BLOCK_SIZE_B]
 
             # Accumulate gradients
             if update_extflows:
@@ -582,16 +608,15 @@ class _KernelsMixin:
                     offsets_b * (ext_num_vars * num_cats) + \
                     lvid * num_cats + \
                     data
-                tl.atomic_add(unnorm_ll_grad_ptr, tl.sum(nflows, axis = 1), mask = mask_b)
+                tl.atomic_add(unnorm_ll_grad_ptr, tl.sum(nflows, axis = 1), mask = mask_b & has_weight)
 
         # Retrieve logZ
         log_in_p = tl.load(params_ptr + s_pids[None,:] + data[:,None], mask = (mask_b[:,None] & mask_n[None,:]), other = 0.0).log() # [BLOCK_SIZE_B, BLOCK_SIZE_N]
         logZ = log_in_p + log_ex_p[:,None] - nmars # [BLOCK_SIZE_B, BLOCK_SIZE_N]
-        # An out-of-range or masked lane loads `params` as 0, so its `logZ` is -inf and every
-        # `nflows.log() - logZ` below would be NaN -- which the batch-reduced scatter in the
-        # no-`ext_ids` branch then spreads over lanes that ARE valid. `nflows` is exactly 0 on those
-        # lanes, so any finite `logZ` leaves them at -inf, i.e. contributing nothing.
-        logZ = tl.where(mask_b[:,None] & mask_n[None,:], logZ, 0.0)
+        # (a lane without statistics: a NaN of `nflows.log() - logZ` would not stay on it, the scatter of the
+        # no-`ext_ids` branch reduces over the batch. `nflows` is exactly 0 there, so any finite `logZ` leaves it at
+        # -inf, i.e. contributing nothing)
+        logZ = tl.where(has_value, logZ, 0.0)
 
         # Loop-invariant, so hoisted out of the K loop below (which otherwise recomputes it once per
         # tile, per phase)
@@ -644,7 +669,7 @@ class _KernelsMixin:
 
                 if update_extflows:
                     ve_grads = log_nflow_sub_logz[:,:,None] + log_inpars # [BLOCK_SIZE_B, BLOCK_SIZE_N, TILE_SIZE_K]
-                    ve_grads_max = tl.max(ve_grads, axis = 1)
+                    ve_grads_max = _log_scale(ve_grads, axis = 1)
                     ve_grads_sub = tl.exp(ve_grads - ve_grads_max[:,None,:])
                     cum_ve_grads = tl.sum(ve_grads_sub, axis = 1).log() + ve_grads_max # [BLOCK_SIZE_B, TILE_SIZE_K]
 
@@ -665,19 +690,17 @@ class _KernelsMixin:
 
             if update_pflows:
                 nflow_sub_logz_p = tl.trans(nflows.log() - logZ) # [BLOCK_SIZE_N, BLOCK_SIZE_B]
-                nflow_sub_logz_p_max = tl.max(nflow_sub_logz_p, axis = 1)[:,None]
                 # This max runs over the BATCH axis, and the scatter it feeds is batch-reduced -- so
                 # unlike everywhere else in this kernel, `mask_b` cannot keep a bad lane out of the
                 # result. When every batch element of the tile contributes zero flow (all masked, or a
-                # node with no flow at all) the max is -inf and `-inf - -inf` would put a NaN into
-                # `tl.dot`, which then spreads across the whole [N, K] tile. Pin it to a finite value:
-                # every lane is then exp(-inf) = 0, the reduction is 0, and the scatter adds 0.
-                nflow_sub_logz_p_max = tl.where(nflow_sub_logz_p_max == float("-inf"), 0.0, nflow_sub_logz_p_max)
+                # node with no flow at all) a max of -inf would put a NaN into `tl.dot`, which then
+                # spreads across the whole [N, K] tile (see `_log_scale`).
+                nflow_sub_logz_p_max = _log_scale(nflow_sub_logz_p, axis = 1)[:,None]
                 nflow_sub_logz_p_sub = tl.exp(nflow_sub_logz_p - nflow_sub_logz_p_max)
 
             if update_extflows:
                 nflow_sub_logz = nflows.log() - logZ # [BLOCK_SIZE_B, BLOCK_SIZE_N]
-                nflow_sub_logz_max = tl.max(nflow_sub_logz, axis = 1)[:,None]
+                nflow_sub_logz_max = _log_scale(nflow_sub_logz, axis = 1)[:,None]
                 nflow_sub_logz_sub = tl.exp(nflow_sub_logz - nflow_sub_logz_max)
 
             for i in range(K_NUM_TILES):
@@ -695,11 +718,11 @@ class _KernelsMixin:
 
                 if update_pflows:
                     if use_tensor_core:
-                        expars_max = tl.max(expars, axis = 0)[None,:]
+                        expars_max = _log_scale(expars, axis = 0)[None,:]
                         expars_sub = tl.exp(expars - expars_max)
                         pars_grad = tl.dot(nflow_sub_logz_p_sub, expars_sub).log() + inpars.log() + nflow_sub_logz_p_max + expars_max
                     else:
-                        expars_max = tl.max(expars, axis = 0)
+                        expars_max = _log_scale(expars, axis = 0)
                         expars_sub = tl.exp(tl.trans(expars) - expars_max[:,None]) # [TILE_SIZE_K, BLOCK_SIZE_B]
                         pars_grad = tl.sum(nflow_sub_logz_p_sub[:,None,:] * expars_sub[None,:,:], axis = 2).log() + tl.trans(inpars).log() + nflow_sub_logz_p_max + expars_max[None,:]
 
@@ -806,8 +829,11 @@ class _KernelsMixin:
     @triton_jit
     def sample_kernel(samples_ptr, params_ptr, nflow_xids_ptr, nflow_yids_ptr, vids_ptr, s_pids_ptr, metadata_ptr, s_mids_ptr,
                       num_activ_nodes, num_vars_per_node: tl.constexpr, nv_block_size: tl.constexpr, batch_size: tl.constexpr, seed, 
-                      categorical_evidence_logp_ptr, var_idmapping_ptr, ext_num_vars: tl.constexpr, max_num_cats: tl.constexpr,
+                      categorical_evidence_logp_ptr, soft_evidence_cat_ids_ptr, var_idmapping_ptr, ext_num_vars: tl.constexpr,
+                      max_num_cats: tl.constexpr, has_ext_ids: tl.constexpr,
                       TILE_SIZE_K: tl.constexpr, K_NUM_TILES: tl.constexpr, BLOCK_S: tl.constexpr):
+        """A token for every active node, drawn from p(v) w(v) / Z over the evidence's `max_num_cats` slots: slot k is token
+        k, or with `soft_evidence_cat_ids` the k-th candidate."""
         pid = tl.program_id(axis = 0)
         block_start = pid * BLOCK_S
 
@@ -826,28 +852,29 @@ class _KernelsMixin:
         s_mids = tl.load(s_mids_ptr + local_offsets, mask = mask, other = 0)
         num_cats = tl.load(metadata_ptr + s_mids, mask = mask, other = 0).to(tl.int64) # [BLOCK_SIZE]
 
+        # (the evidence may cover the first tokens only: past its slots lie the next variable's weights)
+        num_slots = tl.minimum(num_cats, max_num_cats) # [BLOCK_S]
+
         # Get start parameter indices
         s_pids = tl.load(s_pids_ptr + local_offsets, mask = mask, other = 0)
 
         # Ptrs pointing to internal parameters
         inpars_ptr = params_ptr + s_pids[:,None] + tl.arange(0, TILE_SIZE_K)[None,:] # [BLOCK_S, TILE_SIZE_K]
 
-        # Ptrs pointing to external parameters
-        expars_ptr = categorical_evidence_logp_ptr + \
-            batch_offsets[:,None] * (ext_num_vars * max_num_cats) + \
-            lvids[:,None] * max_num_cats + \
-            tl.arange(0, TILE_SIZE_K)[None,:]  # [BLOCK_S, TILE_SIZE_K]
+        # Ptrs pointing to external parameters (and to the tokens they are of)
+        rows = batch_offsets * (ext_num_vars * max_num_cats) + lvids * max_num_cats # [BLOCK_S]
+        expars_ptr = categorical_evidence_logp_ptr + rows[:,None] + tl.arange(0, TILE_SIZE_K)[None,:] # [BLOCK_S, TILE_SIZE_K]
+        catids_ptr = None
+        if has_ext_ids:
+            catids_ptr = soft_evidence_cat_ids_ptr + rows[:,None] + tl.arange(0, TILE_SIZE_K)[None,:] # [BLOCK_S, TILE_SIZE_K]
 
         # Compute logZ
         logZ = tl.zeros([BLOCK_S], dtype = tl.float32) - float("inf")
         for i in range(K_NUM_TILES):
-            cat_mask = mask[:,None] & (i * TILE_SIZE_K + tl.arange(0, TILE_SIZE_K)[None,:] < num_cats[:,None])
-
-            inpar = tl.load(inpars_ptr + i * TILE_SIZE_K, mask = cat_mask, other = 0.0)
-            expar = tl.load(expars_ptr + i * TILE_SIZE_K, mask = cat_mask, other = 0.0)
-
-            addlpar = inpar.log() + expar
-            addlpar_max = tl.max(addlpar, axis = 1)
+            slot_mask = mask[:,None] & (i * TILE_SIZE_K + tl.arange(0, TILE_SIZE_K)[None,:] < num_slots[:,None])
+            addlpar = _slot_log_weights(params_ptr, s_pids, inpars_ptr, expars_ptr, catids_ptr, i * TILE_SIZE_K, slot_mask,
+                                        has_ext_ids) # [BLOCK_S, TILE_SIZE_K]
+            addlpar_max = _log_scale(addlpar, axis = 1)
             lpar = (addlpar - addlpar_max[:,None]).exp().sum(axis = 1).log() + addlpar_max
 
             # Compute log-add-exp(logZ, lpar)
@@ -860,25 +887,45 @@ class _KernelsMixin:
                 maxval + tlmath.log1p(tl.exp(diff))
             )
 
+        # (a node with no mass on the evidence's tokens: no token is drawn, -1)
+        logZ = tl.where(logZ == -float("inf"), float("inf"), logZ)
+
         # Generate random number
         rnd_val = tl.rand(seed, offsets)
 
         # Draw samples
         sampled_ids = tl.zeros([BLOCK_S], dtype = tl.int64) - 1
+        last_tiles = tl.zeros([BLOCK_S], dtype = tl.int64) - 1      # the last tile with a slot that has a probability
         for i in range(K_NUM_TILES):
-            cat_mask = mask[:,None] & (i * TILE_SIZE_K + tl.arange(0, TILE_SIZE_K)[None,:] < num_cats[:,None])
+            slot_mask = mask[:,None] & (i * TILE_SIZE_K + tl.arange(0, TILE_SIZE_K)[None,:] < num_slots[:,None])
+            log_weights = _slot_log_weights(params_ptr, s_pids, inpars_ptr, expars_ptr, catids_ptr, i * TILE_SIZE_K, slot_mask,
+                                            has_ext_ids)
 
-            inpar = tl.load(inpars_ptr + i * TILE_SIZE_K, mask = cat_mask, other = 0.0)
-            expar = tl.load(expars_ptr + i * TILE_SIZE_K, mask = cat_mask, other = 0.0)
-
-            probs = tl.exp(tl.log(inpar) + expar - logZ[:,None]) # [BLOCK_S, TILE_SIZE_K]
+            probs = tl.exp(log_weights - logZ[:,None]) # [BLOCK_S, TILE_SIZE_K]
             cum_probs = tl.cumsum(probs, axis = 1) # [BLOCK_S, TILE_SIZE_K]
 
-            local_catids = tl.sum((rnd_val[:,None] >= cum_probs).to(tl.int64), axis = 1) # [BLOCK_S]
+            # The first slot the random number falls short of -- of those that HAVE a probability: the running sum is rounded,
+            # not quite monotone, and a slot of probability 0 (past the vocabulary, too) could come first
+            is_past = (rnd_val[:,None] >= cum_probs) | (probs == 0.0)
+            local_catids = tl.min(tl.where(is_past, TILE_SIZE_K, tl.arange(0, TILE_SIZE_K)[None,:]), axis = 1).to(tl.int64) # [BLOCK_S]
 
+            tile_probs = tl.sum(probs, axis = 1)
             is_overflow = (local_catids == TILE_SIZE_K)
-            rnd_val = tl.where(is_overflow, rnd_val - tl.sum(probs, axis = 1), rnd_val)
+            rnd_val = tl.where(is_overflow, rnd_val - tile_probs, rnd_val)
             sampled_ids = tl.where(is_overflow | (sampled_ids > -1), sampled_ids, local_catids + i * TILE_SIZE_K)
+            last_tiles = tl.where(tile_probs > 0.0, i, last_tiles)
+
+        # A random number past the sum of the rounded probabilities (about one in 10^8) draws the last slot that has one
+        past = mask & (sampled_ids < 0) & (last_tiles > -1)
+        if tl.max(past.to(tl.int32), axis = 0) > 0:
+            slots = last_tiles[:,None] * TILE_SIZE_K + tl.arange(0, TILE_SIZE_K)[None,:]
+            log_weights = _slot_log_weights(params_ptr, s_pids, inpars_ptr, expars_ptr, catids_ptr, last_tiles[:,None] * TILE_SIZE_K,
+                                            past[:,None] & (slots < num_slots[:,None]), has_ext_ids)
+            last_ids = tl.max(tl.where(tl.exp(log_weights - logZ[:,None]) > 0.0, slots, -1), axis = 1)
+            sampled_ids = tl.where(past, last_ids, sampled_ids)
+
+        if has_ext_ids:
+            sampled_ids = tl.load(soft_evidence_cat_ids_ptr + rows + sampled_ids, mask = mask & (sampled_ids > -1), other = -1).to(tl.int64)
 
         # Write back to `samples`
         sample_offsets = vids * batch_size + batch_offsets
