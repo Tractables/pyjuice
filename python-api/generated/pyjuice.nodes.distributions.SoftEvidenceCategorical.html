@@ -116,6 +116,16 @@
 <dt class="sig sig-object py" id="pyjuice.nodes.distributions.SoftEvidenceCategorical">
 <em class="property"><span class="pre">class</span><span class="w"> </span></em><span class="sig-prename descclassname"><span class="pre">pyjuice.nodes.distributions.</span></span><span class="sig-name descname"><span class="pre">SoftEvidenceCategorical</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">num_cats</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><a class="reference external" href="https://docs.python.org/3/builtins/functions.html#int" title="(in Python v3.15)"><span class="pre">int</span></a></span></em>, <em class="sig-param"><span class="n"><span class="pre">_dual_flow_backward</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><a class="reference external" href="https://docs.python.org/3/builtins/functions.html#bool" title="(in Python v3.15)"><span class="pre">bool</span></a></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">True</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">sort_soft_evidence</span></span><span class="p"><span class="pre">:</span></span><span class="w"> </span><span class="n"><a class="reference external" href="https://docs.python.org/3/builtins/functions.html#bool" title="(in Python v3.15)"><span class="pre">bool</span></a></span><span class="w"> </span><span class="o"><span class="pre">=</span></span><span class="w"> </span><span class="default_value"><span class="pre">True</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#pyjuice.nodes.distributions.SoftEvidenceCategorical" title="Link to this definition"></a></dt>
 <dd><p>A class representing a Categorical distribution that allows external soft evidence.</p>
+<p>A node of parameters <cite>p</cite> under a sample’s token weights <cite>w</cite> for its variable is the product of the two,
+<cite>p(v) w(v) / sum_v p(v) w(v)</cite>. The evidence, <cite>categorical_evidence_logp</cite> <cite>[B, variables, K]</cite>, holds the
+log-weights</p>
+<ul class="simple">
+<li><p>of the first <cite>K &lt;= num_cats</cite> tokens; or</p></li>
+<li><p>with <cite>soft_evidence_cat_ids</cite> <cite>[B, variables, K]</cite>, of the <cite>K</cite> distinct tokens listed there.</p></li>
+</ul>
+<p>A token without weight – <cite>-inf</cite>, past the first <cite>K</cite>, or not listed – has probability 0: observed, it makes the
+sample’s log-likelihood <cite>-inf</cite>, and such a sample adds nothing to the parameter flows and to
+<cite>categorical_evidence_logp_grad</cite>. The tokens drawn are those that have weight.</p>
 <dl class="field-list">
 <dt class="field-odd">Note<span class="colon">:</span></dt>
 <dd class="field-odd"><p>with top-k soft evidence (i.e. when <cite>soft_evidence_cat_ids</cite> is supplied) the forward is bound
