@@ -58,6 +58,7 @@ struct __align__(16) BeamSm {
     __align__(16) float in[OWNB][64], v[OWNB][64], x[OWNB][64], u[OWNB][64], up[USLOT][OWNB][64];          // of the rows this CTA owns: the insides of the variable of the step before; what a step is made from, its log2 and itself; the sums of the last step down; the insides made on the way
     __align__(16) long long offer[BOFF][RB]; int child[BOFF][RB];         // the rows' best, in order: what they come to and their number; the children
     float logp[RB]; short val[WANS][RB]; unsigned char par[WANS][RB];     // the rows: their log-probabilities; what each has taken at every step, and the row it continued
+    const BeamArgs* args;                                                 // (as WalkSm's)
 };
 static_assert(sizeof(BeamSm) <= SMEM_MOST, "a CTA's shared memory");
 
@@ -283,7 +284,7 @@ __device__ __forceinline__ void beam_priors(const BeamArgs& B, const TileHead& a
         }
         if (p.r2 + u < W) wr4(&x.part[p.r2 + u][k][p.c4], q);
     }
-    if (__builtin_expect(__syncthreads_or(far), 0)) far_parts(&B, &a, &l, b, k, &x);
+    if (__builtin_expect(__syncthreads_or(far), 0)) far_parts(s.args, &a, &l, b, k, &x);
 }
 // ---- owner: the sums of a step for its nr rows, x times the table at hand: a warp eight of the 64 values made, a lane every fourth quarter of one's terms
 __device__ __forceinline__ void beam_sums(const float* L, int outs, int nr, float* to, BeamSm& s) {
@@ -338,7 +339,7 @@ __device__ __forceinline__ void beam_steps(const BeamArgs& B, const WAnswer& a, 
         lo = make_float2(j < o.M0 ? 0.f : NEG, j + 1 < o.M0 ? 0.f : NEG);
         if (!l.wide) zw = ldg2(a.Zw + b * 64 + j);
         if (t) was = rd2(&had.u[pw][j]);
-        if (__builtin_expect(o.from != nullptr, 0)) lo = beam_start(&B, &a, &s, t, w, b);
+        if (__builtin_expect(o.from != nullptr, 0)) lo = beam_start(s.args, &a, &s, t, w, b);
         if (o.seen) {                                                     // the insides of the variable's wide sum: one child's column, over the normalizers
             const long c = __builtin_expect(o.seen == 2, 0) ? value_at(A, s, t, w, b, a.drawn, a.from_var) : (long)s.val[t - 1][w];
             const float2 p = ldg2(o.S + c * 64 + j), z = l.seen ? rd2(&had.z[pw][j]) : ldg2(a.Zf + b * 64 + j);
@@ -356,14 +357,14 @@ __device__ __forceinline__ void beam_steps(const BeamArgs& B, const WAnswer& a, 
         const int how = T.how;
         const bool up = how & UP;
         if (__builtin_expect(how & READ, 0)) {
-            if (one) { const float2 u = beam_read(&B, T.by, &s, t, w, b); st2(&s.up[T.slot][i][j], u); if (T.out) keep(T.out, u, T.outs); }
+            if (one) { const float2 u = beam_read(s.args, T.by, &s, t, w, b); st2(&s.up[T.slot][i][j], u); if (T.out) keep(T.out, u, T.outs); }
             continue;
         }
         float2 by = make_float2(0.f, 0.f), u = make_float2(NEG, NEG);
         if (how & IN) by = in;
         if (__builtin_expect(how & MORE, 0)) {
             __syncthreads();
-            if (one) { const float2 v = beam_beside(&B, e, &s, t, w, b, i); by.x += v.x; by.y += v.y; }
+            if (one) { const float2 v = beam_beside(s.args, e, &s, t, w, b, i); by.x += v.x; by.y += v.y; }
         }
         if (how & AGAIN) { if (one) u = mine ? ld2(&s.u[i][j]) : was; }
         else {                                                            // ---- the step's sums
@@ -497,7 +498,7 @@ __device__ __forceinline__ void beam_answer(const BeamArgs& B, const WAnswer& a,
     if (__builtin_expect(far, 0)) {
 #pragma unroll
         for (int v = 0; v < 4; v++) c[v] = make_float2(0.f, 0.f);
-        if (q.r2 < W) far_beam(&B, &a, &l, &x, b, k, q.r2, q.c4, c);
+        if (q.r2 < W) far_beam(s.args, &a, &l, &x, b, k, q.r2, q.c4, c);
     } else {
         product(s.T, s.e, W, q.r2, q.c4, c);
 #pragma unroll
@@ -639,6 +640,7 @@ __global__ void __launch_bounds__(NT, 1) lw_beam_kernel(const __grid_constant__ 
     for (int i = threadIdx.x; i < (int)sizeof(s.l) / 8; i += NT) reinterpret_cast<long*>(s.l)[i] = reinterpret_cast<const long*>(B.l)[i];
     for (int i = threadIdx.x; i < (int)sizeof(s.g) / 8; i += NT) reinterpret_cast<long*>(s.g)[i] = reinterpret_cast<const long*>(B.g)[i];
     if (threadIdx.x < RB) s.logp[threadIdx.x] = 0.f;
+    if (threadIdx.x == 0) s.args = &B;
     pdl_wait();
     __syncthreads();
     auto ask = [&](int t) {                                               // (step t's tile)
