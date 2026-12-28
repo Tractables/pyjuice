@@ -377,22 +377,24 @@ class Sweep:
         self.room = self.room if budget is None else min(self.room, budget)
         self.groups, self.masses, self.tokens = len(chain.score.rows), None, Tokens(backend, chain.score)
         self.rows = self.classes = None                                 # (of `masses`: the rows of every group of variables; the classes' own columns, as the passes' scoring kernel reads them)
+        self.of_tokens, self.drawing = None, False                      # what a draw's tokens go by: what made `masses`, the sums it had (None: not kept); whether the kernels were told it
 
     def forget(self):
         """Drop what was made with the parameters as they were."""
         self.sweep.forget()
-        self.masses = self.rows = self.classes = None
+        self.masses = self.rows = self.classes = self.of_tokens = None
+        self.drawing = False
 
-    def _bind(self, groups: list, precision: str):
+    def _bind(self, groups: list, precision: str, draws: bool = False):
         score, pc = self.chain.score, self.backend.pc
-        self.masses, self.rows = self._set_masses(groups, precision)
+        self.masses, self.rows = self._set_masses(groups, precision, draws)
         self.sweep.bind(pc.params, [layer.params for layer in pc.input_layer_group], self.masses, self.rows, score.group_of.tolist(), self.chain.large(self.gates), SCORE_MOST, self.room)
         if self.gates is not None:
             self.sweep.gate(self.gates.values, [gate is not None and bool(self.gates.layers[gate[0]]) for gate in self.chain.gates])
 
-    def _set_masses(self, groups: list, precision: str) -> tuple:
+    def _set_masses(self, groups: list, precision: str, draws: bool = False) -> tuple:
         """What the kernels sum the masses of the automaton's class sets from, natural logs, and its rows by group of variables: :class:`~..kernels.score.SetMasses`' table (the token tables that a question
-        about variables of ``groups`` needs are made on the way), or the passes' class masses."""
+        about variables of ``groups`` needs are made on the way), or the passes' class masses. ``draws``: the first question is a draw."""
         be, score, kept = self.backend, self.chain.score, self.chain.__dict__.setdefault("set_masses", {})
         kind = self.chain.lists(self.gates)
         if kind not in kept:                                            # (what of it is the automaton's and the circuit's: once)
@@ -402,7 +404,9 @@ class Sweep:
         if made is None:
             return state.masses(None).table, score.rows_t
         tables = {g: state.new_token_table(score.rows[g], precision) for g in groups if self.tokens.copied(g, precision) and param_copies_allowed() and not state.has_token_table(g, precision)}
-        masses = made([layer.params for layer in be.pc.input_layer_group], {g: copy for g, (_, copy) in tables.items()})
+        parts = [] if draws else None
+        masses = made([layer.params for layer in be.pc.input_layer_group], {g: copy for g, (_, copy) in tables.items()}, parts)
+        self.of_tokens = made, parts[0] if draws else None
         for g, (table, _) in tables.items():
             state.keep_token_table(g, table)
         return masses, made.rows_of
@@ -437,6 +441,23 @@ class Sweep:
             rows = out
         return total, rows
 
+    def draw(self, data: torch.Tensor, missing: torch.Tensor, wanted: torch.Tensor, each: int, key: int, mask_id: int) -> Optional[torch.Tensor]:
+        """Strings int64 [rows * each, n], ``each`` of a row of the evidence (``data``, ``missing``: on the host): its missing variables that are ``wanted`` (bool [rows, n], on the host) drawn together
+        given what it observes and the constraint, the others summed over and ``mask_id``; a row that no string goes on from is as it was given. ``key``: of the random numbers. None: as :meth:`answer`."""
+        return self.sweep.draw(data, missing, wanted, each, key, mask_id) if self.draws() else None
+
+    def draws(self) -> bool:
+        """Whether its kernels draw strings: they are told by what (:class:`~..kernels.score.SetMasses`) to go from a set of the automaton's classes to a token."""
+        if self.masses is None:
+            self._bind([], "fp32", draws = True)
+        if self.of_tokens is None or not hasattr(self.sweep, "draw"):
+            return False
+        if not self.drawing:
+            made, sums = self.of_tokens
+            self.sweep.tokens((*made.draws(), made.sums([layer.params for layer in self.backend.pc.input_layer_group]) if sums is None else sums, made.starts))
+            self.of_tokens, self.drawing = (made, None), True
+        return True
+
 
 class Below(Sweep):
     """What stands below every level of a chain with nothing observed, under an automaton of more columns than sweeps take (:mod:`.far`; ``budget``: the bytes it may take, or None)."""
@@ -449,13 +470,13 @@ class Below(Sweep):
         super().forget()
         self.kept = None
 
-    def of(self, p: int) -> Optional[tuple]:
-        """:meth:`Walk._kept`'s, of the levels that questions about prefixes of ``p`` tokens or more read; None: they are too large."""
+    def of(self, p: int, draws: bool = False) -> Optional[tuple]:
+        """:meth:`Walk._kept`'s, of the levels that questions about prefixes of ``p`` tokens or more read; None: they are too large. ``draws``: as :meth:`_set_masses`."""
         low = max(p, 1)
         if self.kept is None or low < self.low:
             self.kept = None                                            # (what was there goes first)
             if self.masses is None:
-                self._bind([], "fp32")
+                self._bind([], "fp32", draws)
             made = self.sweep.make(low)
             if made is None:
                 return None
@@ -513,3 +534,29 @@ class Walk:
                         PRECISIONS[precision], torch.tensor([p], device = dev), enumerated_args(prog, masses), rep = of[1])
             rows = out
         return total, rows
+
+    def draw(self, data: torch.Tensor, missing: torch.Tensor, wanted: torch.Tensor, each: int, key: int, mask_id: int) -> Optional[torch.Tensor]:
+        """Strings as :meth:`Sweep.draw`'s, under an automaton of more columns than sweeps take; None: some row observes something behind its first missing variable, or what stands below is not held."""
+        B, n, lacks = data.size(0), self.chain.n, missing.numpy()
+        at = np.where((lacks & wanted.numpy()).any(axis = 1), lacks.argmax(axis = 1), n)                       # (a row of which nothing is wanted: past the last)
+        if self.below is None or B * self.chain.scattered > LARGE or (at < n).any() and not (lacks | (np.arange(n) < at[:, None])).all():
+            return None
+        least = int(at.min())
+        kept = self.below.of(least + 1, draws = True) if least < n else None
+        if kept is None or not self.below.draws():
+            return None
+        # what stands above the first missing variables, rows of one length together: these go on from the last call's where all are
+        starts = torch.empty(B, max(level[5] for level in self.chain._levels), device = self.backend.device)
+        columns = np.full(B, -1, dtype = np.int64)
+        for p in np.unique(at[at < n]).tolist():
+            rows = np.nonzero(at == p)[0]
+            walk = self if rows.size == B else Walk(self.backend, self.chain)
+            if walk is not self:
+                walk.below = self.below
+            if walk.ask(data[torch.from_numpy(rows)], p, False, "fp32", whole = False) is None:
+                return None
+            above = walk.walk.outside
+            starts[torch.from_numpy(rows).to(starts.device), :above.size(1)] = above
+            columns[rows] = walk.walk.columns()
+        mars, offset, _, _ = kept
+        return self.below.sweep.draw(data.contiguous(), missing, wanted, each, key, mask_id, starts, columns.tolist(), mars, offset.tolist())

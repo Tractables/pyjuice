@@ -200,7 +200,7 @@ def test_token_tables_made_on_the_way(bf16, precision, dtype, monkeypatch):
     """A first question that has a token table made: the table is the parameters by token, whether they are read some rows at a time or all at once, and the answers are the same."""
     V, dfa, calls = 80, random_automaton(80, 7, 40, 3, dead = 0.2), []
     copy = set_masses.SetMasses.__call__
-    monkeypatch.setattr(set_masses.SetMasses, "__call__", lambda self, params, copies = None: (calls.append(sorted(copies or ())), copy(self, params, copies))[1])
+    monkeypatch.setattr(set_masses.SetMasses, "__call__", lambda self, params, copies = None, *more: (calls.append(sorted(copies or ())), copy(self, params, copies, *more))[1])
     for chain, tables in ((Plain([256] * 4, V, seed = 1), [0]), (Plain([192, 256, 256], V, tied = False, seed = 2), [0, 1, 2] if bf16 is True else [])):
         cc, x, missing, seen = jc.compile(dfa, chain.pc), torch.zeros(2, chain.n, dtype = torch.long), torch.ones(2, chain.n, dtype = torch.bool), []
         for turn in (0, 64):

@@ -83,7 +83,7 @@ class SetMasses:
     The table of a circuit's input nodes under an automaton (``sets``: its :class:`ClassSets`; ``classes``: its :class:`~pyjuice.constraints.distributions.TokenClasses`; ``score``: the circuit's
     :class:`~.tables.ScoreTables`; ``firsts``: every input layer's first row of the class masses, :meth:`~..state.State.class_mass_rows`), made anew from the parameters by every call.
 
-    :ivar rows_of: the rows of every group of variables in the table, int64 on the device
+    :ivar rows_of: the rows of every group of variables in the table, int64 on the device; ``starts``: the first of each, on the host
     """
 
     def __init__(self, sets: ClassSets, classes, score, firsts: list):
@@ -94,23 +94,43 @@ class SetMasses:
         self.most = int(many.max()), int((chunk_first[:, -1] - chunk_first[:, 0]).max()), *sets.most()
         self.chunks, self.rows, self.groups, self.chunk_first, self.token, self.first, self.slots, self.blocks = one_copy(
             [chunks, np.concatenate(score.rows) - np.repeat(firsts[layer], many), np.stack([layer, start, many, np.zeros_like(many)], 1), chunk_first, sets.tokens, sets.first, sets.slots, sets.blocks], dev)
+        self.starts = start.tolist()
         self.rows_of = list(torch.arange(int(many.sum()), dtype = torch.int64, device = dev).split(many.tolist()))
         self._of_group = list(zip(chunk_first[:, 0].tolist(), chunk_first[:, -1].tolist(), many.tolist()))
         self._turn = rows_at_once(self.V, dev)
+        self._draws, self._told = None, (sets, chunk_first)
 
-    def __call__(self, params: list, copies: Optional[dict] = None) -> torch.Tensor:
+    def draws(self) -> tuple:
+        """What a draw goes by from a set of classes to a token (``DrawTokens`` of ``kernels/c/draws.cuh``), made when first asked for: ``(ptr, slots, alone, tiles, classes, supers, by_group)``, int32 on the
+        device -- the classes of every list, the only tokens, the tokens by class; by group of variables and stored class {its first chunk among the group's, its first super, its first tile, how many tiles}; the
+        supers {the first chunk, how many}: :data:`TILES` chunks each of every class that has more than 32 --, and of every group {its first chunk, how many, its first super, how many}, a list."""
+        if self._draws is None:
+            sets, first = self._told
+            classes, supers, many = _supers(first, sets.tile, sets.tiles, TILES)
+            ptr, slots, classes, supers = one_copy([sets.steps[2], sets.steps[3], classes, supers], self.token.device)
+            self._draws = ptr, slots, self.token, self.tokens, classes, supers, many.tolist()
+        return self._draws
+
+    def sums(self, params: list) -> torch.Tensor:
+        """Those over every chunk of a class's tokens, fp32 [chunks, rows of the largest group], 2^64 times as large: a draw goes by them from a class to a token."""
+        part = torch.empty(self.chunks.size(0), self.most[0], dtype = torch.float32, device = self.chunks.device)
+        get_class_weights_module().set_masses_tokens(params, self.chunks, self.rows, self.tokens, part, self.V, 0, self.most[0])
+        return part
+
+    def __call__(self, params: list, copies: Optional[dict] = None, parts: Optional[list] = None) -> torch.Tensor:
         """
         fp32 [rows, columns], natural logs, under the input layers' parameters ``params``. ``copies``: {group of variables: what else reads the parameters of its rows ``a .. b - 1``, called as ``(a, b)`` for all
-        of them, some at a time, each time right after these kernels read them}.
+        of them, some at a time, each time right after these kernels read them}. ``parts``: a list that gets the :meth:`sums` they are made of.
         """
         mod, most, done = get_class_weights_module(), self.most[0], 0
-        part = torch.empty(self.chunks.size(0), most, dtype = torch.float32, device = self.chunks.device)
+        part = torch.empty(self.chunks.size(0), most, dtype = torch.float32, device = self.chunks.device) if copies else self.sums(params)
+        if parts is not None:
+            parts.append(part)
 
         def tokens(first: int, end: int, a: int, rows: int):
             if end > first:
                 mod.set_masses_tokens(params, self.chunks[first:end], self.rows, self.tokens, part[first:end], self.V, a, rows)
         if not copies:                                                  # (one launch for all: nothing to cut)
-            mod.set_masses_tokens(params, self.chunks, self.rows, self.tokens, part, self.V, 0, most)
             done = self.chunks.size(0)
         for g in sorted(copies or ()):
             first, end, rows = self._of_group[g]
@@ -230,3 +250,25 @@ def _chunks(need, tile, tiles, start, many, layer, most):
                     total += 1
         first[g, stored] = total
     return out, first
+
+
+@njit(cache = True)
+def _supers(first, tile, tiles, most):
+    """``(classes, supers, by_group)`` of :meth:`SetMasses.draws` (``first`` [groups, stored + 1]: a group's chunks by class; ``tile``, ``tiles``: a class's tiles): of more than 32 chunks, ``most`` at a time."""
+    groups, stored = first.shape[0], first.shape[1] - 1
+    classes, by_group, total = np.zeros((groups, stored, 4), dtype = np.int32), np.zeros((groups, 4), dtype = np.int64), 0
+    for g in range(groups):
+        for c in range(stored):
+            many = first[g, c + 1] - first[g, c]
+            total += (many + most - 1) // most if many > 32 else 0
+    supers, total = np.zeros((max(total, 1), 2), dtype = np.int32), 0
+    for g in range(groups):
+        begun = total
+        for c in range(stored):
+            at, many = first[g, c] - first[g, 0], first[g, c + 1] - first[g, c]
+            classes[g, c, 0], classes[g, c, 1], classes[g, c, 2], classes[g, c, 3] = at, total - begun, tile[c], tiles[c]
+            for i in range(0, many if many > 32 else 0, most):
+                supers[total, 0], supers[total, 1] = at + i, min(most, many - i)
+                total += 1
+        by_group[g, 0], by_group[g, 1], by_group[g, 2], by_group[g, 3] = first[g, 0], first[g, stored] - first[g, 0], begun, total - begun
+    return classes, supers, by_group

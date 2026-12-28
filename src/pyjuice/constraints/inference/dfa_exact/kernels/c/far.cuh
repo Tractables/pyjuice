@@ -106,6 +106,8 @@ struct States : Columns {
 
 struct Far : Sweep {
     std::shared_ptr<const States> t; std::array<int64_t, 3> cut_as{0, 0, 0};                            // (of the last launch, for tests: a step's rows and outputs, the CTAs)
+    torch::Tensor draw(const torch::Tensor& data, const torch::Tensor& missing, const torch::Tensor& wanted, int64_t each, uint64_t key, int64_t mask, const torch::Tensor& starts, const std::vector<int>& columns, const torch::Tensor& values1,
+                       const std::vector<int64_t>& at);
     // What is below the levels `low` .. n - 1 (`low` 1: and p(the constraint), at the end): {the values, where a level's begin [n]}; or none: they take more than `room` bytes, or a CTA has no room for a step
     std::optional<std::pair<torch::Tensor, std::vector<int64_t>>> make(int low) {
         const Chain& h = *c; const int n = h.n; std::vector<int64_t> at(n, 0); int64_t size = 0; int K = 4;
@@ -146,5 +148,36 @@ struct Far : Sweep {
         return std::make_pair(values, at);
     }
 };
+
+#if !PJ_CIRCUITS
+// As `Sweep::draw`, of rows that observe nothing behind their first missing variable: what stands above that, log2 [rows][latents], and the row of its column (-1: none) are `starts` and `columns`; `values`, `at`: `make`'s,
+// from the level behind the first of these variables on
+torch::Tensor Far::draw(const torch::Tensor& data, const torch::Tensor& missing, const torch::Tensor& wanted, int64_t each, uint64_t key, int64_t mask, const torch::Tensor& starts, const std::vector<int>& columns, const torch::Tensor& values1,
+                        const std::vector<int64_t>& at) {
+    const int n = c->n; const int64_t B = data.size(0); const Chain& h = *c; const States& f = *t; int K = 4;
+    for (const Level& v : h.levels) K = std::max(K, v.N);
+    const DrawnRows r(missing, wanted, B, n); const DrawKernels kernels = draw_kernels<STATES>(K);
+    TORCH_CHECK(kernels.walk && (int64_t)columns.size() == B && starts.dim() == 2 && starts.size(0) == B && starts.is_contiguous(), "a draw's starts");
+    c10::cuda::CUDAGuard guard(theta.device());
+    Drawer& d = drawing();
+    TORCH_CHECK(d.tokens.ptr, "a draw: the tokens of the automaton's classes");
+    if (!d.pool.defined()) {                                             // (how many steps the states of a level have: about as many as all)
+        std::vector<int64_t> ways; for (int l = 0; l < n; l++) ways.push_back((double)f.width[l] * f.d_next.numel() / f.S);
+        d.begin(std::vector<int>(f.list_at.begin(), f.list_at.end()), std::move(ways), kernels.bytes, theta.options());
+    }
+    std::vector<DrawLevel> levels(n + 1, DrawLevel{}); std::vector<DrawMore> more(n, DrawMore{}); std::vector<DrawRow> rows(B); const float* const all = values1.const_data_ptr<float>(); const int64_t* const tokens = data.const_data_ptr<int64_t>();
+    TORCH_CHECK(data.device().is_cpu() && data.scalar_type() == torch::kLong && data.is_contiguous(), "a draw's rows");
+    for (int l = r.least; l < n; l++) {
+        const Level& v = h.levels[l];
+        levels[l] = {l > r.least ? matrix(l, false) : nullptr, v.N, d.base[l]};
+        more[l] = {masses_of(l), l + 1 < n ? all + at[l + 1] : nullptr, rd<float>(probs[v.layer]) + v.at, v.step, (int)f.list_at[l], (l + 1) * f.words, v.N, l + 1 == n};
+    }
+    std::vector<int64_t> x(B * n);
+    for (int64_t k = 0; k < B * n; k++) x[k] = r.lacks[k] ? -1 : tokens[k] < 0 ? tokens[k] + h.V : tokens[k];
+    for (int64_t b = 0; b < B; b++) rows[b] = {starts.const_data_ptr<float>() + b * starts.size(1), r.from[b], r.to[b], r.to[b] < 0 ? -1 : columns[b], 0, 0};
+    DrawArgs A{}; A.first = rd<int>(f.d_first); A.next = rd<int>(f.d_next); A.sets = reinterpret_cast<const unsigned short*>(rd<int16_t>(f.d_set)); A.marks = f.marks_of(0); A.list = rd<int>(f.d_list); A.key = key; A.mask = mask; A.each = (int)each;
+    return d.draw(kernels, A, h, levels, more, rows, {}, r.told(x), group, f32());
+}
+#endif
 
 }  // namespace

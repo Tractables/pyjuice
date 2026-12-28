@@ -59,6 +59,7 @@ from ..kernels.live import Liveness
 from . import chain, prefix
 from .conditional import check, conditional, host_mask
 from .marginal import marginal
+from .sample import Strings
 
 
 @njit(cache = True)
@@ -172,6 +173,7 @@ class DFAExactDecoder(Decoder):
         self._aranges = {}                          # batch size -> its rows' identity parents (see `_identity`)
         self._walk = None                           # a plain chain's prefixes, as far as its queries came (`_along_chain`)
         self._sweep = None                          # ... and what is kept for its other questions
+        self._strings = Strings(cc.backend, memory_budget)              # ... and what draws its samples, by these two
         self._passes = True                         # whether the passes over the layers answered the last call
 
     def __enter__(self) -> "DFAExactDecoder":
@@ -309,6 +311,20 @@ class DFAExactDecoder(Decoder):
                 raise
         report.clear()                                  # (out of the handler: the old rows are gone with the traceback)
         return call(None, None, report), None, None
+
+    def _sample(self, data: torch.Tensor, missing: torch.Tensor, targets: Optional[torch.Tensor], each: int, mask_id: int,
+                precision: str = "bf16", storage: str = "auto", external = None) -> torch.Tensor:
+        be = self.cc.backend
+        check(be, data, precision, storage)
+        if external is None:
+            strings = self._strings
+            strings.sweep, strings.walk = self._sweep, self._walk
+            out = strings.draw(data, missing, missing if targets is None else missing & targets.cpu(), each, mask_id)
+            self._sweep, self._walk = strings.sweep, strings.walk
+            if out is not None:
+                return out
+        options = {} if external is None else dict(external = external)
+        return super()._sample(data, missing, targets, each, mask_id, precision = precision, storage = storage, **options)
 
     # ---------------------------------------------------------------------------------------------
 

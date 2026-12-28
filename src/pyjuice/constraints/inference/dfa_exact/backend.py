@@ -417,6 +417,21 @@ class DFAExactBackend(Backend):
                            return_log_marginal = return_log_marginal, candidates = candidates, storage = storage,
                            external = external)
 
+    def sample(self, data: torch.Tensor, missing_mask: torch.Tensor, targets: Optional[torch.Tensor] = None, each: int = 1,
+               mask_id: int = -1, precision: str = "bf16", storage: str = "auto") -> torch.Tensor:
+        """
+        ``each`` strings of every row of the evidence from ``p(x | e, C)`` (see
+        :meth:`~pyjuice.constraints.ConstrainedCircuit.sample`), int64 [B * each, n]: of a plain chain by kernels of their own
+        (:mod:`.queries.sample`), else one variable after the other from its conditional.
+
+        :param precision: of these conditionals (see :meth:`conditional`); the kernels' numbers are fp32
+        :param storage: as :meth:`conditional`'s
+        """
+        from .queries.sample import sample
+        wanted = missing_mask if targets is None else missing_mask & targets.to(missing_mask.device)
+        out = sample(self, data, missing_mask, wanted, each, mask_id, precision, storage)
+        return super().sample(data, missing_mask, targets, each, mask_id, precision = precision, storage = storage) if out is None else out
+
     def decoder(self, cc, **options):
         """A decoding session over ``cc`` whose queries reuse what the previous one computed where the evidence did
         not change it (:class:`~.queries.decoder.DFAExactDecoder`)."""
