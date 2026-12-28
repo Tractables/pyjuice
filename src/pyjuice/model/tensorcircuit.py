@@ -696,7 +696,10 @@ class TensorCircuit(_BuildMixin, _CudaGraphsMixin, _ExternalParamsMixin, _ChildM
             pf = getattr(layer, "param_flows", None)
             if compute_param_flows and pf is not None and pf.numel() > 0:
                 continue
-            if any(cond(layer, kwargs) for _, cond, _ in getattr(layer.dist, "post_bp_fns", ())):
+            # (asked as the layer's own backward asks them: with the distribution's options among the keywords)
+            asked = dict(kwargs)
+            layer.dist.set_custom_kernel_kwargs(asked)
+            if any(cond(layer, asked) for _, cond, _ in getattr(layer.dist, "post_bp_fns", ())):
                 continue
             out.append(idx)
         return frozenset(out)
