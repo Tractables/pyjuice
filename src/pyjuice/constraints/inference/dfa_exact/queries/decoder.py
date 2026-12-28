@@ -59,7 +59,7 @@ from ..kernels.live import Liveness
 from . import chain, prefix
 from .conditional import check, conditional, host_mask
 from .marginal import marginal
-from .sample import Strings
+from .sample import Strings, by_slots
 
 
 @njit(cache = True)
@@ -317,11 +317,16 @@ class DFAExactDecoder(Decoder):
                 precision: str = "bf16", storage: str = "auto", external = None) -> torch.Tensor:
         be = self.cc.backend
         check(be, data, precision, storage)
-        gates = getattr(external, "gates", None)
-        if external is None or gates is not None and not external.layers and external.batch in (1, data.size(0)):
+        gates, wanted = getattr(external, "gates", None), missing if targets is None else missing & targets.cpu()
+        session = external if isinstance(external, chain.Session) else be.chain.plain() if external is None and be.chain is not None else None
+        if session is not None:
+            out = by_slots(session, data, missing, wanted, each, mask_id)
+            if out is not None:
+                return out
+        elif external is None or gates is not None and not external.layers and external.batch in (1, data.size(0)):
             strings = self._strings
             strings.sweep, strings.walk = self._sweep, self._walk
-            out = strings.draw(data, missing, missing if targets is None else missing & targets.cpu(), each, mask_id, gates)
+            out = strings.draw(data, missing, wanted, each, mask_id, gates)
             self._sweep, self._walk = strings.sweep, strings.walk
             if out is not None:
                 return out
