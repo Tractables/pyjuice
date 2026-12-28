@@ -117,8 +117,9 @@ __global__ void softevi_rows_epilogue_kernel(const float* __restrict__ params, f
     const long lat = nids[n];
     const long obs = data[vid * batch_size + b];
 
+    // (z = 0, a node with no mass on the evidence's tokens: every token of probability 0)
     const float z = Z[(lvid * batch_size + b) * num_latents + lat];
-    node_mars[(long)(n + node_offset) * batch_size + b] =
+    node_mars[(long)(n + node_offset) * batch_size + b] = z == 0.0f ? -INFINITY :
         __logf(__ldg(params + s_pids[n] + obs)) + log_ex_p[lvid * batch_size + b] - (__logf(z) - ROWS_LOG_SCALE);
 }
 

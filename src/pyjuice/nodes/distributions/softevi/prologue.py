@@ -69,11 +69,16 @@ def _bk_dense_prologue_obs_kernel(params_ptr, param_flows_ptr, node_flows_ptr, n
     else:
         log_nflows = nflows.log()
 
+    # Nodes of value 0 (the observed token no candidate, of weight 0, or without mass there) add nothing: as in
+    # `kernels.bk_softevi_kernel`, their `logZ` would be log 0 - log 0
+    has_value = mask_bn_ev & (nmars != -float("inf"))
+    nflows = tl.where(has_value, nflows, 0.0)
+
     data = tl.load(data_ptr + vid * batch_size + offsets_b, mask = mask_b, other = 0)
 
     # Observed-category flow (phase 0)
     if update_pflows:
-        tl.atomic_add(param_flows_ptr + s_pfids[None,:] + data[:,None], nflows, mask = mask_bn_ev)
+        tl.atomic_add(param_flows_ptr + s_pfids[None,:] + data[:,None], nflows, mask = has_value)
 
     # The observed token's candidate, and the numerator half of the external gradient onto it
     kstar = tl.load(kstar_ptr + offsets_b * ext_num_vars + lvid, mask = mask_b, other = -1)
@@ -87,9 +92,7 @@ def _bk_dense_prologue_obs_kernel(params_ptr, param_flows_ptr, node_flows_ptr, n
     log_in_p = tl.load(params_ptr + s_pids[None,:] + data[:,None], mask = mask_bn, other = 0.0).log()
     logZ = log_in_p + log_ex_p[:,None] - nmars
 
-    ratio = tl.exp(log_nflows - logZ)
-    if missing_mask_mode > 0:
-        ratio = tl.where(mask_bn_ev, ratio, 0.0)
+    ratio = tl.where(has_value, tl.exp(log_nflows - logZ), 0.0)
     tl.store(ratio_ptr + (lvid * batch_size + offsets_b)[:,None] * num_latents + nids[None,:], ratio, mask = mask_bn)
 
 

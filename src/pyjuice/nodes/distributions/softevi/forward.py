@@ -528,8 +528,8 @@ def _fw_gemm_applicable(layer, kwargs):
     # `missing_mask` matches the Triton path to 1.5e-07 relative. Do not re-add the guard believing it
     # protects something; if a real one is ever needed it has to read the named argument.
     num_cats = getattr(layer.dist, "num_cats", None)
-    if num_cats is None or num_cats < _GEMM_MIN_CATS:
-        return False
+    if num_cats is None or min(num_cats, kwargs["categorical_evidence_logp"].size(2)) < _GEMM_MIN_CATS:
+        return False                                     # (the columns the product reads: evidence may cover fewer)
     # `get_signature` excludes num_cats, so one layer can mix them; the table view would be wrong.
     for ns in layer.nodes:
         if getattr(ns.dist, "num_cats", num_cats) != num_cats:
@@ -590,7 +590,8 @@ def _fw_dense_gemm(layer, kwargs, kw):
     import torch as _torch
 
     num_cats = layer.dist.num_cats
-    evi = kwargs["categorical_evidence_logp"]                    # [B, ext_num_vars, num_cats]
+    evi = kwargs["categorical_evidence_logp"]                    # [B, ext_num_vars, K]: the first K categories
+    K = evi.size(2)
     batch_size = kw["batch_size"]
     # Addressed `data_ptr + vid * batch_size + b`, i.e. [num_vars, B], but it arrives FLAT.
     data = kw["data_ptr"]
@@ -620,14 +621,15 @@ def _fw_dense_gemm(layer, kwargs, kw):
     # `.expand(B, -1, -1)` has batch stride 0. A caller that materialises it with `.contiguous()`
     # loses the signal and simply gets the general path -- correct either way, just slower.
     bcast = (batch_size == 1) or (evi.stride(0) == 0)
-    e = evi[0] if bcast else evi.reshape(batch_size * n_ext, num_cats)
-    m = e.max(dim = -1, keepdim = True).values
+    e = evi[0] if bcast else evi.reshape(batch_size * n_ext, K)
+    # (never below the least float, as `common._log_scale`: a variable none of whose tokens has weight gets -inf, not NaN)
+    m = e.max(dim = -1, keepdim = True).values.clamp_(min = _torch.finfo(e.dtype).min)
     # `Pm @ ...` and NOT `... @ Pm.t()`: measured 1.4x faster and the orientation that sits on the
     # memory roofline, because it walks `params` in its natural row-major order.
     El = _torch.exp(e - m)
     if Pm.dtype != El.dtype:
         El = El.to(Pm.dtype)                                     # bf16 table -> bf16 operand
-    logZ = _torch.log((Pm @ El.t()).float()) + m.t()             # accumulate/log in fp32 regardless
+    logZ = _torch.log((Pm[:, :K] @ El.t()).float()) + m.t()      # accumulate/log in fp32 regardless
 
     bstep = 0 if bcast else n_ext
     bcol = _torch.arange(batch_size, device = evi.device)[None, :] * bstep
@@ -637,14 +639,18 @@ def _fw_dense_gemm(layer, kwargs, kw):
     # ---- observed half: two gathers, no intermediate ----
     tok = data[vids, :]                                          # [num_nodes, B]
     vexp = lvids[:, None].expand(-1, batch_size)
+    # (a token past the evidence's K has no weight; `K < num_cats` is known on the host, so the full evidence pays nothing)
+    at = tok if K == num_cats else tok.clamp(0, K - 1)
     if bcast:
         # Index the SINGLE row, never the expanded batch axis. Advanced-indexing a stride-0 tensor
         # makes PyTorch materialise it first -- 550 MB at batch 34 on this circuit, and it turned a
         # 1.3 ms call into 90 ms. Found only by driving the real `_pc_group_deps`, not the harness.
-        lp = evi[0][vexp, tok]                                   # [num_nodes, B]
+        lp = evi[0][vexp, at]                                    # [num_nodes, B]
     else:
         bidx = _torch.arange(batch_size, device = evi.device)[None, :].expand(tok.size(0), batch_size)
-        lp = evi[bidx, vexp, tok]                                # evidence at the token
+        lp = evi[bidx, vexp, at]                                 # evidence at the token
+    if K < num_cats:
+        lp = _torch.where(tok == at, lp, -float("inf"))
     inp = _torch.log(params[rows[:, None] * num_cats + tok])     # emission at the token
 
     out = _torch.where(vmask.t()[lvids], lp + inp, marg)

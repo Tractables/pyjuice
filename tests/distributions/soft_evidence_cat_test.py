@@ -1155,6 +1155,39 @@ def test_soft_evidence_categorical_value_mask_no_slowdown():
         f"({min(plain_ts)*1e6:.1f}us vs {min(mask_ts)*1e6:.1f}us)"
 
 
+@pytest.mark.parametrize("with_ids", [False, True])
+@pytest.mark.parametrize("dual_flow", [False, True])
+def test_soft_evidence_categorical_differentiable(dual_flow, with_ids):
+    """`pc(..., differentiable = True)` on a plain leaf: autograd's gradient in the evidence is the one `pc.backward` writes.
+    (It raised a KeyError: which leaves the backward has to serve was asked without the leaf's own options.)"""
+    device = torch.device("cuda:0")
+    batch_size, num_vars, num_cats, k = 6, 4, 300, 32
+
+    nis = [juice.inputs(v, num_nodes = 8, dist = dists.SoftEvidenceCategorical(num_cats = num_cats, _dual_flow_backward = dual_flow)) for v in range(num_vars)]
+    ns = juice.summate(juice.multiply(*nis), num_nodes = 1)
+    ns.init_parameters(perturbation = 2.0)
+    pc = juice.compile(ns).to(device)
+
+    if with_ids:
+        ids = torch.rand([batch_size, num_vars, num_cats], device = device).argsort(dim = 2)[:,:,:k].contiguous()
+        data, kwargs = ids[:,:,3].contiguous(), dict(soft_evidence_cat_ids = ids)
+    else:
+        data, kwargs = torch.randint(0, num_cats, [batch_size, num_vars], device = device), dict()
+    logp = torch.randn([batch_size, num_vars, k if with_ids else num_cats], device = device)
+
+    grad = torch.zeros_like(logp)
+    lls = pc(data, categorical_evidence_logp = logp, **kwargs).clone()
+    pc.backward(data, allow_modify_flows = False, logspace_flows = True, categorical_evidence_logp = logp,
+                categorical_evidence_logp_grad = grad, **kwargs)
+
+    leaf = logp.clone().requires_grad_(True)
+    diff_lls = pc(data, categorical_evidence_logp = leaf, differentiable = True, **kwargs)
+    diff_lls.sum().backward()
+
+    assert torch.equal(diff_lls, lls)
+    assert torch.allclose(leaf.grad, grad, atol = 1e-6)
+
+
 if __name__ == "__main__":
     torch.manual_seed(4343442)
     torch.cuda.manual_seed(5434)

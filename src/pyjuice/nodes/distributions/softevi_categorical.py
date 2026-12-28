@@ -31,6 +31,17 @@ class SoftEvidenceCategorical(_KernelsMixin, Distribution):
     """
     A class representing a Categorical distribution that allows external soft evidence.
 
+    A node of parameters `p` under a sample's token weights `w` for its variable is the product of the two,
+    `p(v) w(v) / sum_v p(v) w(v)`. The evidence, `categorical_evidence_logp` `[B, variables, K]`, holds the
+    log-weights
+
+    * of the first `K <= num_cats` tokens; or
+    * with `soft_evidence_cat_ids` `[B, variables, K]`, of the `K` distinct tokens listed there.
+
+    A token without weight -- `-inf`, past the first `K`, or not listed -- has probability 0: observed, it makes the
+    sample's log-likelihood `-inf`, and such a sample adds nothing to the parameter flows and to
+    `categorical_evidence_logp_grad`. The tokens drawn are those that have weight.
+
     :note: with top-k soft evidence (i.e. when `soft_evidence_cat_ids` is supplied) the forward is bound
            by the `params` gather addressed through `cat_ids`, so the candidate ORDER dominates its cost:
            4.3x on the CoDD/latent training config, 1.67x on the CoDD decode config, for a ~0.05 ms sort.
@@ -231,8 +242,8 @@ class SoftEvidenceCategorical(_KernelsMixin, Distribution):
 
     def preprocess_fw_kwargs(self, layer, kwargs):
         """
-        Sort top-k soft evidence by category id, which the forward is bound by -- see
-        :func:`sort_soft_evidence_candidates` for why, and for the guarantee that it is a no-op.
+        Check that the evidence covers the layer's variables; and sort top-k soft evidence by category id, which the
+        forward is bound by -- see :func:`sort_soft_evidence_candidates` for why, and for the guarantee that it is a no-op.
 
         FORWARD ONLY, and deliberately so. `node_mars` is a log-sum over the candidate axis, so the
         forward cannot observe the order; the backward's `categorical_evidence_logp_grad` is indexed BY
@@ -243,11 +254,15 @@ class SoftEvidenceCategorical(_KernelsMixin, Distribution):
         Disable per call with `sort_soft_evidence = False`, per circuit with the constructor argument,
         or process-wide with `PYJUICE_SOFTEVI_SORT=0`.
         """
+        lp, common = kwargs.get("categorical_evidence_logp"), kwargs.get("_fw_launch_common")
+        if lp is not None and lp.size(1) < layer.layer_var_list.numel():
+            # (the kernels would read the next sample's rows for the variables it lacks)
+            raise ValueError(f"`categorical_evidence_logp` has weights for {lp.size(1)} variables, but the layer defines "
+                             f"{layer.layer_var_list.numel()}.")
         if kwargs.get("soft_evidence_cat_ids", None) is None:
             return
         # (the evidence a sample each: one of the rows' batch -- `external_params_rows` -- is read through the map by a
         # parameterization of the layer that takes it, `LowRank(top_k)`, and never by these kernels)
-        lp, common = kwargs.get("categorical_evidence_logp"), kwargs.get("_fw_launch_common")
         if lp is not None and common is not None and lp.size(0) != common["batch_size"]:
             raise ValueError(f"`categorical_evidence_logp` has {lp.size(0)} rows for {common['batch_size']} samples: "
                              f"evidence of the rows' batch (`external_params_rows`) is read by a layer whose "

@@ -716,6 +716,35 @@ def test_external_categorical_dist_bk_ext_grad_w_mask():
         assert torch.all(torch.abs(external_categorical_logps_grad[:8,v,:] - my_external_categorical_logps_grad[:8,:]) < 1e-5)
 
 
+@pytest.mark.parametrize("logspace_flows", [False, True])
+@pytest.mark.parametrize("batch_size", [1, 3, 5, 8, 13])
+def test_external_categorical_dist_flows_any_batch_size(batch_size, logspace_flows):
+    """The parameter flows of "normalizing_constant", sum_b p(c) w_b(c) / Z_b. (With log-space flows, every sample a batch
+    falls short of a power of two came in with a flow of ONE.)"""
+    device = torch.device("cuda:0")
+    num_vars, num_cats = 3, 100
+
+    nis = [inputs(v, num_nodes = 1, dist = dists.ExternProductCategorical(num_cats = num_cats)) for v in range(num_vars)]
+    ns = summate(multiply(*nis), num_nodes = 1)
+    ns.init_parameters(perturbation = 2.0)
+    pc = juice.compile(ns).to(device)
+    layer = pc.input_layer_group[0]
+
+    data = torch.zeros([batch_size, num_vars], dtype = torch.long, device = device)
+    logps = torch.randn([batch_size, num_vars, num_cats], device = device)
+    kwargs = dict(external_categorical_logps = logps, extern_product_categorical_mode = "normalizing_constant")
+
+    pc.init_param_flows(flows_memory = 0.0)
+    pc(data, **kwargs)
+    pc.backward(data, allow_modify_flows = False, logspace_flows = logspace_flows, **kwargs)
+
+    cats = torch.arange(num_cats, device = device)
+    for n in range(num_vars):
+        params = layer.params[layer.s_pids.view(-1)[n] + cats]
+        want = torch.softmax(params.log()[None,:] + logps[:,layer.vids[n,0],:], dim = 1).sum(dim = 0)
+        assert torch.allclose(layer.param_flows[layer.s_pfids.view(-1)[n] + cats], want, atol = 1e-5)
+
+
 if __name__ == "__main__":
     test_external_categorical_dist_fw()
     test_external_categorical_dist_fw_dim2()

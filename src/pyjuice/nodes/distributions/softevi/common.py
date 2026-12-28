@@ -1,8 +1,8 @@
 """
 What the :mod:`pyjuice.nodes.distributions.softevi` modules share: ``tlmath``; the identity key a step's evidence is
 cached under (:func:`_evidence_cache_key` -- not a data pointer); a layer's nodes as emission rows; the float32 scratch
-the external evidence gradient accumulates into; and the Triton test of a marginalized slot
-(:func:`_missing_slot_mask`).
+the external evidence gradient accumulates into; and, for the Triton kernels, the scale of a log-sum-exp
+(:func:`_log_scale`) and the test of a marginalized slot (:func:`_missing_slot_mask`).
 """
 
 from __future__ import annotations
@@ -88,6 +88,19 @@ def _grad_scratch(layer, grad):
         buf = torch.zeros(grad.shape, dtype = torch.float32, device = grad.device)
         layer._grad_f32_buf = buf
     return buf
+
+
+@triton.jit
+def _log_scale(log_terms, axis: tl.constexpr):
+    """The largest of `log_terms` along `axis`: what a log-sum-exp subtracts before it leaves log space -- never less than
+    the least float. Where every term is -inf (tokens without weight, nodes without flow) the maximum is -inf, and
+    -inf - -inf a NaN that `tl.maximum` / `tl.minimum` then drop: a tile of such tokens DOUBLED the running sum they were
+    added to (ln 2 a tile, silently). Against the least float the terms are exp(-inf) = 0, as they should be; one
+    instruction, and nothing changes where some term is finite."""
+    scale = tl.max(log_terms, axis = axis)
+    if scale.dtype == tl.float16:                              # (-3e38 would take the evidence's half precision to single)
+        return tl.maximum(scale, -65504.0)
+    return tl.maximum(scale, -3e38)
 
 
 @triton.jit
