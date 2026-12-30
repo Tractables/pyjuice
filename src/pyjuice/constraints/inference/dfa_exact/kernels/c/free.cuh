@@ -117,10 +117,10 @@ struct Free {
         if (!moves) return;
         const int rows = i ? u.here : u.there, width = i ? u.outputs : u.inputs, was = (i + 1) & 1, units = k0 < width ? rows << lj : 0; const int* const order = sO + was * w4; const float* const bound = sH + was * w4;
         const int parts = i ? min(A.a, (u.inputs + A.I - 1) / A.I) : 1;                                                                       // (a sum of fewer inputs than another has fewer)
-        int t[2][FREE_PARTS], peak[2]; const int* const tops = A.tops + was * A.a * A.W;                                                       // (asked for with the first of the values)
+        int t[2][FREE_PARTS], less[2], peak[2]; const int* const tops = A.tops + was * A.a * A.W;                                             // (asked for with the first of the values; less: whether a column has lost terms)
 #pragma unroll
         for (int j = 0; j < 2; j++) {
-            const int c = tid + j * NT; peak[j] = i < A.count && c < A.sets ? peaks_of(v)[c] : 0;
+            const int c = tid + j * NT; peak[j] = i < A.count && c < A.sets ? peaks_of(v)[c] : 0; less[j] = i && c < rows ? A.lost[was * A.W + c] : 0;
 #pragma unroll
             for (int p = 0; p < FREE_PARTS; p++) t[j][p] = c < rows ? i ? p < A.a ? tops[p * A.W + c] : 0 : p ? 0 : A.given[c] : 0;
         }
@@ -147,20 +147,21 @@ struct Free {
             }
             store4(sB + 4 * ((q << lj) + (x & (jq - 1))), z[0]);
         }
-        auto top = [&](const int (&t)[FREE_PARTS], int c) {
+        // (the most that a column's values can be, for the next inputs' bounds: what the parts of its sums are, and, where terms were lost, what these can have been, 2^14 of them, each under 2^100 2^-126)
+        auto top = [&](const int (&t)[FREE_PARTS], int less, int c) {
             if (!i) return fmaxf(LOW, unordered(t[0]));
-            float y = 0.f;
+            float y = less ? 0x1p-11f : 0.f;
 #pragma unroll
             for (int p = 0; p < FREE_PARTS; p++) y += __int_as_float(t[p]);
             return y > 0.f ? lg(y) - UP1 + bound[c] : LOW;
         };
 #pragma unroll
-        for (int j = 0; j < 2; j++) { const int c = tid + j * NT; if (c < rows) sN[i ? order[c] : c] = top(t[j], c); if (i < A.count && c < A.sets) sQ[c] = unordered(peak[j]); }
+        for (int j = 0; j < 2; j++) { const int c = tid + j * NT; if (c < rows) sN[i ? order[c] : c] = top(t[j], less[j], c); if (i < A.count && c < A.sets) sQ[c] = unordered(peak[j]); }
         for (int c = tid + 2 * NT; c < rows; c += NT) {
-            int t1[FREE_PARTS];
+            int t1[FREE_PARTS]; const int less1 = i ? A.lost[was * A.W + c] : 0;
 #pragma unroll
             for (int p = 0; p < FREE_PARTS; p++) t1[p] = i ? p < A.a ? tops[p * A.W + c] : 0 : p ? 0 : A.given[c];
-            sN[i ? order[c] : c] = top(t1, c);
+            sN[i ? order[c] : c] = top(t1, less1, c);
         }
         if (i < A.count) for (int c = tid + 2 * NT; c < A.sets; c += NT) sQ[c] = unordered(peaks_of(v)[c]);
     }

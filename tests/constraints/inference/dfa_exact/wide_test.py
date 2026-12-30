@@ -10,7 +10,7 @@ from pyjuice.constraints.inference.dfa_exact.queries import prefix
 
 from .prefix_test import DEV, Plain, random_automaton, strings
 from .sweep_test import (Truth, ask, questions, test_a_few_latents_have_it_all, test_a_part_far_behind, test_as_the_passes, test_candidates_of_an_automaton_that_tells_every_token, test_evidence_taken_back,  # noqa: F401
-                         test_exact_zeros, test_improbable_evidence, test_longer_than_a_launch, test_many_columns, test_many_samples, test_random_questions, test_ways_far_apart, two_kinds)
+                         test_exact_zeros, test_improbable_evidence, test_longer_than_a_launch, test_many_columns, test_many_samples, test_random_questions, test_ways_far_apart, two_kinds, behind)
 
 
 OWN = {"test_automata_of_many_states", "test_levels_with_nothing_observed", "test_in_every_order", "test_parameters_that_change", "test_what_the_passes_answer", "test_variables_alike_but_for_where_their_steps_begin", "test_what_is_kept_of_a_sample", "test_what_nobody_has_any_more"}
@@ -81,6 +81,13 @@ def test_levels_far_apart(H, behind):
         out[behind] = True
         return out
     two_kinds(Plain([H] * 5, 8, block = 8, tied = False, seed = 3, perturbation = 1.0), second, 6, 120.0)
+
+
+@pytest.mark.parametrize("H", [64, 512])
+def test_all_of_a_column_far_behind(H, monkeypatch):
+    """... or all of a column's (:func:`.sweep_test.behind`)."""
+    monkeypatch.setattr(prefix, "by_columns", lambda *args: None)
+    behind(H, 7)
 
 
 @pytest.mark.parametrize("zeros, far", [(0.7, False), (0.97, False), (0.9, True)])

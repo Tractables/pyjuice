@@ -239,6 +239,38 @@ def test_a_part_far_behind(behind):
     two_kinds(Plain([256] * 5, 8, block = 16, tied = False, seed = 3, perturbation = 1.0), second, 6, 120.0)
 
 
+@pytest.mark.parametrize("n", [5, 9])
+@pytest.mark.parametrize("H", [64, 256, 512, 1024])
+def test_all_of_a_column_far_behind(H, n):
+    """With nothing observed: every string goes, at one variable, by latents under which all that comes after is less probable than under the others by hundreds of bits: a level's values lie that far below the most that they
+    could be by what is below it and what its tokens weigh."""
+    behind(H, n)
+
+
+def behind(H, n):
+    V, k, chain = 8, 2, Plain([H] * n, 8, block = 8, tied = False, seed = 3, perturbation = 1.0)
+    late = torch.arange(H, device = DEV) % 2 == 1
+    with torch.no_grad():
+        for t, ns in enumerate(chain.sums[1:]):                          # (late latents lead to late ones, by parameters near the least there are, the others to the others)
+            a, b = ns._param_range
+            w = chain.pc.params[a:b].view(ns.num_node_blocks, -1, ns.ch_block_size, ns.block_size)
+            child, node = late.view(w.size(1), w.size(2))[None, :, :, None], late.view(w.size(0), w.size(3))[:, None, None]
+            w *= (child == node) * torch.where(child, 1e-30, 1.0)
+        for leaf in chain.leaves:
+            layer = next(layer for layer in chain.pc.input_layer_group if leaf in layer.nodes)
+            p = layer.params[slice(*leaf._param_range)].view(-1, V)
+            p[late, 4:], p[~late, :4] = 0.0, 0.0
+    delta = torch.full((n + 2, 2), n + 1)                                # (the state: how many tokens came; the k-th is one of the late latents')
+    delta[:n, 0], delta[k + 1:n, 1] = torch.arange(1, n + 1), torch.arange(k + 2, n + 1)
+    dfa, at = jc.DFA(V, (torch.arange(V) >= 4).long(), delta, 0, [n]), torch.arange(n)[None]
+    truth, x = Truth(chain, dfa), torch.zeros(1, n, dtype = torch.long)
+    assert -INF < float(truth(x, at >= 0, [0])[0]) < -69.0 * (n - k - 1)
+    with jc.compile(dfa, chain.pc).decoder(precision = "fp32") as d:
+        for t in range(n):
+            ask(d, truth, x, at >= 0, at == t)
+            assert not d._passes
+
+
 def two_kinds(chain, second, states, gap):
     """Latents of two kinds (``second(N)``: which of ``N`` are of the second) that never turn into each other, the second behind by ``gap`` bits at the root and by 40 more
     a token: in one half of the samples a token that the first lacks comes at the end, or in the middle, and what the second alone makes is all there is."""
