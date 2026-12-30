@@ -697,6 +697,10 @@ def class_support(prog, masses) -> Optional[torch.Tensor]:
     return None if bool(allowed.all()) else allowed
 
 
+#: The most (boundary, column, class) cells that :func:`entry_classes` looks at in a step
+ENTRY_CELLS = 1 << 24
+
+
 def entry_classes(prog):
     """``(key, first)``: every (entry, class) pair of the program's grouped successor lists -- an entry (column,
     successor) and a class leading along it --, by entry: the pair's place in a sample's classes [n, C], ``t * C +
@@ -705,21 +709,23 @@ def entry_classes(prog):
     kept = getattr(prog, "entry_class_pairs", None)
     if kept is None:
         tt, n, W, C, dev = prog.succ, prog.n, prog.W, prog.C, prog.dev
-        tr = prog.layout.transitions(dev)
-        E = tt.num_entries
-        ptr, ptr_h, esucc = tt.entry_ptr.long().view(n, W + 1), tt.entry_ptr.view(n, W + 1).cpu().numpy(), \
-            tt.entry_succ.long()
-        bases = tt.boundary_base.cpu().numpy()
-        keys, es = [], []
-        for t in range(n):                       # a boundary's entries: its (column, successor) pairs, in that order
-            nc = tr.at(t)
-            q, c = torch.nonzero(nc >= 0, as_tuple = True)
-            s = nc[q, c] if t + 1 < n else torch.zeros_like(q)
-            first, last = int(ptr_h[t, 0]), int(ptr_h[t, W])
-            qe = torch.repeat_interleave(torch.arange(W, device = dev), ptr[t, 1:] - ptr[t, :W])
-            e = int(bases[t]) + torch.searchsorted(qe * (W + 1) + esucc[first:last], q * (W + 1) + s)
+        tr, E, one = prog.layout.transitions(dev), tt.num_entries, W + 1
+        rows, _, succ, _ = _successor_maps(prog)
+        entries = (torch.searchsorted(rows, torch.arange(E, device = dev), right = True) - 1) * one + succ     # (every entry's boundary, column and successor, one number: they ascend)
+        keys, es, t0 = [], [], 0
+        while t0 < n:                                                    # some boundaries at once: the host waits for the device at each step
+            t1, w = t0 + 1, tr.width[t0]
+            while t1 < n and (t1 + 1 - t0) * max(w, tr.width[t1]) * C <= ENTRY_CELLS:
+                t1, w = t1 + 1, max(w, tr.width[t1])
+            state, there = tr.state_id[t0:t1, :w].long(), tr.col_of_state[t0 + 1:t1 + 1]
+            to = tr.delta[state.clamp(min = 0)].long()                   # [boundaries, columns, classes]
+            nc = there.reshape(-1)[to.add_(torch.arange(0, there.numel(), there.size(1), device = dev)[:, None, None])].masked_fill_(state[:, :, None] < 0, -1)
+            t, q, c = torch.nonzero(nc >= 0, as_tuple = True)
+            s = torch.where(t + t0 + 1 < n, nc[t, q, c].long(), 0)
+            t = t + t0
             keys.append(t * C + c)
-            es.append(e)
+            es.append(torch.searchsorted(entries, (t * one + q) * one + s))
+            t0 = t1
         e = torch.cat(es) if es else torch.zeros(0, dtype = torch.int64, device = dev)
         key = torch.cat(keys) if keys else e
         order = torch.argsort(e, stable = True)

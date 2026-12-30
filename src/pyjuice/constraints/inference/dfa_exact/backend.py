@@ -18,6 +18,7 @@ from ...structure import PCStructure, _runs, analyze_structure
 from ..base import Backend
 from .compiled.circuit import circuit_rows
 from .compiled.layout import BoundaryLayout, build_layout
+from .compiled.program import circuit_of
 from .compiled.tables import build_pc_tables, buffer_layout
 from .queries import chain as chains
 from .queries import prefix as prefixes
@@ -289,9 +290,8 @@ class DFAExactBackend(Backend):
             self.translation.session_inputs(inputs, self.token_classes.token_class.numel())
         gates = None
         if inputs.get("sum_external_params") is not None:
-            given = inputs.pop("sum_external_params")
-            gates = given.gates(self.program().gate_cells) if isinstance(given, external_params.low_rank.Gates) else \
-                external_params.block_scale.session_inputs(self.pc, self.program().gate_cells, given)
+            given, cells = inputs.pop("sum_external_params"), circuit_of(self).attrs["gate_cells"]                            # (the circuit's own: no session waits for the passes' tables)
+            gates = given.gates(cells) if isinstance(given, external_params.low_rank.Gates) else external_params.block_scale.session_inputs(self.pc, cells, given)
         batches, layers, read, frees = set(), [], set(), []
         variables = np.zeros(self.n, dtype = bool)
         for k, layer in enumerate(self.pc.input_layer_group):
