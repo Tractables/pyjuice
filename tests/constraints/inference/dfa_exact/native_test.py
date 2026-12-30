@@ -13,6 +13,7 @@ import pyjuice.nodes.distributions as dists
 if not torch.cuda.is_available():
     pytest.skip("launches are a GPU's", allow_module_level = True)
 
+from pyjuice.constraints.inference.dfa_exact.compiled import program as P
 from pyjuice.utils import launches
 
 if launches.core() is None:
@@ -182,3 +183,29 @@ def test_a_sessions_own_inputs(kind, storage, inputs, build_pc, by_the_passes, m
     if inputs == "candidates":                                                   # (observed: of the candidates, else nothing is possible)
         calls = [(new, torch.where(miss, x, ids[..., 0].cpu()), miss, ask) for new, x, miss, ask in calls]
     check(cc, calls, monkeypatch, given, storage = storage)
+
+
+@pytest.mark.parametrize("transitions", ["grouped", "entries"])
+@pytest.mark.parametrize("storage", ["dense", "compact"])
+@pytest.mark.parametrize("B", [1, 3])                                      # (of one sample the values with nothing observed are its own, made by the sites of all others)
+@pytest.mark.parametrize("kind", ["hmm", "pd", "hand", "hand_left"])
+def test_nothing_observed_after_something(kind, B, storage, transitions, build_pc, by_the_passes, monkeypatch):
+    """Where the evidence leaves few of the automaton's steps, a pass's sites ask how many (:class:`~.queries.backend.native.AskedLists`); with nothing observed there are no such lists to ask of. Both kinds of
+    question, in turn, each with the bits of its own sites, as often as they come."""
+    monkeypatch.setattr(P, "GROUP_MIN_RATIO", 0 if transitions == "grouped" else 1 << 30)
+    monkeypatch.setattr(P, "ENTRY_LOOP_MAX_LIVE", 2 if transitions == "entries" else 0)
+    n = KINDS[kind]
+    cc = jc.compile(CONSTRAINTS["wide"](), build_pc(kind, n, V))
+    assert cc.backend.grouped == (transitions == "grouped") and cc.backend.program().entry_loop == (transitions == "entries")
+    x = cc.sample(num_samples = B).cpu()
+
+    def ask(p):
+        miss = (torch.arange(n) >= p).expand(B, n)
+        return [t.clone() for t in (cc.marginal(x, miss, storage = storage), *cc.conditional(x, miss, storage = storage, return_log_marginal = True))]
+    order = [n // 2, 1, 0, 0, n - 1, 0, n // 2, 0]                         # (something observed first: what a site asked then is what it is asked for)
+    with natively(False):
+        want = {p: ask(p) for p in set(order)}
+    for _ in range(3):
+        for p in order:
+            for got, of in zip(ask(p), want[p]):
+                assert torch.equal(got, of), (p, float((got - of).abs().nan_to_num().max()))

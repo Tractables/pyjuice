@@ -239,10 +239,11 @@ def run_forward(backend, bufs: dict, plan, x: torch.Tensor, missing: torch.Tenso
             _fused(prog, part, node_mars, element_mars, params, regions, elem_first, elem_width, B, liveness, block_size, dot, frags, bf16, plan.part_slots, layout, gates, False,
                    hold if compact is not None else None)
 
-    sites = None if hold is not None else native.sites_for(prog, native.flags("up", prog, precision, frags, compact, masses, gates))
+    walks = succ_lists is not None and calls.walks                     # (whether its sites ask of the evidence's lists: nothing observed, there are none)
+    sites = None if hold is not None else native.sites_for(prog, native.flags("up", prog, precision, frags, compact, masses, gates, walks))
     tables = sl = None
     if sites is not None:
-        sl = succ_lists() if succ_lists is not None and calls.walks else None
+        sl = succ_lists() if walks else None
         tables = native.sizes(compact, native.widths(G, len(prog.temp_slots), elem_widths, None, widths, None), None, sl)
 
     def given():
