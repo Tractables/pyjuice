@@ -29,7 +29,7 @@ from typing import Dict, Iterable, List, Mapping, Optional, Sequence
 import numpy as np
 import torch
 
-from .backend.dfa import _column_classes, bfs_order, hopcroft, product_bfs, reached_moves, renumbered
+from .backend.dfa import _class_order, _column_classes, bfs_order, hopcroft, product_bfs, reached_moves, renumbered
 from .base import Constraint, Matcher, Tokens
 
 
@@ -62,8 +62,8 @@ class DFA(Constraint):
         if delta.dim() != 2 or delta.size(0) < 1:
             raise ValueError(f"`delta` must be [num_states, num_classes], got {tuple(delta.shape)}.")
         K, C = delta.shape
-        tokens, table = token_class.numpy(), delta.numpy()                 # (no thread team for a look at each)
-        if tokens.min() < 0 or tokens.max() >= C:
+        order, table = _class_order(token_class.numpy(), C), delta.numpy()  # (no thread team for a look at each)
+        if order < 0:
             raise ValueError(f"`token_class` values must lie in [0, {C}).")
         if table.min() < 0 or table.max() >= K:
             raise ValueError(f"`delta` successors must lie in [0, {K}) (the DFA must be complete).")
@@ -81,7 +81,7 @@ class DFA(Constraint):
             mask[ids] = True
             accept = mask
 
-        self._token_class, self._table = _compress_classes(token_class, delta)
+        self._token_class, self._table = _compress_classes(token_class, delta, order > 0)
         self._initial = int(initial)
         self._accept = accept.clone()
         self._live = None              # [K] bool: an accepting state is reachable
@@ -136,7 +136,7 @@ class DFA(Constraint):
 
     @property
     def token_class(self) -> torch.Tensor:
-        return self._token_class.clone()
+        return torch.from_numpy(self._token_class.numpy().copy())          # (nor one for a copy)
 
     @property
     def _delta(self) -> torch.Tensor:
@@ -605,10 +605,14 @@ def _concatenate_pair(a: DFA, b: DFA) -> DFA:
     return DFA(a.vocab_size, token_class, rows, 0, accept).minimize()
 
 
-def _compress_classes(token_class: torch.Tensor, delta: torch.Tensor):
+def _compress_classes(token_class: torch.Tensor, delta: torch.Tensor, ordered: bool = False):
     """Merge classes with identical successor columns, drop classes no token belongs to, and number
-    the remaining classes by their smallest token (a canonical form for a given transition table)."""
+    the remaining classes by their smallest token (a canonical form for a given transition table; ``ordered``: all have tokens, and are numbered so)."""
     tokens, table = token_class.numpy(), delta.numpy()
+    if ordered:                                                              # (as they should be already, most often: copies)
+        own = table.copy(order = "C")
+        if _column_classes(own)[1].size == own.shape[1]:
+            return torch.from_numpy(tokens.copy()), torch.from_numpy(own)
     used = np.flatnonzero(np.bincount(tokens, minlength = table.shape[1]))   # O(V), no sort
     sub = np.ascontiguousarray(table if used.size == table.shape[1] else table[:, used])
     group, first_col = _column_classes(sub)                                  # merge identical columns (one pass)

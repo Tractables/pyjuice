@@ -86,8 +86,7 @@ class DFAExactBackend(Backend):
         self.layout = layout
         if token_classes is None or token_classes.token_class.device != self.device:
             own = translation is not None and translation.tables           # (a token's weight is a node's own there: none enumerated)
-            token_classes = distributions.TokenClasses(layout.token_class, automaton.num_classes, 0 if own else ENUMERATE_MAX_TOKENS, host = layout.token_class.numpy(), device = self.device,
-                                                       least = ENUMERATE_MIN_FRACTION)
+            token_classes = distributions.TokenClasses.of(layout.token_class, automaton.num_classes, 0 if own else ENUMERATE_MAX_TOKENS, self.device, ENUMERATE_MIN_FRACTION)
         self.token_classes = token_classes
         rows = circuit_rows(structure, pc)          # (refuses a circuit whose node groups describe another by now)
         self.input_range, self.root_rows = rows.input_range, rows.root_rows

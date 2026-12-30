@@ -47,6 +47,10 @@ Only the distributions in :data:`SUPPORTED` can be compiled under a constraint, 
 may compute different probabilities, so it is refused until it has its own module.
 """
 
+import collections
+import copy
+import threading
+import weakref
 from dataclasses import dataclass
 from typing import Any, Optional
 
@@ -153,6 +157,30 @@ class TokenClasses:
         self._by_class = {}
         self._class_tiles = {}
 
+    @staticmethod
+    def of(token_class: torch.Tensor, num_classes: int, enumerate_max: int, device, least: float) -> "TokenClasses":
+        """
+        The tables of an automaton's classes (``token_class``: int64 [V], on the host) on ``device``: those of another circuit, if one of the last few automata had the same classes -- a constraint on a second circuit or of
+        another length, a text that goes on from another of its states. They are kept as long as some circuit has them, the newest until there is a newer one; what a backend adds of its own automaton is its own.
+        (Of one CUDA stream: what is on its way to the device is there for those that come after it.)
+        """
+        device = torch.device(device)
+        stream = torch.cuda.current_stream(device).cuda_stream if device.type == "cuda" else None
+        key, host = (int(num_classes), int(enumerate_max), device, stream, float(least)), token_class.numpy()
+        with _LOCK:
+            for i in range(len(_LAST) - 1, -1, -1):
+                made = _LAST[i]()
+                if made is not None and made._key == key and (made._source() is token_class or _same_classes(made._host, host)):
+                    break
+            else:
+                made = TokenClasses(token_class, num_classes, enumerate_max, host = host, device = device, least = least)
+                made._key, made._source = key, weakref.ref(token_class)
+                _LAST.append(weakref.ref(made))
+                _NEWEST[:] = [made]
+        out = copy.copy(made)
+        out._of = made                                                  # (which it keeps)
+        return out
+
     def _build_on_device(self, token_class: torch.Tensor) -> None:
         self.token_class = token_class
         dev = self.token_class.device
@@ -225,6 +253,24 @@ class TokenClasses:
             tables = _class_tiles(self.host(), self._sizes, self.enumerate_max if stored else 0, width)
             found = self._class_tiles[(width, stored)] = tuple(torch.from_numpy(a).to(dev, non_blocking = True) for a in tables)
         return found
+
+
+#: The tables of the last automata's classes (:meth:`TokenClasses.of`): weak references, but for the newest
+_LAST, _NEWEST, _LOCK = collections.deque(maxlen = 4), [], threading.Lock()
+
+
+@njit(cache = True)
+def _same_classes(a, b):
+    """Whether every token is in the same class of both (int32 and int64 [V]); others mostly differ early."""
+    if a.shape[0] != b.shape[0]:
+        return False
+    for v in range(0, a.shape[0], 1024):
+        other = 0
+        for i in range(v, min(v + 1024, a.shape[0])):
+            other |= a[i] != b[i]
+        if other:
+            return False
+    return True
 
 
 @njit(cache = True)

@@ -426,6 +426,21 @@ def product_bfs(deltas, offsets, num_states, child_class, initial):
 
 
 @njit(cache = True)
+def _class_order(tokens, C):
+    """Whether the classes of all tokens are in ``[0, C)`` (-1: not), each has a token, and they are numbered by their smallest (1; else 0)."""
+    first, seen, ordered = np.zeros(C, dtype = np.bool_), 0, True
+    for v in range(tokens.shape[0]):
+        c = tokens[v]
+        if c < 0 or c >= C:
+            return -1
+        if not first[c]:
+            first[c] = True
+            ordered &= c == seen
+            seen += 1
+    return 1 if ordered and seen == C else 0
+
+
+@njit(cache = True)
 def _column_classes(stacked):
     """The columns of ``stacked`` ([rows, columns]) grouped by equal content: ``(column_class, first)`` -- int64
     [columns] every column's group, the groups numbered by their first column, and every group's first column
