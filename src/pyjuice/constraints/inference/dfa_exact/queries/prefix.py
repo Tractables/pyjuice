@@ -71,6 +71,10 @@ WIDE_LARGE = 1 << 37
 #: brackets eight samples): 512 latents 1,580, 151, 192 (1,615, 179, 285) against 1,134, 156, 201 (1,149, 186, 333); 1,024 latents 2,389, 257, 311 (2,433, 291, 473) against 2,002, 266, 349 (2,030, 321, 598)
 #: (the first questions of the many as they were before ``pf_free_kernel`` of ``kernels/c/wide.cuh``)
 NARROW, LIGHT = 80, 256
+#: The most variables of all its samples together that a call outside of a session is about for the kernels to answer: the host tells them every sample's steps, one by one, and of more the passes, to which a sample more
+#: is a row more, take less time. MEASURED, 107 columns, 32 variables, whole strings / a prefix / a conditional (ms, by the passes against the kernels): 64 latents, 256 samples 0.94, 1.72, 2.52 against 0.68, 0.53, 1.27,
+#: 512 samples 1.10, 1.92, 3.38 against 1.28, 0.91, 2.37; 1,024 latents, 256 samples 2.98, 3.47, 5.53 against 2.21, 2.66, 5.27, 512 samples 4.27, 4.12, 7.33 against 4.27, 4.48, 9.53
+ONCE = 1 << 13
 #: The most entries of the tables of an automaton that a sweep steps by (a state's or a boundary's columns times classes), and the share of the device's memory
 #: that the values of its queries may take
 TABLES, SHARE = 1 << 25, 1 / 8
@@ -250,6 +254,10 @@ class Chain:
     def share(self, gates = None) -> float:
         """The share of the device's memory that the values of a session's questions may take (:data:`SHARE`)."""
         return SHARE
+
+    def once(self, samples: int) -> bool:
+        """Whether a call outside of a session about so many samples is these kernels' (:data:`ONCE`)."""
+        return samples * self.n <= ONCE
 
     def sweeps(self, gates = None) -> bool:
         """Whether a session's other questions than those of a prefix are a sweep's (``gates``: under a session's)."""

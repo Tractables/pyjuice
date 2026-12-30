@@ -167,6 +167,27 @@ def test_who_answers(monkeypatch):
     monkeypatch.undo()
 
 
+def test_very_many_samples(monkeypatch):
+    """More than the kernels answer in a call of its own are the passes', and only there: a session's are not."""
+    for mod, pc in ((prefix, Plain([16] * 6, 40, seed = 1).pc), (regions, halves(6, 16, 40, seed = 1))):
+        dfa, taken = random_automaton(40, 7, 12, 3, dead = 0.2), []
+        cc, ref, x, miss = jc.compile(dfa, pc), Float64Reference(pc, dfa, 6), strings(dfa, 5, 6, 0), (torch.arange(6) >= 2)[None].expand(5, 6)
+        chain = cc.backend.prefixes or cc.backend.regions
+        with monkeypatch.context() as m:
+            m.setattr(mod, "ONCE", 4 * (6 if mod is prefix else len(chain._shape.regions)))
+            for where, name in ((MA, "run_forward"), (CO, "weights_of")):
+                m.setattr(where, name, lambda *a, was = getattr(where, name), **k: (taken.append(1), was(*a, **k))[1])
+            for B, by in ((4, 0), (5, 2)):
+                taken.clear()
+                for targets in (None, miss[:B]):
+                    ask_any(cc, ref, x[:B], miss[:B], targets, tol = 2e-3 if by else 2e-5)                                      # (the passes' conditionals: on bf16 operands)
+                assert len(taken) == by, (mod, B)
+            taken.clear()
+            with cc.decoder(precision = "fp32") as d:
+                ask_any(d, ref, x, miss, miss)
+                assert not d._passes and not taken
+
+
 def test_what_is_wrong_is_named():
     """As the passes say it."""
     chain, dfa = Plain([16] * 6, 40, seed = 1), random_automaton(40, 7, 12, 3, dead = 0.2)

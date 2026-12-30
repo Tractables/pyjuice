@@ -626,17 +626,26 @@ struct FreeRun {
 
 // Some columns of a boundary, in order; size < 0: it may be any of them
 struct Few {
-    int size = -1; std::array<uint16_t, LIST> at;
-    bool operator==(const Few& o) const { return size == o.size && (size < 0 || std::equal(at.begin(), at.begin() + size, o.at.begin())); }
-    static Few one(int q) { Few f; f.size = 1; f.at[0] = q; return f; }
+    int size = -1; const uint16_t* at = nullptr;                         // (somebody else's: a place's of `Fews`, until that is told another)
+    const uint16_t* begin() const { return at; }
+    const uint16_t* end() const { return at + std::max(size, 0); }
+    bool operator==(const Few& o) const { return size == o.size && std::equal(begin(), end(), o.begin()); }
+    static Few none() { return {0, nullptr}; }
+    static Few first() { static const uint16_t zero = 0; return {1, &zero}; }                                                    // (the only column of a boundary at the ends)
 };
-inline Few meet(const Few& a, const Few& b) {
-    if (a.size < 0) return b;
-    if (b.size < 0) return a;
-    Few f; f.size = std::set_intersection(a.at.begin(), a.at.begin() + a.size, b.at.begin(), b.at.begin() + b.size, f.at.begin()) - f.at.begin();
-    return f;
-}
-inline bool within(const Few& a, const Few& b) { return b.size < 0 || a.size >= 0 && std::includes(b.at.begin(), b.at.begin() + b.size, a.at.begin(), a.at.begin() + a.size); }
+inline bool within(const Few& a, const Few& b) { return b.size < 0 || a.size >= 0 && std::includes(b.begin(), b.end(), a.begin(), a.end()); }
+// ... of many places: a column alone stands where its place does, more in a list that the place has from then on
+struct Fews {
+    struct Place { int16_t size = -1; uint16_t one = 0; int list = -1; };
+    std::vector<Place> of; std::deque<std::array<uint16_t, LIST>> lists;
+    void assign(int64_t places) { of.assign(places, Place{}); lists.clear(); }
+    Few operator[](int64_t i) const { const Place& p = of[i]; return {p.size, p.size > 1 ? lists[p.list].data() : &p.one}; }
+    void put(int64_t i, const Few& q) {
+        Place& p = of[i]; p.size = q.size;
+        if (q.size == 1) p.one = q.at[0];
+        else if (q.size > 1) { if (p.list < 0) { p.list = lists.size(); lists.emplace_back(); } std::copy(q.begin(), q.end(), lists[p.list].begin()); }
+    }
+};
 
 // An automaton by the columns of its boundaries, however many (`..queries.wide.tables_of`)
 struct Table : Columns {
@@ -712,7 +721,8 @@ struct Wide : Sweep {
                                                                          // made room for when a question does; `WideArgs::ways`
     std::vector<int64_t> above_at, below_at; int64_t size = 0, size_above = 0;                         // where a level's values begin among those with nothing observed, floats from the first of `blank` on
     // (`values`, `rooms`: the last question's samples' [ways][B], a row a column)
-    std::vector<Few> front, back, over, under; std::vector<int> far;     // the columns a sample's strings can be at, by what is before a boundary, as far as boundary `far`, and by what is after [n + 1][B]; those the values are there for
+    Fews front, live, over, under; std::vector<int> far;                 // the columns a sample's strings can be at, by what is before a boundary, and by all that is observed, as far as boundary `far` (past it: any; `live` as far as something is observed, up to variable `last`: after it, the same) [B][n + 1]; those the values are there for [B][n + 1]
+    std::vector<int> last; Fews tails; std::vector<int> tail_end; std::unordered_map<int64_t, int> tail_of;                      // what a column of a boundary, `tail_of` its number, leads to with nothing observed after it [some][n + 1], as far as boundary `tail_end`
     std::vector<int> highs, lows; int blank_high = 0, blank_low = 0;     // above: up to level `high` of a sample, below: from `low` on; with nothing observed
     std::vector<WayT> told;                                              // (`ways`, on the host)
     int levels = 0, steps = 0; double work = 0;                          // the last question's, for tests
@@ -780,16 +790,18 @@ struct WideQuestion : Question {
     WideQuestion(Wide& w) : Question(w), w(w), t(*w.t) {}
 
     // ---- the columns a sample can be at
-    std::vector<int> mark; int stamp = 0;                                // (scratch: which columns were put)
-    // those that some of boundary t1's lead to by a sign (-1: any), or that lead to some of boundary t1 + 1's
+    std::vector<int> mark; int stamp = 0; std::array<uint16_t, LIST> to1;                                                       // (scratch: which columns were put; the last ones found)
+    // those that some of boundary t1's lead to by a sign (-1: any), or that lead to some of boundary t1 + 1's; as long as no others are looked for
     Few image(int t1, const Few& from, int sign, bool ahead) {
-        if (from.size < 0 && sign < 0) return from;
-        Few to; to.size = 0; stamp++;
-        auto put = [&](int q) { if (mark[q] == stamp) return true; if (to.size == LIST) return false; mark[q] = stamp; to.at[to.size++] = q; return true; };
+        if (from.size < 0 && sign < 0) return Few{};
+        int many = 0;
+        if (sign >= 0 && ahead && from.size == 1) { const int to = t.next(t1, sign, from.at[0]); to1[0] = to; return {to >= 0, to1.data()}; }
+        stamp++;
+        auto put = [&](int q) { if (mark[q] == stamp) return true; if (many == LIST) return false; mark[q] = stamp; to1[many++] = q; return true; };
         auto all = [&] {
             const int64_t base = (int64_t)t1 * (W + 1); const std::vector<int>& first = t.first[!ahead]; const std::vector<int>& edges = t.edges[!ahead];
             if (sign >= 0 && (ahead || from.size < 0)) {
-                for (int i = 0, many = from.size < 0 ? t.width[t1] : from.size; i < many; i++) { const int q = from.size < 0 ? i : from.at[i], to1 = t.next(t1, sign, q); if (to1 >= 0 && !put(ahead ? to1 : q)) return false; }
+                for (int i = 0, k = from.size < 0 ? t.width[t1] : from.size; i < k; i++) { const int q = from.size < 0 ? i : from.at[i], to = t.next(t1, sign, q); if (to >= 0 && !put(ahead ? to : q)) return false; }
                 return true;
             }
             for (int i = 0; i < from.size; i++) for (int e = first[base + from.at[i]]; e < first[base + from.at[i] + 1]; e++) {
@@ -799,33 +811,70 @@ struct WideQuestion : Question {
             return true;
         };
         if (!all()) return Few{};                                        // (many: any)
-        std::sort(to.at.begin(), to.at.begin() + to.size);
-        return to;
+        std::sort(to1.begin(), to1.begin() + many);
+        return {many, to1.data()};
     }
-    std::vector<Few> live1; Few& live_at(int l, int64_t b) { return live1[l * B + b]; }                                             // [n + 1][B]
+    // Those of boundary t1's `of`, all that what is observed before leads to, that lead on by a sign (-1: any) to some of `next`, such ones of the boundary after it
+    Few leading(int t1, const Few& of, int sign, const Few& next) {
+        if (!next.size) return Few::none();
+        if (of.size < 0) return image(t1, next, sign, false);
+        if (sign < 0 ? next.size < 0 : of.size == 1) return of;          // (every column leads on; or its next one is all that there can be)
+        int many = 0; stamp++;
+        for (int q : next) mark[q] = stamp;
+        auto good = [&](int to) { return next.size < 0 || mark[to] == stamp; };
+        for (int q : of) {
+            bool leads = false;
+            if (sign >= 0) { const int to = t.next(t1, sign, q); leads = to >= 0 && good(to); }
+            else { const int* const first = &t.first[0][(int64_t)t1 * (W + 1) + q]; for (int e = first[0]; e < first[1] && !leads; e++) leads = good(t.edges[0][e] >> 16); }
+            if (leads) to1[many++] = q;
+        }
+        return {many, to1.data()};
+    }
+    // the number of what column q of boundary t1 leads to with nothing observed after it, there as far as boundary `end`
+    int tail_from(int t1, int q, int end) {
+        const auto [i, fresh] = w.tail_of.try_emplace((int64_t)t1 * W + q, (int)w.tail_of.size()); const int row = i->second; const int64_t at = (int64_t)row * (n + 1);
+        if (fresh) { const uint16_t q1 = q; w.tails.of.resize(at + n + 1); w.tails.put(at + t1, {1, &q1}); w.tail_end.push_back(t1); }
+        for (int& l = w.tail_end[row]; l < end; l++) w.tails.put(at + l + 1, image(l, w.tails[at + l], -1, true));
+        return row;
+    }
+    Few live_at(int l, int64_t b) const { return l > far[b] ? Few{} : (l > seen1[b] ? w.front : w.live)[boundary(l, b)]; }
     std::vector<int> one, other, seen0, seen1, far;                      // by sample: the first variable that changed (n: none), the last (-1); the first that is observed (n), the last (-1); the last boundary whose columns are read:
                                                                          // past what is asked for, and what is observed
     int sign_of(int64_t b, int t1) const { const int64_t y = x[b * n + t1]; return y < 0 ? -1 : f.sign[h.kind[y]]; }
     void find() {
         const bool same = w.seen.size() == x.size(); mark.assign(W, 0);
-        if (!same) { w.front.assign((n + 1) * B, Few{}); w.back.assign((n + 1) * B, Few{}); w.far.assign(B, 0); }
+        if (!same) { w.front.assign((n + 1) * B); w.live.assign((n + 1) * B); w.far.assign(B, 0); w.last.assign(B, -1); }
+        if (w.tail_of.size() >= PATHS) { w.tail_of.clear(); w.tails.assign(0); w.tail_end.clear(); }
         far.assign(B, R ? 0 : n);
         for (const auto& [g, ts] : targets) for (const Target& o : ts) far[o.b] = std::max(far[o.b], o.t + 1);
-        fits = B == w.B && !w.rooms.worn(); live1.resize((n + 1) * B); one.assign(B, n); other.assign(B, -1); seen0.assign(B, n); seen1.assign(B, -1);
+        fits = B == w.B && !w.rooms.worn(); one.assign(B, n); other.assign(B, -1); seen0.assign(B, n); seen1.assign(B, -1);
         for (int64_t b = 0; b < B; b++) {
-            const int64_t* const y = x.data() + b * n; const int64_t* const z = same ? w.seen.data() + b * n : nullptr;
+            const int64_t* const y = x.data() + b * n; const int64_t* const z = same ? w.seen.data() + b * n : nullptr; const int64_t at = boundary(0, b);
             int a = 0, c = n - 1;
             if (z) { a = std::mismatch(y, y + n, z).first - y; while (c >= 0 && y[c] == z[c]) c--; }
-            if (!z) { w.front[b] = Few::one(0); w.back[n * B + b] = Few::one(0); }
             for (int l = 0; l < n; l++) if (y[l] >= 0) { seen0[b] = std::min(seen0[b], l); seen1[b] = l; }
-            const int had = w.far[b]; int there = std::min(a, had); far[b] = std::max(far[b], seen1[b] + 1);                      // (up to boundary `there` it is what it was)
+            far[b] = std::max(far[b], seen1[b] + 1);
+            // from the left: up to boundary `kept` it is what it was, and again where it comes to be behind the last change
+            const int had = w.far[b], kept = z ? std::min(a, had) : -1; int there = std::max(kept, 0), changed = z ? c : n;
+            if (!z) w.front.put(at, Few::first());
             while (there < far[b]) {
-                const Few to = image(there, w.front[there * B + b], sign_of(b, there), true); Few& was = w.front[(there + 1) * B + b];
-                if (there >= c && there < had && to == was) there = had; else { was = to; there++; }                             // (.. and so is the rest, where nothing changed after it)
+                if (const Few of = w.front[at + there]; there > seen1[b] && of.size == 1 && (B > 1 || there + 1 < far[b])) {                                        // (nothing is observed from here on)
+                    const int64_t tail = (int64_t)tail_from(there, of.at[0], far[b]) * (n + 1);
+                    for (int l = there + 1; l <= far[b]; l++) w.front.put(at + l, w.tails[tail + l]);
+                    there = changed = far[b]; break;
+                }
+                const Few to = image(there, w.front[at + there], sign_of(b, there), true);
+                if (there >= c && there < had && to == w.front[at + there + 1]) { there = had; continue; }
+                w.front.put(at + ++there, to); changed = std::max(changed, there);
             }
             w.far[b] = there;
-            for (int l = c; l >= 0; l--) { Few to = image(l, w.back[(l + 1) * B + b], sign_of(b, l), false); Few& was = w.back[l * B + b]; if (z && l <= a && to == was) break; was = to; }
-            for (int l = 0; l <= far[b]; l++) live_at(l, b) = meet(w.front[l * B + b], w.back[l * B + b]);
+            // from the right, of these, those that lead on by what is observed: as before from where neither it nor what is before it changed
+            for (int l = there != had || seen1[b] != w.last[b] ? seen1[b] : std::min(changed, seen1[b]); l >= 0; l--) {
+                const Few to = leading(l, w.front[at + l], sign_of(b, l), (l == seen1[b] ? w.front : w.live)[at + l + 1]);
+                if (l <= std::min(kept, w.last[b]) && to == w.live[at + l]) break;
+                w.live.put(at + l, to);
+            }
+            w.last[b] = seen1[b];
             if (fits) { const int64_t* const k = w.held.data() + b * n; one[b] = std::mismatch(y, y + n, k).first - y; int e = n - 1; while (e >= 0 && y[e] == k[e]) e--; other[b] = e; } else one[b] = 0;
         }
         w.seen = x;
@@ -849,14 +898,14 @@ struct WideQuestion : Question {
     int list(const Few& q) { const int at = lists.size(); lists.push_back(q.size); for (int i = 0; i < q.size; i++) lists.push_back(q.at[i] | (!i || q.at[i - 1] >> 5 != q.at[i] >> 5 ? FIRST : 0)); return at; }
     int list_of(int l, int64_t b) {
         int& at = lists_at[l * B + b];
-        if (at == -2) { const Few& q = live_at(l, b); at = q.size >= 0 ? list(q) : -1; }
+        if (at == -2) { const Few q = live_at(l, b); at = q.size >= 0 ? list(q) : -1; }
         return at;
     }
     // Which columns of some values count, and whether these are packed: with nothing observed (all are there), as a sample's are made here, and as they were kept (of the columns they were made of, of which
     // some may not count any more: nothing comes of these)
     Side side_of(int l, int64_t b, bool mine) { const int at = list_of(l, b); return {at, mine && at >= 0}; }
     Side side_kept(int way1, int64_t b) {
-        const Few& q = (way1 >= n ? w.over : w.under)[(int64_t)(way1 % n) * B + b];
+        const Few q = (way1 >= n ? w.over : w.under)[boundary(way1 % n, b)];
         if (q.size < 0) return {list_of(way1 % n, b), 0};
         if (q == live_at(way1 % n, b)) return {list_of(way1 % n, b), 1};
         return {list(q), 1};
@@ -871,8 +920,8 @@ struct WideQuestion : Question {
         highs.resize(B); lows.resize(B); std::vector<int> start_high(B), start_low(B); int want_high = 0, want_low = n;
         for (int64_t b = 0; b < B; b++) {
             int high = fits ? std::min(w.highs[b], one[b]) : 0, low = fits ? std::max(w.lows[b], other[b] + 1) : n;
-            for (int l = seen0[b] + 1; l <= std::min(high, far[b]); l++) if (!within(live_at(l, b), w.over[l * B + b])) { high = l - 1; break; }
-            for (int l = std::min(seen1[b], n - 1); l >= low; l--) if (!within(live_at(l, b), w.under[l * B + b])) { low = l + 1; break; }
+            for (int l = seen0[b] + 1; l <= std::min(high, far[b]); l++) if (!within(live_at(l, b), w.over[boundary(l, b)])) { high = l - 1; break; }
+            for (int l = std::min(seen1[b], n - 1); l >= low; l--) if (!within(live_at(l, b), w.under[boundary(l, b)])) { low = l + 1; break; }
             const int from_high = std::max(high, seen0[b]), from_low = std::min(low, seen1[b] + 1);                             // (with nothing observed before, or after: every sample's; these are there as far as a sample's own begin)
             if (!R) {                                                    // (p(evidence, constraint) alone: across the variable that takes the fewest steps)
                 int best = 1 << 30;
@@ -927,12 +976,12 @@ struct WideQuestion : Question {
     }
     // The ways of a target, where few steps lead on: signs that take the same ones are of one
     void ways_of(const Target& o, const std::array<Side, 2>& of) {
-        const Few& from = live_at(o.t, o.b); const Few& to = live_at(o.t + 1, o.b); const int64_t base = (int64_t)o.t * (W + 1); vectors.push_back(f.signs); own_at.push_back(-1); map_of.push_back(0); parts0.push_back(t.part0[o.t]); parts1.push_back(t.parts[o.t]);
+        const Few from = live_at(o.t, o.b), to = live_at(o.t + 1, o.b); const int64_t base = (int64_t)o.t * (W + 1); vectors.push_back(f.signs); own_at.push_back(-1); map_of.push_back(0); parts0.push_back(t.part0[o.t]); parts1.push_back(t.parts[o.t]);
         if (from.size < 0) return;
         std::vector<std::array<int, 3>> takes; int64_t many = 0;         // {the step, as a part's; its class set; its number: at the end several sets lead on alike}
         for (int i = 0; i < from.size; i++) for (int e = t.first[0][base + from.at[i]]; e < t.first[0][base + from.at[i] + 1]; e++) {
             const int q = t.edges[0][e] >> 16, set = t.edges[0][e] & 0xffff;
-            if (to.size >= 0 && !std::binary_search(to.at.begin(), to.at.begin() + to.size, (uint16_t)q)) continue;
+            if (to.size >= 0 && !std::binary_search(to.begin(), to.end(), (uint16_t)q)) continue;
             const int step = row_of(of[0], from.at[i]) | row_of(of[1], q) << 16;
             if ((many += t.signs_of[set].size()) + sorting > FEW_WAYS) return;
             takes.push_back({step, set, takes.empty() ? 0 : takes.back()[2] + (takes.back()[0] != step)});
@@ -1076,8 +1125,8 @@ struct WideQuestion : Question {
         TORCH_CHECK(e == cudaSuccess, "a wide sweep's launch: ", cudaGetErrorString(e));
     }
     void keep_wide() {
-        if (!fits) { w.over.assign(n * B, Few{}); w.under.assign(n * B, Few{}); }
-        for (const Step& m : made) if (m.b >= 0) (m.t.way >= n ? w.over : w.under)[(int64_t)(m.t.way % n) * B + m.b] = live_at(m.t.way % n, m.b);
+        if (!fits) { w.over.assign((n + 1) * B); w.under.assign((n + 1) * B); }
+        for (const Step& m : made) if (m.b >= 0) (m.t.way >= n ? w.over : w.under).put(boundary(m.t.way % n, m.b), live_at(m.t.way % n, m.b));
         w.rooms = std::move(rooms);
         w.highs = highs; w.lows = lows; w.blank_high = blank_high; w.blank_low = blank_low; w.held = std::move(x); w.B = B;
     }
@@ -1119,7 +1168,7 @@ std::optional<torch::Tensor> Wide::draw(const torch::Tensor& data, const torch::
         more[l] = {masses_of(l), l + 1 < n ? all + below_at[l + 1] : nullptr, rd<float>(probs[v.layer]) + v.at, v.step, l * (f.W + 1), 0, v.N, l + 1 == n};
     }
     const std::vector<int> seen1 = q.seen1; std::vector<int> column(B, -1), row(B, 0);
-    { size_t k = 0; for (const Question::Target& o : q.asks1) { const Few& at = q.live_at(o.t, o.b); if (at.size > 0) { column[o.b] = at.at[0]; row[o.b] = q.row_of(q.sides[k][0], at.at[0]); } k++; } }
+    { size_t k = 0; for (const Question::Target& o : q.asks1) { const Few at = q.live_at(o.t, o.b); if (at.size > 0) { column[o.b] = at.at[0]; row[o.b] = q.row_of(q.sides[k][0], at.at[0]); } k++; } }
     q.keep_wide();
     for (int64_t b = 0; b < B; b++) if (r.to[b] >= 0 && seen1[b] > r.from[b]) {                             // (evidence behind it: what is below is its own up to there)
         own.resize(B * n);
@@ -1127,7 +1176,7 @@ std::optional<torch::Tensor> Wide::draw(const torch::Tensor& data, const torch::
             DrawOwn& o = own[b * n + l]; const int y = x[b * n + l];
             o.token = std::max(y, -1); o.sign = y >= 0 ? f.sign[h.kind[y]] : 0; o.at = -1;
             if (l + 1 > seen1[b]) continue;
-            const Few& there = under[(int64_t)(l + 1) * B + b];
+            const Few there = under[b * (n + 1) + l + 1];
             o.at = (int64_t)rooms.of[(int64_t)(l + 1) * B + b].at * UNIT; o.there[0] = lists.size(); o.there[1] = (unsigned long long)(long long)there.size;
             for (int i = 0; i < there.size; i++) lists.push_back(there.at[i]);
         }
@@ -1153,7 +1202,8 @@ std::optional<Sweep::Answer> Wide::answer(const torch::Tensor& data, const torch
     q.find(); q.plan();
     if (!q.measure() || !q.divide_steps()) return std::nullopt;
     q.allocate_wide(); q.ask_wide();
-    q.launches(std::move(cand), whole, tokens); q.keep_wide();
+    q.launches(std::move(cand), whole, tokens);
+    if (once) B = 0; else q.keep_wide();
     return q.score();
 }
 

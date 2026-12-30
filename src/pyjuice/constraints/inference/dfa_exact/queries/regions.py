@@ -43,6 +43,9 @@ LARGE = 1 << 32
 #: ... under an automaton of more than COLUMNS columns, whose passes sum for all pairs of them, joined or not: next to none, and the values may take twice the share of the device's memory. MEASURED, a tree of
 #: 32 variables, 2,202 columns, 8 samples, every position asked for at every fourth token: questions of up to 1.6e11 multiply-adds, 1.0 s, 13 GB of values, 24 GB the most; the passes 27 s, 35 GB
 LARGE_WIDE, SHARE_WIDE = 1 << 40, 2
+#: As :data:`.prefix.ONCE`, the most regions of all of a call's samples. MEASURED, 107 columns, whole strings / a prefix / a conditional (ms, by the passes against the kernels): a tree of 32 variables, 95 regions, 1,024 samples
+#: 7.1, 13.4, 17.0 against 5.5, 4.1, 7.6; intervals of 16 variables, 487 regions, 512 samples 24.0, 26.1, 26.9 against 5.5, 14.5, 14.4, 1,024 samples 45.6, 47.9, 48.5 against 22.2, 65.9, 52.0
+ONCE = 1 << 18
 
 LEAF, SUM, FOLD = range(3)
 #: The most nodes of a variable's inputs: what the kernels have room for of their vectors (``prefix.cu``)
@@ -271,6 +274,10 @@ class Circuit:
     def share(self, gates = None) -> float:
         """As :meth:`.prefix.Chain.share`."""
         return prefix.SHARE * (SHARE_WIDE if self._wide else 1)
+
+    def once(self, samples: int) -> bool:
+        """As :meth:`.prefix.Chain.once` (:data:`ONCE`)."""
+        return samples * len(self._shape.regions) <= ONCE
 
     def sweeps(self, gates = None) -> bool:
         """Whether a session's questions are these kernels' (:meth:`.prefix.Chain.sweeps`; ``gates``: under a session's)."""

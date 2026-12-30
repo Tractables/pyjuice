@@ -688,12 +688,13 @@ struct Parcel {
     }
 };
 
+constexpr size_t PATHS = 1 << 12;        // columns of which a session remembers what they lead to, before it forgets them all
 // An automaton of few columns, by the columns of its boundaries (`..queries.prefix.by_columns`)
 struct Columns {
     int n, W, C, signs, sets;
     std::vector<int64_t> at, back;                                       // the first step of every column of boundary t, and the first into every one of t + 1 [n][W + 1]; a variable may share those of the one before
     std::vector<int> out, in;                                            // those: the other column << 16 | the set of classes that takes it
-    std::vector<Mask> every, after;                                      // the columns of a boundary [n + 1]; the next ones of a column [n][W]
+    std::vector<Mask> every, onward, after;                              // the columns of a boundary, and those that some string is accepted from [n + 1]; the next ones of a column [n][W]
     std::vector<short> jump; std::vector<int> sign, set_ptr, set_items;  // the next column by a sign [n][signs][W] (-1: none); a class's sign [C]; the classes of the sets, then of the signs, as SETS reads them
     torch::Tensor d_jump, d_sign, d_ptr, d_items;                        // on the device
     const short* leads(int t, int k) const { return jump.data() + ((int64_t)t * signs + sign[k]) * W; }
@@ -724,6 +725,8 @@ struct Columns {
             for (int q = 0; q < W; q++) for (int64_t e = a[q]; e < a[q + 1]; e++) in[size[out[e] >> 16]++] = q << 16 | (out[e] & 0xffff);
             from = b[W];
         }
+        onward = every;
+        for (int t = n - 1; t >= 0; t--) each(every[t], [&](int q) { if (!meet(after[(int64_t)t * W + q], onward[t + 1])) onward[t][q >> 6] &= ~(1ull << (q & 63)); });
         Parcel p; p.add(d_jump, jumps.reshape(-1)); p.add(d_sign, signs_of); p.add(d_ptr, ptr); p.add(d_items, items); p.send(dev);
     }
 };
@@ -743,10 +746,12 @@ struct Sweep {
     struct Table1 { torch::Tensor at; bool there = false; int asked = 0; };
     std::map<std::array<int64_t, 3>, Table1> sets; std::map<std::pair<const int*, bool>, Table1> matrices;
     std::vector<std::pair<Table1*, MatrixArgs>> to_lay; int asking = 0, missing = -1;                       // (missing: how many tables of sets are not there; -1: not counted yet)
-    std::vector<int64_t> held; std::vector<Mask> over, under;            // the tokens [B][n] (-1: missing) the values are of; the columns they are there for [n][B]
+    std::vector<int64_t> held; std::vector<Mask> over, under;            // the tokens [B][n] (-1: missing) the values are of; the columns they are there for [B][n + 1]
     int64_t B = 0; int high = 0, low = 0, freed = 0;                     // above: up to level `high`; below: from `low` on, as far as something is observed; free: from `freed` on
-    // of the last question's samples `seen` [B][n]: the columns their strings reach, by themselves, up to boundary `reached`, and those that they can be accepted from [n + 1][B]
-    std::vector<int64_t> seen; std::vector<Mask> ahead, behind; int reached = 0;
+    bool once = false;                                                   // whether nobody asks again: nothing is noted of what an answer leaves
+    // of the last question's samples `seen` [B][n]: the columns that their first tokens lead to, up to boundary `reached`, and those of them that lead on by all that is observed (none past it) [B][n + 1]
+    std::vector<int64_t> seen; std::vector<Mask> ahead, live; int reached = 0;
+    std::unordered_map<int, int> path_of; std::vector<Mask> paths;       // what a column of a boundary, `path_of` its number, leads to with nothing observed after it [some][n + 1]
     std::vector<int> words;                                              // what the last question's kernels were told
     std::vector<std::array<int, 6>> launched;                            // its launches: a CTA's latents (0: the whole team's), rows at once, whether it keeps the weights; the teams, the CTAs, those of a target
     // the session's: the parameters, those of the input layers, the class masses, natural logs; by group of variables (`group`) their latents' rows of these; the most numbers a level's sum may
@@ -903,8 +908,8 @@ int whole_kb(int bytes) { return (bytes + 1023) & ~1023; }
 struct Question {
     Sweep& s; const Chain& h; const Columns& f; const int n, W; int K = 4;           // K: the most latents beside a variable
     int64_t B = 0, level = 0, level1 = 0;                                // the samples; the floats of a level's values, of one sample's
-    std::vector<int64_t> x;                                              // their tokens [B][n], -1: missing
-    std::vector<Mask> live;                                              // the columns that some string of a sample's evidence reaches and can still be accepted from [n + 1][B]
+    std::vector<int64_t> x; std::vector<char> lacks;                     // their tokens [B][n], -1: missing; by variable whether some sample does not observe it
+    std::vector<Mask> live;                                              // the columns that some string of a sample's evidence reaches and can still be accepted from [B][n + 1]
     int end = 0;                                                         // past the last variable any sample observes
     bool fits = false; int high = 0, low = 0, freed = 0;                 // what is there still: above up to level `high`, below from `low` on, free from `freed` on
     struct Target { int64_t b; int t, row; };                            // a sample, a variable, the row of the answer
@@ -915,7 +920,8 @@ struct Question {
     const float* root_of(int64_t b) const { return rd<float>(s.root) + (apart ? b * K : 0); }
 
     Question(Sweep& s) : s(s), h(*s.c), f(*s.a), n(s.c->n), W(s.a->W), apart(GATED && s.gates.defined() && s.gates.size(0) > 1) { for (const Level& v : h.levels) K = std::max(K, v.N); }
-    Mask& at(int l, int64_t b) { return live[l * B + b]; }
+    int64_t boundary(int l, int64_t b) const { return b * (n + 1) + l; }     // where `live`, `Sweep::over`, .. have it, of sample b
+    Mask& at(int l, int64_t b) { return live[boundary(l, b)]; }
     // what a circuit of another shape (`regions.cuh`), or an automaton of many columns (`wide.cuh`), says of itself
     virtual ~Question() = default;
     virtual std::pair<int, int> room(bool solo, int J, int smem) const { return room_for(reinterpret_cast<const void*>(sweep_kernel(solo, J)), smem); }
@@ -930,19 +936,19 @@ struct Question {
         B = data.size(0);
         auto host = [&](const torch::Tensor& t, at::ScalarType type) { TORCH_CHECK(t.device().is_cpu() && t.dim() == 2 && t.size(0) == B && t.size(1) == n, "a sweep's evidence"); return t.to(type).contiguous(); };
         const torch::Tensor data1 = host(data, torch::kLong), missing1 = host(missing, torch::kBool), asked1 = has(asked) ? host(asked, torch::kBool) : torch::Tensor();
-        const int64_t* const tokens = data1.const_data_ptr<int64_t>(); const bool* const lacks = missing1.const_data_ptr<bool>();
+        const int64_t* const tokens = data1.const_data_ptr<int64_t>(); const bool* const open = missing1.const_data_ptr<bool>();
         first = n; last = -1;
         if (has(asked)) {
             const bool* const asks = asked1.const_data_ptr<bool>();
             for (int64_t b = 0; b < B; b++) for (int t = 0; t < n; t++) if (asks[b * n + t]) {
-                if (!lacks[b * n + t]) return false;
+                if (!open[b * n + t]) return false;
                 targets[s.group[t]].push_back({b, t, R++}); first = std::min(first, t); last = std::max(last, t);
             }
             if (!R) return false;
         }
-        x.resize(B * n);
-        for (int64_t k = 0; k < B * n; k++) {
-            if (lacks[k]) { x[k] = -1; continue; }
+        x.resize(B * n); lacks.assign(n, 0);
+        for (int64_t b = 0, k = 0; b < B; b++) for (int t = 0; t < n; t++, k++) {
+            if (open[k]) { x[k] = -1; lacks[t] = 1; continue; }
             const int64_t v = tokens[k];
             if (v < -h.V || v >= h.V) throw pybind11::index_error("Token " + std::to_string(v) + " is not in the vocabulary of " + std::to_string(h.V) + " tokens.");
             x[k] = v < 0 ? v + h.V : v;                                  // (a negative one counts from the end, as an index does)
@@ -952,38 +958,53 @@ struct Question {
     // the variables that some sample does not observe: what a step crosses by its class sets is one of these
     std::vector<int> lacking() const {
         std::vector<int> ts;
-        for (int t = 0; t < n; t++) for (int64_t b = 0; b < B; b++) if (x[b * n + t] < 0) { ts.push_back(t); break; }
+        for (int t = 0; t < n; t++) if (lacks[t]) ts.push_back(t);
         return ts;
     }
-    // Both follow from the last question's: where a sample's first tokens are the same, what they reach is, and where its last are, what these accept. Of what is reached as far as is read
+    const Mask* path_from(int t, const Mask& at) {
+        int q = 0; each(at, [&](int k) { q = k; });
+        const auto [i, fresh] = s.path_of.try_emplace(t * W + q, (int)s.path_of.size()); const size_t row = (size_t)i->second * (n + 1);
+        if (fresh) {
+            s.paths.resize(row + n + 1, Mask{}); Mask* const p = &s.paths[row]; p[t] = at;
+            for (int l = t; l < n; l++) each(p[l], [&](int k) { const Mask& m = f.after[(int64_t)l * W + k]; for (int z = 0; z < WORDS; z++) p[l + 1][z] |= m[z]; });
+        }
+        return &s.paths[row];
+    }
+    // From the left what a sample's first tokens lead to, as far as is read; then from the right those of it that lead on. As they were for the last question where nothing before changed, and nothing behind
     void reach() {
         for (int64_t b = 0; b < B; b++) for (int t = n; t > end; t--) if (x[b * n + t - 1] >= 0) end = t;
         if (apart) end = n;                                              // (what is below with nothing observed is a sample's own too)
         const int far = R && !all_columns() ? std::max(last + 1, end) : n; const bool same = s.seen.size() == x.size();
-        if (!same) { s.ahead.assign((n + 1) * B, Mask{}); s.behind.assign((n + 1) * B, Mask{}); s.reached = 0; }
+        if (!same) { s.ahead.assign((n + 1) * B, Mask{}); s.live.assign((n + 1) * B, Mask{}); s.reached = 0; }
+        if (s.path_of.size() >= PATHS) { s.path_of.clear(); s.paths.clear(); }
         for (int64_t b = 0; b < B; b++) {
             const int64_t* const y = x.data() + b * n; const int64_t* const z = same ? s.seen.data() + b * n : nullptr;
-            int one = 0, other = n - 1;                                  // the first token that changed, the last
-            if (z) { one = std::mismatch(y, y + n, z).first - y; while (other >= 0 && y[other] == z[other]) other--; }
-            auto ahead = [&](int l) -> Mask& { return s.ahead[l * B + b]; }; auto behind = [&](int l) -> Mask& { return s.behind[l * B + b]; };
-            if (!z) { ahead(0) = f.every[0]; behind(n) = f.every[n]; }
-            for (int t = std::min(one, s.reached); t < far; t++) {
+            Mask* const ahead = &s.ahead[boundary(0, b)]; Mask* const live = &s.live[boundary(0, b)];
+            const int kept = z ? std::min<int>(std::mismatch(y, y + n, z).first - y, s.reached) : -1;                               // (up to this boundary it leads to the same)
+            int open = n, other = n; while (open > 0 && y[open - 1] < 0) open--;                                                    // (nothing is observed from here on; nothing changed)
+            if (z) while (other > 0 && y[other - 1] == z[other - 1]) other--;
+            if (!z) ahead[0] = f.every[0];
+            int to_here = far;                                           // (past this boundary all is as it was)
+            for (int t = std::max(kept, 0); t < far; t++) {
+                if (B > 1 && t >= open && t + 1 < far && count(ahead[t]) == 1) { const Mask* const path = path_from(t, ahead[t]); std::copy(path + t + 1, path + far + 1, ahead + t + 1); break; }
                 Mask to{};
-                if (y[t] >= 0) { const short* const j = f.leads(t, h.kind[y[t]]); each(ahead(t), [&](int q) { if (j[q] >= 0) put(to, j[q]); }); }
-                else each(ahead(t), [&](int q) { const Mask& m = f.after[(int64_t)t * W + q]; for (int k = 0; k < WORDS; k++) to[k] |= m[k]; });
-                ahead(t + 1) = to;
+                if (y[t] >= 0) { const short* const j = f.leads(t, h.kind[y[t]]); each(ahead[t], [&](int q) { if (j[q] >= 0) put(to, j[q]); }); }
+                else each(ahead[t], [&](int q) { const Mask& m = f.after[(int64_t)t * W + q]; for (int k = 0; k < WORDS; k++) to[k] |= m[k]; });
+                if (z && t >= other && far <= s.reached && to == ahead[t + 1]) { to_here = t + 1; break; }
+                ahead[t + 1] = to;
             }
-            for (int t = other; t >= 0; t--) {
-                const Mask& to = behind(t + 1); Mask m{};
-                const short* const j = y[t] >= 0 ? f.leads(t, h.kind[y[t]]) : nullptr;
-                each(f.every[t], [&](int q) { if (j ? j[q] >= 0 && holds(to, j[q]) : meet(f.after[(int64_t)t * W + q], to)) put(m, q); });
-                if (z && t < one && m == behind(t)) break;               // (and so are those before)
-                behind(t) = m;
+            for (int t = s.reached; t > far; t--) live[t] = Mask{};
+            const int from = std::min(open, far);
+            for (int t = from; t <= to_here; t++) for (int k = 0; k < WORDS; k++) live[t][k] = ahead[t][k] & f.onward[t][k];
+            for (int t = std::min(from, to_here) - 1; t >= 0; t--) {
+                const Mask& to = live[t + 1]; Mask m{};
+                if (y[t] >= 0) { const short* const j = f.leads(t, h.kind[y[t]]); each(ahead[t], [&](int q) { if (j[q] >= 0 && holds(to, j[q])) put(m, q); }); }
+                else each(ahead[t], [&](int q) { if (meet(f.after[(int64_t)t * W + q], to)) put(m, q); });
+                if (t <= kept && m == live[t]) break;                    // (and so are those before)
+                live[t] = m;
             }
         }
-        s.seen = x; s.reached = far;
-        live.resize((n + 1) * B);
-        for (int l = 0; l <= n; l++) for (int64_t b = 0; b < B; b++) for (int k = 0; k < WORDS; k++) at(l, b)[k] = l <= far ? s.ahead[l * B + b][k] & s.behind[l * B + b][k] : 0;
+        s.seen = x; s.reached = far; live = s.live;
     }
     // ---- the values of the evidence that did not change, at the columns that are asked for now; then what is to be made
     void reuse() {
@@ -992,8 +1013,8 @@ struct Question {
             int one = n, other = -1;                                     // the first variable that changed, and the last
             for (int64_t b = 0; b < B; b++) for (int t = 0; t < n; t++) if (x[b * n + t] != s.held[b * n + t]) { one = std::min(one, t); other = std::max(other, t); }
             high = std::min(high, one); low = std::max(low, other + 1);
-            for (int l = 1; l <= high; l++) for (int64_t b = 0; b < B; b++) if (!within(at(l, b), s.over[l * B + b])) { high = l - 1; break; }
-            for (int l = std::min(end, n) - 1; l >= low; l--) for (int64_t b = 0; b < B; b++) if (!within(at(l, b), s.under[l * B + b])) { low = l + 1; break; }
+            for (int l = 1; l <= high; l++) for (int64_t b = 0; b < B; b++) if (!within(at(l, b), s.over[boundary(l, b)])) { high = l - 1; break; }
+            for (int l = std::min(end, n) - 1; l >= low; l--) for (int64_t b = 0; b < B; b++) if (!within(at(l, b), s.under[boundary(l, b)])) { low = l + 1; break; }
             low = std::min(low, end);
         }
         if (!R) {                                                        // (p(evidence, constraint) alone: across the variable that takes the fewest steps)
@@ -1026,7 +1047,7 @@ struct Question {
     // Where the values of level l of sample b lie, above (0) or below (1): the first of its rows, those of the columns it was made for, in order (`Sweep::over`, `under`, or, of what is made here, `live`)
     int64_t rows_kept = 0;                                               // (of the last question's)
     int64_t place_of(int way, int l, int64_t b) const { return ((int64_t)way * n + l) * B + b; }
-    const Mask& made_for(int way, int l, int64_t b) { const bool here = way ? l < low && l >= bottom : l > high && l <= last; return here ? at(l, b) : (way ? s.under : s.over)[l * B + b]; }
+    const Mask& made_for(int way, int l, int64_t b) { const bool here = way ? l < low && l >= bottom : l > high && l <= last; return here ? at(l, b) : (way ? s.under : s.over)[boundary(l, b)]; }
     int row_of(int way, int l, int64_t b, int q) { return s.rooms.of[place_of(way, l, b)].at + before(made_for(way, l, b), q); }
     void lay_out() {
         if (!fits) s.rooms.clear(2 * n * B, K);
@@ -1390,9 +1411,11 @@ struct Question {
         walks_launch(SweepArgs{told, told, block.data_ptr<float>() + head, told, rd<short>(f.d_jump), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, K, W, 0, 0, 0, 0, 0, 0, 0, f.signs, 0, wide, share, across, blocks, aseg, 0, 0, 0});
     }
     void keep() {
-        if (!fits) { s.over.assign(n * B, Mask{}); s.under.assign(n * B, Mask{}); }
-        for (int l = high + 1; l <= last; l++) std::copy_n(&at(l, 0), B, &s.over[l * B]);
-        for (int l = low - 1; l >= bottom; l--) std::copy_n(&at(l, 0), B, &s.under[l * B]);
+        if (!fits) { s.over.assign((n + 1) * B, Mask{}); s.under.assign((n + 1) * B, Mask{}); }
+        for (int64_t b = 0; b < B; b++) {
+            if (high < last) std::copy_n(&at(high + 1, b), last - high, &s.over[boundary(high + 1, b)]);
+            if (bottom < low) std::copy_n(&at(bottom, b), low - bottom, &s.under[boundary(bottom, b)]);
+        }
         s.held = std::move(x); s.B = B; s.high = std::max(high, last); s.low = std::min(low, bottom); s.freed = std::min(freed, need);
     }
 
@@ -1446,7 +1469,8 @@ std::optional<Sweep::Answer> Sweep::answer(const torch::Tensor& data, const torc
     q.allocate(); q.walks(); q.ask();
     if (!q.divide()) return std::nullopt;
     have(q);
-    q.launches(std::move(cand), whole, tokens); q.keep();
+    q.launches(std::move(cand), whole, tokens);
+    if (once) B = 0; else q.keep();
     return q.score();
 }
 

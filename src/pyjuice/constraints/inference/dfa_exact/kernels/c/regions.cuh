@@ -894,14 +894,14 @@ struct RegionsQuestion : NetQuestion {
     }
     bool all_columns() const override { return true; }
     // ---- which columns
-    const Mask& columns(int t1, int64_t b) const { return b == B ? f.every[t1] : live[t1 * B + b]; }      // (every one, for the sample with nothing observed)
+    const Mask& columns(int t1, int64_t b) const { return b == B ? f.every[t1] : live[boundary(t1, b)]; }      // (every one, for the sample with nothing observed)
     uint64_t* made_for(int r, int beside, int64_t b) const { return t.made_for.data() + room_of(r, beside, b) * 2 * c.D; }
     void renew() override { t.made_for.resize(4 * (int64_t)R0 * B * c.D); }
     void settle() override { for (int64_t b = 0; b < B; b++) if (!count(at(0, b)) || !count(at(n, b))) for (int l = 0; l <= n; l++) { at(l, b) = Mask{}; if (l == 0 || l == n) put(at(l, b), 0); } }
-    void others(char* says, int len) const override { for (int64_t b = 0; b < B; b++) for (int l = 0; l <= n; l++) says[b * len + l] = !within(live[l * B + b], t.was[l * B + b]); }
+    void others(char* says, int len) const override { for (int64_t b = 0; b < B; b++) for (int l = 0; l <= n; l++) says[b * len + l] = !within(live[boundary(l, b)], t.was[boundary(l, b)]); }
     bool holds_for(int r, int beside, int64_t b) const override {
         const RegionT& g = c.told[r]; const uint64_t* const q = made_for(r, beside, b);
-        for (int z = 0; z < c.D; z++) if (live[g.i * B + b][z] & ~q[z] || live[g.j * B + b][z] & ~q[c.D + z]) return false;
+        for (int z = 0; z < c.D; z++) if (live[boundary(g.i, b)][z] & ~q[z] || live[boundary(g.j, b)][z] & ~q[c.D + z]) return false;
         return true;
     }
     void beside(std::array<int, HEAD>& d, int64_t b, int l) override {
@@ -998,7 +998,8 @@ std::optional<Sweep::Answer> Regions::answer(const torch::Tensor& data, const to
     if (!q.divide()) return std::nullopt;
     have(q);
     q.write_steps(q.members);
-    q.launches(std::move(cand), whole, tokens); q.keep_regions();
+    q.launches(std::move(cand), whole, tokens);
+    if (once) B = 0; else q.keep_regions();
     return q.score();
 }
 #endif

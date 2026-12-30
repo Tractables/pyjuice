@@ -20,10 +20,10 @@ from .conditional import check, host_mask
 
 class Answers:
     """What answers the questions about a ``backend``'s circuit by kernels of their own, a session's or one call's: ``walk``, along prefixes, and ``sweep``, any (each made when first asked for; ``budget``: the bytes that
-    what they keep may take, or None; ``masses``: the :class:`~.prefix.Masses` that they read, a scope's, or None: theirs alone)."""
+    what they keep may take, or None; ``masses``: the :class:`~.prefix.Masses` that they read, a scope's, or None: theirs alone; ``once``: whether they are asked one thing alone)."""
 
-    def __init__(self, backend, budget: Optional[int] = None, masses: Optional[dict] = None):
-        self.backend, self.budget, self.walk, self.sweep = backend, budget, None, None
+    def __init__(self, backend, budget: Optional[int] = None, masses: Optional[dict] = None, once: bool = False):
+        self.backend, self.budget, self.once, self.walk, self.sweep = backend, budget, once, None, None
         self.masses, self.scope = {} if masses is None else masses, masses is not None
 
     def forget(self):
@@ -75,6 +75,7 @@ class Answers:
             if out is None and chain.sweeps(gates):
                 if self.sweep is None:
                     self.sweep = prefix.Sweep(be, chain, self.budget, gates, self.masses)
+                    self.sweep.sweep.once = self.once
                 out = self.sweep.answer(data, missing, targets, precision, candidates, whole)
         except BaseException as failed:
             out = self.failed(failed)
@@ -119,14 +120,18 @@ def held(backend) -> Optional[Held]:
 def for_call(backend) -> Answers:
     """What answers a call outside of a session: made for it, or the open scope's."""
     scope = held(backend)
-    return Answers(backend) if scope is None else Answers(backend, None, scope.masses) if scope.busy else scope.answers
+    return Answers(backend, once = True) if scope is None else Answers(backend, None, scope.masses, once = True) if scope.busy else scope.answers
 
 
 def alone(backend, data: torch.Tensor, missing: Optional[torch.Tensor], targets: Optional[torch.Tensor], precision: str, storage: str, candidates: Optional[torch.Tensor] = None, whole: bool = True) -> Optional[tuple]:
-    """:meth:`Answers.of` a call outside of a session, all made for it and let go of after it, but for what an open scope keeps (:class:`Held`); None: the passes' to answer. A ``storage`` that is named is one of theirs."""
+    """:meth:`Answers.of` a call outside of a session, all made for it and let go of after it, but for what an open scope keeps (:class:`Held`); None: the passes' to answer. A ``storage`` that is named is one of theirs, and so
+    is a call about very many samples (:data:`.prefix.ONCE`, :data:`.regions.ONCE`)."""
     if storage != "auto" or data.dim() != 2 or data.size(1) != backend.n or data.size(0) == 0 or backend.device.type != "cuda":
         return None
     B, n = data.shape
+    chain = None if backend.by_passes else backend.prefixes or backend.regions
+    if chain is None or not chain.once(B):
+        return None
     if missing is None or missing.dim() != 2:
         missing = torch.from_numpy(host_mask(missing, B, n))
     return for_call(backend).of(data.cpu(), missing.cpu(), targets, precision, storage, None, candidates, whole, first = True)

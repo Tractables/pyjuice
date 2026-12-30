@@ -29,6 +29,7 @@
 #include <array>
 #include <cstring>
 #include <map>
+#include <deque>
 #include <optional>
 #include "logs.cuh"
 #include "automaton.cuh"
@@ -836,7 +837,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #endif
 #endif
     m.attr("COLUMNS") = (int)COLUMNS; m.attr("INPUTS") = (int)INPUTS;
-    py::class_<Sweep>(m, "Sweep", local()).def("bind", &Sweep::bind).def("gate", &Sweep::gate).def("limit", &Sweep::limit).def("answer", &Sweep::answer).def("forget", &Sweep::forget).def("rest", &Sweep::rest).def_readonly("launched", &Sweep::launched)
+    py::class_<Sweep>(m, "Sweep", local()).def("bind", &Sweep::bind).def("gate", &Sweep::gate).def("limit", &Sweep::limit).def("answer", &Sweep::answer).def_readwrite("once", &Sweep::once).def("forget", &Sweep::forget).def("rest", &Sweep::rest).def_readonly("launched", &Sweep::launched)
         .def_property_readonly("units", [](const Sweep& s) { return s.rooms.told(s.values); })          // (of the samples' values, rows: taken, of these nobody's any more, all there are)
 #if !PJ_CIRCUITS && !PJ_GATED && !PJ_WIDE
         .def("tokens", [](Sweep& s, const DrawnTables& t) { s.drawing().take(t, s); }).def("draw", &Sweep::draw).def("weigh", &Sweep::weigh)
@@ -863,7 +864,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #if !PJ_WIDE
         .def("tokens", [](S& r, const DrawnTables& t) { r.drawing().take(t, r); }).def("draw", &S::draw).def("weigh", &S::weigh)
 #endif
-        .def("answer", &S::answer).def("forget", &S::forget).def("rest", [](S& r) { r.rest(); })
+        .def("answer", &S::answer).def_readwrite("once", &S::once).def("forget", &S::forget).def("rest", [](S& r) { r.rest(); })
         .def_readonly("levels", &S::levels).def_readonly("steps", &S::steps).def_readonly("work", &S::work).def_property_readonly("launched", [](const S& r) { return r.launched; })
         .def_property_readonly("made", [](const S& r) { return std::array<int64_t, 2>{std::count_if(r.works.begin(), r.works.end(), [](const WorkT& w) { return w.region >= 0; }), (int64_t)r.members.size()}; })                                                    // (what the last question made, and that times the samples it was made for)
         .def_property_readonly("units", [](const S& r) { return r.rooms.told(r.values); });             // (as Wide's)
@@ -874,7 +875,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def(py::init<const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, torch::Device>())
         .def("session", [](std::shared_ptr<Table> t, std::shared_ptr<Chain> c) { Wide w; w.c = c; w.a = t; w.t = t; return w; });
     py::class_<Wide>(m, "Wide", local()).def("bind", [](Wide& w, torch::Tensor a, std::vector<torch::Tensor> b, torch::Tensor c, std::vector<torch::Tensor> d, std::vector<int> e, double f, double g, double h) { w.bind(a, b, c, d, e, f, g, h); })
-        .def("answer", &Wide::answer).def("forget", &Wide::forget).def("rest", [](Wide& w) { w.rest(); }).def_readonly("levels", &Wide::levels).def_readonly("steps", &Wide::steps).def_readonly("work", &Wide::work).def_property_readonly("launched", [](const Wide& w) { return w.launched; })
+        .def("answer", &Wide::answer).def_readwrite("once", &Wide::once).def("forget", &Wide::forget).def("rest", [](Wide& w) { w.rest(); }).def_readonly("levels", &Wide::levels).def_readonly("steps", &Wide::steps).def_readonly("work", &Wide::work).def_property_readonly("launched", [](const Wide& w) { return w.launched; })
         .def_property_readonly("free", [](const Wide& w) { return std::array<int64_t, 2>{w.blank.defined() ? w.blank.numel() : 0, w.blank_above.defined() ? w.blank_above.numel() : 0}; })       // (floats, with nothing observed: below the levels, and above)
         .def_property_readonly("units", [](const Wide& w) { return w.rooms.told(w.values); })           // (of 64 bytes: taken, of these nobody's any more, all there are)
 #if !PJ_CIRCUITS

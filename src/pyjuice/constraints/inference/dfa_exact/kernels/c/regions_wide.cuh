@@ -426,7 +426,9 @@ struct WideCircuit : Net {
 
 struct WideRegions : NetSession {
     std::shared_ptr<const WideCircuit> k; std::shared_ptr<const Table> table; Wide lists;                                    // lists: what a chain's session keeps of the columns that samples can be at (`WideQuestion::find`)
-    torch::Tensor heads; struct Kept { Few first, second; int order; }; std::vector<Kept> kept; std::vector<Few> was;        // (`RegionsWideArgs::heads`); for which columns a sample's values hold, in which order their rows are [samples][2][regions]; what these could be at
+    torch::Tensor heads; struct Kept { Few first, second; int order; }; Fews firsts, seconds, was; std::vector<int> orders;     // (`RegionsWideArgs::heads`); for which columns a sample's values hold, in which order their rows are [samples][2][regions]; what these could be at [samples][n + 1]
+    Kept kept(int64_t i) const { return {firsts[i], seconds[i], orders[i]}; }
+    void keep(int64_t i, const Kept& k) { firsts.put(i, k.first); seconds.put(i, k.second); orders[i] = k.order; }
     std::vector<PlaceT> members;                                         // (scratch)
     int refused = -1;                                                    // how many variables were observed when what is needed of the regions with nothing observed was too much, or there was no memory (-1: it is not): others answer until an eighth of all are more, or fewer are, another string's
     void begin_with(std::shared_ptr<const WideCircuit> k1, std::shared_ptr<const Chain> c1, std::shared_ptr<const Table> a1) { net = k = k1; c = lists.c = c1; a = lists.a = lists.t = table = a1; }
@@ -449,18 +451,13 @@ struct WideRegionsQuestion : NetQuestion {
     }
 
     // ---- which columns
-    const Few any{}; const Few& columns(int l, int64_t b) const { return b == B ? any : q.live1[l * B + b]; }
+    std::vector<char> dead;                                              // by sample: whether no string goes with it
+    Few columns(int l, int64_t b) const { return b == B ? Few{} : !dead[b] ? q.live_at(l, b) : l == 0 || l == n ? Few::first() : Few::none(); }
     void find() { q.x = x; q.B = B; q.R = R; q.targets = targets; q.find(); }
-    void renew() override { t.kept.resize(2 * (int64_t)R0 * B); }
-    void settle() override {
-        for (int64_t b = 0; b < B; b++) {
-            bool none = false;
-            for (int l = 0; l <= n; l++) none |= !q.live_at(l, b).size;
-            for (int l = 0; none && l <= n; l++) { Few& f1 = q.live_at(l, b); if (l == 0 || l == n) f1 = Few::one(0); else { f1 = Few{}; f1.size = 0; } }
-        }
-    }
-    void others(char* says, int len) const override { for (int64_t b = 0; b < B; b++) for (int l = 0; l <= n; l++) says[b * len + l] = !within(columns(l, b), t.was[l * B + b]); }
-    bool holds_for(int r, int beside, int64_t b) const override { const RegionT& g = net.told[r]; const WideRegions::Kept& k = t.kept[room_of(r, beside, b)]; return within(columns(g.i, b), k.first) && within(columns(g.j, b), k.second); }
+    void renew() override { const int64_t k = 2 * (int64_t)R0 * B; t.firsts.assign(k); t.seconds.assign(k); t.orders.assign(k, 0); }
+    void settle() override { dead.resize(B); for (int64_t b = 0; b < B; b++) dead[b] = !q.live_at(0, b).size; }                      // (where it ends, nothing leads there from the first boundary on)
+    void others(char* says, int len) const override { for (int64_t b = 0; b < B; b++) for (int l = 0; l <= n; l++) says[b * len + l] = !within(columns(l, b), t.was[boundary(l, b)]); }
+    bool holds_for(int r, int beside, int64_t b) const override { const RegionT& g = net.told[r]; const WideRegions::Kept k = t.kept(room_of(r, beside, b)); return within(columns(g.i, b), k.first) && within(columns(g.j, b), k.second); }
 
     // ---- what of it is of regions with nothing observed: multiply-adds, units, the most edges of a row. It is not for these kernels: none
     double blank_work = 0; int64_t blank_units = 0; int blank_edges = 0;
@@ -472,12 +469,12 @@ struct WideRegionsQuestion : NetQuestion {
     std::vector<int> live, bases; std::vector<unsigned short> lists; std::vector<int2> piece;                                // (as they are told)
     int list_of(int l, int64_t b) {
         int& at = live[b * (n + 1) + l];
-        if (at == -2) { const Few& f1 = columns(l, b); at = f1.size < 0 ? -1 : (int)lists.size(); if (at >= 0) { lists.push_back(f1.size); lists.insert(lists.end(), f1.at.begin(), f1.at.begin() + f1.size); } }
+        if (at == -2) { const Few f1 = columns(l, b); at = f1.size < 0 ? -1 : (int)lists.size(); if (at >= 0) { lists.push_back(f1.size); lists.insert(lists.end(), f1.begin(), f1.end()); } }
         return at;
     }
     // region r's of sample b: how many rows, the order, and what those of a few columns are told
     PlaceT place_of(int r, int down, int64_t b, WideRegions::Kept& as) {
-        const RegionT& g = net.told[r]; const WideCircuit::Span& s = c.of(r); const Few& first = columns(g.i, b); const Few& second = columns(g.j, b); const int* const f1 = c.firsts.data() + s.first; const int* const f2 = c.firsts.data() + s.last;
+        const RegionT& g = net.told[r]; const WideCircuit::Span& s = c.of(r); const Few first = columns(g.i, b), second = columns(g.j, b); const int* const f1 = c.firsts.data() + s.first; const int* const f2 = c.firsts.data() + s.last;
         PlaceT m{}; int64_t rows = s.pairs, by_first = INT64_MAX, by_second = INT64_MAX;
         if (first.size >= 0) { by_first = 0; for (int i = 0; i < first.size; i++) by_first += f1[first.at[i] + 1] - f1[first.at[i]]; }
         if (second.size >= 0) { by_second = 0; for (int i = 0; i < second.size; i++) by_second += f2[second.at[i] + 1] - f2[second.at[i]]; }
@@ -505,7 +502,7 @@ struct WideRegionsQuestion : NetQuestion {
                 int64_t rows = 0;
                 for (int j = blank ? 0 : kin_from[m.kin]; j < (blank ? 1 : kin_from[m.kin + 1]); j++) {
                     const int64_t b = blank ? B : kin_list[j]; WideRegions::Kept as; PlaceT p = place_of(m.region, m.down, b, as);
-                    if (!blank) t.kept[room_of(m.region, m.down, b)] = as;
+                    if (!blank) t.keep(room_of(m.region, m.down, b), as);
                     if (rows + p.rows >= 1 << 30) return false;
                     if (!p.rows) continue;                               // (none: an impossible string's)
                     const int64_t y = r.kind == LEAF && !m.down && !blank ? x[b * n + r.var] : -1;
@@ -544,7 +541,7 @@ struct WideRegionsQuestion : NetQuestion {
     }
     // the row of columns a and c1 among the values that stand beside a variable's leaf, as the kernel finds it
     int row_of(const WideRegions::Kept& k, const WideCircuit::Span& s, const std::vector<int>& before, int a, int c1) const {
-        auto at = [](const Few& f1, int q1) { return (int)(std::lower_bound(f1.at.begin(), f1.at.begin() + f1.size, q1) - f1.at.begin()); };
+        auto at = [](const Few& f1, int q1) { return (int)(std::lower_bound(f1.begin(), f1.end(), q1) - f1.begin()); };
         if (k.order == GRID) return at(k.first, a) * k.second.size + at(k.second, c1);
         const bool second = k.order == SECONDS; const int x1 = second ? c1 : a, y = second ? a : c1; const int64_t word = (second ? s.back + (int64_t)x1 * s.back_words : s.next + (int64_t)x1 * s.words) + (y >> 6);
         return (k.order == ALL ? c.firsts[s.first + a] : before[at(second ? k.second : k.first, x1)]) + c.ranks[word] + __builtin_popcountll(c.bits[word] & ((1ull << (y & 63)) - 1));
@@ -557,7 +554,7 @@ struct WideRegionsQuestion : NetQuestion {
             const int leaf = net.leaf[o.t], from = q.own_at[r];
             if (from < 0) { scratch += (int64_t)q.parts1[r] * h.levels[o.t].N; continue; }
             // its own steps, columns as they are found: to rows
-            const bool every = nothing[(2 * o.b + 1) * words + (leaf >> 5)] >> (leaf & 31) & 1; const WideRegions::Kept all{Few{}, Few{}, ALL}; const WideRegions::Kept& k = every ? all : t.kept[room_of(leaf, 1, o.b)]; const WideCircuit::Span& s = c.of(leaf);
+            const bool every = nothing[(2 * o.b + 1) * words + (leaf >> 5)] >> (leaf & 31) & 1; const WideRegions::Kept k = every ? WideRegions::Kept{Few{}, Few{}, ALL} : t.kept(room_of(leaf, 1, o.b)); const WideCircuit::Span& s = c.of(leaf);
             const Few& of = k.order == SECONDS ? k.second : k.first; const int* const count = c.firsts.data() + (k.order == SECONDS ? s.last : s.first); before.assign(1, 0);
             if (k.order == FIRSTS || k.order == SECONDS) for (int i = 0; i < of.size; i++) before.push_back(before.back() + count[of.at[i] + 1] - count[of.at[i]]);
             for (int i = from + q.vectors[r] + 1, end = -1 - q.parts0[r]; i < end; i++) q.own1[i] = row_of(k, s, before, q.own1[i] & 0xffff, (unsigned)q.own1[i] >> 16);
@@ -622,7 +619,11 @@ struct WideRegionsQuestion : NetQuestion {
         const cudaError_t e = cudaLaunchCooperativeKernel(kernel(), dim3(cut.G), dim3(NT), args, cut.smem, stream);
         TORCH_CHECK(e == cudaSuccess, "a circuit's launch: ", cudaGetErrorString(e));
     }
-    void keep_wide() { t.was = std::move(q.live1); keep_net(); }
+    void keep_wide() {
+        if ((int64_t)t.was.of.size() != (n + 1) * B) t.was.assign((n + 1) * B);
+        for (int64_t b = 0; b < B; b++) for (int l = 0; l <= n; l++) t.was.put(boundary(l, b), columns(l, b));
+        keep_net();
+    }
 };
 
 std::optional<Sweep::Answer> WideRegions::answer(const torch::Tensor& data, const torch::Tensor& missing, const torch::Tensor& asked, const std::vector<torch::Tensor>& tokens, torch::Tensor cand, bool whole) {
@@ -637,7 +638,8 @@ std::optional<Sweep::Answer> WideRegions::answer(const torch::Tensor& data, cons
         q.allocate();
         if (!q.divide()) return q.none(true);
         q.write_steps(q.members);
-        refused = -1; q.launches(std::move(cand), whole, tokens); q.keep_wide();
+        refused = -1; q.launches(std::move(cand), whole, tokens);
+        if (once) B = 0; else q.keep_wide();
         return q.score();
     } catch (const c10::OutOfMemoryError&) { drop(); refused = observed; return std::nullopt; }                               // (others hold what there is, a session's passes before it: these go on)
 }
