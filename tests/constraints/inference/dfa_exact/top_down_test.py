@@ -626,7 +626,7 @@ def test_cuda_walk_with_deferred_units_gives_the_triton_values(kind, name, patte
 
 @pytest.mark.skipif(get_module() is None, reason = "the CUDA kernels are unavailable")
 @pytest.mark.parametrize("kind", ["hmm", "walks"])
-def test_cuda_walk_on_per_sample_class_masses(kind, build_pc, walk_launches, monkeypatch):
+def test_cuda_walk_on_per_sample_class_masses(kind, build_pc, walk_launches, by_the_passes, monkeypatch):
     """Soft evidence inputs (class masses of each sample's own) in a decoder session, left to right: the conditionals
     of the Triton kernel's bit for bit."""
     n = WALK_KINDS[kind]
@@ -661,7 +661,7 @@ def test_cuda_walk_on_wide_automata(build_pc, walk_launches, monkeypatch):
 
 
 @pytest.mark.skipif(get_module() is None, reason = "the CUDA kernels are unavailable")
-def test_cuda_walk_on_wide_automata_reading_few_codes(build_pc, walk_launches, monkeypatch):
+def test_cuda_walk_on_wide_automata_reading_few_codes(build_pc, walk_launches, by_the_passes, monkeypatch):
     """A 48-state automaton over 24 tokens, every sample's tokens at a position 5 of them (top-k soft evidence): tens
     of live columns a sample, whose terms read a few of the classes -- the sample's listed codes, staged and read by
     their ranks there (`ibtd_terms_kernel`'s lists), not their codes; the Triton kernel's conditionals bit for bit."""

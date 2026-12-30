@@ -190,6 +190,7 @@ class State:
         self._token_places = {}                     # dtype -> where they are, for one launch over several (`token_places`)
         self._enum_probs = None                     # the enumerated tokens', fp32, kept by a scope (`enumerated_probs`)
         self._prow = None                           # every shared class-mass row's own number (see `masses`)
+        self._evidence_rows = {}                    # where the nodes' rows are under per-sample inputs (see `_rows_under`)
         self.bf16_tokens = False                    # a decoder session's: token tables in bfloat16 ("auto": at tf32)
         self.epoch = 0
 
@@ -481,38 +482,28 @@ class State:
                 register_layer(self)                                # its exit calls `_release_fast_inference_params`
             return masses
         be, Be, C = self._backend, external.evidence_batch, self._backend.token_classes.num_stored
-        input_start = be.input_range[0]
         layers = [be.pc.input_layer_group[k] for k in external.layers]
         sizes = [lookup(layer.dist).sample_rows(layer, external.inputs) for layer in layers]
         full = torch.empty(shared + Be * sum(sizes), C, dtype = torch.float32, device = self._device)
         if not alone:
             full[:shared] = table                                       # the other nodes' rows first
-        row, stride = mass_row.clone(), torch.zeros_like(mass_row)
         lognorm = torch.zeros(full.size(0), dtype = torch.float32, device = self._device)
-        prow = torch.empty(full.size(0), dtype = torch.int32, device = self._device)
-        prow[:shared] = self._shared_rows()
-        token_row = torch.full(mass_row.shape, -1, dtype = torch.int64, device = self._device)
         enum_logw = self._enumerated_weights(Be) if enum else None
         num_rows, sample, logw, ids, num_wrows, tables = shared, {}, [], [], 0, None
         for k, layer, rows_s in zip(external.layers, layers, sizes):
             out = full[num_rows:num_rows + Be * rows_s].view(Be, rows_s, C)
-            si = lookup(layer.dist).sample_inputs(layer, be.token_classes, external.inputs, out)
-            first, end = layer._output_ind_range
-            row[first - input_start:end - input_start] = (num_rows + si.rows).to(torch.int32)
-            if Be > 1:
-                stride[first - input_start:end - input_start] = rows_s
+            si = sample[k] = lookup(layer.dist).sample_inputs(layer, be.token_classes, external.inputs, out)
             lognorm[num_rows:num_rows + Be * rows_s] = si.logz.reshape(-1)
-            prow[num_rows:num_rows + Be * rows_s] = (firsts[k] + si.pair_rows).to(torch.int32).repeat(Be)
+            num_rows += Be * rows_s
             if si.token_logw is None:                               # a token's weight is a node's own (`tables`)
-                tables, num_rows, sample[k] = si.data, num_rows + Be * rows_s, si
+                tables = si.data
                 continue
-            token_row[first - input_start:end - input_start] = num_wrows + si.token_rows
             logw.append(si.token_logw)
             ids.append(si.token_ids)
             if enum:
                 self._enumerated_weights_of(layer, si, enum_logw)
-            num_rows, num_wrows = num_rows + Be * rows_s, num_wrows + si.token_logw.size(1)
-            sample[k] = si
+            num_wrows += si.token_logw.size(1)
+        row, stride, prow, token_row, token_row_host = self._rows_under(external.layers, layers, sizes, sample, Be)
         if len({w.size(2) for w in logw}) > 1 or len({i is None for i in ids}) > 1:
             raise NotImplementedError("Per-sample inputs weighing different numbers of tokens in different input "
                                       "layers (or listing the tokens in some only) are not supported.")
@@ -521,7 +512,7 @@ class State:
         masses = ClassMasses(full, row, stride if Be > 1 else None, Be, self.class_mars_version, sample, prow = prow,
                              enum_probs = eprobs, tables = tables) if not logw else ClassMasses(full, row, stride if Be > 1 else None, Be, self.class_mars_version, sample,
                              lognorm = lognorm, token_logw = cat(logw), token_row = token_row,
-                             token_row_host = token_row.cpu().numpy(), token_stride = num_wrows if Be > 1 else 0,
+                             token_row_host = token_row_host, token_stride = num_wrows if Be > 1 else 0,
                              token_width = logw[0].size(2), token_ids = None if ids[0] is None else cat(ids),
                              prow = prow, enum_probs = eprobs, enum_logw = enum_logw, tables = tables)
         if alone:
@@ -530,6 +521,36 @@ class State:
         if is_active():
             register_layer(self)                                # its exit calls `_release_fast_inference_params`
         return masses
+
+    def _rows_under(self, which: tuple, layers: list, sizes: list, sample: dict, Be: int) -> tuple:
+        """``(row, stride, prow, token_row, token_row_host)`` of :class:`ClassMasses` under the inputs of the input layers
+        ``which`` (``layers``: them; ``sizes``: their rows a sample; ``sample``: their ``sample_inputs``) of ``Be`` samples:
+        kept from session to session where these follow from the circuit alone."""
+        key = which, tuple(sizes), Be
+        if key in self._evidence_rows:
+            return self._evidence_rows[key]
+        firsts, shared, mass_row = self.class_mass_rows()
+        input_start, num_rows, num_wrows = self._backend.input_range[0], shared, 0
+        row, stride = mass_row.clone(), torch.zeros_like(mass_row)
+        prow = torch.empty(shared + Be * sum(sizes), dtype = torch.int32, device = self._device)
+        prow[:shared] = self._shared_rows()
+        token_row = torch.full(mass_row.shape, -1, dtype = torch.int64, device = self._device)
+        for k, layer, rows_s in zip(which, layers, sizes):
+            si, (first, end) = sample[k], layer._output_ind_range
+            row[first - input_start:end - input_start] = (num_rows + si.rows).to(torch.int32)
+            if Be > 1:
+                stride[first - input_start:end - input_start] = rows_s
+            prow[num_rows:num_rows + Be * rows_s] = (firsts[k] + si.pair_rows).to(torch.int32).repeat(Be)
+            num_rows += Be * rows_s
+            if si.token_logw is not None:
+                token_row[first - input_start:end - input_start] = num_wrows + si.token_rows
+                num_wrows += si.token_logw.size(1)
+        out = row, stride, prow, token_row, token_row.cpu().numpy()
+        if all(getattr(lookup(layer.dist), "ROWS_OF_THE_LAYER", False) for layer in layers):
+            if len(self._evidence_rows) >= 8:
+                self._evidence_rows.clear()
+            self._evidence_rows[key] = out
+        return out
 
     def _enumerated_weights(self, Be: int) -> torch.Tensor:
         """fp32 [Be, enumerated tokens live at any boundary + 1], 0 (``log 1``): what :meth:`_enumerated_weights_of`

@@ -959,7 +959,7 @@ def test_transition_tables_past_two_billion_entries(reference):
 
 
 @pytest.mark.parametrize("sweep", ["cuda", "per_boundary", "per_sample"])
-def test_transitions_through_the_automaton_give_the_tables_rows(sweep, build_pc, monkeypatch):
+def test_transitions_through_the_automaton_give_the_tables_rows(sweep, build_pc, by_the_passes, monkeypatch):
     """The kernels read a transition from the table over every boundary (``next_col``) or, past
     ``TRANSITION_TABLE_MAX_ENTRIES``, through the automaton's transitions and the boundaries' column maps: the same
     columns, so the same rows bit for bit -- conditionals and marginals, dense and compact storage, every sweep of

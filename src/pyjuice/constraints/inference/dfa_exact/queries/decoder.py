@@ -318,13 +318,11 @@ class DFAExactDecoder(Decoder):
             out = by_slots(session, data, missing, wanted, each, mask_id)
             if out is not None:
                 return out
-        elif external is None or gates is not None and not external.layers and external.batch in (1, data.size(0)):
-            out = self._strings.draw(data, missing, wanted, each, mask_id, gates)
-            if out is not None:
-                return out
-        elif external.layers and gates is None:
-            self._weighed = self._weighed or weighed.Strings(be, external, self._memory_budget)
-            out = self._weighed.draw(data, missing, wanted, each, mask_id)
+        else:
+            out = self._strings.draw(data, missing, wanted, each, mask_id, external)
+            if out is None and external is not None and external.layers and gates is None:                                    # (a row after another)
+                self._weighed = self._weighed or weighed.Strings(be, external, self._memory_budget)
+                out = self._weighed.draw(data, missing, wanted, each, mask_id)
             if out is not None:
                 return out
         if getattr(external, "free", None) is not None and bool((wanted.sum(dim = 1) > 1).any()):

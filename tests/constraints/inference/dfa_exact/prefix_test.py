@@ -36,19 +36,19 @@ def by_the_walks(monkeypatch):
 class Plain:
     """``sizes[t]`` latents beside variable ``t`` of ``V`` values; ``sums[t]``, ``leaves[t]``: the sum over them (the root's for
     ``t = 0``) and their input nodes. ``edges(t, node blocks, child blocks)``: the blocks a sum connects (all of them); ``gate(t)``: how one is
-    gated (None: not at all)."""
+    gated (None: not at all); ``dist(t)``: what variable ``t``'s input nodes are."""
 
-    def __init__(self, sizes, V, block = 4, tied = True, seed = 0, edges = None, first = "leaf", perturbation = 3.0, ends = "product", gate = lambda t: None):
+    def __init__(self, sizes, V, block = 4, tied = True, seed = 0, edges = None, first = "leaf", perturbation = 3.0, ends = "product", gate = lambda t: None, dist = lambda t: dists.Categorical):
         torch.manual_seed(seed)
         self.n, self.V, self.sums, self.leaves = len(sizes), V, [], []
         below, leaf0, sum0 = None, None, None
         with juice.set_block_size(block):
             for t in range(self.n - 1, -1, -1):
                 H = sizes[t]
-                if tied and leaf0 is not None and leaf0.num_nodes == H:
+                if tied and leaf0 is not None and leaf0.num_nodes == H and type(leaf0.dist) is dist(t):
                     leaf = leaf0.duplicate(t, tie_params = True)
                 else:
-                    leaf = inputs(t, num_node_blocks = H // block, dist = dists.Categorical(num_cats = V))
+                    leaf = inputs(t, num_node_blocks = H // block, dist = dist(t)(num_cats = V))
                 leaf0 = leaf0 or leaf
                 if below is None:
                     here = leaf if ends == "leaf" else multiply(leaf)
@@ -453,7 +453,7 @@ def test_which_circuits():
     pd = juice.structures.PD(data_shape = (4,), num_latents = 4, split_intervals = 1, input_node_params = {"num_cats": 6})
     for root in (gated, soft, pd):
         root.init_parameters()
-        assert (any_(juice.compile(root, verbose = False, precision = "fp32").to(DEV), 6) is not None) == (root is gated)
+        assert (any_(juice.compile(root, verbose = False, precision = "fp32").to(DEV), 6) is not None) == (root is not pd)
     assert any_(Plain([4, 4], 6, block = 2).pc, 6) is None
 
 

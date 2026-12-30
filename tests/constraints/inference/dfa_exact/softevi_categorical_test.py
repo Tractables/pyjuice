@@ -101,6 +101,23 @@ def assert_close(got, want, n):
     assert ((got[fin] - want[fin]).abs() <= tol).all(), (got[fin] - want[fin]).abs().max()
 
 
+#: What is about how the passes over the layers do it
+OF_THE_PASSES = {"test_a_session_reuses_only_what_its_rows_inputs_allow", "test_evidence_every_row_reads_is_kept_once", "test_a_session_of_one_row_whose_evidence_prunes", "test_grouping_is_the_querys", "test_score_weights_paths",
+                 "test_scoring_columns_follow_the_session", "test_a_session_ignores_the_data_at_free_positions", "test_class_masses_match_a_float64_brute_force", "test_input_values_are_the_observed_tokens_against_float64",
+                 "test_queries_compute_the_inputs_their_launches_read"}
+
+
+@pytest.fixture(autouse = True, params = ["passes", "kernels"])
+def who(request, monkeypatch):
+    """Who answers a session's questions about a chain: the passes over the layers, or kernels of its own (evidence_test.py is about these)."""
+    if request.param == "passes":
+        monkeypatch.setattr("pyjuice.constraints.inference.dfa_exact.queries.prefix.ENABLED", False)
+        return
+    given = request.node.callspec.params if hasattr(request.node, "callspec") else {}
+    if request.node.originalname in OF_THE_PASSES or given.get("sum_path", "fused") != "fused" or given.get("transitions", "classes") != "classes" or not str(given.get("kind", "hmm")).startswith("hmm"):
+        pytest.skip("the passes' alone")
+
+
 @pytest.fixture(params = ["fused", "dense"])
 def sum_path(request, monkeypatch):
     """The sum layers through the fused kernel only, or the dense (cuBLAS) path wherever they qualify."""

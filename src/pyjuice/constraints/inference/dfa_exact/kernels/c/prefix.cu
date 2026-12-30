@@ -275,7 +275,8 @@ __device__ __forceinline__ RowsOf told_rows(const RowsOf* of) {
 template <class T> struct ScoreArgs {
     const RowsOf* of; RowsOf one; const int* tokens; const long long* wide; const int* tile_class; const int* token_class; const short* map; const int* row;
     const float* total; float* out; float* part; const int* few; const int* place; const long long* from;    // place [rows]: which one of `out` a row is (none: in order); from: where its candidates begin (none: `step` apart)
-    long step, stride; int V, C, KC, tiles, at_once, most;               // one: all rows, where they are scored with the same numbers, `at_once` a CTA of SCORE; most: floats of its vectors
+    long step, stride; int V, C, KC, tiles, at_once, most, bare;         // one: all rows, where they are scored with the same numbers, `at_once` a CTA of SCORE; most: floats of its vectors; bare: whether the tokens weigh something
+                                                                         // besides, by which a row's sum is 1 (`evidence.cuh`): not yet
     __device__ __forceinline__ long to(long b) const { return place ? __ldg(place + b) : b; }
 };
 // log2 of token v's numbers times entry e's vector, in logs
@@ -495,7 +496,7 @@ template <class T> __global__ void __launch_bounds__(NT) pf_pick_kernel(const Sc
     for (int j = 0; j < 4; j++) {
         if (k0 + j >= A.KC) break;
         const float y = d[j] < 0 ? NEG : score_of<T>(O, v[j], r.y + d[j], m[j], lane), x = y == NEG || total == NEG ? NEG : (y - total) * LN2;
-        if (lane == 0) A.out[to * A.KC + k0 + j] = x > 0.f ? 0.f : x;
+        if (lane == 0) A.out[to * A.KC + k0 + j] = x > 0.f && !A.bare ? 0.f : x;
     }
 }
 
@@ -561,7 +562,7 @@ template <class T> void score_all(ScoreArgs<T> A, const Chain& h, bool straight,
         A.tokens = rd<int>(h.tiles); A.tile_class = rd<int>(h.tile_class); A.tiles = h.tile_count;
         if (A.at_once) launch(pf_score_kernel<T, false>, 4 * (A.most + WARPS * EIGHT), dim3(count, A.tiles), A); else launch(pf_score_kernel<T, true>, 4 * (A.most + WARPS * EIGHT), dim3(count, A.tiles), A);
     }
-    launch(pf_even_kernel, 4 * WARPS, dim3((h.V + ROW - 1) / ROW, rows), EvenArgs{A.part + (long)first * A.tiles, A.place ? A.out : A.out + (long)first * h.V, A.place ? A.place + first : nullptr, h.V, A.tiles});
+    if (!A.bare) launch(pf_even_kernel, 4 * WARPS, dim3((h.V + ROW - 1) / ROW, rows), EvenArgs{A.part + (long)first * A.tiles, A.place ? A.out : A.out + (long)first * h.V, A.place ? A.place + first : nullptr, h.V, A.tiles});
 }
 // ... whatever these are: `tell` says the rest
 template <class F> void score_rows(const Numbers& n, const Chain& h, int count, int first, int rows, F tell) {
@@ -784,6 +785,9 @@ struct Walk {
 #if !PJ_CIRCUITS
 #include "draws_chain.cuh"
 #endif
+#if PJ_GATED && !PJ_CIRCUITS && !PJ_WIDE
+#include "evidence.cuh"
+#endif
 #if PJ_CIRCUITS
 #include "regions.cuh"
 #endif
@@ -839,12 +843,16 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #endif
     m.attr("COLUMNS") = (int)COLUMNS; m.attr("INPUTS") = (int)INPUTS;
 #if PJ_FREE
+    m.def("tiles_of", [](int x) { std::swap(x, FREE_FROM); return x; });
     m.def("free_steps_from", [](int columns) { std::swap(columns, FreeSteps::FROM); return columns; });   // (what it was; for tests)
 #endif
     py::class_<Sweep>(m, "Sweep", local()).def("bind", &Sweep::bind).def("gate", &Sweep::gate).def("limit", &Sweep::limit).def("answer", &Sweep::answer).def_readwrite("once", &Sweep::once).def("forget", &Sweep::forget).def("rest", &Sweep::rest).def_readonly("launched", &Sweep::launched)
         .def_property_readonly("units", [](const Sweep& s) { return s.rooms.told(s.values); })          // (of the samples' values, rows: taken, of these nobody's any more, all there are)
 #if !PJ_CIRCUITS && !PJ_WIDE
         .def("tokens", [](Sweep& s, const DrawnTables& t) { s.drawing().take(t, s); }).def("draw", &Sweep::draw).def("weigh", &Sweep::weigh)
+#endif
+#if PJ_GATED && !PJ_CIRCUITS && !PJ_WIDE
+        .def("weigh_all", &Sweep::weigh_all)
 #endif
         ;
 #if PJ_CIRCUITS

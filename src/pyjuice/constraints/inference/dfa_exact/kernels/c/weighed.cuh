@@ -22,7 +22,7 @@ struct WeighedArgs {
     const int* ptr; const int* slots; const int* alone;                  // the lists, the only tokens (`DrawTokens`)
     const int* tiles; const int2* classes; const int* kind;              // the tokens by class, 32 a tile (-1: none); a stored class's {first tile, how many}; a token's stored class (-1: an only token)
     const int* x; const int* picked; long long* out; unsigned long long key;                                       // as `TokenArgs` has them
-    long long columns; int lists, stored, n, strings, each, first, many, pad;
+    long long columns; int lists, stored, n, strings, each, first, many, rows;                                     // rows: of how many rows of the evidence `vars` tells one after another (0: of all rows alike)
 };
 
 constexpr int LISTED = 16;               // (list, latent)s a thread
@@ -95,7 +95,7 @@ __global__ void __launch_bounds__(NT) pf_weighed_tokens_kernel(const WeighedArgs
     if (s >= A.strings) return;
     const unsigned got = __ldg(reinterpret_cast<const unsigned*>(A.picked) + (long long)s * A.n + l); const int wants = __ldg(A.x + (long long)(s / A.each) * A.n + l);
     if (wants != -2 || got == NOTHING) return;
-    const WeighedVar v = A.vars[l]; const int j = got & 0xffff, a0 = __ldg(A.ptr + (got >> 16)), a1 = __ldg(A.ptr + (got >> 16) + 1); const long long row = __ldg(v.rows + j); const float* const probs = v.probs + j * v.step;
+    const WeighedVar v = A.vars[(A.rows ? (long long)(s / A.each) * A.n : 0) + l]; const int j = got & 0xffff, a0 = __ldg(A.ptr + (got >> 16)), a1 = __ldg(A.ptr + (got >> 16) + 1); const long long row = __ldg(v.rows + j); const float* const probs = v.probs + j * v.step;
     const float* const mass = A.mass + row * A.columns; const float all = __ldg(v.out + (long long)(got >> 16) * v.N + j), z = (A.norm ? __ldg(A.norm + row) : 0.f) * LOG2E;
     auto by_class = [&](int r, float (&x)[SOME_OF]) {
         int c[SOME_OF]; float p[SOME_OF], w[SOME_OF];

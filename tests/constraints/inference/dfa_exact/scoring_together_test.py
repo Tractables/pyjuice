@@ -76,7 +76,7 @@ def test_one_round_gives_the_bits_of_a_round_each(kind, name, B, build_pc, round
 @pytest.mark.parametrize("B", [1, 4])
 @pytest.mark.parametrize("way", ["dense", "shared", "topk"])
 @pytest.mark.parametrize("kind", ["hmm_untied", "pd", "hand_permuted", "hand_left", "walks"])
-def test_soft_evidence_in_one_round(kind, way, B, build_pc, rounds, monkeypatch):
+def test_soft_evidence_in_one_round(kind, way, B, build_pc, rounds, by_the_passes, monkeypatch):
     """A session's per-sample masses: a column's own weights, rows and tokens -- dense, one row for every sample, top-k --, every token and candidates."""
     n = KINDS[kind]
     cc = jc.compile(CONSTRAINTS["avoids"](), build_pc(kind, n, V, input_dist = dists.SoftEvidenceCategorical))

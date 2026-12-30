@@ -4,7 +4,7 @@ Strings from ``p(x | e, C)`` (:func:`sample`; a decoder's session: :meth:`~.deco
 They are drawn by kernels of their own, all of a call in two or three launches, once what the session's conditionals read too is there, and kept. Of a plain chain (an HMM: :mod:`.prefix`) a sample goes from
 latent to latent (``kernels/c/draws_chain.cuh``), of any other circuit from the root to the inputs (:mod:`.regions`, ``kernels/c/draws_net.cuh``), of either under a session's gates as well; of every sum on its way
 it reads the parameters of one node, whatever their number. Then the tokens (``kernels/c/draws.cuh``). A chain of low-rank sums over slots, the Codpular HMM's, is drawn under its samples' own parameters by its
-session (:mod:`.chain`, ``kernels/c/draws_slots.cuh``). Under a session's soft evidence every row is a circuit of its own, drawn by the same (:mod:`.weighed`). Where no such kernels serve -- other
+session (:mod:`.chain`, ``kernels/c/draws_slots.cuh``). Under a session's soft evidence a chain's are drawn by its sweeps too, or every row is a circuit of its own (:mod:`.weighed`). Where no such kernels serve -- other
 external tensors, soft evidence beside gates or of too many rows; trees under automata of more than 256 columns; under the largest automata (over slots: of more than 64 columns) something observed behind the
 first missing variable -- a variable after the other is drawn from its conditional (:func:`~pyjuice.constraints.draws.in_turn`).
 """
@@ -27,9 +27,9 @@ class Strings:
     def __init__(self, answers: Answers):
         self.answers = answers
 
-    def draw(self, data: torch.Tensor, missing: torch.Tensor, wanted: torch.Tensor, each: int, mask_id: int, gates = None) -> Optional[torch.Tensor]:
-        """Int64 [B * each, n]: ``each`` strings of a row after another's (``data``, ``missing``, ``wanted``: [B, n], on the host; wanted: some of the missing ones; ``gates``: None, or the session's, of one
-        row or of all), or None: another way has to."""
+    def draw(self, data: torch.Tensor, missing: torch.Tensor, wanted: torch.Tensor, each: int, mask_id: int, external = None) -> Optional[torch.Tensor]:
+        """Int64 [B * each, n]: ``each`` strings of a row after another's (``data``, ``missing``, ``wanted``: [B, n], on the host; wanted: some of the missing ones; ``external``: None, or the session's
+        inputs, of one row or of all), or None: another way has to."""
         answers = self.answers
         be, budget = answers.backend, answers.budget
         if not each or not wanted.any():
@@ -39,11 +39,14 @@ class Strings:
             return None
         key, data = random.getrandbits(64), data.long().contiguous()
         missing, wanted = missing.contiguous(), wanted.contiguous()
+        found = answers.under(external, chain, data.size(0), draws = True)
+        if found is None:
+            return None
+        under = found[0] if found[0] is not None else found[1]
         try:
-            if chain.sweeps(gates):
-                answers.sweep = answers.sweep or prefix.Sweep(be, chain, budget, gates, answers.masses)
-                return answers.sweep.draw(data, missing, wanted, each, key, mask_id)
-            if gates is not None or not isinstance(chain, prefix.Chain) or chain.far() is None:
+            if chain.sweeps(under):
+                return answers.sweeper(chain, *found).draw(data, missing, wanted, each, key, mask_id)
+            if under is not None or not isinstance(chain, prefix.Chain) or chain.far() is None:
                 return None
             answers.walk = answers.walk or prefix.Walk(be, chain, budget, answers.masses)
             return answers.walk.draw(data, missing, wanted, each, key, mask_id)

@@ -46,7 +46,8 @@ struct DrawArgs {
     const int* first; const int* edges; const int* next; const unsigned short* sets; const int2* marks; const int* list; const short* jump; const unsigned* member; const unsigned short* lists; const float* values;
     unsigned long long key; long long mask;                              // what stands for a missing token
     int n, samples, each, stride, shift, signs, W, words;                // each: samples a row; shift: of a column's number, hashed (0: it is its record's); words: of a class set's signs, bits (COLUMNS_MANY)
-    long long gates_apart, below_apart; int columns, pad;                // GATED: how far on the next row's gates are, and what is below, floats; the columns of all levels (each 0: they are all rows')
+    long long gates_apart, below_apart; int columns, K;                  // GATED: how far on the next row's gates are, and what is below, floats; the columns of all levels (each 0: they are all rows')
+    long long mass_apart; const float* given;                            // EVIDENCE: .. and the masses of its variables' sets; what observed tokens weigh, log2 [..][K] (`DrawOwn::token` says which of these)
 };
 
 // An automaton by the columns of its boundaries, few (`sweep.cuh`) or many (`wide.cuh`), or by its states (`far.cuh`)
@@ -177,6 +178,7 @@ template <int P, int F, int T, int BY> struct Drawing : Racing<P, F, T> {
         } else return get(A.jump + ((long)l * A.signs + o.sign) * A.W + q);
     }
     // what is below the next level, a column after another; none: 0 everywhere
+    __device__ __forceinline__ const float* mass(const DrawMore& M) const { return GATED ? M.mass + own_of() * A.mass_apart : M.mass; }
     __device__ __forceinline__ const float* below(const DrawMore& M, const DrawOwn* o) const { return o && o->at >= 0 ? A.values + o->at : GATED && M.below ? M.below + own_of() * A.below_apart : M.below; }
 
     // log2 of what steps `to` weigh with each of the thread's latents, times 2^lt (`o` has a token: the one step by its own probability, in place of its set's)
@@ -189,10 +191,10 @@ template <int P, int F, int T, int BY> struct Drawing : Racing<P, F, T> {
 #pragma unroll
                 for (int c = 0; c < ATONCE; c++) {
 #pragma unroll
-                    for (int k = 0; k < F; k++) y[c][k] = c == 0 ? get(M.probs + (in(k, L.N) ? latent(k) : 0) * M.step + o->token) : 0.f; }
+                    for (int k = 0; k < F; k++) y[c][k] = c ? 0.f : GATED && A.given ? get(A.given + (long)o->token * A.K + (in(k, L.N) ? latent(k) : 0)) : get(M.probs + (in(k, L.N) ? latent(k) : 0) * M.step + o->token); }
             } else {
 #pragma unroll
-                for (int c = 0; c < ATONCE; c++) row(M.mass + (long)to[c].y * L.N, L.N, y[c]); }
+                for (int c = 0; c < ATONCE; c++) row(mass(M) + (long)to[c].y * L.N, L.N, y[c]); }
             if (b) {
 #pragma unroll
                 for (int c = 0; c < ATONCE; c++) row(b + (long)max(to[c].x, 0) * M.stride, L.N, z[c]);
@@ -206,7 +208,7 @@ template <int P, int F, int T, int BY> struct Drawing : Racing<P, F, T> {
 #pragma unroll
         for (int c = 0; c < ATONCE; c++) {
 #pragma unroll
-            for (int k = 0; k < F; k++) y[c][k] = to[c].x < 0 || !in(k, L.N) ? NEG : (given ? logp(y[c][k]) : y[c][k]) + z[c][k] + lt[k]; }
+            for (int k = 0; k < F; k++) y[c][k] = to[c].x < 0 || !in(k, L.N) ? NEG : (given && !(GATED && A.given) ? logp(y[c][k]) : y[c][k]) + z[c][k] + lt[k]; }
     }
 
     // One of the steps that are none of `top`, by latent j's own numbers: {next row, set}
@@ -222,7 +224,7 @@ template <int P, int F, int T, int BY> struct Drawing : Racing<P, F, T> {
             for (int a = 0; a < AHEAD; a++) {
 #pragma unroll
                 for (int r = 0; r < T; r++) x[a].x = x[a].x == top[r].x && x[a].y == (top[r].y & 0xffff) ? -1 : x[a].x;               // (past the last variable several lead to one column)
-                y[a] = get(M.mass + (long)x[a].y * N + j); z[a] = b ? *(b + (long)max(x[a].x, 0) * M.stride + j) : 0.f;
+                y[a] = get(mass(M) + (long)x[a].y * N + j); z[a] = b ? *(b + (long)max(x[a].x, 0) * M.stride + j) : 0.f;
             }
             fence();
             const uint4 u = random(l, round); const unsigned some[AHEAD] = {u.x, u.y, u.z, u.w};
@@ -514,6 +516,7 @@ std::optional<torch::Tensor> Sweep::draw(const torch::Tensor& data, const torch:
     q.allocate(); q.walks();
     if (!q.divide()) return std::nullopt;
     ChainDrawer& d = chain_drawer(*this); const int K = q.K, W = q.W;
+    if constexpr (EVIDENCE) if (evidence) draw_by_weight(d);
     TORCH_CHECK(d.tokens.ptr, "a draw: the tokens of the automaton's classes");
     if (!d.pool.defined()) {
         std::vector<int> base; std::vector<int64_t> ways;
@@ -527,7 +530,7 @@ std::optional<torch::Tensor> Sweep::draw(const torch::Tensor& data, const torch:
         levels[l] = {l > least ? matrix(l, false) : nullptr, v.N, d.base[l]};
         more[l] = {masses_of(l), l + 1 < n ? q.free_of(0, l + 1) : nullptr, rd<float>(probs[v.layer]) + v.at, v.step, l * (W + 1), 0, K, l + 1 == n};
 #if PJ_GATED
-        if (l > least && on[l]) { levels[l].open = rd<float>(open) + v.cell; levels[l].grid = v.grid; levels[l].lgn = v.lgn; levels[l].lgc = v.lgc; }
+        if (l > least && gates.defined() && on[l]) { levels[l].open = rd<float>(open) + v.cell; levels[l].grid = v.grid; levels[l].lgn = v.lgn; levels[l].lgc = v.lgc; }
 #endif
     }
     have(q);
@@ -536,7 +539,7 @@ std::optional<torch::Tensor> Sweep::draw(const torch::Tensor& data, const torch:
         own.resize(B * n);
         for (int64_t b = 0; b < B; b++) for (int l = std::max(from[b], least); l < std::min(q.end, n); l++) {
             DrawOwn& o = own[b * n + l]; const int64_t y = q.x[b * n + l];
-            o.token = (int)y; o.sign = y >= 0 ? f.sign[h.kind[y]] : 0; o.at = -1;
+            o.token = y >= 0 && evidence ? (int)(b * n + l) : (int)y; o.sign = y >= 0 ? f.sign[h.kind[y]] : 0; o.at = -1;
             if (l + 1 < q.end && to[b] >= 0) { o.at = (int64_t)rooms.of[q.place_of(1, l + 1, b)].at * K; const Mask& m = q.made_for(1, l + 1, b); for (int k = 0; k < WORDS; k++) o.there[k] = m[k]; }
         }
     }
@@ -549,7 +552,8 @@ std::optional<torch::Tensor> Sweep::draw(const torch::Tensor& data, const torch:
         if (column >= 0) rows[b].start = l ? q.above_at + (int64_t)q.row_of(0, l, b, column) * K : q.root_of(b);
     }
     DrawArgs A{}; A.first = rd<int>(d.first); A.edges = rd<int>(d.edges); A.jump = rd<short>(f.d_jump); A.values = q.below_at; A.key = key; A.mask = mask; A.each = (int)each; A.signs = f.signs; A.W = W;
-    if (q.apart) { A.gates_apart = open.size(1); A.below_apart = q.free_size(); A.columns = n * W; }
+    if (q.apart) { A.gates_apart = q.by_gates ? open.size(1) : 0; A.below_apart = q.free_size(); A.columns = n * W; A.mass_apart = told_apart; }
+    if constexpr (EVIDENCE) if (evidence) { A.given = given_at(0, 0); A.K = K; }
     const torch::Tensor out = d.draw(kernels, A, h, levels, more, rows, own, r.told(q.x), group, f32());
     q.keep();
     return out;

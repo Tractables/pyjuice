@@ -35,11 +35,19 @@ def kernels_alone(monkeypatch):
     monkeypatch.setattr("pyjuice.constraints.draws.in_turn", none)
 
 
-@pytest.fixture(params = ["few", "many", "states"])
+@pytest.fixture
+def by_rows(monkeypatch):
+    """A chain's rows are drawn from one after another, as every other circuit's, not all together by the sweeps that take gates."""
+    monkeypatch.setattr(prefix.Chain, "gated", lambda self: None)
+
+
+@pytest.fixture(params = ["together", "few", "many", "states"])
 def told_by(request, monkeypatch):
-    """What a chain's kernels are told of the automaton: its few columns, its many, its states."""
-    if request.param == "few":
+    """What a chain's kernels are told of the automaton: its few columns (all rows "together", or one after another), its many, its states."""
+    if request.param in ("together", "few"):
         monkeypatch.setattr(prefix, "NARROW", 256)
+        if request.param == "few":
+            request.getfixturevalue("by_rows")
     else:
         monkeypatch.setattr(prefix, "by_columns", lambda *args: None)
     if request.param == "states":
@@ -158,14 +166,17 @@ def test_other_circuits(kind, weights, build_pc):
         for observed in ([], [2], [0, n - 1]):
             missing = torch.ones(B, n, dtype = torch.bool)
             missing[:, observed] = False
-            out = d.sample(x, missing, num_samples = S if d.cc.backend.weighed is not None else 1500)
+            out = d.sample(x, missing, num_samples = S if (d.cc.backend.prefixes or d.cc.backend.regions) is not None else 1500)
             for b in range(B):
                 every.check(out[b], b, x[b], missing[b])
-        assert (d._weighed is not None and len(d._weighed.rows) > 0) == (cc.backend.weighed is not None)
+        assert (d._weighed is not None and len(d._weighed.rows) > 0) == ((cc.backend.prefixes or cc.backend.regions) is not None)
 
 
 def test_which_circuits_take_the_kernels(build_pc):
-    takes = {kind: jc.compile(random_automaton(4, 6, 3, 1, dead = 0.1), build_pc(kind, n, 4, precision = "fp32", input_dist = dists.SoftEvidenceCategorical)).backend.weighed is not None for kind, n in KINDS.items()}
+    takes = {}
+    for kind, n in KINDS.items():
+        be = jc.compile(random_automaton(4, 6, 3, 1, dead = 0.1), build_pc(kind, n, 4, precision = "fp32", input_dist = dists.SoftEvidenceCategorical)).backend
+        takes[kind] = (be.prefixes or be.regions) is not None
     assert all(takes[k] for k in ("hmm", "hmm_untied", "hmm_block_sparse", "left_linear", "pd", "hand_left")), takes
 
 
@@ -242,12 +253,12 @@ def test_the_rows_of_a_call(told_by, build_pc, kernels_alone):
         some[1, 2] = some[3, 2] = False
         x[3] = x[1]
         out = d.sample(x, some, num_samples = S)
-        assert len(d._weighed.rows) == 2
+        assert d._weighed is None if told_by == "together" else len(d._weighed.rows) == 2
         for b in range(4):
             every.check(out[b], 0, x[b], some[b])
 
 
-def test_many_rows(monkeypatch, build_pc):
+def test_many_rows(monkeypatch, build_pc, by_rows):
     """One variable after another, where that takes less, of a string each; not under a value mask, by which that would not do."""
     n, V, S, B = KINDS["hmm"], 4, 1500, 3
     inputs, exact = weights_of("every token", B, n, V, seed = 6)
@@ -302,7 +313,7 @@ def test_between_other_questions(told_by, build_pc, kernels_alone):
                 every = Every(pc, cc.constraint, n, V, exact, 1)
 
 
-def test_what_a_session_keeps(build_pc):
+def test_what_a_session_keeps(build_pc, by_rows):
     """The rows' values, as many as there is room for; and nothing of them stays when it ends."""
     n, V = KINDS["hmm"], 30
     inputs, _ = weights_of("every token", 8, n, V, seed = 8)

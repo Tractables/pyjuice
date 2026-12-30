@@ -156,10 +156,12 @@ def assert_close(got, want, tol = 2e-5):
 @pytest.mark.parametrize("evidence", ["none", "dense", "topk", "value_mask"])
 @pytest.mark.parametrize("shape", list(SHAPES))
 @pytest.mark.parametrize("circuit", ["hmm", "tree"])
-def test_the_hand_computation(circuit, shape, evidence, rows, split, pre):
+def test_the_hand_computation(circuit, shape, evidence, rows, split, pre, either_way):
     H, bs, gate = SHAPES[shape]
     if gate is None and evidence == "none":
         pytest.skip("nothing per sample")
+    if circuit == "tree" and evidence != "none" and either_way == "kernels":
+        pytest.skip("the passes' in any case")
     rng = np.random.default_rng(0)
     root, sums, P, evaluate = build(rng, circuit, H, bs, gate, evidence != "none")
     pc = juice.compile(root, verbose = False).to(DEV)

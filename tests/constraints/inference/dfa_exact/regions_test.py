@@ -417,8 +417,28 @@ def test_parameters_that_change():
             d.reset()
 
 
+def test_inputs_that_take_soft_evidence():
+    """Without any they are no others than Categorical ones; under it the passes answer."""
+    n, V, pcs = 5, 30, []
+    for kind in (dists.Categorical, dists.SoftEvidenceCategorical):
+        with juice.set_block_size(4):
+            x = [inputs(t, num_node_blocks = 2, dist = kind(num_cats = V)) for t in range(n)]
+            a, b = summate(multiply(x[0], x[1]), num_node_blocks = 2), summate(multiply(x[2], summate(multiply(x[3], x[4]), num_node_blocks = 2)), num_node_blocks = 2)
+            root = summate(multiply(a, b), num_node_blocks = 1, block_size = 1)
+        pcs.append(compiled(root, 3))
+    dfa = random_automaton(V, 12, 9, 2, dead = 0.2)
+    given, x = torch.randn(2, n, V, device = DEV), strings(dfa, 2, n, 1)
+    with jc.compile(dfa, pcs[0]).decoder(precision = "fp32") as plain, jc.compile(dfa, pcs[1]).decoder(precision = "fp32") as d:
+        for p in (0, 3, 1, 4, 2):
+            missing = torch.arange(n)[None].expand(2, -1) >= p
+            assert torch.allclose(d.conditional(x, missing).exp(), plain.conditional(x, missing).exp(), atol = 1e-5) and not d._passes
+    with jc.compile(dfa, pcs[1]).decoder(precision = "fp32", categorical_evidence_logp = given) as d:
+        d.conditional(x, torch.ones(2, n, dtype = torch.bool))
+        assert d._passes
+
+
 def test_which_circuits(monkeypatch):
-    """A tree of products of a node of every child; not a chain, one of soft evidence, latents that are no fours, or of a variable's inputs in two groups. An automaton of many columns has kernels of its own."""
+    """A tree of products of a node of every child; not a chain, latents that are no fours, or of a variable's inputs in two groups. An automaton of many columns has kernels of its own."""
     any_ = lambda pc, V = 30: jc.compile(jc.DFA.anything(V), pc).backend.regions
     assert get_prefix_module(circuits = True).ROOM == regions.ROOM
     assert any_(halves(4, 8, 30)) is not None and any_(pd(4, 8, 30)) is not None
@@ -428,8 +448,9 @@ def test_which_circuits(monkeypatch):
         two = summate(multiply(*[summate(multiply(leaf(t, 4, 30, 2)), num_node_blocks = 2) for t in (0, 1)]), multiply(*[leaf(t, 4, 30, 2) for t in (0, 1)]), num_node_blocks = 1, block_size = 1)
         x = [inputs(t, num_node_blocks = 2, dist = dists.SoftEvidenceCategorical(num_cats = 30)) for t in range(3)]
         soft = summate(multiply(summate(multiply(x[0], x[1]), num_node_blocks = 2), x[2]), num_node_blocks = 1, block_size = 1)
-    for root in (odd, two, soft):
+    for root in (odd, two):
         assert any_(compiled(root, 0)) is None
+    assert any_(compiled(soft, 0)) is not None                          # (a plain one, without evidence)
     many = lambda: jc.compile(random_automaton(30, 40, 20, 1, dead = 0.0), halves(6, 8, 30)).backend.regions
     assert not many()._wide
     monkeypatch.setattr(regions, "COLUMNS", 8)

@@ -44,6 +44,8 @@ __all__ = ["KEYWORDS", "num_values", "class_mass_rows", "class_masses", "token_p
 
 #: the keywords of ``pc(x, ...)`` the distribution reads
 KEYWORDS = ("categorical_evidence_logp", "soft_evidence_cat_ids", "soft_evidence_value_mask")
+#: which rows of :func:`sample_inputs` a node reads, and what these are of, follows from the layer alone
+ROWS_OF_THE_LAYER = True
 
 #: :func:`sample_inputs`' tiles: rows of the parameter table, columns ((variable, sample) pairs) and tokens (one class
 #: each, in class order) per product

@@ -42,7 +42,10 @@ class Truth:
                 w = self.W[t] + gates[ns].to(DEV).double().repeat_interleave(node, 1).repeat_interleave(child, 2)
                 whole = torch.logsumexp(w, 2, keepdim = True)
                 self.W[t] = torch.where(torch.isfinite(whole), w - whole, -INF)
-        self.P = [torch.log(categorical_probs(chain.pc, leaf).double()) for leaf in chain.leaves]                         # [latents, V]
+        self.P = self.seen = [torch.log(categorical_probs(chain.pc, leaf).double()) for leaf in chain.leaves]             # [latents, V] (seen: of observed tokens)
+        self.by_class()
+
+    def by_class(self):
         self.mass = [torch.stack([torch.logsumexp(p[:, self.cls == c], 1) if (self.cls == c).any() else p.new_full((p.size(0),), -INF)
                                   for c in range(self.C)], 1) for p in self.P]                                            # [latents, classes]
         self.into = [(self.delta == s).nonzero(as_tuple = True) for s in range(self.S)]                                   # the (state, class) pairs that lead to a state
@@ -61,7 +64,7 @@ class Truth:
         for t in range(n):
             tok = torch.where(missing[:, t], 0, x[:, t])
             own = torch.full((B, self.P[t].size(0), self.C), -INF, dtype = torch.float64, device = DEV)
-            own.scatter_(2, self.cls[tok][:, None, None].expand(-1, own.size(1), 1), self.P[t][:, tok].t()[:, :, None])
+            own.scatter_(2, self.cls[tok][:, None, None].expand(-1, own.size(1), 1), self.seen[t][:, tok].t()[:, :, None])
             weigh.append(torch.where(missing[:, t][:, None, None], self.mass[t][None], own))
         ends = torch.where(self.accept, 0.0, -INF).double()
         below = [None] * n + [ends[None, None].expand(B, self.P[-1].size(0), self.S)]                                      # below[t]: [B, latents of t - 1, states]
@@ -86,9 +89,9 @@ class Truth:
         return total, out
 
 
-def questions(dfa, n, B, how_many, seed, change = 0.3, others = True):
+def questions(dfa, n, B, how_many, seed, change = 0.3, others = True, strings = strings):
     """Questions as a caller's may come: ``(x, missing, targets)`` [B, n] each (``targets``: None for a marginal) -- positions observed one
-    by one or a few together, some taken back, some of other values, and now and then other samples, or (``others``) another number of them."""
+    by one or a few together, some taken back, some of other values, and now and then other samples, or (``others``) another number of them; of ``strings``' rows."""
     g = torch.Generator().manual_seed(seed)
     rand = lambda *shape: torch.rand(shape, generator = g)
     x, missing = strings(dfa, B, n, seed), torch.ones(B, n, dtype = torch.bool)
@@ -649,7 +652,7 @@ def test_which_automata(monkeypatch):
             m.setattr(prefix, "NARROW", narrow)
             m.setattr(modules, "get_prefix_module", lambda gated = False, circuits = False, wide = False: None if wide and not wides else there(gated, circuits, wide))
             made = of(few)
-            assert made.sweeps() and made.sweeps(gates = object()) and (made.columns is not None) == (narrow == columns or not wides)
+            assert made.sweeps() and made.sweeps(object()) and (made.columns is not None) == (narrow == columns or not wides)
             assert (made._wide is None) == (narrow == columns)          # (not looked for in vain)
             m.setattr(prefix, "LIGHT", 4)
             assert of(few).columns is not None

@@ -808,11 +808,11 @@ def small_case(kind, seed = 0):
 @pytest.mark.parametrize("precision", ["fp32", "tf32", "bf16"])
 @pytest.mark.parametrize("storage", ["dense", "compact"])
 @pytest.mark.parametrize("mode", ["diffusion", "l2r"])
-@pytest.mark.parametrize("kind", ["codpula", "pd", "pd by its own kernels", "hmm", "hmm by its own kernels"])
+@pytest.mark.parametrize("kind", ["codpula", "codpula by its own kernels", "pd", "pd by its own kernels", "hmm", "hmm by its own kernels"])
 def test_a_session_against_float64(kind, mode, storage, precision, request):
     """Every call of a decoder session -- marginals, log marginals, every missing token's conditional -- against the
     float64 reference (to :data:`TOLERANCE`; -inf exactly where it has it)."""
-    if kind in ("hmm", "pd"):
+    if kind in SMALL:
         request.getfixturevalue("by_the_passes")
     pc, dfa, data, inputs = small_case(kind.split()[0])
     cc = jc.compile(dfa, pc)
@@ -840,7 +840,7 @@ def test_unstacked_dense_products_against_float64(mode, storage, precision, by_t
 @pytest.mark.parametrize("precision", ["tf32", "bf16"])
 @pytest.mark.parametrize("mode", ["diffusion", "l2r"])
 @pytest.mark.parametrize("gates", ["blocks", "finer", "shared"])
-def test_sums_by_sample_against_float64(gates, mode, precision, monkeypatch):
+def test_sums_by_sample_against_float64(gates, mode, precision, by_the_passes, monkeypatch):
     """:func:`test_a_session_against_float64` on Codpula (compact rows) with every transition's top-down pass multiplied
     sample by sample, its weights with the sample's gates in them (``PER_SAMPLE_MIN_LANES`` 0: however narrow) -- the
     forward fused --: a gate per pair of blocks, node and child gates finer than a block, or every sample's gates the

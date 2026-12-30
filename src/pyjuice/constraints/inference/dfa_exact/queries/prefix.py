@@ -21,8 +21,9 @@ observed for the session. Under an automaton of at most :data:`NARROW` states at
 these kernels can, a few CTAs make a step of it (``kernels/c/sweep.cuh``); under one of more, up to :data:`.wide.COLUMNS`, many do, each some states'
 (``kernels/c/wide.cuh``, :mod:`.wide`). Under one of still more the passes answer it.
 
-A chain's sums may be gated (:class:`pyjuice.parameterizations.BlockScale`). A session without gates is a plain one; one with gates asks everything of sweeps (:meth:`Chain.gated`), whose
-steps weigh the sums' parameters by them, a few CTAs' under an automaton of up to 256 states at any boundary. Gates of its own make what stands below a sample's alone, with nothing observed too.
+A chain's sums may be gated (:class:`pyjuice.parameterizations.BlockScale`), or low-rank (:mod:`..external_params.low_rank`: gated ones here, a gate a pair of latents). A session without gates is a plain one; one with gates asks
+everything of sweeps (:meth:`Chain.gated`), whose steps weigh the sums' parameters by them, a few CTAs' under an automaton of up to 256 states at any boundary. Gates of its own make what stands below a sample's alone, with nothing
+observed too. So do the weights that a session gives the tokens (soft evidence: :mod:`.weighed`, ``kernels/c/evidence.cuh``), by the same kernels, beside gates or none.
 
 Tokens are scored straight from the parameters where their latents are few, or a variable's are its own and it is asked for the first times, else from the token tables the passes score with (:class:`Tokens`).
 
@@ -62,6 +63,9 @@ SCORE_MOST = 1 << 27
 #: The most latents times latents times rows (a sample's columns) of a sum that a sweep makes: of more the passes' kernels, which read a sum's
 #: parameters once for more rows, are as fast
 SWEEP_LARGE = 1 << 30
+#: ... under a session's gates, or weights of its tokens. MEASURED, 1,024 latents, 107 columns, 32 variables, own gates (first question / a token left to right, ms): 16 samples by the passes 9.0, 0.80, by the kernels 8.0, 0.43;
+#: 32 samples 12.5, 0.78 against 14.8, 0.50
+GATED_LARGE = 3 << 30
 #: ... and the most of all its sums together under an automaton of many columns (:mod:`.wide`)
 WIDE_LARGE = 1 << 37
 #: The most columns of an automaton whose sweeps a few CTAs make, a step after another; of more, many do (:mod:`.wide`): at a session's first question, which makes every level with nothing observed, they
@@ -83,12 +87,12 @@ TABLES, SHARE = 1 << 25, 1 / 8
 #: possible, us, straight / from a bf16 copy, which takes 37 to make at 64 latents): 64 latents 10 / 27, eight samples 19 / 37; 128 latents 14 / 27, 31 / 39; 256 latents 106 / 31, 176 / 52
 STRAIGHT, OFTEN = 128, 3
 _NONE, _EMPTY = torch.Tensor(), np.empty(0, dtype = np.int64)
-#: The input nodes whose tokens a session may weigh, among others (:mod:`.weighed`): their parameters are a Categorical's
-WEIGHED = (Categorical, SoftEvidenceCategorical)
+#: The input nodes that the kernels read: their parameters are a Categorical's; the tokens of the second a session may weigh (:mod:`.weighed`)
+INPUTS = (Categorical, SoftEvidenceCategorical)
 
 
-def levels_of(root, n: int, dists: tuple = (Categorical,)) -> Optional[list]:
-    """``[(sum, the input nodes beside the next one)]`` from the root down, or None where the circuit is no such chain (of inputs of ``dists``). A sum may be gated."""
+def levels_of(root, n: int) -> Optional[list]:
+    """``[(sum, the input nodes beside the next one)]`` from the root down, or None where the circuit is no such chain. A sum may be gated."""
     out, ns = [], root
     for t in range(n):
         if not ns.is_sum() or type(getattr(ns, "parameterization", None)) not in (type(None), BlockScale) or len(ns.chs) != 1 or \
@@ -107,7 +111,7 @@ def levels_of(root, n: int, dists: tuple = (Categorical,)) -> Optional[list]:
                     below = c
                 else:
                     return None
-        if leaf is None or type(leaf.dist) not in dists or getattr(leaf, "parameterization", None) is not None or \
+        if leaf is None or type(leaf.dist) not in INPUTS or getattr(leaf, "parameterization", None) is not None or \
                 leaf.scope.to_list() != [t] or (below is None) != (t == n - 1):
             return None
         out.append((ns, leaf))
@@ -152,14 +156,14 @@ class Levels:
     """
 
     @staticmethod
-    def of(backend, room: int, dists: tuple = (Categorical,)) -> Optional["Levels"]:
-        """The backend's, or None where its circuit is not one for the kernels (of groups of at most ``room`` latents, of inputs of ``dists``)."""
-        return backend.structure.kept("plain chain" if len(dists) == 1 else "weighed chain", backend.device, lambda: Levels._made(backend, room, dists))
+    def of(backend, room: int) -> Optional["Levels"]:
+        """The backend's, or None where its circuit is not one for the kernels (of groups of at most ``room`` latents)."""
+        return backend.structure.kept("plain chain", backend.device, lambda: Levels._made(backend, room))
 
     @staticmethod
-    def _made(backend, room: int, dists: tuple) -> Optional["Levels"]:
+    def _made(backend, room: int) -> Optional["Levels"]:
         pc, n = backend.pc, backend.n
-        found = levels_of(pc.root_ns, n, dists)
+        found = levels_of(pc.root_ns, n)
         if found is None or found[0][0].num_nodes != 1:
             return None
         circuit, rows, layers = circuit_of(backend), circuit_rows(backend.structure, pc).sum_rows, list(pc.input_layer_group)
@@ -194,15 +198,15 @@ class Chain:
     """A backend's circuit (its :class:`Levels`, whose attributes are this one's) and automaton as the kernels read them."""
 
     @staticmethod
-    def of(backend, dists: tuple = (Categorical,)) -> Optional["Chain"]:
-        """The backend's, or None where its circuit (of inputs of ``dists``) or its automaton is not one for the kernels."""
+    def of(backend) -> Optional["Chain"]:
+        """The backend's, or None where its circuit or its automaton is not one for the kernels."""
         pc, layout = backend.pc, backend.layout
         if backend.translation is not None and backend.translation.tables or not backend.satisfiable or backend.device.type != "cuda" or pc.params.numel() >= 1 << 31 or layout.num_classes >= 1 << 15 or \
                 any(of.params.dtype != torch.float32 for of in (pc, *pc.input_layer_group)):
             return None
         from ..kernels.c import get_prefix_module
         mod = get_prefix_module()
-        circuit = None if mod is None else Levels.of(backend, mod.ROOM, dists)
+        circuit = None if mod is None else Levels.of(backend, mod.ROOM)
         moves = None if circuit is None else automaton.live_moves(layout)
         return None if moves is None else Chain(backend, mod, circuit, moves)
 
@@ -239,19 +243,19 @@ class Chain:
         """Whether variable ``t``'s distributions lie evenly among the parameters."""
         return self._levels[t][10] > 0
 
-    def session(self, gates = None):
-        """The kernels' side of a session's questions of any kind (``gates``: under a session's)."""
-        if gates is None and self.columns is None:
+    def session(self, under = None):
+        """The kernels' side of a session's questions of any kind (``under``: what they are weighed by, the session's gates, or the weights of its tokens, soft evidence; None: nothing)."""
+        if under is None and self.columns is None:
             kernels, table = self.wide()
             return table.session(kernels)
-        kernels, columns = (self.kernels, self.columns) if gates is None else self.gated()
+        kernels, columns = (self.kernels, self.columns) if under is None else self.gated()
         return kernels.sweep(columns)
 
-    def large(self, gates = None) -> int:
-        """From how large a question on it is the passes' to answer (:data:`SWEEP_LARGE`, :data:`WIDE_LARGE`)."""
-        return SWEEP_LARGE if gates is not None or self.columns is not None else WIDE_LARGE
+    def large(self, under = None) -> int:
+        """From how large a question on it is the passes' to answer (:data:`SWEEP_LARGE`, :data:`GATED_LARGE`, :data:`WIDE_LARGE`)."""
+        return GATED_LARGE if under is not None else SWEEP_LARGE if self.columns is not None else WIDE_LARGE
 
-    def share(self, gates = None) -> float:
+    def share(self, under = None) -> float:
         """The share of the device's memory that the values of a session's questions may take (:data:`SHARE`)."""
         return SHARE
 
@@ -259,12 +263,12 @@ class Chain:
         """Whether a call outside of a session about so many samples is these kernels' (:data:`ONCE`)."""
         return samples * self.n <= ONCE
 
-    def sweeps(self, gates = None) -> bool:
-        """Whether a session's other questions than those of a prefix are a sweep's (``gates``: under a session's)."""
-        return self.gated() is not None if gates is not None else self.columns is not None or self.wide() is not None
+    def sweeps(self, under = None) -> bool:
+        """Whether a session's other questions than those of a prefix are a sweep's (``under``: as :meth:`session`'s)."""
+        return self.gated() is not None if under is not None else self.columns is not None or self.wide() is not None
 
     def gated(self) -> Optional[tuple]:
-        """The kernels of sweeps under a session's gates, a module of their own (made at the first), and the automaton as they read it, or None: no such module, or no sweeps."""
+        """The kernels of sweeps under a session's gates, or its soft evidence, a module of their own (made at the first), and the automaton as they read it, or None: no such module, or no sweeps."""
         if self._gated is None:
             from ..kernels.c import get_prefix_module
             mod = get_prefix_module(gated = True) if self._even and automaton.most_columns(self._automaton[0]) <= self._module.COLUMNS else None
@@ -272,9 +276,9 @@ class Chain:
             self._gated = (None if columns is None else (self._of(mod), columns),)
         return self._gated[0]
 
-    def lists(self, gates = None) -> str:
+    def lists(self, under = None) -> str:
         """Which of the automaton's lists of classes a session's kernels read (:func:`~..kernels.score.short_lists`' ``kind``)."""
-        return "wide" if gates is None and self.columns is None else "few"
+        return "wide" if under is None and self.columns is None else "few"
 
     def far(self) -> Optional[far.Far]:
         """The automaton by its states (:mod:`.far`), where it has more columns than any sweeps take, or None."""
@@ -450,11 +454,12 @@ class Masses:
 class Sweep:
     """A decoder session's questions of any kind, and what is kept of the last one's values (``chain``: a :class:`Chain`, or a circuit of another shape, :class:`~.regions.Circuit`; ``budget``: the
     bytes it may take, or None; ``gates``: None, or the session's, :class:`~..external_params.block_scale.SessionGates`, of a chain that has the kernels for them: :meth:`Chain.gated`; ``held``: where
-    the :class:`Masses` lie that it reads, for others that read them too, or None)."""
+    the :class:`Masses` lie that it reads, for others that read them too, or None; ``weights``: None, or the session's soft evidence, :class:`~.weighed.Weights`, of such a chain too)."""
 
-    def __init__(self, backend, chain: Chain, budget: Optional[int] = None, gates = None, held: Optional[dict] = None):
-        self.backend, self.chain, self.sweep, self.gates = backend, chain, chain.session(gates), gates
-        self.room = chain.share(gates) * memory_of(backend.device.index if backend.device.index is not None else torch.cuda.current_device())
+    def __init__(self, backend, chain: Chain, budget: Optional[int] = None, gates = None, held: Optional[dict] = None, weights = None):
+        under = gates if gates is not None else weights
+        self.backend, self.chain, self.sweep, self.gates, self.weights, self._by = backend, chain, chain.session(under), gates, weights, under
+        self.room = chain.share(under) * memory_of(backend.device.index if backend.device.index is not None else torch.cuda.current_device())
         self.room = self.room if budget is None else min(self.room, budget)
         self.groups, self.masses, self.tokens = len(chain.score.rows), None, Tokens(backend, chain.score)
         self.held, self.drawing = {} if held is None else held, False   # (drawing: whether the kernels were told what a draw goes by)
@@ -470,13 +475,18 @@ class Sweep:
 
     def _bind(self, draws: bool = False):
         """The kernels have the parameters from here on (``draws``: the first question is a draw)."""
-        kind, params = self.chain.lists(self.gates), self.backend.parameters()
-        if (id(self.chain), kind) not in self.held:
-            self.held[id(self.chain), kind] = Masses(self.backend, self.chain, kind, draws)
-        masses = self.masses = self.held[id(self.chain), kind]
-        self.sweep.bind(params, masses.params, masses.table, masses.rows, groups_of(self.chain.score), self.chain.large(self.gates), SCORE_MOST, self.room)
+        kind, params = self.chain.lists(self._by), self.backend.parameters()
+        if self.weights is not None:
+            masses = self.masses = self.weights.of_all()
+        else:
+            if (id(self.chain), kind) not in self.held:
+                self.held[id(self.chain), kind] = Masses(self.backend, self.chain, kind, draws)
+            masses = self.masses = self.held[id(self.chain), kind]
+        self.sweep.bind(params, masses.params, masses.table, masses.rows, groups_of(self.chain.score), self.chain.large(self._by), SCORE_MOST if self.weights is None else float("inf"), self.room)
         if self.gates is not None:
             self.sweep.gate(self.gates.values, [gate is not None and bool(self.gates.layers[gate[0]]) for gate in self.chain.gates])
+        if self.weights is not None:
+            self.weights.tell_all(self.sweep)
 
     def _tables(self, groups: list, precision: str) -> tuple:
         """``(tables, copies)``: the token tables of ``groups`` of variables, by group (:data:`_NONE`: another's, or one read straight from the parameters); those of them that are to be filled with the masses, whose
@@ -529,6 +539,8 @@ class Sweep:
         """Whether its kernels draw strings: they are told by what (:class:`~..kernels.score.SetMasses`) to go from a set of the automaton's classes to a token."""
         if self.masses is None:
             self._bind(draws = True)
+        if self.weights is not None:                                    # (they go by these)
+            return True
         made = self.masses.made
         if made is None or not hasattr(self.sweep, "draw"):
             return False
