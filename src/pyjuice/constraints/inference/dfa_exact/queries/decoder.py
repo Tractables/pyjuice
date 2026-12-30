@@ -38,7 +38,8 @@ Three kinds of circuit have shorter ways, by kernels of their own, for the calls
 call then stays as it is. A chain of latents over a sample's slots (the Codpular HMM: :mod:`.chain`) needs no pass at all. Nor does
 a plain chain (an HMM: :mod:`.prefix`), whatever is observed and asked for: a call walks along it once, over the variables between what
 changed since the last one and what it asks for. Nor do trees and other circuits of products of a few sums (:mod:`.regions`): a call
-makes the intervals that what changed, or what it asks for, concerns. The last two have them under a session's gates too.
+makes the intervals that what changed, or what it asks for, concerns. The last two have them under a session's gates or low-rank
+tensors too, a plain chain also under its soft evidence (:mod:`.weighed`).
 """
 
 from __future__ import annotations

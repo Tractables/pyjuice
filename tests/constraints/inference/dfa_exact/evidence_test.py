@@ -15,7 +15,7 @@ from .prefix_test import DEV, INF, Plain, random_automaton, strings
 from .sweep_test import Truth, ask, questions
 from pyjuice.parameterizations import BlockScale
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason = "the kernels run on a GPU")
+pytestmark = [pytest.mark.skipif(not torch.cuda.is_available(), reason = "the kernels run on a GPU"), pytest.mark.usefixtures("gated_by")]
 V = 30
 
 
@@ -64,9 +64,9 @@ class Rows:
 
     def __init__(self, chain, dfa, given, gates = None, mask = None):
         self.possible = [0, 0]
-        E, ids = given["categorical_evidence_logp"].double(), given.get("soft_evidence_cat_ids")
+        E, ids = given.get("categorical_evidence_logp", torch.zeros(1, chain.n, V, device = DEV)).double(), given.get("soft_evidence_cat_ids")
         self.B, self.mask, self.truths = E.size(0), mask, []
-        where = {t: i for i, t in enumerate(t for t, leaf in enumerate(chain.leaves) if type(leaf.dist) is dists.SoftEvidenceCategorical)}
+        where = {t: i for i, t in enumerate(t for t, leaf in enumerate(chain.leaves) if type(leaf.dist) is dists.SoftEvidenceCategorical)} if given else {}
         for b in range(max(E.size(0), *(v.size(0) for v in (gates or {0: E}).values()), 1 if mask is None else mask.size(0))):
             truth = Truth(chain, dfa, None if gates is None else {ns: v[min(b, v.size(0) - 1)][None] for ns, v in gates.items()})
             q, seen = [], []
@@ -166,6 +166,23 @@ def test_weights_far_apart(H, spread):
         assert truth.many()
 
 
+@pytest.mark.parametrize("states", [500, 1300])
+@pytest.mark.parametrize("circuit, kind", [("one CTA's", "all"), ("a team's", "named"), ("gated", "first"), ("every pair gated", None)])
+def test_automata_of_more_columns(circuit, kind, states):
+    """... than those of few take: under weights, gates or both."""
+    chain, B = CHAINS[circuit](), 2
+    dfa = random_automaton(V, states, 28, 3, dead = 0.6)
+    given, gates = {} if kind is None else weights_of(chain, B, kind, 2), gates_of(chain, B, 5) if "gated" in circuit else None
+    truth = Rows(chain, dfa, given, gates)
+    cc = jc.compile(dfa, chain.pc)
+    assert cc.backend.max_width > 256 and cc.backend.prefixes.lists(True) == "wide"
+    with cc.decoder(precision = "fp32", **given, **({} if gates is None else dict(sum_external_params = gates))) as d:
+        for q in questions(dfa, chain.n, B, 4, states, others = False, strings = strings_under(chain, given) if given else strings):
+            ask(d, truth, *q)
+            assert not d._passes
+    assert truth.many()
+
+
 @pytest.mark.parametrize("own", [True, False])
 @pytest.mark.parametrize("kind", ["all", "named"])
 @pytest.mark.parametrize("circuit", ["one CTA's", "sizes", "some variables", "tiles", "gated", "every pair gated"])
@@ -174,6 +191,9 @@ def test_strings(circuit, kind, own):
     chain, B = CHAINS[circuit](), 4
     dfa, given = random_automaton(V, 9, 8, 3, dead = 0.2), weights_of(chain, B if own else 1, kind, 2)
     gates = gates_of(chain, B if own else 1, 5) if "gated" in circuit else None
+    if own:                                                             # (rows that differ: what weighs much in one weighs little in another)
+        given["categorical_evidence_logp"][1::2] *= -1.0
+        given["categorical_evidence_logp"].nan_to_num_(posinf = -INF, neginf = -INF)
     truth, x = Rows(chain, dfa, given, gates), strings_under(chain, given)(dfa, B, chain.n, 4)
     S, missing = 150 if circuit != "tiles" else 24, evidence(chain.n, B)
     with jc.compile(dfa, chain.pc).decoder(precision = "fp32", **given, **({} if gates is None else dict(sum_external_params = gates))) as d:

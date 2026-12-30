@@ -208,8 +208,8 @@ _px_modules = {}
 
 def get_prefix_module(gated: bool = False, circuits: bool = False, wide: bool = False):
     """The queries of a plain chain (``prefix.cu``), its own extension, or None if it is unavailable (warns once): those queries then run as every
-    other. ``gated``: the same kernels under a session's gates; ``circuits``: any circuit's (``regions.cuh``), or, ``gated`` too, those under gates; ``wide``: a plain chain's under an automaton of many
-    columns (``wide.cuh``), or, ``circuits`` too, any circuit's (``regions_wide.cuh``): extensions of their own, so that the plain ones cost nothing more."""
+    other. ``gated``: the same kernels under a session's gates, or its soft evidence; ``circuits``: any circuit's (``regions.cuh``), or, ``gated`` too, those under gates; ``wide``: a plain chain's under an automaton of many
+    columns (``wide.cuh``), or, ``circuits`` too, any circuit's (``regions_wide.cuh``), ``gated`` or not: extensions of their own, so that the plain ones cost nothing more."""
     kind = "_regions" * circuits + "_wide" * wide + "_gated" * gated
     if kind in _px_modules:
         return _px_modules[kind]

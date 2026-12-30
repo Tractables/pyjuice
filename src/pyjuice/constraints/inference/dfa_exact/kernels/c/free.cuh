@@ -1,12 +1,13 @@
-// Levels of a plain chain with nothing observed, in a launch of their own before a question's steps, for the sweeps of few columns (`sweep.cuh`) and of many (`wide.cuh`): by TILES of the sums' parameters, of many
-// latents; and by STEPS, of few, for the sweeps of few columns (those of many make them among their own). A part of prefix.cu.
+// Levels of a plain chain with nothing observed, in a launch of their own before a question's steps, for the sweeps of few columns (`sweep.cuh`) and of many (`wide.cuh`): by TILES of the sums' parameters, or by
+// STEPS, whichever are said to take less (`plan_free`); the sweeps of many columns without gates, by tiles or among their own steps (`FREE_FROM`). A part of prefix.cu.
 #pragma once
 #include "steps.cuh"
 
 namespace {
 
-static int FREE_FROM = 384;              // the latents from which on levels with nothing observed are made by tiles of the parameters (`pf_free_kernel`), not by steps. MEASURED, 63 levels under automata of
+constexpr int FREE_FROM = 384;           // the latents from which on the sweeps of many columns without gates have them made by tiles (`pf_free_kernel`), not among their steps. MEASURED, 63 levels under automata of
                                          // 112, 405 and 745 columns, us: 256 latents 485, 586, 1,043 against 358, 486, 850; 384 latents 534, 682, 1,285 against 555, 882, 1,526; 1,024 957, 1,608, 4,442 against 1,937, 3,235, 7,440
+static int FREE_BY = 0;                  // (for tests, of `plan_free`: 1: by tiles, 2: by steps, whatever these take)
 
 // LEVELS WITH NOTHING OBSERVED, one after another: what a session's first question needs of a text that nobody has begun, all of it. Such a level is made at every column of its boundary, a product of
 // [columns][inputs] and the sum's parameters [inputs][outputs]; of many latents the steps above, which read the parameters anew for every four columns, wait for these. Here every CTA keeps a TILE of them
@@ -27,20 +28,32 @@ struct FreeT {
     int from_row, to_row, pad;           // how far on the next column's values begin, there and here
 };
 static_assert(sizeof(FreeT) == 96);
-// GATED: a level's gates, of the first sample: `Walker::Step`'s (none: it has none); how far on the next node gate's are, log2 of the nodes and of the children that one is for
-struct FreeGates { const float* open; const float* norm; int grid, lgn, lgc, pad; };
+// GATED: a level's gates, of the first sample: `Walker::Step`'s (none: it has none); how far on the next node gate's are, log2 of the nodes and of the children that one is for; whether its sum's inputs are the nodes
+struct FreeGates { const float* open; const float* norm; int grid, lgn, lgc, down; };
 static_assert(sizeof(FreeGates) == 32);
 // ... how far on the next sample's values are, its gates, its norms, the masses of its variables' sets (0: these are all samples')
 struct FreeApart { long long values = 0, gates = 0, norms = 0, masses = 0; };
-// Four outputs' parameters c for an input `at`, those of outputs from o on, times their gates and less their nodes' norms z (in two halves: of a node all of whose open children are improbable this is a large factor); `tiny`: one of
-// them is there, and no normal number any more. open: of the sample
-__device__ __forceinline__ float4 gates4(const FreeGates& g, const float* open, int at, int o) {
-    auto gate = [&](int j) { return __ldg(open + (long)((o + j) >> g.lgn) * g.grid + (at >> g.lgc)); };
-    if (g.lgn >= 2) return all4(gate(0));
-    return make_float4(gate(0), gate(1), gate(2), gate(3));
+// a sample's of these
+__device__ __forceinline__ FreeGates gates_of(const FreeGates* gates, long b, const FreeApart& apart) {
+    FreeGates g; const int4* const p = reinterpret_cast<const int4*>(gates); reinterpret_cast<int4*>(&g)[0] = __ldg(p); reinterpret_cast<int4*>(&g)[1] = __ldg(p + 1);
+    if (g.open) { g.open += b * apart.gates; g.norm += b * apart.norms; }
+    return g;
 }
-__device__ __forceinline__ float4 weighed4(float4 x, float4 y, float4 z, int& tiny) {
-    const float c[4] = {x.x, x.y, x.z, x.w}, u[4] = {y.x - z.x, y.y - z.y, y.z - z.z, y.w - z.w}; float t[4];
+// The gates of four outputs from o on, for input `at`, less the norms of the nodes among these
+__device__ __forceinline__ float4 gates4(const FreeGates& g, int at, int o) {
+    float4 y, z;
+    if (g.down) {
+        const float* const row = g.open + (long)(at >> g.lgn) * g.grid; z = all4(__ldg(g.norm + at));
+        y = g.lgc >= 2 ? all4(__ldg(row + (o >> g.lgc))) : make_float4(__ldg(row + (o >> g.lgc)), __ldg(row + ((o + 1) >> g.lgc)), __ldg(row + ((o + 2) >> g.lgc)), __ldg(row + ((o + 3) >> g.lgc)));
+    } else {
+        auto gate = [&](int j) { return __ldg(g.open + (long)((o + j) >> g.lgn) * g.grid + (at >> g.lgc)); }; z = ask4(g.norm + o);
+        y = g.lgn >= 2 ? all4(gate(0)) : make_float4(gate(0), gate(1), gate(2), gate(3));
+    }
+    return make_float4(y.x - z.x, y.y - z.y, y.z - z.z, y.w - z.w);
+}
+// Parameters x times 2^y (in two halves: of a node all of whose open children are improbable this is a large factor); `tiny`: one of them is there, and no normal number any more
+__device__ __forceinline__ float4 weighed4(float4 x, float4 y, int& tiny) {
+    const float c[4] = {x.x, x.y, x.z, x.w}, u[4] = {y.x, y.y, y.z, y.w}; float t[4];
 #pragma unroll
     for (int j = 0; j < 4; j++) { const float half = ex2(0.5f * u[j]); t[j] = c[j] * half * half; if (__builtin_expect(t[j] < 0x1p-126f, 0)) if (c[j] > 0.f && u[j] > NEG) tiny = ~0; }
     return make_float4(t[0], t[1], t[2], t[3]);
@@ -69,7 +82,9 @@ struct FreeRoom {
 __device__ __forceinline__ void copy4(float* to, const float* from) { asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"((unsigned)__cvta_generic_to_shared(to)), "l"(from)); }
 // log2 of output o of a level's sum for its column q, in logs, all of it read anew (GATED: under the gates of sample b)
 __device__ __noinline__ float exact_level(const FreeT* level, const FreeGates* gates, long b, FreeApart apart, int q, int o) {
-    FreeT v = *level; v.from += b * apart.values; v.masses += b * apart.masses; const FreeGates g = GATED ? *gates : FreeGates{}; const float* const open = GATED && g.open ? g.open + b * apart.gates + (long)(o >> g.lgn) * g.grid : nullptr; const int e0 = v.first[q] - v.base, e1 = v.first[q + 1] - v.base; Acc all; all.clear();
+    FreeT v = *level; FreeGates g{};
+    if constexpr (GATED) { v.from += b * apart.values; v.masses += b * apart.masses; g = gates_of(gates, b, apart); }
+    const int e0 = v.first[q] - v.base, e1 = v.first[q + 1] - v.base; Acc all; all.clear();
     for (int k = 0; k < v.inputs; k += 4) {
         Acc4 s; s.clear();
         for (int e = e0; e < e1; e += 4) {
@@ -82,9 +97,13 @@ __device__ __noinline__ float exact_level(const FreeT* level, const FreeGates* g
         }
         const float4 y = s.log(); const float* const c = v.matrix + (long)k * v.outputs + o; const float z[4] = {y.x, y.y, y.z, y.w};
 #pragma unroll
-        for (int j = 0; j < 4; j++) all.add(z[j] + logp(c[(long)j * v.outputs]) + (open ? open[(k + j) >> g.lgc] : 0.f));
+        for (int j = 0; j < 4; j++) {
+            float w = z[j] + logp(c[(long)j * v.outputs]);
+            if (GATED && g.open) w += g.down ? g.open[(long)((k + j) >> g.lgn) * g.grid + (o >> g.lgc)] - g.norm[k + j] : g.open[(long)(o >> g.lgn) * g.grid + ((k + j) >> g.lgc)] - g.norm[o];
+            all.add(w);
+        }
     }
-    return all.log() - (open ? g.norm[b * apart.norms + o] : 0.f);
+    return all.log();
 }
 
 struct Free {
@@ -106,17 +125,17 @@ struct Free {
     // its tile of level i's parameters, of eight outputs the first four before the others': what the lanes of a warp read at once lies side by side
     __device__ __forceinline__ void tile(const FreeT& v, int i) const {
         const int oq = A.O >> 2, n = A.I * oq, i0 = pa * A.I, o0 = pb * A.O; int tiny = 0; FreeGates g{};
-        if constexpr (GATED) { const int4* const p = reinterpret_cast<const int4*>(A.gates + i); reinterpret_cast<int4*>(&g)[0] = __ldg(p); reinterpret_cast<int4*>(&g)[1] = __ldg(p + 1); }
+        if constexpr (GATED) g = gates_of(A.gates + i, b, A.apart);
         if (sums) for (int u = tid; u < n; u += 4 * NT) {
-            float4 x[4], y[4], z[4];
+            float4 x[4], y[4];
 #pragma unroll
             for (int j = 0; j < 4; j++) {
                 const int at = u + j * NT, k = at / oq, o = o0 + 4 * (at - k * oq); const bool on = at < n && i0 + k < v.inputs && o < v.outputs; x[j] = on ? ask4(v.matrix + (long)(i0 + k) * v.outputs + o) : all4(0.f);
-                if (GATED && g.open) { y[j] = on ? gates4(g, g.open + b * A.apart.gates, i0 + k, o) : all4(0.f); z[j] = on ? ask4(g.norm + b * A.apart.norms + o) : all4(0.f); }
+                if (GATED && g.open) y[j] = on ? gates4(g, i0 + k, o) : all4(0.f);
             }
             if (GATED && g.open) {
 #pragma unroll
-                for (int j = 0; j < 4; j++) x[j] = weighed4(x[j], y[j], z[j], tiny); }
+                for (int j = 0; j < 4; j++) x[j] = weighed4(x[j], y[j], tiny); }
 #pragma unroll
             for (int j = 0; j < 4; j++) { const int at = u + j * NT, k = at / oq, q = at - k * oq; if (at < n) store4(sT + 4 * (k * oq + (q & 1) * (oq >> 1) + (q >> 1)), x[j]); }
         }
@@ -390,17 +409,17 @@ template <class T> std::vector<int> most_steps_first(const T* first, int n, int 
 }
 // Levels one after another, each from the one before, and how they are cut; GATED: of some samples, so many of them at once
 struct FreeRun {
-    std::vector<FreeT> levels; std::vector<FreeGates> gates; FreeCut cut; int sets = 0, W = 8, K = 4, most = 1; int64_t samples = 1, at_once = 1; double work = 0;
-    // whether they are made so: some, of many latents, for whose tiles a CTA has room. What they start from, where they go and the tables may be told later
+    std::vector<FreeT> levels; std::vector<FreeGates> gates; FreeCut cut; int sets = 0, W = 8, K = 4, most = 1; int64_t samples = 1, at_once = 1; double work = 0, time = 0;      // (time: what they take, roughly, thousand cycles)
+    // whether a CTA has room for their tiles. What they start from, where they go and the tables may be told later
     bool plan(std::vector<FreeT> all, int sets1, std::vector<FreeGates> gates1 = {}, int64_t samples1 = 1) {
         levels = std::move(all); sets = sets1; gates = std::move(gates1); samples = samples1;
         for (const FreeT& v : levels) { W = std::max(W, (std::max(v.there, v.here) + 7) & ~7); K = std::max({K, v.inputs, v.outputs}); most = std::max(most, v.steps); work += (double)samples * v.here * v.inputs * v.outputs; }
-        if (K < FREE_FROM || levels.size() < 2) return false;
         const int sms = room_for(reinterpret_cast<const void*>(pf_free_kernel), 1024).second; double least = 1e300;
         for (int64_t s = std::min<int64_t>(samples, sms); s; s /= 2) {                                                                              // (the CTAs shared by so many samples at once)
-            const FreeCut one = cut_free(levels, W, sets, most, sms / (int)s, !gates.empty()); const double time = one.time * ((samples + s - 1) / s);
-            if (one.G && time < least) { least = time; cut = one; at_once = s; }
+            const FreeCut one = cut_free(levels, W, sets, most, sms / (int)s, !gates.empty()); const double takes = one.time * ((samples + s - 1) / s);
+            if (one.G && takes < least) { least = takes; cut = one; at_once = s; }
         }
+        time = least / 1000 * ((levels.size() + 15) / 16) + (gates.empty() ? 0. : 3.75) * levels.size();                                        // (under gates a level takes so much more)
         return cut.G > 0;
     }
     enum { LEVELS, GATES, X, Y, TOPS, LOST, PEAKS, GIVEN, TINY, PARTS_OF };
@@ -434,22 +453,51 @@ struct FreeRun {
     std::array<int, 6> launched() const { return {-cut.a, cut.b, cut.g, (int)levels.size(), cut.G, cut.O}; }
 };
 
-#if !PJ_WIDE
-// LEVELS WITH NOTHING OBSERVED, by the steps of `steps.cuh`, each some columns of a level and some outputs of its sum, of a sample: GATED, those of several at once, each under gates, and with values, of its own. A CTA
-// has the parameters of its outputs in shared memory; GATED: times the sample's gates, less its nodes' norms, which makes them distributions again: a step is no other than without gates, but for what of them is no
-// normal number then
+// Steps under a sample's gates (GATED): a CTA has the parameters of its outputs in shared memory, times these, less the nodes' norms: a step is no other than without gates, but for what of them is no normal number then
+template <class Own> struct WeighedSteps : Steps<Own> {
+    using Base = Steps<Own>; using Base::tid; using Base::outs; using Base::out0; using Base::n_inputs; using Base::n_outputs; using Base::cols; using Base::matrix; using Base::sT; using Base::sZ; using Base::input;
+    FreeGates g; int tiny; const float* theta;                           // those of its sum and its sample (open none: it has none); bits, by row: whether a parameter was lost; the sum's own parameters
+    __device__ __forceinline__ WeighedSteps(const StepArgs& T, char*& p, int tid) : Base(T, p, tid) { tiny = 0; }
+    // the sum's parameters, by gates of sample b (`gates`: of the first; none: by none)
+    __device__ __forceinline__ void parameters(const FreeGates* gates, long b, const FreeApart& apart) {
+        tiny = 0; g.open = nullptr; theta = matrix;
+        if constexpr (GATED) if (gates) g = gates_of(gates, b, apart);
+        if (!GATED || !g.open) { this->copy_parameters(); return; }
+        const int each = NT / outs, o1 = 4 * (tid % outs), o = out0 + o1, k0 = tid / outs;
+        for (int k = k0; k0 < each && k < n_inputs; k += 4 * each) {
+            float4 x[4], y[4];
+#pragma unroll
+            for (int i = 0; i < 4; i++) { const int at = k + i * each; const bool on = at < n_inputs; x[i] = on ? ask4(matrix + (long)at * n_outputs + o) : all4(0.f); y[i] = on ? gates4(g, at, o) : all4(0.f); }
+#pragma unroll
+            for (int i = 0; i < 4; i++) { const int at = k + i * each; if (at < n_inputs) store4(sT + at * cols + o1, weighed4(x[i], y[i], tiny)); }
+        }
+    }
+    template <bool FINE> __device__ __forceinline__ void products(int parts) const { if (Own::AHEAD && !this->T.kept) this->template sums<false>(parts); else this->template sums<true>(parts); }
+    __device__ __forceinline__ float4 besides(int, int) const { return all4(0.f); }
+    // four inputs from 4 q on in logs, less their norms if they are the nodes; then an output from all of these
+    __device__ __forceinline__ float4 less_norms(float4 x, int q) const { if (!GATED || !g.open || !g.down) return x; const float4 z = ask4(g.norm + 4 * q); return make_float4(x.x - z.x, x.y - z.y, x.z - z.z, x.w - z.w); }
+    __device__ __forceinline__ float exact(int r, int o1) const {
+        const int o = out0 + o1; const float* const c = theta + o;
+        if (!g.open) return exact_sum(input(r, 0), 4, c, n_outputs, n_inputs);
+        if (g.down) return exact_sum(input(r, 0), 4, c, n_outputs, n_inputs, g.open + (o >> g.lgc), g.grid, g.lgn);
+        return exact_sum(input(r, 0), 4, c, n_outputs, n_inputs, g.open + (long)(o >> g.lgn) * g.grid, 1, g.lgc) - __ldg(g.norm + o);
+    }
+};
+
+#if !PJ_WIDE || PJ_GATED
+// LEVELS WITH NOTHING OBSERVED, by the steps of `steps.cuh`, each some columns of a level and some outputs of its sum, of a sample: GATED, those of several at once, each under gates, and with values, of its own
 // by level: how its values follow, its gates; the steps before it [levels + 1]
 struct FreeStepArgs : StepArgs { const FreeT* ways; const FreeGates* gates; const int* first; FreeApart apart; };
 
-struct FreeStep : Steps<FreeStep> {
-    static constexpr bool WEIGHED = false, SCALED = GATED;
-    const FreeStepArgs& A; int* sC; FreeT v; FreeGates g; long b; int tiny; float* to;     // the rows' edges; its level, the gates of this; its sample; where the level's values go
+struct FreeStep : WeighedSteps<FreeStep> {
+    static constexpr bool WEIGHED = false, SCALED = GATED, AHEAD = false;
+    const FreeStepArgs& A; int* sC; FreeT v; float* to;                  // the rows' edges; its level; where the level's values go
     static int own(int rows, int inputs, int outputs, int edges) { return Steps::bytes(rows, inputs, outputs, edges, true) + 4 * rows + 16; }
-    __device__ __forceinline__ FreeStep(const FreeStepArgs& A, char* p, int tid) : Steps(A, p, tid), A(A), sC(reinterpret_cast<int*>(p)) { sV = reinterpret_cast<float*>(p + ((4 * A.rows + 15) & ~15)); level = 0; }
+    __device__ __forceinline__ FreeStep(const FreeStepArgs& A, char* p, int tid) : WeighedSteps(A, p, tid), A(A), sC(reinterpret_cast<int*>(p)) { sV = reinterpret_cast<float*>(p + ((4 * A.rows + 15) & ~15)); level = 0; }
 
     __device__ __forceinline__ int2 edges_of(int r, int) const { return make_int2(0, sC[r]); }
     __device__ __forceinline__ float4 inputs(int r, int q, int part, float& m, int& some) const { return gather(r, q, part, m, some); }
-    __device__ __forceinline__ float4 logs_of(int r, int q) const { return in_logs(r, q); }
+    __device__ __forceinline__ float4 logs_of(int r, int q) const { return less_norms(in_logs(r, q), q); }
     __device__ __forceinline__ float* row_at(int r) const { return to + (long)sQ[r].y * v.to_row; }
 
     // What step k says, and all that it takes before the values: while the steps before are being made. How many steps the level before has
@@ -458,16 +506,15 @@ struct FreeStep : Steps<FreeStep> {
         { const int4* const p = reinterpret_cast<const int4*>(A.ways + level); int4* const w = reinterpret_cast<int4*>(&v);
 #pragma unroll
         for (int i = 0; i < 6; i++) w[i] = __ldg(p + i); }
-        const int tiles = (v.here + A.rows - 1) >> lt, each = tiles * ((v.outputs + A.outputs - 1) / A.outputs), at = k - __ldg(A.first + level);
-        b = at / each; const int piece = at - (int)b * each, column = piece / tiles, row0 = (piece - column * tiles) << lt;
+        const int tiles = (v.here + A.rows - 1) >> lt, each = tiles * ((v.outputs + A.outputs - 1) / A.outputs), at = k - __ldg(A.first + level); const long b = at / each;
+        const int piece = at - (int)b * each, column = piece / tiles, row0 = (piece - column * tiles) << lt;
         rows = min(A.rows, v.here - row0); shape(v.inputs, v.outputs, column * A.outputs, v.matrix);
-        from_a = reinterpret_cast<const float4*>(v.from + b * A.apart.values); from_z = reinterpret_cast<const float4*>(v.masses + b * A.apart.masses); to = v.to + b * A.apart.values; tiny = 0;
+        from_a = reinterpret_cast<const float4*>(v.from + b * A.apart.values); from_z = reinterpret_cast<const float4*>(v.masses + b * A.apart.masses); to = v.to + b * A.apart.values;
         if (tid < A.rows) {
             const int q = tid < rows ? row0 + tid : 0, e = __ldg(v.first + q);
             sQ[tid] = make_int2(e - v.base, row0 + tid); sC[tid] = tid < rows ? __ldg(v.first + q + 1) - e : 0; sM[tid] = ordered(LOW);
         }
-        if constexpr (GATED) { const int4* const p = reinterpret_cast<const int4*>(A.gates + level); reinterpret_cast<int4*>(&g)[0] = __ldg(p); reinterpret_cast<int4*>(&g)[1] = __ldg(p + 1); }
-        if (GATED && g.open) weigh(); else copy_parameters();
+        parameters(A.gates + (GATED ? level : 0), b, A.apart);
         __syncthreads();
         int most = 0;
 #pragma unroll 4
@@ -481,28 +528,6 @@ struct FreeStep : Steps<FreeStep> {
         share(most);
         __syncthreads();
         return level ? __ldg(A.first + level) - __ldg(A.first + level - 1) : 0;
-    }
-
-    // ---- GATED
-    // `copy_parameters`, each times its gate and less its node's norm
-    __device__ __forceinline__ void weigh() {
-        const int each = NT / outs, o = out0 + 4 * (tid % outs), k0 = tid / outs; const float* const open = g.open + b * A.apart.gates;
-        if (k0 >= each) return;
-        const float4 z = ask4(g.norm + b * A.apart.norms + o);
-        for (int k = k0; k < n_inputs; k += 4 * each) {
-            float4 x[4], y[4];
-#pragma unroll
-            for (int i = 0; i < 4; i++) { const int at = k + i * each; const bool on = at < n_inputs; x[i] = on ? ask4(matrix + (long)at * n_outputs + o) : all4(0.f); y[i] = on ? gates4(g, open, at, o) : all4(0.f); }
-#pragma unroll
-            for (int i = 0; i < 4; i++) { const int at = k + i * each; if (at < n_inputs) store4(sT + at * cols + 4 * (tid % outs), weighed4(x[i], y[i], z, tiny)); }
-        }
-    }
-    template <bool FINE> __device__ __forceinline__ void products(int parts) const { this->template sums<true>(parts); }
-    __device__ __forceinline__ float4 besides(int, int) const { return all4(0.f); }
-    __device__ __forceinline__ float exact(int r, int o) const {
-        const float* const c = matrix + out0 + o;
-        if (!g.open) return exact_sum(input(r, 0), 4, c, n_outputs, n_inputs);
-        return exact_sum(input(r, 0), 4, c, n_outputs, n_inputs, g.open + b * A.apart.gates + (long)((out0 + o) >> g.lgn) * g.grid, 1, g.lgc) - __ldg(g.norm + b * A.apart.norms + out0 + o);
     }
 };
 
@@ -519,7 +544,7 @@ struct FreeSteps {
     bool plan(std::vector<FreeT> all, std::vector<FreeGates> gates1, int edges, int64_t samples1) {
         levels = std::move(all); gates = std::move(gates1); samples = samples1; int widest = 4;
         for (const FreeT& v : levels) widest = std::max({widest, v.inputs, v.outputs});
-        cut.begin(widest); cut.edges = edges;
+        cut.begin(widest, true); cut.edges = edges;
         for (const FreeT& v : levels) { cut.add_sum(v.inputs, v.outputs, v.here, samples); cut.level(); }
         const void* const kernel = reinterpret_cast<const void*>(pf_free_steps_kernel);
         if (!cut.divide([&](int smem) { return room_for(kernel, smem); }, [&](int rows, int outs, bool) { return whole_kb(FreeStep::own(rows, cut.inputs, outs, cut.edges)); }, 1)) return false;
@@ -544,6 +569,16 @@ struct FreeSteps {
     static inline int FROM = 12;                                         // of latents that a team of one CTA takes, the columns of a level from which on they are made so, not by that. MEASURED, 32 variables, 64 latents, the first question of a session, us: 8 columns 170 by a team,
                                                                          // 232 so; 16 columns 298, 231; 64 columns 1,005, 243. Of more latents any: 256 latents, 8 columns 320, 262, 64 columns 1,089, 372
 };
+// Levels by tiles or by steps, whichever are said to take less (`FreeRun::time`, `Cut::time`); the other is empty then. false: a CTA has no room for either. MEASURED, 32 variables, 64 to 512 latents under gates, 1 to 16 samples, automata
+// of 105 to 745 columns, 140 questions: the one chosen is 0.5% slower than the faster, 15% at most (by steps up to 383 latents, by tiles of more: 6 times as slow at most)
+inline bool plan_free(FreeRun& tiles, FreeSteps& steps, std::vector<FreeT> all, int sets, std::vector<FreeGates> gates, int edges, int64_t samples) {
+    const size_t L = all.size(); const double least = (gates.empty() ? 12.9 : 16.65) * L;                                                       // (a level by tiles takes so much at least: where steps take less, none are cut)
+    const bool can = (FREE_BY != 1 || L < 2) && steps.plan(all, gates, edges, samples);
+    if (L > 1 && FREE_BY != 2 && !(can && steps.cut.time < least) && tiles.plan(std::move(all), sets, std::move(gates), samples) && !(can && steps.cut.time <= tiles.time)) { steps = FreeSteps{}; return true; }
+    tiles = FreeRun{};
+    if (!can) steps = FreeSteps{};
+    return can;
+}
 #endif
 
 }  // namespace

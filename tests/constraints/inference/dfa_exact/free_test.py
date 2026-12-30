@@ -4,6 +4,8 @@ these: against exact float64 sums, plain chains and gated ones, under gates of a
 levels at once or some for each question.
 """
 
+import contextlib
+
 import pytest
 import torch
 
@@ -25,19 +27,43 @@ def by_few(monkeypatch):
     monkeypatch.setattr(prefix, "NARROW", 256)
 
 
-@pytest.fixture(params = ["steps", "a team"])
+@contextlib.contextmanager
+def made(way):
+    """Levels made by steps, or by tiles, from one column on; "a team": where a team can, by that, else as is said to be faster."""
+    few = [get_prefix_module(gated = on) for on in (False, True)]
+    every = few + [get_prefix_module(gated = True, wide = True)]
+    columns, by = {"steps": (0, 2), "tiles": (0, 1), "a team": (1 << 20, 0)}[way]
+    had = [m.free_steps_from(columns) for m in few], [m.free_by(by) for m in every]
+    try:
+        yield way
+    finally:
+        for m, k in zip(few, had[0]):
+            m.free_steps_from(k)
+        for m, k in zip(every, had[1]):
+            m.free_by(k)
+
+
+@pytest.fixture(params = ["steps", "tiles", "a team"])
 def way(request):
-    """Whether levels are made so from one column on, or, where a team can, never."""
-    mods = [get_prefix_module(gated = on) for on in (False, True)]
-    had = [m.free_steps_from({"steps": 0, "a team": 1 << 20}[request.param]) for m in mods]
-    yield request.param
-    for m, k in zip(mods, had):
-        m.free_steps_from(k)
+    with made(request.param):
+        yield request.param
 
 
-def made_by_steps(d):
-    """How many levels the last question had made so."""
-    return sum(run[3] for run in d._sweep.sweep.launched if run[0] == STEPS)
+@pytest.fixture(params = ["steps", "tiles", "a team", "many, steps", "many, tiles"])
+def way_or_many(request, monkeypatch):
+    """As ``way``; or as the sweeps of many columns have them made, always so."""
+    *many, by = request.param.split(", ")
+    if many:
+        monkeypatch.setattr(prefix, "NARROW", 0), monkeypatch.setattr(prefix, "LIGHT", 1 << 20), monkeypatch.setattr(prefix, "ALONE", 0)
+    with made(by):
+        yield by
+
+
+def ahead(d, way):
+    """How many levels the last question had made before its steps: all as they are to be."""
+    by = [("steps" if run[0] == STEPS else "tiles", run[3]) for run in d._sweep.sweep.launched if run[0] < 0]
+    assert way == "a team" or all(how == way or levels == 1 for how, levels in by)               # (one level: by steps in any case)
+    return sum(levels for _, levels in by)
 
 
 @pytest.mark.parametrize("states", [3, 14, 60])
@@ -53,13 +79,13 @@ def test_plain_chains(circuit, states, way):
         d.reset()
         at = torch.arange(chain.n)[None]
         ask(d, truth, strings(dfa, 1, chain.n, 1), at >= 0, at == 0)
-        assert made_by_steps(d) == (chain.n - 1 if chain.n > 2 and (way == "steps" or not few) else 0)
+        assert ahead(d, way) == (chain.n - 1 if chain.n > 2 and (way != "a team" or not few) else 0)
 
 
 @pytest.mark.parametrize("own", [True, False])
 @pytest.mark.parametrize("states", [3, 50])
 @pytest.mark.parametrize("circuit", list(GATED))
-def test_under_gates(circuit, states, own, way):
+def test_under_gates(circuit, states, own, way_or_many):
     """Under gates of its own every sample's levels are its own, always made so."""
     chain = GATED[circuit](5)
     dfa, B = random_automaton(chain.V, states, 12, 4, dead = 0.3), 5
@@ -68,7 +94,7 @@ def test_under_gates(circuit, states, own, way):
     with jc.compile(dfa, chain.pc).decoder(precision = "fp32", sum_external_params = gates) as d:
         at = torch.arange(chain.n)[None].expand(B, -1)
         ask(d, truth, strings(dfa, B, chain.n, 1), at >= 0, at == 0)
-        assert made_by_steps(d) == chain.n - 1 or not own and way == "a team"
+        assert ahead(d, way_or_many) == chain.n - 1 or not own and way_or_many == "a team"
         for q in questions(dfa, chain.n, B, 8, states, others = not own):
             ask(d, truth, *q)
             assert not d._passes
@@ -85,16 +111,16 @@ MANY = {
 
 @pytest.mark.parametrize("states, B, own", [(5, 1, True), (60, 1, True), (5, 3, False), (60, 2, True), (5, 11, True)])
 @pytest.mark.parametrize("circuit", list(MANY))
-def test_of_many_latents_under_gates(circuit, states, B, own):
+def test_of_many_latents_under_gates(circuit, states, B, own, gated_by):
     """By tiles, those of several samples at once, or some after others."""
     chain = MANY[circuit]()
     dfa, n = random_automaton(30, states, 9, 4, dead = 0.4), chain.n
     gates = gates_of(chain, B if own else 1, 7, spread = 3.0, shut = 0.05)
     truth, at = Truth(chain, dfa, gates), torch.arange(n)[None].expand(B, -1)
-    with jc.compile(dfa, chain.pc).decoder(precision = "fp32", sum_external_params = gates) as d:
+    with made("tiles"), jc.compile(dfa, chain.pc).decoder(precision = "fp32", sum_external_params = gates) as d:
         x = strings(dfa, B, n, 1)
         ask(d, truth, x, at >= 0, at == 0)
-        assert not d._passes and sum(run[3] for run in d._sweep.sweep.launched if STEPS < run[0] < 0) == n - 1
+        assert not d._passes and ahead(d, "tiles") == n - 1
         for q in questions(dfa, n, B, 3 if B > 3 else 6, states, others = not own):
             ask(d, truth, *q)
             assert not d._passes
@@ -111,11 +137,11 @@ def test_some_levels_for_every_question(H, own, way):
     with jc.compile(dfa, chain.pc).decoder(precision = "fp32", sum_external_params = gates) as d:
         for t in range(7, -1, -2):
             ask(d, truth, x, at >= 0, at == t)
-            assert not d._passes and (not own or made_by_steps(d) == (1 if t == 7 else 2))
+            assert not d._passes and (not own or ahead(d, way) == (1 if t == 7 else 2))
         ask(d, truth, x, at >= 0, at == 0)                               # (.. and the last one)
         for t in range(9):
             ask(d, truth, x, at >= t, at == t)
-            assert made_by_steps(d) == 0
+            assert ahead(d, way) == 0
 
 
 @pytest.mark.parametrize("H, states", [(64, 256), (256, 256), (96, 150), (1024, 40)])
@@ -133,7 +159,7 @@ def test_as_many_columns_as_there_can_be(H, states, way):
 
 
 @pytest.mark.parametrize("H, B", [(32, 150), (64, 70), (256, 17)])
-def test_many_samples_of_their_own(H, B):
+def test_many_samples_of_their_own(H, B, gated_by):
     """More of a level's steps than CTAs run at once."""
     chain = gated([H] * 5, 30, 8, 16, 16, tied = False, seed = 3)
     dfa, gates = random_automaton(30, 40, 9, 2, dead = 0.4), gates_of(chain, B, 3)
@@ -146,7 +172,7 @@ def test_many_samples_of_their_own(H, B):
 
 @pytest.mark.parametrize("H, node, child", [(64, 1, 1), (64, 2, 4), (64, 16, 16), (512, 1, 4), (512, 16, 16)])
 @pytest.mark.parametrize("apart", [30.0, 80.0, 400.0])
-def test_what_no_factor_holds(H, node, child, apart, way):
+def test_what_no_factor_holds(H, node, child, apart, way_or_many):
     """Nodes whose likely children have nothing below them that the constraint accepts: what is there comes through gates, and by parameters, that are none in fp32 beside the others."""
     n, V, B = 6, 12, 3
     chain = gated([H] * n, V, node, child, 16, tied = False, seed = 4, perturbation = 1.0)

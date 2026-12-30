@@ -8,6 +8,7 @@ import torch
 import pyjuice.constraints as jc
 from pyjuice.constraints.inference.dfa_exact.queries import prefix
 
+from .gated_sweep_test import gated, gates_of
 from .prefix_test import DEV, Plain, random_automaton, strings
 from .sweep_test import (Truth, ask, questions, test_a_few_latents_have_it_all, test_a_part_far_behind, test_as_the_passes, test_candidates_of_an_automaton_that_tells_every_token, test_evidence_taken_back,  # noqa: F401
                          test_exact_zeros, test_improbable_evidence, test_longer_than_a_launch, test_many_columns, test_many_samples, test_random_questions, test_ways_far_apart, two_kinds, behind)
@@ -174,7 +175,7 @@ def test_parameters_that_change():
 
 
 def test_what_the_passes_answer(monkeypatch):
-    """Questions of too many columns, too much memory or too much work, and those under gates, are the passes'."""
+    """Questions of too many columns, too much memory or too much work are the passes'."""
     chain = Plain([16] * 6, 60, seed = 5)
     x = torch.randint(0, 60, (2, 6), generator = torch.Generator().manual_seed(0))
     missing = torch.arange(6)[None].expand(2, -1) != 3
@@ -191,6 +192,39 @@ def test_what_the_passes_answer(monkeypatch):
             else:
                 d.conditional(x, missing, targets = missing)
             assert d._passes == (cc1 is more or bool(options) or large is not None)
+
+
+@pytest.mark.parametrize("H, states, B, own", [(64, 400, 2, True), (256, 600, 3, True), (256, 600, 3, False), (512, 300, 2, True), (1024, 300, 1, True)])
+def test_sums_weighed_before(H, states, B, own):
+    """Under gates, where a question makes many rows with the parameters of large sums, these are weighed once, before its steps: every sample's that has gates of its own; for a token after a prefix, and of small sums, by the steps."""
+    n = 6
+    chain, dfa = gated([H] * n, 40, 8, 32, 32, tied = False, seed = 3), random_automaton(40, states, 30, 7, dead = 0.2)
+    gates = gates_of(chain, B if own else 1, 5)
+    truth, x, at = Truth(chain, dfa, gates), strings(dfa, B, n, 2), torch.arange(n)[None].expand(B, -1)
+    with jc.compile(dfa, chain.pc).decoder(precision = "fp32", sum_external_params = gates) as d:
+        ask(d, truth, x, at >= 0, at == 5)
+        ask(d, truth, x, at != 5, at == 0)                               # (what stands below every variable's latents is the samples' own now, along five sums)
+        assert not d._passes and d._sweep.sweep.sums_ahead == (-1 if H == 64 else 5 * (B if own else 1))
+        for t in range(n):
+            ask(d, truth, x, at >= t, at == t)
+        assert not d._passes and d._sweep.sweep.sums_ahead == -1
+
+
+def test_no_room_to_weigh_sums_before():
+    """... unless there is no room for them: by the steps, where that takes less than twice as long, else by the passes."""
+    n, H = 6, 512
+    chain, dfa = gated([H] * n, 40, 8, 32, 32, tied = False, seed = 3), random_automaton(40, 300, 30, 7, dead = 0.2)
+    gates = gates_of(chain, 2, 5)
+    truth, x, at, how = Truth(chain, dfa, gates), strings(dfa, 2, n, 2), torch.arange(n)[None].expand(2, -1), set()
+    cc = jc.compile(dfa, chain.pc)
+    for budget in (1 << 30, *range(8 << 20, 48 << 20, 4 << 20)):
+        with cc.decoder(precision = "fp32", sum_external_params = gates, memory_budget = budget) as d:
+            ask(d, truth, x, at >= 0, at == 5)
+            first = d._passes
+            ask(d, truth, x, at != 5, at == 0)
+            how.add("passes" if d._passes else "steps" if d._sweep.sweep.sums_ahead < 0 else "before")
+            assert first or not d._passes or budget < 1 << 30
+    assert {"before", "passes"} <= how, how
 
 
 @pytest.mark.parametrize("H", [16, 64])

@@ -13,7 +13,8 @@ from pyjuice.parameterizations import BlockScale, LowRank, LowRankTerm
 from .prefix_test import DEV, INF, Plain, random_automaton, strings
 from .sweep_test import Truth, ask, questions
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason = "the kernels run on a GPU")
+pytestmark = [pytest.mark.skipif(not torch.cuda.is_available(), reason = "the kernels run on a GPU"), pytest.mark.usefixtures("gated_by")]
+ONE_OFF = "kernels"                                                      # (`conftest.one_off`: calls outside of a session too)
 FORMS = {
     "factors": lambda N: LowRank(rank = 3),
     "terms": lambda N: LowRank(terms = (LowRankTerm(1, child_columns = [min(j, 1) for j in range(N)]), LowRankTerm(2)), child_log_prior = True),

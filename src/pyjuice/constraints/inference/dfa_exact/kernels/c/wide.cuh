@@ -11,6 +11,9 @@
 // A target is told in three steps more: its variable's steps of the automaton are cut into PARTS, some of one class set each; what stands beside each part, for every latent, then the sum of the parts a
 // SIGN is in (the classes that lead on alike), and the sum of all, p(evidence, constraint). Or, where few steps of the automaton lead on from where the sample is, the host tells the WAYS in which classes
 // take them, and which each is, and a way's vector is made of these at once. Everything is log2.
+//
+// GATED (a module of its own): under a session's gates, or its weights of the tokens (`evidence.cuh`), as the sweeps of few columns: a step, which is of one sample, has the sum's parameters weighed by that one's. What is made of gates or
+// weights of a sample's own is its own, with nothing observed too: every sample has the two tables of these, by launches of their own (`free.cuh`)
 #pragma once
 #include "free.cuh"
 
@@ -33,8 +36,13 @@ static_assert(sizeof(WayT) == 80);
 // What is made at once, as it is told: some columns of a level (way: its number among `ways`); where its values go, and those it starts from are (UNIT floats a unit, among the samples'; -1: those with nothing
 // observed); a token there and its sign (-1: missing), its level | how many steps the level before has; its first step; its columns and those at the other end (where a list of them begins, its count first;
 // -1: all), and whether those at the other end are all there is, a row each, in order (else there is one for every column). way < 0: a target's (`to` its number): `Phase`
+// GATED: its sample; the row of what its token weighs (`WideArgs::given`); which of the sums weighed before is its (`AheadT`; -1: none, its sum has no gates)
+#if PJ_GATED
+struct WideT { int way, to, from, rows, token, sign, level, before, first, mine, other, packed, b, given, ahead, pad; };
+#else
 struct WideT { int way, to, from, rows, token, sign, level, before, first, mine, other, packed; };
-static_assert(sizeof(WideT) == 48);
+#endif
+static_assert(sizeof(WideT) == (GATED ? 64 : 48));
 constexpr int FIRST = 1 << 15;           // set in a list's column: it is the first of its 32
 // Some columns, bits; and which of them, in order, a column is: by its word how many come before that
 struct Places {
@@ -52,35 +60,53 @@ struct Places {
 };
 enum Phase { PARTS = -1, SIGNS_OF = -2, CLOSE = -3, WAYS_OF = -4 };
 
+// GATED: sums' parameters under a sample's gates, weighed in a launch before a question's steps (`pf_weigh_sums_kernel`), where so many rows are made with them that every step's own (`WeighedSteps::parameters`)
+// take longer: [sums][each], a sum's [inputs][outputs]; whether some of its outputs' were lost [sums][blocks], a block AHEAD_OUT outputs; on: whether they are
+struct AheadT { float* to; int* lost; long long each; int blocks, on; };
+constexpr int AHEAD_IN = 128, AHEAD_OUT = 64;                             // ... the tile of them that a CTA weighs
+
 // free: the values with nothing observed. member: which signs a class set has [sets][words]. parts {class set, its first step, how many}, whose steps are {column | the
 // next one << 16}; by variable and sign the parts it is in, among the variable's. own: the targets' own ways, where the steps of each begin [ways + 1], and these, as a part's; and their own parts, as
 // those, but that each has its first step among `own`
 struct WideArgs : StepArgs {
     const WideT* works; const int* work; const WayT* ways; const unsigned short* lists; float* free;
     const unsigned* member; const int4* parts; const int* part_steps; const int* sign_first; const int* sign_parts; const int* own; int words;
+    const FreeGates* gates; FreeApart apart; const float* given; int K;  // GATED: by way (none: no gates), of the first sample; how far on the next one's are (values: those with nothing observed); [..][K]
+    AheadT ahead;
 };
 // a target's ints: {the first float of what stands above it, below it}, {what its classes weigh, or its token}, {how far on the next latent's token probability is, the token (-1: missing), its sign, the
 // latents}, {its variable's first part, or -1 - where its own begin, how many, its columns, the next ones}, {where its parts' vectors go, its signs'}, {its first entry (-1: p(evidence, constraint) alone), the row of `ln`, its signs' first,
-// how many vectors it has, its ways among `own` (-1: a vector a sign)}, {whether what stands above it, below it, is of its columns alone, packed}. The steps of its own parts and ways are {row above | row below << 16}
-struct AskedT { long long above, below, weight; int stride, token, sign, N, part0, parts, mine, other; long long scratch, to; int entry, row, signs0, vectors, own, packed[2], pad[3]; };
+// how many vectors it has, its ways among `own` (-1: a vector a sign)}, {whether what stands above it, below it, is of its columns alone, packed; what its vectors come less, by latent, log2 (none: nothing)}. The steps of its own parts
+// and ways are {row above | row below << 16}. (stride 0: its token's are logs, one after another)
+struct AskedT { long long above, below, weight; int stride, token, sign, N, part0, parts, mine, other; long long scratch, to; int entry, row, signs0, vectors, own, packed[2], pad; long long less; };
 static_assert(sizeof(AskedT) == 4 * TOLD);
 
-struct WideStep : Steps<WideStep> {
-    static constexpr bool WEIGHED = true;
+struct WideStep : WeighedSteps<WideStep> {
+    static constexpr bool WEIGHED = true, SCALED = GATED, AHEAD = GATED;
     const WideArgs& A; int* sC; const Places there; WideT h; int piece; float* to;                // the rows' edges; the columns at the other end that count; where the values go, those of all rows
     static int own(int rows, int inputs, int outputs, int edges, bool kept) { return Steps::bytes(rows, inputs, outputs, edges, kept) + 4 * rows + Places::BYTES + 32; }
-    __device__ WideStep(const WideArgs& A, char* p, int tid) : Steps(A, p, tid), A(A), sC(reinterpret_cast<int*>(p)), there(p + 4 * A.rows) { sV = reinterpret_cast<float*>(p + ((4 * A.rows + Places::BYTES + 15) & ~15)); }
+    __device__ WideStep(const WideArgs& A, char* p, int tid) : WeighedSteps(A, p, tid), A(A), sC(reinterpret_cast<int*>(p)), there(p + 4 * A.rows) { sV = reinterpret_cast<float*>(p + ((4 * A.rows + Places::BYTES + 15) & ~15)); }
 
     __device__ __forceinline__ int2 edges_of(int r, int) const { return make_int2(0, sC[r]); }
     __device__ __forceinline__ float4 inputs(int r, int q, int part, float& m, int& some) const { return gather(r, q, part, m, some); }
-    __device__ __forceinline__ float4 logs_of(int r, int q) const { return in_logs(r, q); }
+    __device__ __forceinline__ float4 logs_of(int r, int q) const { return less_norms(in_logs(r, q), q); }
     __device__ __forceinline__ float* row_at(int r) const { return to + (long)sQ[r].y * n_outputs; }
-    __device__ __forceinline__ float* values(int at, long long free) const { return at < 0 ? A.free + free : A.values + (long)at * UNIT; }
+    __device__ __forceinline__ long sample() const {
+#if PJ_GATED
+        return h.b;
+#else
+        return 0;
+#endif
+    }
+    __device__ __forceinline__ float* values(int at, long long free) const { return at < 0 ? A.free + free + (GATED ? sample() * A.apart.values : 0) : A.values + (long)at * UNIT; }
 
     // which it is; then what it says, and all that it takes before the values: while the steps before are being made
     __device__ __forceinline__ void head(int k) {
         const int4* const p = reinterpret_cast<const int4*>(A.works + __ldg(A.work + k)); const int4 a = __ldg(p), b = __ldg(p + 1), c = __ldg(p + 2);
         h = WideT{a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w, c.x, c.y, c.z, c.w}; level = h.level; piece = k - h.first;
+#if PJ_GATED
+        const int4 d = __ldg(p + 3); h.b = d.x; h.given = d.y; h.ahead = d.z;
+#endif
     }
     __device__ __forceinline__ void fetch() {
         WayT v; { const int4* const p = reinterpret_cast<const int4*>(A.ways + h.way); int4* const to = reinterpret_cast<int4*>(&v);
@@ -88,14 +114,26 @@ struct WideStep : Steps<WideStep> {
         for (int i = 0; i < 5; i++) to[i] = __ldg(p + i); }
         const int tiles = (h.rows + A.rows - 1) >> lt, column = piece < tiles ? 0 : piece / tiles, row0 = (piece - column * tiles) << lt;
         rows = min(A.rows, h.rows - row0); shape(v.inputs, v.outputs, column * A.outputs, v.matrix);
-        from_a = reinterpret_cast<const float4*>(values(h.from, v.from)); from_z = reinterpret_cast<const float4*>(v.masses); to = values(h.to, v.to); weighed = h.token >= 0;
+        from_a = reinterpret_cast<const float4*>(values(h.from, v.from)); from_z = reinterpret_cast<const float4*>(v.masses + (GATED ? sample() * A.apart.masses : 0)); to = values(h.to, v.to); weighed = h.token >= 0;
         if (tid < A.rows) {
             const int q = tid >= rows ? 0 : h.mine < 0 ? row0 + tid : __ldg(A.lists + h.mine + 1 + row0 + tid) & (FIRST - 1), e = __ldg(v.first + q);
             sQ[tid] = make_int2(e, row0 + tid); sC[tid] = tid < rows ? __ldg(v.first + q + 1) - e : 0; sM[tid] = ordered(LOW);
         }
         if (h.other >= 0 && tid < MANY / 32) there.bits[tid] = 0;
+#if PJ_GATED
+        if (weighed) for (int k = 4 * tid; k < v.inputs; k += 4 * NT) store4(sZ + k, A.given ? ask4(A.given + (long)h.given * A.K + k) : logp4(across4(v.probs + h.token + k * v.step, (int)v.step)));
+        if (A.ahead.on) {
+            tiny = 0; g.open = nullptr; theta = matrix;
+            if (h.ahead >= 0) {
+                g = gates_of(A.gates + h.way, h.b, A.apart); matrix = A.ahead.to + h.ahead * A.ahead.each;
+                const int from = out0 / AHEAD_OUT, blocks = (out0 + cols - 1) / AHEAD_OUT + 1 - from; tiny = tid < blocks && __ldg(A.ahead.lost + (long)h.ahead * A.ahead.blocks + from + tid) ? ~0 : 0;
+            }
+            copy_parameters();
+        } else parameters(A.gates ? A.gates + h.way : nullptr, h.b, A.apart);
+#else
         if (weighed) for (int k = 4 * tid; k < v.inputs; k += 4 * NT) store4(sZ + k, logp4(across4(v.probs + h.token + k * v.step, (int)v.step)));
         copy_parameters();
+#endif
         __syncthreads();
         if (h.other >= 0) there.put(A.lists + h.other, tid);
         int most = 0;
@@ -183,7 +221,7 @@ struct WideAsked {
         if (k < a.N) {
             if (a.entry >= 0 && a.own < 0 && WARPS * turn + w < a.parts) store4(Q.moved + a.scratch + (long)(WARPS * turn + w) * a.N + k, y);
             const float* const weight = reinterpret_cast<const float*>(a.weight);
-            const float4 z = !mine ? y : add4(y, a.token < 0 ? ask4(weight + (long)set * a.N + k) : logp4(across4(weight + (long)k * a.stride, a.stride)));
+            const float4 z = !mine ? y : add4(y, a.token < 0 ? ask4(weight + (long)set * a.N + k) : GATED && !a.stride ? ask4(weight + k) : logp4(across4(weight + (long)k * a.stride, a.stride)));
             all.add(z.x); all.add(z.y); all.add(z.z); all.add(z.w);
         }
         const float x = lanes_log(all);
@@ -213,6 +251,7 @@ struct WideAsked {
     __device__ __forceinline__ void ways() const { if (on) keep(WARPS * turn + w, beside<false>(A.own + first)); }
     // vector g
     __device__ __forceinline__ void keep(int g, float4 y) const {
+        if (GATED && a.less && k < a.N) { const float4 z = ask4(reinterpret_cast<const float*>(a.less) + k); y = make_float4(y.x - z.x, y.y - z.y, y.z - z.z, y.w - z.w); }
         const float top = wmax(fmaxf(max4(y), LOW)); const long at = a.to + (long)g * a.N + k;
         if (k < a.N) store4(Q.logs + at, y);
         if (Q.across > 1) { if (lane == 0) atomicMax(Q.peak + a.entry + g, ordered(top)); return; }
@@ -249,6 +288,23 @@ __global__ void __launch_bounds__(NT, 2) pf_wide_kernel(const WideArgs A, const 
         s.tell_done();
     }
 }
+#if PJ_GATED
+// sums: {way, sample}, as `AheadT` has them, each by `tiles` CTAs, `across` of them side by side
+struct WeighSumsArgs { const WayT* ways; const FreeGates* gates; const int2* sums; AheadT ahead; FreeApart apart; int tiles, across; };
+__global__ void __launch_bounds__(NT) pf_weigh_sums_kernel(const WeighSumsArgs A) {
+    const int tid = threadIdx.x, which = blockIdx.x / A.tiles, tile = blockIdx.x - which * A.tiles; const int2 sum = __ldg(A.sums + which); const WayT* const way = A.ways + sum.x; const int2 size = __ldg(reinterpret_cast<const int2*>(&way->inputs));
+    const int k0 = tile / A.across * AHEAD_IN + tid / (AHEAD_OUT / 4), o0 = tile % A.across * AHEAD_OUT, o = o0 + 4 * (tid % (AHEAD_OUT / 4)); int tiny = 0;
+    if (k0 < size.x && o < size.y) {
+        const float* const matrix = reinterpret_cast<const float*>(__ldg(reinterpret_cast<const long long*>(&way->matrix))); float* const to = A.ahead.to + which * A.ahead.each; const FreeGates g = gates_of(A.gates + sum.x, sum.y, A.apart);
+        constexpr int ROWS = NT / (AHEAD_OUT / 4), U = AHEAD_IN / ROWS; float4 x[U], y[U];
+#pragma unroll
+        for (int i = 0; i < U; i++) { const int at = k0 + i * ROWS; const bool on = at < size.x; x[i] = on ? ask4(matrix + (long)at * size.y + o) : all4(0.f); y[i] = on ? gates4(g, at, o) : all4(0.f); }
+#pragma unroll
+        for (int i = 0; i < U; i++) { const int at = k0 + i * ROWS; if (at < size.x) store4(to + (long)at * size.y + o, weighed4(x[i], y[i], tiny)); }
+    }
+    if (tiny) A.ahead.lost[(long)which * A.ahead.blocks + o0 / AHEAD_OUT] = 1;
+}
+#endif
 
 
 // -------------------------------------------------------------------------------------------------
@@ -355,7 +411,9 @@ struct Wide : Sweep {
     std::vector<int> highs, lows; int blank_high = 0, blank_low = 0;     // above: up to level `high` of a sample, below: from `low` on; with nothing observed
     std::vector<WayT> told;                                              // (`ways`, on the host)
     int levels = 0, steps = 0; double work = 0;                          // the last question's, for tests
-    void forget() { Sweep::forget(); blank = blank_above = ways = torch::Tensor(); size = 0; }
+    // GATED: the samples that have blank ones of their own, and how far on the next one's are, floats; every way's gates of the first sample, here and there
+    int64_t samples = 1, next = 0; std::vector<FreeGates> gated; torch::Tensor d_gated; int sums_ahead = -1;       // (the sums weighed before the last question's steps, for tests; -1: the steps did it)
+    void forget() { Sweep::forget(); blank = blank_above = ways = d_gated = torch::Tensor(); size = 0; }
     std::optional<Answer> answer(const torch::Tensor& data, const torch::Tensor& missing, const torch::Tensor& asked, const std::vector<torch::Tensor>& tokens, torch::Tensor cand, bool whole);
     std::optional<torch::Tensor> draw(const torch::Tensor& data, const torch::Tensor& missing, const torch::Tensor& wanted, int64_t each, uint64_t key, int64_t mask);              // (as `Sweep::draw`)
 
@@ -367,6 +425,7 @@ struct Wide : Sweep {
         const int64_t first = size;
         for (int l = 1; l < n; l++) above_at[l] = take(t->width[l], c->levels[l].N) - first;             // (from the first of `blank_above` on, until there is one)
         size_above = size - first; size = first;
+        samples = GATED ? std::max<int64_t>(gates.defined() ? gates.size(0) : 1, weighed()) : 1; next = samples > 1 ? std::max(size, size_above) : 0;
     }
     // how every level's values follow, as this session has the parameters
     void tell_ways() {
@@ -379,22 +438,30 @@ struct Wide : Sweep {
         ways = torch::empty({(int64_t)(sizeof(WayT) * w.size() / 8)}, theta.options().dtype(torch::kLong));
         TORCH_CHECK(cudaMemcpyAsync(ways.data_ptr<int64_t>(), w.data(), sizeof(WayT) * w.size(), cudaMemcpyHostToDevice, stream) == cudaSuccess, "a chain's levels");
         told = std::move(w);
+        if (!GATED || d_gated.defined()) return;
+        gated.assign(2 * n, FreeGates{});
+        for (int l = 1; l < n; l++) if (const Level& v = h.levels[l]; gates.defined() && on[l]) for (int down : {0, 1}) gated[down * n + l] = {rd<float>(open) + v.cell, rd<float>(norm) + (int64_t)l * (norm.size(1) / n), v.grid, v.lgn, v.lgc, down};
+        d_gated = torch::empty({(int64_t)(sizeof(FreeGates) * gated.size() / 8)}, theta.options().dtype(torch::kLong));
+        TORCH_CHECK(cudaMemcpyAsync(d_gated.data_ptr<int64_t>(), gated.data(), sizeof(FreeGates) * gated.size(), cudaMemcpyHostToDevice, stream) == cudaSuccess, "a chain's gates");
     }
     // room for what stands above the levels with nothing observed
     void begin_above() {
-        blank_above = torch::empty({size_above}, f32()); const int64_t from = blank_above.const_data_ptr<float>() - blank.const_data_ptr<float>();
+        blank_above = torch::empty({next ? samples * next : size_above}, f32()); const int64_t from = blank_above.const_data_ptr<float>() - blank.const_data_ptr<float>();
         for (int l = 1; l < c->n; l++) above_at[l] += from;
         tell_ways();
     }
     // ... for the rest; and what does not follow: the root's children, and what is below the last variable
     void begin() {
         const Chain& h = *c; const int n = h.n; const auto stream = at::cuda::getCurrentCUDAStream();
+        if (GATED && gates.defined()) { int K = 4; for (const Level& v : h.levels) K = std::max(K, v.N); norms(K); }
         tell_ways();
-        blank = torch::empty({size}, f32());
+        blank = torch::empty({next ? samples * next : size}, f32());
         float* const to = blank.data_ptr<float>();
-        root_to(to + above_at[0]);
-        TORCH_CHECK(cudaMemsetAsync(to + below_at[n], 0, 4 * h.levels[n - 1].N, stream) == cudaSuccess, "a chain's end");
+        if (GATED && gates.defined()) blank.view({samples, blank.numel() / samples}).narrow(1, above_at[0], h.levels[0].N).copy_(root.narrow(1, 0, h.levels[0].N));                    // (a row for every sample, or one for all)
+        else for (int64_t b = 0; b < samples; b++) root_to(to + b * next + above_at[0]);
+        TORCH_CHECK(cudaMemset2DAsync(to + below_at[n], 4 * std::max(next, size), 0, 4 * h.levels[n - 1].N, samples, stream) == cudaSuccess, "a chain's end");
     }
+    FreeApart how_far() const { return {next, gates.defined() && gates.size(0) > 1 ? open.size(1) : 0, gates.defined() && gates.size(0) > 1 ? norm.size(1) : 0, told_apart}; }
     // Levels with nothing observed, `ways` one after another, as `pf_free_kernel` is told them, but for where things are
     std::vector<FreeT> free_levels(const std::vector<int>& order) const {
         const Chain& h = *c; const int n = h.n, W1 = t->W + 1; std::vector<FreeT> out;
@@ -404,15 +471,25 @@ struct Wide : Sweep {
         }
         return out;
     }
-    void make_free(const std::vector<int>& order, FreeRun& r) {
+    // (r: how they are cut, by tiles or steps)
+    template <class Run> void make_free(const std::vector<int>& order, Run& r) {
         float* const all = blank.data_ptr<float>(); const int down = order[0] >= c->n; const int* const by = t->order(down);
         for (size_t i = 0; i < order.size(); i++) {
             FreeT& v = r.levels[i]; const WayT& x = told[order[i]]; const int64_t at = x.first - rd<int>(t->d_first[down]);
             v.matrix = x.matrix; v.masses = x.masses; v.from = all + x.from; v.to = all + x.to; v.first = x.first; v.edges = x.edges + v.base; v.order = by + at / (t->W + 1) * t->W;
+            if (GATED) r.gates[i] = gated[order[i]];
         }
-        r.launch(f32());
+        r.launch(f32(), GATED ? how_far() : FreeApart{});
     }
 };
+
+#if PJ_GATED
+// Whether a question's sums are weighed before its steps: as that is said to be faster, thousand cycles: the launch, the parameters it weighs in one; not looked at where the steps take less (AHEAD_BY, for tests: 1: always, 2: never).
+// MEASURED, 32 variables, 64 to 1,024 latents, 1 to 16 samples, automata of 275 and 745 columns, 286 questions left to right and in any order, us: the way chosen is 1% slower than the better one, 24% at most; never so
+// they take 2.2 times as long (1,024 latents, 745 columns, a sample, a question that reads 21 sums' 22 million parameters: 88,500 against 2,500)
+constexpr double AHEAD_LAUNCH = 8, AHEAD_RATE = 1.7e5, AHEAD_FROM = 80;
+static int AHEAD_BY = 0;
+#endif
 
 struct WideQuestion : Question {
     Wide& w; const Table& t; bool bare = false;                          // (bare: only what stands beside its targets is made)
@@ -516,13 +593,25 @@ struct WideQuestion : Question {
     std::vector<Step> made; std::vector<WideT> works; std::vector<int> from_level; std::vector<int> lists_at; std::vector<uint16_t> lists;       // (lists_at [n + 1][B]: where a list begins; -1: all; -2: not told yet)
     std::vector<Target> asks1; std::vector<int> ready; std::vector<std::array<char, 2>> own; std::vector<std::array<Side, 2>> sides;               // the targets in the groups' order; after which level a target's two sides are there; whether these are the sample's own; their columns
     std::vector<int> highs, lows; int blank_high = 0, blank_low = 0, levels = 0;                                                   // (what is there after it)
-    // Levels with nothing observed that `pf_free_kernel` makes before the steps: down, then up
+    // Levels with nothing observed that are made before the steps: down, then up (GATED: all, by tiles or by steps)
     std::vector<std::pair<std::vector<int>, FreeRun>> runs;
-    bool by_tiles(std::vector<int> order) {
+#if PJ_GATED
+    std::vector<std::pair<std::vector<int>, FreeSteps>> walks1;
+#endif
+    bool before_steps(std::vector<int> order) {
+        if (order.empty()) return true;
         FreeRun r;
-        if (K < FREE_FROM || !r.plan(w.free_levels(order), t.sets)) return false;
+#if PJ_GATED
+        FreeSteps q; int most = 1;
+        for (int way : order) most = std::max(most, way >= n ? t.most[1][way - n - 1] : t.most[0][way]);
+        if (!plan_free(r, q, w.free_levels(order), t.sets, std::vector<FreeGates>(order.size()), most, w.samples)) { stuck = true; return false; }
+        if (r.levels.empty()) walks1.push_back({std::move(order), std::move(q)}); else runs.push_back({std::move(order), std::move(r)});
+        return true;
+#else
+        if (K < FREE_FROM || order.size() < 2 || !r.plan(w.free_levels(order), t.sets)) return false;
         runs.push_back({std::move(order), std::move(r)});
         return true;
+#endif
     }
     int list(const Few& q) { const int at = lists.size(); lists.push_back(q.size); for (int i = 0; i < q.size; i++) lists.push_back(q.at[i] | (!i || q.at[i - 1] >> 5 != q.at[i] >> 5 ? FIRST : 0)); return at; }
     int list_of(int l, int64_t b) {
@@ -541,7 +630,12 @@ struct WideQuestion : Question {
     }
     int width_of(int way1) const { const Level& v = h.levels[way1 % n]; return way1 >= n ? v.N : v.M; }                             // (the latents a level's values are of)
     int take(int way1, int64_t b, int rows) { const int64_t i = (int64_t)way1 * B + b; return rooms.take(i, Rooms::units(rows, width_of(way1))); }
-    void add(int way, int64_t b, int to, int from, int rows, int token, int sign, int level, int mine, Side other1) { made.push_back({{way, to, from, rows, token, sign, level, 0, 0, mine, other1.list, other1.packed}, b}); levels = std::max(levels, level); }
+    void add(int way, int64_t b, int to, int from, int rows, int token, int sign, int level, int mine, Side other1, int variable = 0) {
+        made.push_back({{way, to, from, rows, token, sign, level, 0, 0, mine, other1.list, other1.packed}, b}); levels = std::max(levels, level);
+#if PJ_GATED
+        if (b >= 0) { made.back().t.b = (int)b; made.back().t.given = (int)(b * n + variable); }
+#endif
+    }
     void plan() {
         lists_at.assign((n + 1) * B, -2); std::vector<int> lo(B, n), hi(B, -1);
         if (fits) rooms = w.rooms; else rooms.clear((int64_t)2 * n * B);
@@ -568,8 +662,8 @@ struct WideQuestion : Question {
         }
         // with nothing observed; then the samples', from theirs or their own
         blank_high = std::max(w.blank_high, want_high); blank_low = std::min(w.blank_low, want_low); int had_high = w.blank_high, had_low = w.blank_low;
-        { std::vector<int> order; for (int l = had_high + 1; l <= blank_high; l++) order.push_back(n + l); if (by_tiles(std::move(order))) had_high = blank_high; }
-        { std::vector<int> order; for (int l = had_low - 1; l >= blank_low; l--) order.push_back(l); if (by_tiles(std::move(order))) had_low = blank_low; }
+        { std::vector<int> order; for (int l = had_high + 1; l <= blank_high; l++) order.push_back(n + l); if (before_steps(std::move(order))) had_high = blank_high; }
+        { std::vector<int> order; for (int l = had_low - 1; l >= blank_low; l--) order.push_back(l); if (before_steps(std::move(order))) had_low = blank_low; }
         auto when_high = [&](int l) { return std::max(l - had_high, 0); }; auto when_low = [&](int l) { return std::max(had_low - l, 0); };
         for (int l = had_high + 1; l <= blank_high; l++) add(n + l, -1, -1, -1, t.width[l], -1, 0, when_high(l), -1, {-1, 0});
         for (int l = had_low - 1; l >= blank_low; l--) add(l, -1, -1, -1, t.width[l], -1, 0, when_low(l), -1, {-1, 0});
@@ -579,7 +673,7 @@ struct WideQuestion : Question {
             // a level from the one before: the sample's own, kept or made here, or with nothing observed
             auto make = [&](int way1, int way0, int l0, bool mine, bool kept, int variable, int level) {
                 const int at = mine ? rooms.of[(int64_t)way0 * B + b].at : -1; const Side of = mine && kept ? side_kept(way0, b) : side_of(l0, b, mine); const int l = way1 % n, many = rows(l, b);
-                add(way1, b, take(way1, b, many), at, many, x[b * n + variable], sign_of(b, variable), level, list_of(l, b), of);
+                add(way1, b, take(way1, b, many), at, many, x[b * n + variable], sign_of(b, variable), level, list_of(l, b), of, variable);
             };
             for (int l = s0 + 1; l <= hi[b]; l++) make(n + l, n + l - 1, l - 1, l - 1 > seen0[b], l == s0 + 1, l - 1, w0 + l - s0);
             for (int l = s1 - 1; l > lo[b]; l--) make(l, l + 1, l + 1, l + 1 <= seen1[b], l == s1 - 1, l, w1 + s1 - l);
@@ -593,7 +687,7 @@ struct WideQuestion : Question {
     }
 
     // ---- how it is cut
-    Cut cut; int count_of = 0, ending = 0, steps = 0, parts_most = 0, latents = 4; double work = 0; int64_t scratch = 0;
+    Cut cut; int count_of = 0, ending = 0, steps = 0, parts_most = 0, latents = 4; double work = 0, bytes = 0; int64_t scratch = 0;
     std::pair<int, int> room(bool, int, int smem) const override { return room_for(reinterpret_cast<const void*>(pf_wide_kernel), smem); }
     static int eights(int k) { return (k + WARPS - 1) / WARPS; }
     std::vector<int> vectors, own_at, own1, parts0, parts1;              // by target: how many vectors, its ways among `own1` (`WideArgs::own`; -1: a vector a sign); its first part, as it is told, how many
@@ -642,6 +736,7 @@ struct WideQuestion : Question {
     int pieces(int phase, int r) const { return phase == PARTS ? across * eights(R ? parts1[r] : t.parts[asks1[r].t]) : phase != CLOSE || across > 1 && R ? std::max<int>(phase == CLOSE, across * eights(vectors[r])) : 1; }
     // by level; false: it is too much
     bool measure() {
+        if (stuck) return false;
         for (size_t r = 0; r < asks1.size() && !bare; r++) { const Target& o = asks1[r]; latents = std::max(latents, h.levels[o.t].N); if (R) ways_of(o, sides[r]); parts_most = std::max(parts_most, R ? parts1.back() : t.parts[o.t]); }
         for (size_t r = 0; r < vectors.size(); r++) if (own_at[r] < 0) scratch += (int64_t)t.parts[asks1[r].t] * h.levels[asks1[r].t].N;
         across = (latents + WIDE - 1) / WIDE; wide = WIDE; blocks = std::max(2, across * eights(parts_most));                              // (.. so that there is room for what they leave of p(evidence, constraint))
@@ -656,24 +751,56 @@ struct WideQuestion : Question {
         for (int l = 0; l < levels; l++) from_level[l + 1] += from_level[l];
         works.resize(made.size()); std::vector<int> place1 = from_level;
         for (const Step& m : made) works[place1[m.t.level - 1]++] = m.t;
-        cut.begin(K);
-        for (int l = 0; l < levels; l++) {
-            for (int i = from_level[l]; i < from_level[l + 1]; i++) {
-                const WideT& m = works[i];
-                if (m.way < 0) { cut.add_steps(pieces(m.way, m.to)); continue; }
-                const Level& v = h.levels[m.way % n]; const bool down = m.way >= n; const int in = down ? v.M : v.N, out = down ? v.N : v.M;
-                cut.add_sum(in, out, m.rows); cut.edges = std::max(cut.edges, down ? t.most[1][m.way - n - 1] : t.most[0][m.way]); work += (double)m.rows * in * out;
-            }
-            cut.level();
-        }
-        double bytes = 4. * (w.size + (blank_high ? w.size_above : 0)) + 4. * UNIT * rooms.taken + 4. * scratch;
+        for (const WideT& m : works) if (m.way >= 0) { const Level& v = h.levels[m.way % n]; work += (double)m.rows * v.M * v.N; }
+        steps_into(cut, GATED);
+        bytes = 4. * (w.next ? (blank_high ? 2. : 1.) * w.samples * w.next : w.size + (blank_high ? w.size_above : 0)) + 4. * UNIT * rooms.taken + 4. * scratch;
         for (const auto& [order, r] : runs) { bytes += 4. * r.size(); work += r.work; }
         for (size_t r = 0; r < vectors.size(); r++) bytes += 8. * vectors[r] * h.levels[asks1[r].t].N;
         return bytes <= s.room && work <= s.large;
     }
+    // (keeps: whether the steps are to weigh their parameters themselves)
+    void steps_into(Cut& c, bool keeps) const {
+        c.begin(K, keeps);
+        for (int l = 0; l < levels; l++) {
+            for (int i = from_level[l]; i < from_level[l + 1]; i++) {
+                const WideT& m = works[i];
+                if (m.way < 0) { c.add_steps(pieces(m.way, m.to)); continue; }
+                const Level& v = h.levels[m.way % n]; const bool down = m.way >= n;
+                c.add_sum(down ? v.M : v.N, down ? v.N : v.M, m.rows); c.edges = std::max(c.edges, down ? t.most[1][m.way - n - 1] : t.most[0][m.way]);
+            }
+            c.level();
+        }
+    }
+    bool divide(Cut& c, bool keeps) const {
+        return c.divide([&](int smem) { return room(false, 0, smem); }, [&](int rows, int outs, bool kept) { return whole_kb(std::max(WideStep::own(rows, c.inputs, outs, c.edges, keeps || kept), WideAsked::own())); }, 1);
+    }
+#if PJ_GATED
+    // The sums that are weighed before the steps {way, sample}, whether they are; a sum's most parameters, and blocks of outputs. false: they should be, and there is no room for them
+    std::vector<std::array<int, 2>> sums; bool weighs = false; int64_t each = 0; int lost_blocks = 1; torch::Tensor weighed;
+    bool weigh_ahead() {
+        if (AHEAD_BY == 2 || !AHEAD_BY && cut.time < AHEAD_FROM) return true;
+        const bool own1 = s.gates.defined() && s.gates.size(0) > 1; const int64_t S = own1 ? B : 1; std::vector<int> of(2 * n * S, -1); double params = 0;
+        for (const WideT& m : works) if (m.way >= 0 && s.gates.defined() && s.on[m.way % n]) {
+            int& at = of[m.way * S + (own1 ? m.b : 0)];
+            if (at >= 0) continue;
+            const Level& v = h.levels[m.way % n]; const int64_t size = (int64_t)v.M * v.N;
+            at = sums.size(); sums.push_back({m.way, own1 ? m.b : 0}); params += size; each = std::max(each, size); lost_blocks = std::max(lost_blocks, (std::max(v.M, v.N) + AHEAD_OUT - 1) / AHEAD_OUT);
+        }
+        Cut other; steps_into(other, false);
+        if (!divide(other, false)) { sums.clear(); return true; }
+        const double takes = other.time + (sums.empty() ? 0. : AHEAD_LAUNCH + params / AHEAD_RATE);
+        if (bytes + 4. * sums.size() * (each + lost_blocks) > s.room) { sums.clear(); return 2 * takes > cut.time; }
+        if (AHEAD_BY != 1 && takes >= cut.time) { sums.clear(); return true; }
+        cut = std::move(other); weighs = true;
+        for (WideT& m : works) m.ahead = m.way >= 0 ? of[m.way * S + (own1 ? m.b : 0)] : -1;
+        return true;
+    }
+#endif
     bool divide_steps() {
-        auto bytes = [&](int rows, int outs, bool kept) { return whole_kb(std::max(WideStep::own(rows, cut.inputs, outs, cut.edges, kept), WideAsked::own())); };
-        if (!cut.divide([&](int smem) { return room(false, 0, smem); }, bytes, 1)) return false;
+        if (!divide(cut, GATED)) return false;
+#if PJ_GATED
+        if (!weigh_ahead()) return false;
+#endif
         size_t k = 0;
         for (int l = 0; l < levels; l++) {
             const int begun = steps; const int before1 = ending, level1 = count_of;
@@ -694,6 +821,10 @@ struct WideQuestion : Question {
         std::vector<char> goes(2 * n, 0);                                // (the sums it goes along, up and down)
         for (const Step& m : made) if (m.t.way >= 0) goes[m.t.way] = 1;
         for (const auto& [order, r] : runs) for (int way : order) goes[way] = 1;
+#if PJ_GATED
+        for (const auto& [order, r] : walks1) for (int way : order) goes[way] = 1;
+#endif
+        if constexpr (EVIDENCE) if (s.evidence) s.room_for_given(B, K);
         for (int way = 0; way < 2 * n; way++) if (goes[way]) w.matrix(way % n, way < n);
         w.have(*this);
         w.B = 0;                                                         // (what is kept counts again when this question is answered)
@@ -701,6 +832,9 @@ struct WideQuestion : Question {
         for (int l = 0; l < n; l++) first += Rooms::units(4, width_of(l));
         rooms.grow(w.values, fits ? w.rooms.taken : 0, std::min<int64_t>(first * B, (int64_t)(s.room / (8. * UNIT))), s.f32());
         for (auto& [order, r] : runs) w.make_free(order, r);
+#if PJ_GATED
+        for (auto& [order, r] : walks1) w.make_free(order, r);
+#endif
     }
 
     // ---- the targets
@@ -712,10 +846,11 @@ struct WideQuestion : Question {
         const float* const all = w.blank.const_data_ptr<float>(); const float* const mine = w.values.const_data_ptr<float>(); int64_t used = 0; size_t r = 0;
         auto tell1 = [&](const Target& o, int64_t entry, int64_t to) {
             const Level& v = h.levels[o.t]; const int64_t y = x[o.b * n + o.t]; AskedT a{};
-            auto values = [&](int k, int way1, int64_t free) { return (long long)(own[r][k] ? mine + (int64_t)rooms.of[(int64_t)way1 * B + o.b].at * UNIT : all + free); };
+            auto values = [&](int k, int way1, int64_t free) { return (long long)(own[r][k] ? mine + (int64_t)rooms.of[(int64_t)way1 * B + o.b].at * UNIT : all + free + o.b * w.next); };
             a.above = values(0, n + o.t, w.above_at[o.t]); a.below = values(1, o.t + 1, w.below_at[o.t + 1]); a.packed[0] = sides[r][0].packed; a.packed[1] = sides[r][1].packed;
-            a.weight = (long long)(y >= 0 ? rd<float>(s.probs[v.layer]) + v.at + y : s.masses_of(o.t)); a.stride = v.step; a.token = y; a.sign = y >= 0 ? f.sign[h.kind[y]] : 0; a.N = v.N;
+            a.weight = (long long)(y >= 0 ? rd<float>(s.probs[v.layer]) + v.at + y : s.masses_of(o.t, o.b)); a.stride = v.step; a.token = y; a.sign = y >= 0 ? f.sign[h.kind[y]] : 0; a.N = v.N;
             a.part0 = R ? parts0[r] : t.part0[o.t]; a.parts = R ? parts1[r] : t.parts[o.t]; a.mine = sides[r][0].list; a.other = sides[r][1].list; a.scratch = used; a.to = to; a.entry = entry; a.row = o.row; a.signs0 = t.signs0[o.t]; a.vectors = R ? vectors[r] : 0; a.own = R ? own_at[r] : -1;
+            if constexpr (EVIDENCE) if (s.evidence) { if (y >= 0) { a.weight = (long long)s.given_at(o.t, o.b); a.stride = 0; } a.less = (long long)s.less_at(o.t, o.b); }
             if (R && a.own < 0) used += (int64_t)a.parts * v.N;
             told1.push_back(a); r++;
         };
@@ -729,26 +864,52 @@ struct WideQuestion : Question {
     }
 
     // ---- its launch
-    int64_t a_work = 0, a_done = 0, a_own = 0, a_lists = 0;
+    int64_t a_work = 0, a_done = 0, a_own = 0, a_lists = 0, a_sums = 0;
     int64_t walks_told(int64_t& hold) override {
         hold = scratch; a_work = (int64_t)works.size() * sizeof(WideT) / 4; a_done = a_work + steps; a_own = a_done + count_of; a_lists = a_own + own1.size();
-        return (a_lists + ((int64_t)lists.size() + 1) / 2 + 3) & ~3ll;
+        a_sums = (a_lists + ((int64_t)lists.size() + 1) / 2 + 3) & ~3ll;
+#if PJ_GATED
+        return a_sums + ((2 * (int64_t)sums.size() + 3) & ~3ll);
+#else
+        return a_sums;
+#endif
     }
     void walks_write(int* to) override {
         std::memcpy(to, works.data(), sizeof(WideT) * works.size());
         for (size_t k = 0; k < works.size(); k++) std::fill(to + a_work + works[k].first, to + a_work + (k + 1 < works.size() ? works[k + 1].first : steps), (int)k);
         std::fill_n(to + a_done, count_of, 0); std::memcpy(to + a_own, own1.data(), 4 * own1.size()); std::memcpy(to + a_lists, lists.data(), 2 * lists.size());
+#if PJ_GATED
+        std::memcpy(to + a_sums, sums.data(), 8 * sums.size());
+#endif
     }
     void walks_launch(SweepArgs S) override {
         const int* const told2 = S.told; const auto stream = at::cuda::getCurrentCUDAStream();
         w.levels = count_of; w.steps = steps; w.work = work;
         for (const auto& [order, r] : runs) s.launched.push_back(r.launched());
+#if PJ_GATED
+        for (const auto& [order, r] : walks1) s.launched.push_back(r.launched());
+#endif
         s.launched.push_back({0, cut.tile, cut.kept, count_of, (int)cut.G, blocks});
         if (across > 1 && entries) TORCH_CHECK(cudaMemsetAsync(S.peak, 0x80, 4 * entries, stream) == cudaSuccess, "a chain's vectors");              // (as `ordered` numbers: less than any)
         S.G = cut.G;
         WideArgs A{{w.values.data_ptr<float>(), const_cast<int*>(told2) + a_done, steps, count_of, ending, cut.tile, cut.inputs, cut.outputs, cut.edges, cut.kept, (int)cut.G},
                    reinterpret_cast<const WideT*>(told2), told2 + a_work, reinterpret_cast<const WayT*>(w.ways.const_data_ptr()), reinterpret_cast<const unsigned short*>(told2 + a_lists), w.blank.data_ptr<float>(),
-                   reinterpret_cast<const unsigned*>(rd<int>(t.d_member)), reinterpret_cast<const int4*>(rd<int>(t.d_parts)), rd<int>(t.d_part_steps), rd<int>(t.d_sign_first), rd<int>(t.d_sign_parts), told2 + a_own, t.words};
+                   reinterpret_cast<const unsigned*>(rd<int>(t.d_member)), reinterpret_cast<const int4*>(rd<int>(t.d_parts)), rd<int>(t.d_part_steps), rd<int>(t.d_sign_first), rd<int>(t.d_sign_parts), told2 + a_own, t.words, nullptr, {}, nullptr, K};
+        if (GATED) { A.gates = s.gates.defined() ? reinterpret_cast<const FreeGates*>(w.d_gated.const_data_ptr()) : nullptr; A.apart = w.how_far(); }
+#if PJ_GATED
+        w.sums_ahead = weighs ? (int)sums.size() : -1; A.ahead.on = weighs;
+        if (!sums.empty()) {
+            const int64_t many = sums.size(); weighed = torch::empty({many * (each + lost_blocks)}, s.f32());
+            A.ahead = {weighed.data_ptr<float>(), reinterpret_cast<int*>(weighed.data_ptr<float>() + many * each), each, lost_blocks, 1};
+            TORCH_CHECK(cudaMemsetAsync(A.ahead.lost, 0, 4 * many * lost_blocks, stream) == cudaSuccess, "sums weighed before a question");
+            int in = 1, out = 1;
+            for (const auto& [way, b] : sums) { const Level& v = h.levels[way % n]; in = std::max(in, way >= n ? v.M : v.N); out = std::max(out, way >= n ? v.N : v.M); }
+            const int across1 = (out + AHEAD_OUT - 1) / AHEAD_OUT; WeighSumsArgs W{A.ways, A.gates, reinterpret_cast<const int2*>(told2 + a_sums), A.ahead, A.apart, across1 * ((in + AHEAD_IN - 1) / AHEAD_IN), across1}; void* args[] = {&W};
+            const cudaError_t e = cudaLaunchKernel(reinterpret_cast<const void*>(pf_weigh_sums_kernel), dim3(many * W.tiles), dim3(NT), args, 0, stream);
+            TORCH_CHECK(e == cudaSuccess, "sums weighed before a question: ", cudaGetErrorString(e));
+        }
+#endif
+        if constexpr (EVIDENCE) if (s.evidence) A.given = s.given_at(0, 0);
         void* args[] = {&A, &S};
         const cudaError_t e = cudaLaunchCooperativeKernel(reinterpret_cast<const void*>(pf_wide_kernel), dim3(cut.G), dim3(NT), args, cut.smem, stream);
         TORCH_CHECK(e == cudaSuccess, "a wide sweep's launch: ", cudaGetErrorString(e));
@@ -783,11 +944,12 @@ std::optional<torch::Tensor> Wide::draw(const torch::Tensor& data, const torch::
         q.walks_launch(S);
     }
     ChainDrawer& d = chain_drawer(*this);
+    if constexpr (EVIDENCE) if (evidence) draw_by_weight(d);
     TORCH_CHECK(d.tokens.ptr, "a draw: the tokens of the automaton's classes");
     if (!d.pool.defined()) {
         std::vector<int> base(1, 0); std::vector<int64_t> ways;
         for (int l = 0; l < n; l++) { base.push_back(base.back() + f.width[l]); ways.push_back(f.first[0][(int64_t)l * (f.W + 1) + f.W] - f.first[0][(int64_t)l * (f.W + 1)]); }
-        d.begin(std::move(base), std::move(ways), kernels.bytes, theta.options());
+        d.begin(std::move(base), std::move(ways), kernels.bytes, theta.options(), samples);
     }
     std::vector<DrawLevel> levels(n + 1, DrawLevel{}); std::vector<DrawMore> more(n, DrawMore{}); std::vector<DrawRow> rows(B); std::vector<DrawOwn> own; std::vector<uint16_t> lists; const std::vector<int> x = r.told(q.x);
     const float* const all = blank.const_data_ptr<float>();
@@ -795,6 +957,9 @@ std::optional<torch::Tensor> Wide::draw(const torch::Tensor& data, const torch::
         const Level& v = h.levels[l];
         levels[l] = {l > r.least ? matrix(l, false) : nullptr, v.N, d.base[l]};
         more[l] = {masses_of(l), l + 1 < n ? all + below_at[l + 1] : nullptr, rd<float>(probs[v.layer]) + v.at, v.step, l * (f.W + 1), 0, v.N, l + 1 == n};
+#if PJ_GATED
+        if (l > r.least && gates.defined() && on[l]) { levels[l].open = rd<float>(open) + v.cell; levels[l].grid = v.grid; levels[l].lgn = v.lgn; levels[l].lgc = v.lgc; }
+#endif
     }
     const std::vector<int> seen1 = q.seen1; std::vector<int> column(B, -1), row(B, 0);
     { size_t k = 0; for (const Question::Target& o : q.asks1) { const Few at = q.live_at(o.t, o.b); if (at.size > 0) { column[o.b] = at.at[0]; row[o.b] = q.row_of(q.sides[k][0], at.at[0]); } k++; } }
@@ -803,7 +968,7 @@ std::optional<torch::Tensor> Wide::draw(const torch::Tensor& data, const torch::
         own.resize(B * n);
         for (int l = r.from[b]; l <= seen1[b]; l++) {
             DrawOwn& o = own[b * n + l]; const int y = x[b * n + l];
-            o.token = std::max(y, -1); o.sign = y >= 0 ? f.sign[h.kind[y]] : 0; o.at = -1;
+            o.token = y >= 0 && evidence ? (int)(b * n + l) : std::max(y, -1); o.sign = y >= 0 ? f.sign[h.kind[y]] : 0; o.at = -1;
             if (l + 1 > seen1[b]) continue;
             const Few there = under[b * (n + 1) + l + 1];
             o.at = (int64_t)rooms.of[(int64_t)(l + 1) * B + b].at * UNIT; o.there[0] = lists.size(); o.there[1] = (unsigned long long)(long long)there.size;
@@ -814,10 +979,12 @@ std::optional<torch::Tensor> Wide::draw(const torch::Tensor& data, const torch::
     for (int64_t b = 0; b < B; b++) {
         const int l = r.from[b];
         rows[b] = {nullptr, l, r.to[b], r.to[b] < 0 ? -1 : column[b], std::max(seen1[b] + 1, 0), 0};
-        if (rows[b].column >= 0) rows[b].start = l ? mine + (int64_t)rooms.of[(int64_t)(n + l) * B + b].at * UNIT + (int64_t)row[b] * h.levels[l].N : all + above_at[0];
+        if (rows[b].column >= 0) rows[b].start = l ? mine + (int64_t)rooms.of[(int64_t)(n + l) * B + b].at * UNIT + (int64_t)row[b] * h.levels[l].N : all + b * next + above_at[0];
     }
     lay();
     DrawArgs A{}; A.first = rd<int>(f.d_first[0]); A.edges = rd<int>(f.d_edges[0]); A.member = reinterpret_cast<const unsigned*>(rd<int>(f.d_member)); A.words = f.words; A.values = mine; A.key = key; A.mask = mask; A.each = (int)each; A.signs = f.signs; A.W = f.W;
+    if (next) { const FreeApart to = how_far(); A.gates_apart = to.gates; A.below_apart = to.values; A.mass_apart = to.masses; A.columns = d.base.back(); }
+    if constexpr (EVIDENCE) if (evidence) { A.given = given_at(0, 0); A.K = q.K; }
     return d.draw(kernels, A, h, levels, more, rows, own, x, group, f32(), lists);
 }
 #endif

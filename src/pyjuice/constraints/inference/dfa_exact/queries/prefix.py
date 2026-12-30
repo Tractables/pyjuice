@@ -22,8 +22,7 @@ these kernels can, a few CTAs make a step of it (``kernels/c/sweep.cuh``); under
 (``kernels/c/wide.cuh``, :mod:`.wide`). Under one of still more the passes answer it.
 
 A chain's sums may be gated (:class:`pyjuice.parameterizations.BlockScale`), or low-rank (:mod:`..external_params.low_rank`: gated ones here, a gate a pair of latents). A session without gates is a plain one; one with gates asks
-everything of sweeps (:meth:`Chain.gated`), whose steps weigh the sums' parameters by them, a few CTAs' under an automaton of up to 256 states at any boundary. Gates of its own make what stands below a sample's alone, with nothing
-observed too. So do the weights that a session gives the tokens (soft evidence: :mod:`.weighed`, ``kernels/c/evidence.cuh``), by the same kernels, beside gates or none.
+everything of sweeps (:meth:`Chain.gated`), of a few CTAs or of many as well (:data:`ALONE`), whose steps weigh the sums' parameters by them. Gates of its own make what stands below a sample's alone, with nothing observed too. So do the weights that a session gives the tokens (soft evidence: :mod:`.weighed`, ``kernels/c/evidence.cuh``), by the same kernels, beside gates or none.
 
 Tokens are scored straight from the parameters where their latents are few, or a variable's are its own and it is asked for the first times, else from the token tables the passes score with (:class:`Tokens`).
 
@@ -75,6 +74,10 @@ WIDE_LARGE = 1 << 37
 #: brackets eight samples): 512 latents 1,580, 151, 192 (1,615, 179, 285) against 1,134, 156, 201 (1,149, 186, 333); 1,024 latents 2,389, 257, 311 (2,433, 291, 473) against 2,002, 266, 349 (2,030, 321, 598)
 #: (first questions as they were before both had ``pf_free_kernel``, ``kernels/c/free.cuh``)
 NARROW, LIGHT = 80, 256
+#: ... and of a session under gates, or weights of its tokens, whose first question makes all of its values, a few where there are at most so many latents, which a CTA takes alone: many are told more. MEASURED, own gates, 107 columns,
+#: a sample (a new session's string, its first question, a token left to right, one in any order, us): 64 latents 215, 274, 50, 87 by the few against 262, 307, 54, 96; 128 latents 282, 315, 60, 128 against 273, 333, 61, 108;
+#: 256 latents 284, 520, 77, 147 against 284, 530, 80, 127
+ALONE = 64
 #: The most variables of all its samples together that a call outside of a session is about for the kernels to answer: the host tells them every sample's steps, one by one, and of more the passes, to which a sample more
 #: is a row more, take less time. MEASURED, 107 columns, 32 variables, whole strings / a prefix / a conditional (ms, by the passes against the kernels): 64 latents, 256 samples 0.94, 1.72, 2.52 against 0.68, 0.53, 1.27,
 #: 512 samples 1.10, 1.92, 3.38 against 1.28, 0.91, 2.37; 1,024 latents, 256 samples 2.98, 3.47, 5.53 against 2.21, 2.66, 5.27, 512 samples 4.27, 4.12, 7.33 against 4.27, 4.48, 9.53
@@ -215,15 +218,19 @@ class Chain:
         self.n, self._levels, self._device, self._even = backend.n, circuit.levels, backend.device, circuit.even
         self._automaton, self._rest = (backend.layout, backend.token_classes, moves), automaton_of(backend, moves)
         self._module, self.kernels = mod, self._of(mod)
-        self._few = self._columns = self._wide = self._gated = self._far = None      # (each made when first asked for)
+        self._few = self._many = self._columns = self._wide = self._gated = self._far = None      # (each made when first asked for)
 
     @property
     def columns(self):
         """The automaton by its columns, as the kernels of a plain session's sweeps read it that a few CTAs make, or None: those many do (:meth:`wide`), or none."""
         if self._columns is None:
-            few = automaton.most_columns(self._automaton[0]) <= NARROW or max(level[5] for level in self._levels) > LIGHT or self.wide() is None
-            self._columns = (self._by_columns(self._module) if few else None,)
+            self._columns = (self._by_columns(self._module) if self._by_a_few() or self.wide() is None else None,)
         return self._columns[0]
+
+    def _by_a_few(self, under = None) -> bool:
+        """Whether a few CTAs make a sweep, rather than many: :data:`NARROW`, :data:`LIGHT` (``under`` gates, or weights: :data:`ALONE`)."""
+        most, latents = automaton.most_columns(self._automaton[0]), max(level[5] for level in self._levels)
+        return most <= self._module.COLUMNS and (most <= NARROW or latents > LIGHT or under is not None and latents <= ALONE)
 
     def _of(self, mod):
         """The circuit and the automaton as the kernels of ``mod`` hold them."""
@@ -245,15 +252,12 @@ class Chain:
 
     def session(self, under = None):
         """The kernels' side of a session's questions of any kind (``under``: what they are weighed by, the session's gates, or the weights of its tokens, soft evidence; None: nothing)."""
-        if under is None and self.columns is None:
-            kernels, table = self.wide()
-            return table.session(kernels)
-        kernels, columns = (self.kernels, self.columns) if under is None else self.gated()
-        return kernels.sweep(columns)
+        kernels, automaton = self.gated() if under is not None else self.wide() if self.columns is None else (self.kernels, self.columns)
+        return automaton.session(kernels) if self.lists(under) == "wide" else kernels.sweep(automaton)
 
     def large(self, under = None) -> int:
         """From how large a question on it is the passes' to answer (:data:`SWEEP_LARGE`, :data:`GATED_LARGE`, :data:`WIDE_LARGE`)."""
-        return GATED_LARGE if under is not None else SWEEP_LARGE if self.columns is not None else WIDE_LARGE
+        return WIDE_LARGE if self.lists(under) == "wide" else SWEEP_LARGE if under is None else GATED_LARGE
 
     def share(self, under = None) -> float:
         """The share of the device's memory that the values of a session's questions may take (:data:`SHARE`)."""
@@ -268,17 +272,23 @@ class Chain:
         return self.gated() is not None if under is not None else self.columns is not None or self.wide() is not None
 
     def gated(self) -> Optional[tuple]:
-        """The kernels of sweeps under a session's gates, or its soft evidence, a module of their own (made at the first), and the automaton as they read it, or None: no such module, or no sweeps."""
+        """The kernels of sweeps under a session's gates, or its soft evidence, and the automaton as they read it, or None: no such module, or no sweeps. Modules of their own (made at the first): of few columns, or of many."""
         if self._gated is None:
             from ..kernels.c import get_prefix_module
-            mod = get_prefix_module(gated = True) if self._even and automaton.most_columns(self._automaton[0]) <= self._module.COLUMNS else None
-            columns = None if mod is None else self._by_columns(mod)
-            self._gated = (None if columns is None else (self._of(mod), columns),)
+            for few in (True, False) if self._by_a_few(True) else (False, True):
+                mod = get_prefix_module(gated = True, wide = not few) if self._even else None
+                there = None if mod is None else self._by_columns(mod) if few else self._by_many(mod)
+                self._gated = None if there is None else (self._of(mod), there), "few" if few else "wide"
+                if there is not None:
+                    break
         return self._gated[0]
 
     def lists(self, under = None) -> str:
         """Which of the automaton's lists of classes a session's kernels read (:func:`~..kernels.score.short_lists`' ``kind``)."""
-        return "wide" if under is None and self.columns is None else "few"
+        if under is not None:
+            self.gated()
+            return self._gated[1]
+        return "wide" if self.columns is None else "few"
 
     def far(self) -> Optional[far.Far]:
         """The automaton by its states (:mod:`.far`), where it has more columns than any sweeps take, or None."""
@@ -292,11 +302,18 @@ class Chain:
         if self._wide is None:
             from ..kernels.c import get_prefix_module
             mod = get_prefix_module(wide = True) if self._even and automaton.most_columns(self._automaton[0]) <= wide.COLUMNS else None
-            tables = None if mod is None else wide.tables_of(*self._automaton, mod.MANY)
+            table = None if mod is None else self._by_many(mod)
+            self._wide = (None if table is None else (self._of(mod), table),)
+        return self._wide[0]
+
+    def _by_many(self, mod):
+        """The automaton as the kernels of ``mod`` for many columns hold it (:func:`.wide.tables_of`), or None: they are too many, or too large the tables."""
+        if self._many is None:
+            tables = wide.tables_of(*self._automaton, mod.MANY) if automaton.most_columns(self._automaton[0]) <= wide.COLUMNS else None
             if tables is not None:                                      # (its class sets' lists, the longest as columns of a table)
                 tables = (*tables[:7], *short_lists(self._automaton[1], "wide", tables[1], tables[2], *tables[7:9]), *tables[9:])
-            self._wide = (None if tables is None else (self._of(mod), mod.Table(*tables, self._device)),)
-        return self._wide[0]
+            self._many = (tables,)
+        return None if self._many[0] is None else mod.Table(*self._many[0], self._device)
 
 
 def emission_of(leaf, t: int, layers: list, score, input_start: int, room: int) -> Optional[tuple]:

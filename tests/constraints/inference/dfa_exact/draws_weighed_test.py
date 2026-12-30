@@ -41,18 +41,19 @@ def by_rows(monkeypatch):
     monkeypatch.setattr(prefix.Chain, "gated", lambda self: None)
 
 
-@pytest.fixture(params = ["together", "few", "many", "states"])
+@pytest.fixture(params = ["few, together", "many, together", "few", "many", "states"])
 def told_by(request, monkeypatch):
-    """What a chain's kernels are told of the automaton: its few columns (all rows "together", or one after another), its many, its states."""
-    if request.param in ("together", "few"):
+    """What a chain's kernels are told of the automaton: its few columns, or its many (all rows "together", or one after another), its states."""
+    by, *together = request.param.split(", ")
+    if by == "few":
         monkeypatch.setattr(prefix, "NARROW", 256)
-        if request.param == "few":
-            request.getfixturevalue("by_rows")
     else:
         monkeypatch.setattr(prefix, "by_columns", lambda *args: None)
-    if request.param == "states":
+    if by == "states":
         monkeypatch.setattr(wide, "COLUMNS", 0)
-    return request.param
+    elif not together:
+        request.getfixturevalue("by_rows")
+    return "together" if together else by
 
 
 @pytest.fixture(params = ["kept apart", "as others"])

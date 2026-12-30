@@ -259,13 +259,13 @@ struct Cut {
     int inputs = 4, outputs = 4, edges = 1;                              // the most of a sum, of a row
     std::vector<int> splits; int levels = 0;                             // log2 of how many outputs a step may make at most, from all on; the levels
     std::vector<std::array<int64_t, TILES>> most, all, now;              // for each of those, and so many rows, the most steps of a level; all levels'; this level's so far
-    int tile = 4, fit = 0, smem = 0; bool kept = false; int64_t G = 1;
+    int tile = 4, fit = 0, smem = 0; bool kept = false, keeps = false; int64_t G = 1; double time = 0;           // (time: what all of it takes, roughly, thousand cycles)
 
-    // widest: the most nodes there are
-    void begin(int widest) {
-        int k = 6;
+    // widest: the most nodes there are; keeps: whether a CTA has to have its outputs' parameters (`WeighedSteps`)
+    void begin(int widest, bool keeps1 = false) {
+        int k = 6; keeps = keeps1;
         while (1 << k < widest) k++;
-        splits = {k}; while (k > 6 || k > 4 && 4ll * widest << k > PARAMETERS) splits.push_back(--k);
+        splits = {k}; while (k > 6 || k > (keeps ? 2 : 4) && 4ll * widest << k > PARAMETERS / (keeps ? 2 : 1)) splits.push_back(--k);
         most.assign(splits.size(), {1, 1, 1}); all.assign(splits.size(), {0, 0, 0}); now = all;
     }
     // some rows of a sum of so many outputs (1: what is none), of `each` samples
@@ -283,11 +283,16 @@ struct Cut {
             if (!f1) break;
             // What it takes, roughly, thousand cycles: a level as long as a step at least, or as its steps take turns. A step: what every one does, its terms, the parameters' ways from the device, the products
             // (fitted to every such cut of fifteen questions on an sm_120, chains' and trees', of 64 to 1,024 latents and 1 to 16 samples: the one chosen was 6% slower than the best at most)
-            const int lanes = most_lanes(edges, rows * inputs / 4); const double steps = all[k][t], beside = std::max(1., std::min<double>(steps / std::max(levels, 1), f1) / sms);
-            const double time = std::max<double>(levels, steps / f1) * (8 + std::ceil(rows * inputs / (4. * NT)) * (1 + std::ceil(edges / (double)(MEETS * lanes))) + 0.3 * std::ceil(inputs / (8. * parts)) + rows * inputs / 1000. * out / NT * beside);
-            if (time < best) { best = time; of = k; turn = t; fit = f1; }
+            const int lanes = most_lanes(edges, rows * inputs / 4); const double steps = all[k][t], together = std::min<double>(steps / std::max(levels, 1), f1), beside = std::max(1., together / sms);
+            const double terms = std::ceil(rows * inputs / (4. * NT)) * (1 + std::ceil(edges / (double)(MEETS * lanes))), sums = 0.3 * std::ceil(inputs / (8. * parts)), products = rows * inputs / 1000. * out / NT * beside;
+            double takes = std::max<double>(levels, steps / f1) * (8 + terms + sums + products);
+            // ... with parameters of its own a step fetches these first, which the next levels' do meanwhile if there are CTAs for them; and every step is told of, one after another (fitted to 296 cuts of 140
+            // questions' levels with nothing observed, 64 to 512 latents, 1 to 16 samples, automata of 107 to 745 columns: the one chosen was 0.4% slower than the best, 9% at most)
+            if (keeps) { const double fetch = 9 + 1.3 * std::ceil(inputs * out / (16. * NT)), run = 4.5 + 1.1 * terms + sums + 7 * products; takes = std::max(levels * run, steps / f1 * (fetch + run)) + 0.003 * together * levels; }
+            if (takes < best) { best = takes; of = k; turn = t; fit = f1; }
         }
         if (!fit) return false;
+        time = best;
         const int64_t wants = std::max<int64_t>(3 * most[of][turn], least);                  // (the next levels' CTAs beside a level's)
         tile = 4 << turn; outputs = outs(of); smem = bytes(tile, outputs, false);
         const int f1 = room(bytes(tile, outputs, true)).first;

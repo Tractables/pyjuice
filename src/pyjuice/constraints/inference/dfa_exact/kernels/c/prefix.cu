@@ -34,7 +34,7 @@
 #include "logs.cuh"
 #include "automaton.cuh"
 
-// This file is several modules (`..c.get_prefix_module`): a plain chain's; the sweeps under a session's gates; any circuit's (`regions.cuh`); a plain chain's sweeps under an automaton of many columns (`wide.cuh`);
+// This file is several modules (`..c.get_prefix_module`): a plain chain's; the sweeps under a session's gates, or its weights of the tokens (`evidence.cuh`); any circuit's (`regions.cuh`); a plain chain's sweeps under an automaton of many columns (`wide.cuh`);
 // any circuit's under one (`regions_wide.cuh`); and any circuit's under gates
 #ifndef PJ_GATED
 #define PJ_GATED 0
@@ -785,7 +785,7 @@ struct Walk {
 #if !PJ_CIRCUITS
 #include "draws_chain.cuh"
 #endif
-#if PJ_GATED && !PJ_CIRCUITS && !PJ_WIDE
+#if PJ_GATED && !PJ_CIRCUITS
 #include "evidence.cuh"
 #endif
 #if PJ_CIRCUITS
@@ -794,7 +794,7 @@ struct Walk {
 #if PJ_WIDE
 #include "wide.cuh"
 #endif
-#if PJ_WIDE && !PJ_CIRCUITS
+#if PJ_WIDE && !PJ_CIRCUITS && !PJ_GATED
 #include "far.cuh"
 #endif
 #if PJ_CIRCUITS && PJ_WIDE
@@ -842,8 +842,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #endif
 #endif
     m.attr("COLUMNS") = (int)COLUMNS; m.attr("INPUTS") = (int)INPUTS;
+#if !PJ_CIRCUITS
+    m.def("free_by", [](int way) { std::swap(way, FREE_BY); return way; });                               // (what it was; for tests)
+#endif
+#if PJ_GATED && PJ_WIDE && !PJ_CIRCUITS
+    m.def("ahead_by", [](int way) { std::swap(way, AHEAD_BY); return way; });                             // (what it was; for tests)
+#endif
 #if PJ_FREE
-    m.def("tiles_of", [](int x) { std::swap(x, FREE_FROM); return x; });
     m.def("free_steps_from", [](int columns) { std::swap(columns, FreeSteps::FROM); return columns; });   // (what it was; for tests)
 #endif
     py::class_<Sweep>(m, "Sweep", local()).def("bind", &Sweep::bind).def("gate", &Sweep::gate).def("limit", &Sweep::limit).def("answer", &Sweep::answer).def_readwrite("once", &Sweep::once).def("forget", &Sweep::forget).def("rest", &Sweep::rest).def_readonly("launched", &Sweep::launched)
@@ -888,14 +893,18 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("session", [](std::shared_ptr<Table> t, std::shared_ptr<Chain> c) { Wide w; w.c = c; w.a = t; w.t = t; return w; });
     py::class_<Wide>(m, "Wide", local()).def("bind", [](Wide& w, torch::Tensor a, std::vector<torch::Tensor> b, torch::Tensor c, std::vector<torch::Tensor> d, std::vector<int> e, double f, double g, double h) { w.bind(a, b, c, d, e, f, g, h); })
         .def("answer", &Wide::answer).def_readwrite("once", &Wide::once).def("forget", &Wide::forget).def("rest", [](Wide& w) { w.rest(); }).def_readonly("levels", &Wide::levels).def_readonly("steps", &Wide::steps).def_readonly("work", &Wide::work).def_property_readonly("launched", [](const Wide& w) { return w.launched; })
+        .def_readonly("sums_ahead", &Wide::sums_ahead)
         .def_property_readonly("free", [](const Wide& w) { return std::array<int64_t, 2>{w.blank.defined() ? w.blank.numel() : 0, w.blank_above.defined() ? w.blank_above.numel() : 0}; })       // (floats, with nothing observed: below the levels, and above)
         .def_property_readonly("units", [](const Wide& w) { return w.rooms.told(w.values); })           // (of 64 bytes: taken, of these nobody's any more, all there are)
 #if !PJ_CIRCUITS
         .def("tokens", [](Wide& s, const DrawnTables& t) { s.drawing().take(t, s); }).def("draw", &Wide::draw).def("weigh", &Wide::weigh)
+#if PJ_GATED
+        .def("gate", [](Wide& s, torch::Tensor gates, std::vector<bool> on) { s.gate(std::move(gates), std::move(on)); }).def("weigh_all", &Wide::weigh_all)
+#endif
 #endif
         ;
 #endif
-#if PJ_WIDE && !PJ_CIRCUITS
+#if PJ_WIDE && !PJ_CIRCUITS && !PJ_GATED
     using T1 = const torch::Tensor&;
     py::class_<States, std::shared_ptr<States>>(m, "States", local()).def(py::init<T1, T1, T1, T1, T1, T1, T1, T1, torch::Device>())
         .def("session", [](std::shared_ptr<States> t, std::shared_ptr<Chain> c) { Far w; w.c = c; w.a = t; w.t = t; return w; });

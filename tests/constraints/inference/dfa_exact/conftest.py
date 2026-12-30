@@ -865,6 +865,23 @@ def one_off(request, monkeypatch):
     return by
 
 
+@pytest.fixture(params = ["few", "many", "many, sums ahead"])
+def gated_by(request, monkeypatch):
+    """Which sweeps answer about a chain under gates, or weights of its tokens: those of few columns, or of many, whatever the automaton (one of more than 256 columns: of many in any case); of these, whether every step weighs its
+    sum's parameters by the gates, or a launch before the steps does it for all."""
+    from pyjuice.constraints.inference.dfa_exact.kernels.c import get_prefix_module
+    from pyjuice.constraints.inference.dfa_exact.queries import prefix
+    monkeypatch.setattr(prefix, "NARROW", 256 if request.param == "few" else 0)
+    monkeypatch.setattr(prefix, "LIGHT", 1 << 20), monkeypatch.setattr(prefix, "ALONE", 0)
+    if request.param == "few":
+        yield request.param
+        return
+    mod = get_prefix_module(gated = True, wide = True)
+    had = mod.ahead_by(1 if "ahead" in request.param else 2)
+    yield "many"
+    mod.ahead_by(had)
+
+
 @pytest.fixture
 def by_the_passes(monkeypatch):
     """Every query by the passes over the layers, a plain chain's prefixes too (they have kernels of their own, whose answers

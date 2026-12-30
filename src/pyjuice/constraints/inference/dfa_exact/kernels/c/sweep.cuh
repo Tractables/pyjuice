@@ -21,7 +21,7 @@
 // GATED (a module of its own): a sum's parameters are weighed by a session's gates, one for every block of its nodes and of its children, every sample's own or all samples',
 // and each node's add up to 1 then (`...external_params.block_scale`). NORMS makes what they add up to, once a session, and the gates relative to the largest of their node's,
 // which counts for nothing. A step's sums take these as factors, relative to the largest of an output's; the nodes' norms are taken off where a step has the nodes: its sums (up),
-// or its inputs (down). Under gates of its own nothing is another sample's too: a team walks for one, and every sample has a `free` of its own (`free.cuh`)
+// or its inputs (down). Under gates of its own nothing is another sample's too: a team walks for one, and every sample has a `free` of its own (`free.cuh`). The same module takes a session's soft evidence (`evidence.cuh`)
 #pragma once
 #include <cooperative_groups.h>
 
@@ -37,7 +37,7 @@ constexpr int RECORD = GATED ? 24 : 16;  // ints of a step in it
 constexpr int NORMED = 256, NORMS = 16;  // nodes a CTA of NORMS does; what it leaves behind a level's norms: the least parameter of every such tile
 constexpr int PARTS_FROM = 256;          // the latents from which on their parameters are first added up by gate, once for all levels of a table
 constexpr int HEAD = GATED ? 24 : 20;    // ints of a target before its columns
-constexpr bool EVIDENCE = GATED && !PJ_CIRCUITS && !PJ_WIDE;             // whether the tokens may weigh something besides (`evidence.cuh`)
+constexpr bool EVIDENCE = GATED && !PJ_CIRCUITS;                         // whether the tokens may weigh something besides (`evidence.cuh`)
 constexpr int SIGNS = 2 * WARPS;         // of an automaton of more signs a target is told its own ways ..
 constexpr int TELLING = 1 << 14;         // .. where a question's columns times signs are so many at most (some 20 us of the host's)
 
@@ -1251,13 +1251,9 @@ struct Question {
             const Level& v = h.levels[l]; const int64_t row = (int64_t)l * (W + 1), base = f.at[row];
             all.push_back({s.matrix(l, true), s.masses_of(l), free_of(0, l + 1), free_of(0, l), rd<int>(f.d_first) + row, rd<int>(f.d_steps) + base, rd<int>(f.d_order) + (int64_t)l * W, v.N, v.M, f.columns(l + 1), f.columns(l), (int)(f.at[row + W] - base), (int)base, 0, K, K, 0});
             longest = std::max(longest, f.longest[l]);
-            if constexpr (GATED) { if (s.gates.defined() && s.on[l]) gates.push_back({rd<float>(s.open) + v.cell, rd<float>(s.norm) + (int64_t)l * (K + NORMS), v.grid, v.lgn, v.lgc, 0}); else gates.push_back({}); }
+            if constexpr (GATED) { if (s.gates.defined() && s.on[l]) gates.push_back({rd<float>(s.open) + v.cell, rd<float>(s.norm) + (int64_t)l * (K + NORMS), v.grid, v.lgn, v.lgc, 0}); else gates.push_back({}); }                            // (up: its sums are the nodes')
         }
-        if (tiles.plan(all, f.sets, gates, own)) return true;
-        tiles = FreeRun{};
-        if (runs.plan(std::move(all), std::move(gates), longest, own)) return true;
-        runs = FreeSteps{};
-        return false;
+        return plan_free(tiles, runs, std::move(all), f.sets, std::move(gates), longest, own);
     }
     void free_first() {
         const FreeApart far{free_size(), by_gates ? s.open.size(1) : 0, by_gates ? s.norm.size(1) : 0, s.told_apart};

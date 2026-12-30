@@ -14,7 +14,7 @@ from .chain_test import DEV, INF
 from .prefix_test import Plain, random_automaton, strings
 from .sweep_test import Truth, ask, questions
 
-pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason = "the kernels run on a GPU")
+pytestmark = [pytest.mark.skipif(not torch.cuda.is_available(), reason = "the kernels run on a GPU"), pytest.mark.usefixtures("gated_by")]
 
 
 def gated(sizes, V, node, child, block, levels = lambda t: True, tie = False, **options):
@@ -100,6 +100,31 @@ def test_gates_far_apart(sizes, block, node, child, apart):
                 assert not d._passes
                 missing[:, p] = False
             ask(d, truth, x, missing, None)
+
+
+@pytest.mark.parametrize("H, apart", [(256, 60.0), (256, 400.0), (512, 400.0)])
+def test_gates_of_all_but_some_nodes_far_apart(H, apart):
+    """Every string goes by latents that lie apart so, and those alone, none of the first 64: whose parameters are none in fp32 under their gates, beside others that are as they were."""
+    n, V, B = 5, 12, 2
+    chain = gated([H] * n, V, 64, 64, 64, tied = False, seed = 2, perturbation = 1.0)
+    late, at = torch.arange(H, device = DEV) >= 64, torch.arange(n)[None].expand(B, -1)
+    with torch.no_grad():
+        for leaf in chain.leaves:
+            layer = next(layer for layer in chain.pc.input_layer_group if leaf in layer.nodes)
+            p = layer.params[slice(*leaf._param_range)].view(-1, V)
+            p[late, 6:], p[~late, :6] = 0.0, 0.0
+    gates = gates_of(chain, B, 3, spread = 1.0)
+    for v in gates.values():
+        v[:, 1:, 1:] -= apart
+    delta = torch.full((3, V), 2, dtype = torch.long)
+    delta[0, :6], delta[1, :6] = torch.tensor([0, 1, 0, 1, 1, 0]), torch.tensor([1, 0, 1, 1, 0, 1])
+    dfa = jc.DFA(V, torch.arange(V), delta, 0, [0, 1])
+    truth, x, missing = Truth(chain, dfa, gates), torch.randint(0, 6, (B, n), generator = torch.Generator().manual_seed(0)), at >= 0
+    with jc.compile(dfa, chain.pc).decoder(precision = "fp32", sum_external_params = gates) as d:
+        for p in (n - 1, 0, 2, 3, 1):
+            ask(d, truth, x, missing, missing)
+            assert not d._passes
+            missing = missing & (at != p)
 
 
 @pytest.mark.parametrize("least", [1e-20, 1e-30, 1e-36])
