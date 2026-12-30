@@ -45,15 +45,19 @@ class Strings:
             return None
         key, data = random.getrandbits(64), data.long().contiguous()
         missing, wanted = missing.contiguous(), wanted.contiguous()
-        if chain.sweeps(gates):
-            of, at = (answers, "sweep") if gates is None or be.prefixes is None else (self, "net")                          # (a gated chain's own sweeps draw no strings)
-            if getattr(of, at) is None:
-                setattr(of, at, prefix.Sweep(be, chain, budget, gates, answers.masses))
-            return getattr(of, at).draw(data, missing, wanted, each, key, mask_id)
-        if not isinstance(chain, prefix.Chain) or chain.far() is None:
-            return None
-        answers.walk = answers.walk or prefix.Walk(be, chain, budget, answers.masses)
-        return answers.walk.draw(data, missing, wanted, each, key, mask_id)
+        try:
+            if chain.sweeps(gates):
+                of, at = (answers, "sweep") if gates is None or be.prefixes is None else (self, "net")                      # (a gated chain's own sweeps draw no strings)
+                if getattr(of, at) is None:
+                    setattr(of, at, prefix.Sweep(be, chain, budget, gates, answers.masses))
+                return getattr(of, at).draw(data, missing, wanted, each, key, mask_id)
+            if not isinstance(chain, prefix.Chain) or chain.far() is None:
+                return None
+            answers.walk = answers.walk or prefix.Walk(be, chain, budget, answers.masses)
+            return answers.walk.draw(data, missing, wanted, each, key, mask_id)
+        except BaseException as failed:
+            self.forget()
+            return answers.failed(failed)
 
 
 def by_slots(session, data: torch.Tensor, missing: torch.Tensor, wanted: torch.Tensor, each: int, mask_id: int) -> Optional[torch.Tensor]:

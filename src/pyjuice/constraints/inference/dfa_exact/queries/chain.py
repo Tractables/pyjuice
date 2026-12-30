@@ -352,13 +352,21 @@ class Session:
         self.made = self._general = self.inputs = None
 
     def _query(self, data: torch.Tensor, miss: np.ndarray, asked: np.ndarray, candidates: torch.Tensor = _NONE) -> tuple:
-        return self.made.query(self.chain.translation.source.params, data.cpu().numpy(), miss, asked, candidates)
+        try:
+            return self.made.query(self.chain.translation.source.params, data.cpu().numpy(), miss, asked, candidates)
+        except BaseException:                                           # (what it was making is not told from what is there: the next one begins anew)
+            self.forget()
+            raise
 
     def draw(self, data: torch.Tensor, miss: np.ndarray, wanted: np.ndarray, each: int, key: int, mask_id: int) -> torch.Tensor:
         """Strings int64 [batch * each, variables], ``each`` of a row after another's (``miss``, ``wanted``: bool [batch, variables], on the host; wanted: some of the missing ones, one at least): these drawn
         together given what the row observes and the constraint, the others summed over and ``mask_id``; a row that no string goes on from is as it was given. ``key``: of the random numbers. Under a wide automaton
         of rows that :meth:`serves` says (``wanted`` aside)."""
-        return self.made.draw(self.chain.translation.source.params, data.cpu().numpy(), miss, wanted, each, key, mask_id)
+        try:
+            return self.made.draw(self.chain.translation.source.params, data.cpu().numpy(), miss, wanted, each, key, mask_id)
+        except BaseException:
+            self.forget()
+            raise
 
     def marginal(self, data: torch.Tensor, miss: np.ndarray) -> torch.Tensor:
         """``log p(evidence, constraint)`` [batch, 1] (``miss``: bool [batch, variables], on the host)."""

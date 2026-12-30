@@ -297,21 +297,22 @@ class State:
                                                 width = [0] * R, size = 0, valid = np.zeros(R, dtype = bool))
         new = [r for r in np.nonzero(regions)[0].tolist() if pf["offset"][r] < 0]
         if new or "offset_t" not in pf:
-            start = pf["size"]
+            flows, offset, width, size = pf["flows"], list(pf["offset"]), list(pf["width"]), pf["size"]
             for r in new:
                 first, end, slots = sum_regions[r]
-                pf["offset"][r], pf["width"][r] = pf["size"], _align(slots)
-                pf["size"] += (end - first) * pf["width"][r]
-            if pf["size"] > pf["flows"].numel():         # grow by half again, keeping what is there
-                flows = torch.empty(max(pf["size"], pf["flows"].numel() * 3 // 2), device = self._device)
-                flows[:pf["flows"].numel()] = pf["flows"]
-                pf["flows"] = flows
-            pf["flows"][start:pf["size"]] = float("-inf")
-            if pf["size"] == 0:                          # (nothing has rows yet: every region's 0)
-                pf["offset_t"] = pf["width_t"] = torch.zeros(len(pf["offset"]), dtype = torch.int64, device = self._device)
+                offset[r], width[r] = size, _align(slots)
+                size += (end - first) * width[r]
+            if size > flows.numel():                     # grow by half again, keeping what is there
+                more = torch.empty(max(size, flows.numel() * 3 // 2), device = self._device)
+                more[:flows.numel()] = flows
+                flows = more
+            flows[pf["size"]:size] = float("-inf")
+            if size == 0:                                # (nothing has rows yet: every region's 0)
+                offset_t = width_t = torch.zeros(len(offset), dtype = torch.int64, device = self._device)
             else:
-                pf["offset_t"] = torch.from_numpy(np.maximum(np.asarray(pf["offset"], dtype = np.int64), 0)).to(self._device)
-                pf["width_t"] = torch.from_numpy(np.asarray(pf["width"], dtype = np.int64)).to(self._device)
+                offset_t = torch.from_numpy(np.maximum(np.asarray(offset, dtype = np.int64), 0)).to(self._device)
+                width_t = torch.from_numpy(np.asarray(width, dtype = np.int64)).to(self._device)
+            pf.update(flows = flows, offset = offset, width = width, size = size, offset_t = offset_t, width_t = width_t)        # (all of it or, without the memory, nothing: a region has its rows)
         return pf
 
     def storage(self, name: str) -> Optional[torch.Tensor]:

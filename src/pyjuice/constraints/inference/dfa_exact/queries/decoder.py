@@ -182,15 +182,19 @@ class DFAExactDecoder(Decoder):
     def __enter__(self) -> "DFAExactDecoder":
         scope = held(self.cc.backend)                                   # (before the session's own scope, inside of it)
         super().__enter__()
-        if scope is not None:
-            mine = self._external is None and self._memory_budget is None and not scope.busy
-            self._scope_held, scope.busy = scope if mine else None, scope.busy or mine
-            self._answers = scope.answers if mine else Answers(self.cc.backend, self._memory_budget, scope.masses)
-            self._strings.answers = self._answers
-        if isinstance(self._external, chain.Session):
-            self._external.begin()
-        self.cc.backend.state.bf16_tokens = self._bf16_tokens
-        self.cc.backend.state.set_prior_budget(self._memory_budget)
+        try:
+            if scope is not None:
+                mine = self._external is None and self._memory_budget is None and not scope.busy
+                self._scope_held, scope.busy = scope if mine else None, scope.busy or mine
+                self._answers = scope.answers if mine else Answers(self.cc.backend, self._memory_budget, scope.masses)
+                self._strings.answers = self._answers
+            if isinstance(self._external, chain.Session):
+                self._external.begin()
+            self.cc.backend.state.bf16_tokens = self._bf16_tokens
+            self.cc.backend.state.set_prior_budget(self._memory_budget)
+        except BaseException:                                           # (no room to begin: it is not open, and another can be)
+            self.__exit__()
+            raise
         return self
 
     def __exit__(self, *exc) -> bool:

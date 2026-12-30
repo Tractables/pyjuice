@@ -67,15 +67,24 @@ class Answers:
             return None
         check(be, data, precision, storage)
         out = None
-        if p is not None:
-            if self.walk is None:
-                self.walk = prefix.Walk(be, chain, self.budget, self.masses)
-            out = self.walk.ask(data, p, targets is not None, precision, candidates, whole)
-        if out is None and chain.sweeps(gates):
-            if self.sweep is None:
-                self.sweep = prefix.Sweep(be, chain, self.budget, gates, self.masses)
-            out = self.sweep.answer(data, missing, targets, precision, candidates, whole)
+        try:
+            if p is not None:
+                if self.walk is None:
+                    self.walk = prefix.Walk(be, chain, self.budget, self.masses)
+                out = self.walk.ask(data, p, targets is not None, precision, candidates, whole)
+            if out is None and chain.sweeps(gates):
+                if self.sweep is None:
+                    self.sweep = prefix.Sweep(be, chain, self.budget, gates, self.masses)
+                out = self.sweep.answer(data, missing, targets, precision, candidates, whole)
+        except BaseException as failed:
+            out = self.failed(failed)
         return out
+
+    def failed(self, how: BaseException):
+        """A question ended in the middle of what it was making, which nothing tells from what is there: the next one begins anew. Where it had no room (None) the passes, or another way, may have enough."""
+        self.forget()
+        if not isinstance(how, torch.cuda.OutOfMemoryError):
+            raise how
 
 
 class Held:

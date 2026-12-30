@@ -138,6 +138,15 @@ class Strings:
 
     def draw(self, data: torch.Tensor, missing: torch.Tensor, wanted: torch.Tensor, each: int, mask_id: int) -> Optional[torch.Tensor]:
         """As :meth:`.sample.Strings.draw`; None: another way has to."""
+        try:
+            return self._draw(data, missing, wanted, each, mask_id)
+        except BaseException as failed:                                 # (as :meth:`.answers.Answers.failed`)
+            self.forget()
+            if not isinstance(failed, torch.cuda.OutOfMemoryError):
+                raise
+        return None
+
+    def _draw(self, data: torch.Tensor, missing: torch.Tensor, wanted: torch.Tensor, each: int, mask_id: int) -> Optional[torch.Tensor]:
         be, external = self.backend, self.external
         if not each or not wanted.any():
             return as_given(data, missing, each, mask_id)
