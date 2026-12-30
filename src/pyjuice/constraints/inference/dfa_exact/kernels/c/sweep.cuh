@@ -697,6 +697,8 @@ struct Columns {
     std::vector<Mask> every, onward, after;                              // the columns of a boundary, and those that some string is accepted from [n + 1]; the next ones of a column [n][W]
     std::vector<short> jump; std::vector<int> sign, set_ptr, set_items;  // the next column by a sign [n][signs][W] (-1: none); a class's sign [C]; the classes of the sets, then of the signs, as SETS reads them
     torch::Tensor d_jump, d_sign, d_ptr, d_items;                        // on the device
+    mutable torch::Tensor d_first, d_steps, d_order;                     // ... and the steps as `FreeT` has them: `at`, `out` and `most_steps_first` (made when first asked for)
+    int columns(int t) const { int k = 0; each(every[t], [&](int q) { k = q + 1; }); return k; }                                // how many a boundary has
     const short* leads(int t, int k) const { return jump.data() + ((int64_t)t * signs + sign[k]) * W; }
     Columns() = default;                                                 // (one that says it otherwise: `wide.cuh`)
 
@@ -903,6 +905,11 @@ std::pair<int, int> room_for(const void* kernel, int smem) {
     return i->second;
 }
 int whole_kb(int bytes) { return (bytes + 1023) & ~1023; }
+#if PJ_FREE
+}  // namespace
+#include "free.cuh"
+namespace {
+#endif
 
 // One question of a session, from what it says to the kernels' launches
 struct Question {
@@ -1028,7 +1035,7 @@ struct Question {
     }
     bool small_enough() {
         lay_out();
-        double size = 4. * K * s.rooms.taken + 4. * n * level1;
+        double size = 4. * K * s.rooms.taken + 4. * (n + 1) * level1;
         std::map<const int*, double> sums;
         for (int l = 1; l < n; l++) sums[rd<int>(h.levels[l].first)] = 8. * h.levels[l].M * h.levels[l].N;
         for (const auto& [k, bytes] : sums) size += bytes;
@@ -1058,7 +1065,10 @@ struct Question {
     }
     void allocate() {
         s.rooms.grow(s.values, rows_kept, std::min<int64_t>(4 * n * B, 1 << 16), s.f32());
-        if (!s.free.defined()) { s.free = torch::empty({(int64_t)n, (int64_t)W, (int64_t)K}, s.f32()); s.freed = n; }
+        if (!s.free.defined()) {                                         // (and what is below the last variable, 1, a row)
+            s.free = torch::empty({(int64_t)n * W + 1, (int64_t)K}, s.f32()); s.freed = n;
+            TORCH_CHECK(cudaMemsetAsync(s.free.data_ptr<float>() + n * level1, 0, 4 * K, at::cuda::getCurrentCUDAStream()) == cudaSuccess, "a sweep's end");
+        }
         if (!s.root.defined()) { if (GATED && s.gates.defined()) s.norms(K); else { s.root = torch::empty({(int64_t)h.levels[0].N}, s.f32()); s.root_to(s.root.data_ptr<float>()); } }
         above_at = below_at = s.values.data_ptr<float>(); free_at = s.free.data_ptr<float>();
     }
@@ -1154,11 +1164,31 @@ struct Question {
         }
         return g;
     }
+#if PJ_FREE
+    // What is free, of many latents: before the steps, by a kernel of its own
+    FreeRun tiles;
+    bool by_tiles() {
+        if (K < FREE_FROM) return false;
+        if (!f.d_first.defined()) { std::vector<int> first(f.at.begin(), f.at.end()), steps(f.out), order = most_steps_first(f.at.data(), n, W); Parcel p; p.add(f.d_first, first); p.add(f.d_steps, steps); p.add(f.d_order, order); p.send(s.theta.device()); }
+        std::vector<FreeT> all;
+        for (int l = freed - 1; l >= need; l--) {
+            const Level& v = h.levels[l]; const int64_t row = (int64_t)l * (W + 1), base = f.at[row];
+            all.push_back({s.matrix(l, true), s.masses_of(l), free_at + (l + 1) * level1, free_at + l * level1, rd<int>(f.d_first) + row, rd<int>(f.d_steps) + base, rd<int>(f.d_order) + (int64_t)l * W, v.N, v.M, f.columns(l + 1), f.columns(l), (int)(f.at[row + W] - base), (int)base, 0, K, K, 0});
+        }
+        if (tiles.plan(std::move(all), f.sets)) return true;
+        tiles = FreeRun{};
+        return false;
+    }
+    void free_first() { if (!tiles.levels.empty()) { tiles.launch(s.f32()); s.launched.push_back(tiles.launched()); } }
+#else
+    bool by_tiles() { return false; }
+    void free_first() {}
+#endif
     void walks() {
         slot.assign(f.sets, -1);
         int rank = 0;
         if (high < last) for (const auto& of : by_team(high + 1, last)) walk(0, of, true, high + 1, last, high ? above_at : root_of(of[0]), high > 0);
-        if (need < freed) rank = walk(0, {}, false, freed - 1, need, freed < n ? free_at + freed * level1 : nullptr, false) + 1;
+        if (need < freed && !by_tiles()) rank = walk(0, {}, false, freed - 1, need, freed < n ? free_at + freed * level1 : nullptr, false) + 1;
         if (bottom < low) for (const auto& of : by_team(bottom, low - 1)) walk(rank, of, false, low - 1, bottom, low == n ? nullptr : low == end ? free_at + low * level1 : below_at, low < end);
         std::stable_sort(teams.begin(), teams.end(), [](const Team& p, const Team& q) { return p.rank < q.rank; });
     }
@@ -1368,7 +1398,7 @@ struct Question {
         std::memcpy(w + a_of, all.data(), sizeof(RowsOf) * all.size());
         const auto stream = at::cuda::getCurrentCUDAStream();
         TORCH_CHECK(cudaMemcpyAsync(told, w, 4 * ints, cudaMemcpyHostToDevice, stream) == cudaSuccess, "a sweep's tables");         // (from ordinary memory: as it is at the call)
-        s.launched.clear();
+        s.launched.clear(); free_first();
         walks_launch(SweepArgs{told, told, o + b_moved, told + a_asked, rd<short>(f.d_jump), logs, vec, top, reinterpret_cast<int*>(part + (int64_t)count_of * blocks), part, total, whole ? ln.data_ptr<float>() : nullptr,
                                K, W, 0, 0, 0, 0, 0, 0, 0, f.signs, count_of, wide, share, across, blocks, aseg, (int)entries, 0, 0});
     }
@@ -1402,12 +1432,12 @@ struct Question {
     virtual int totals() const { return asks(); }                        // how many sums there are to tell
     // the walks alone, of a question without targets of its own
     void walk_only() {
+        s.launched.clear(); free_first();
         if (teams.empty()) return;
         int64_t hold = 0; const int64_t ints = walks_told(hold), head = (ints + 63) & ~63ll;
         s.words.resize(ints); walks_write(s.words.data());
         block = torch::empty({head + hold}, s.f32()); told = reinterpret_cast<int*>(block.data_ptr<float>());
         TORCH_CHECK(cudaMemcpyAsync(told, s.words.data(), 4 * ints, cudaMemcpyHostToDevice, at::cuda::getCurrentCUDAStream()) == cudaSuccess, "a sweep's tables");
-        s.launched.clear();
         walks_launch(SweepArgs{told, told, block.data_ptr<float>() + head, told, rd<short>(f.d_jump), nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, K, W, 0, 0, 0, 0, 0, 0, 0, f.signs, 0, wide, share, across, blocks, aseg, 0, 0, 0});
     }
     void keep() {

@@ -778,6 +778,7 @@ struct Walk {
 
 }  // namespace
 #define PJ_DRAWS (PJ_CIRCUITS ? !PJ_WIDE : !PJ_GATED)                      // (whether a module draws strings: `draws.cuh`)
+#define PJ_FREE (!PJ_CIRCUITS && !PJ_GATED && !PJ_WIDE)                    // (whether its sweeps are those that take `free.cuh`)
 #include "rooms.cuh"
 #include "sweep.cuh"
 #if !PJ_CIRCUITS && !PJ_GATED

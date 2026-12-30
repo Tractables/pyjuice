@@ -169,6 +169,39 @@ def test_random_questions(circuit, seed, monkeypatch):
             assert not d._passes
 
 
+@pytest.mark.parametrize("circuit, S, zeros", [("tied", 12, 0.0), ("tied", 70, 0.0), ("blocks", 12, 0.0), ("own", 12, 0.0), ("sizes", 12, 0.0), ("few of many", 9, 0.0), ("tied", 12, 0.5), ("own", 40, 0.9)])
+def test_levels_with_nothing_observed_of_many_latents(circuit, S, zeros):
+    """By tiles of the parameters (``pf_free_kernel``), before the steps of the others: all of them for a session's first question, or some for one and those before them for the next; not where there is one alone, or where the
+    latents are few."""
+    chain = {"tied": lambda: Plain([512] * 9, 30, block = 32, seed = 1), "blocks": lambda: Plain([384] * 7, 30, block = 64, tied = False, seed = 2, edges = lambda t, a, b: torch.stack([torch.arange(a).repeat_interleave(2), (torch.arange(a).repeat_interleave(2) + torch.tensor([0, 1]).repeat(a)) % b])),
+             "own": lambda: Plain([448] * 6, 30, tied = False, seed = 3), "sizes": lambda: Plain([400, 1000, 8, 520, 264, 1024, 64], 30, tied = False, seed = 4), "few of many": lambda: Plain([128, 136, 480, 128, 128], 30, tied = False, seed = 5)}[circuit]()
+    if zeros:                                                           # (parameters that are 0, exactly: columns that nothing comes of)
+        with torch.no_grad():
+            chain.pc.params.mul_(torch.rand(chain.pc.params.shape, device = DEV, generator = torch.Generator(device = DEV).manual_seed(7)) >= zeros)
+    dfa = random_automaton(30, S, 9, 5, dead = 0.2)
+    n, truth, cc = chain.n, Truth(chain, dfa), jc.compile(dfa, chain.pc)
+    assert cc.backend.prefixes.columns is not None                      # (the kernels for few columns)
+    x, at = strings(dfa, 3, n, 1), torch.arange(n)[None].expand(3, n)
+    def levels(d):
+        return sum(run[3] for run in d._sweep.sweep.launched if run[0] < 0)
+    with cc.decoder(precision = "fp32") as d:
+        ask(d, truth, x, at >= 0, at == 0)
+        assert levels(d) == n - 1 and not d._passes
+        for p in range(n):
+            ask(d, truth, x, at >= p, at == p)
+            assert levels(d) == 0
+    with cc.decoder(precision = "fp32") as d:
+        made = 0
+        for t in range(n - 1, -1, -2):
+            ask(d, truth, x, at >= 0, at == t)
+            made += levels(d)
+        assert made == 2 * ((n - 1) // 2)
+        for x1, missing, targets in questions(dfa, n, 3, 6, 3):
+            ask(d, truth, x1, missing, targets)
+    got = cc.sample(num_samples = 64).cpu()
+    assert all(dfa.accepts(s.tolist()) for s in got)
+
+
 @pytest.mark.parametrize("precision", ["bf16", "tf32", "fp32"])
 def test_as_the_passes(precision, monkeypatch):
     """At every precision, the passes' own answers to it."""
@@ -385,11 +418,13 @@ def test_short_of_shared_memory():
     chain, S = Plain([1024] * 4, 90, seed = 3, block = 8), 150
     dfa = random_automaton(90, S, 90, 3, dead = 0.0)
     truth, cc, ways = Truth(chain, dfa), jc.compile(dfa, chain.pc), set()
+    x, at = strings(dfa, 1, 4, 4), torch.arange(4)[None]
+    one_by_one = [(x, at >= 0, at == t) for t in (3, 2, 1, 0)]           # (a level with nothing observed a question: of several a kernel of their own makes them)
     with cc.decoder(precision = "fp32") as d:
-        for x, missing, targets in questions(dfa, chain.n, 1, 6, 4):
+        for x, missing, targets in one_by_one + list(questions(dfa, chain.n, 1, 6, 4)):
             ask(d, truth, x, missing, targets)
             assert not d._passes
-            ways |= {(q[1], q[2]) for q in d._sweep.sweep.launched if q[3]}
+            ways |= {(q[1], q[2]) for q in d._sweep.sweep.launched if q[3] and q[0] >= 0}
     assert any(rows < 16 for rows, _ in ways) and any(not kept for _, kept in ways), ways
 
 
