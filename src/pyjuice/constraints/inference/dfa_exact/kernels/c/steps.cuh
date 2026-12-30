@@ -268,9 +268,9 @@ struct Cut {
         splits = {k}; while (k > 6 || k > 4 && 4ll * widest << k > PARAMETERS) splits.push_back(--k);
         most.assign(splits.size(), {1, 1, 1}); all.assign(splits.size(), {0, 0, 0}); now = all;
     }
-    // some rows of a sum of so many outputs (1: what is none)
-    void add(int64_t rows, int out) { for (size_t k = 0; k < splits.size(); k++) for (int t = 0; t < TILES; t++) now[k][t] += ((rows + (4 << t) - 1) >> (2 + t)) * ((out + (1 << splits[k]) - 1) >> splits[k]); }
-    void add_sum(int in, int out, int64_t rows) { inputs = std::max(inputs, in); outputs = std::max(outputs, out); add(rows, out); }
+    // some rows of a sum of so many outputs (1: what is none), of `each` samples
+    void add(int64_t rows, int out, int64_t each = 1) { for (size_t k = 0; k < splits.size(); k++) for (int t = 0; t < TILES; t++) now[k][t] += each * ((rows + (4 << t) - 1) >> (2 + t)) * ((out + (1 << splits[k]) - 1) >> splits[k]); }
+    void add_sum(int in, int out, int64_t rows, int64_t each = 1) { inputs = std::max(inputs, in); outputs = std::max(outputs, out); add(rows, out, each); }
     void add_steps(int64_t steps) { for (auto& n : now) for (int64_t& x : n) x += steps; }
     void level() { levels++; for (size_t k = 0; k < splits.size(); k++) for (int t = 0; t < TILES; t++) { most[k][t] = std::max(most[k][t], now[k][t]); all[k][t] += now[k][t]; now[k][t] = 0; } }
 

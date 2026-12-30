@@ -17,19 +17,27 @@
 //           of these, and it makes its numbers itself
 //
 // Where something of a sample's own stands behind the variable (evidence after it), or its token is given, a step makes its numbers itself too.
+//
+// GATED: the sum's row is weighed by the sample's gates as it is read. A record has none of them in it, but what stands below: under gates of their own every row of the evidence has records of its own.
 #pragma once
 #include "draws.cuh"
 
 namespace {
 
-// A level, or its variable, as every step reads it: the sum's parameters [nodes][N]; the number of its first column among those of all levels
+// A level, or its variable, as every step reads it: the sum's parameters [nodes][N]; the number of its first column among those of all levels. GATED: the first row's gates of the sum, relative to the largest of their node's, log2 [nodes'
+// gates][grid] (none: it has none), log2 of the nodes, and of the children, that one is for
+#if PJ_GATED
+struct DrawLevel { const float* theta; int N, base; const float* open; int grid; short lgn, lgc; };
+#else
 struct DrawLevel { const float* theta; int N, base; };
+#endif
+constexpr int LEVEL = sizeof(DrawLevel) / 16;                            // (int4 of it)
 // A row of the evidence: log2 of what stands above its first missing variable's latents; this one, the last one wanted; its column (-1: no string goes on); before which variable its steps are its own
 struct DrawRow { const float* start; int from, to, column, own; long long pad; };
 // ... at one of these: its token (-1: missing) and that one's sign; what is below the next level: the columns it is there for, the first float of these, one after another (-1: with nothing observed)
 // (COLUMNS_MANY: where their list begins among `lists`, and how many they are, -1: every one)
 struct DrawOwn { long long at; unsigned long long there[WORDS]; int token, sign; };
-static_assert(sizeof(DrawLevel) == 16 && sizeof(DrawRow) == 32 && sizeof(DrawOwn) == 48);
+static_assert(sizeof(DrawLevel) == (GATED ? 32 : 16) && sizeof(DrawRow) == 32 && sizeof(DrawOwn) == 48);
 
 struct DrawArgs {
     const DrawLevel* levels; const DrawMore* more; const DrawRow* rows; const DrawOwn* own; const int* x;                 // x [rows][n]: a token, -1: missing, -2: to be drawn
@@ -38,6 +46,7 @@ struct DrawArgs {
     const int* first; const int* edges; const int* next; const unsigned short* sets; const int2* marks; const int* list; const short* jump; const unsigned* member; const unsigned short* lists; const float* values;
     unsigned long long key; long long mask;                              // what stands for a missing token
     int n, samples, each, stride, shift, signs, W, words;                // each: samples a row; shift: of a column's number, hashed (0: it is its record's); words: of a class set's signs, bits (COLUMNS_MANY)
+    long long gates_apart, below_apart; int columns, pad;                // GATED: how far on the next row's gates are, and what is below, floats; the columns of all levels (each 0: they are all rows')
 };
 
 // An automaton by the columns of its boundaries, few (`sweep.cuh`) or many (`wide.cuh`), or by its states (`far.cuh`)
@@ -57,13 +66,25 @@ template <int P, int F, int T, int BY> struct Drawing : Racing<P, F, T> {
     // (the thread that wrote NOTHING there: a place's writes are in order then)
     __device__ __forceinline__ void tell(int l, int j, int set) const { if (me == (l & (ME - 1))) A.picked[(long)s * A.n + l] = j | (int)((unsigned)set << 16); }
 
+    // GATED: the row of the evidence that the sample is of; log2 of the gates by which it reads the sum's row at `theta`, of the thread's latents
+    __device__ __forceinline__ int own_of() const { return GATED ? s / A.each : 0; }
+    __device__ __forceinline__ void gates(const DrawLevel& L, const float* theta, float (&g)[F]) const {
+#if PJ_GATED
+        const float* const mine = L.open + own_of() * A.gates_apart + (long)((int)((theta - L.theta) / L.N) >> L.lgn) * L.grid;
+#pragma unroll
+        for (int k = 0; k < F; k++) g[k] = L.open ? get(mine + ((in(k, L.N) ? latent(k) : 0) >> L.lgc)) : 0.f;
+#endif
+    }
+
     // ---- by a record
+    // that of column q of a level
+    __device__ __forceinline__ unsigned number(const DrawLevel& L, int q) const { return L.base + q + (GATED ? own_of() * A.columns : 0); }
     __device__ __forceinline__ char* record(unsigned g) const { return A.pool + (size_t)(A.shift ? g * 0x9E3779B1u >> A.shift : g) * A.stride; }
     // How the step from column q of level l goes, whose sum's row for the sample's latent is at `theta` (GIVEN: t, already): TOP_STEP, to {next column, set} `to`, its latent got.x; OTHER_STEP, by one of the steps `at` {the
     // first, how many} that are none of `top`; NO_STEP: some of the record is not there, or its numbers are too small beside this latent's
     template <bool GIVEN> __device__ __forceinline__ int by_record(const DrawLevel& L, int l, const float* theta, float (&t)[F], int q, int2& to, Told<T>& x) {
-        const unsigned g = L.base + q; const char* const rec = record(g); float m[ROWS][F]; int2 got; int2 (&top)[T] = x.top; x.latent = -1;
-        if (!GIVEN) row(theta, L.N, t);
+        const unsigned g = number(L, q); const char* const rec = record(g); float m[ROWS][F], open[F]; int2 got; int2 (&top)[T] = x.top; x.latent = -1;
+        if (!GIVEN) { row(theta, L.N, t); if constexpr (GATED) gates(L, theta, open); }
 #pragma unroll
         for (int r = 0; r < ROWS; r++) row(reinterpret_cast<const float*>(rec + HEAD_OF + r * ROW), ALL, m[r]);
         const int2 h = *reinterpret_cast<const int2*>(rec);
@@ -72,6 +93,9 @@ template <int P, int F, int T, int BY> struct Drawing : Racing<P, F, T> {
         fence();
         const uint4 u = random(l, 0); const float hurry = hurry_of(u.x), v = uniform_of(u.y);
         fence();
+        if constexpr (GATED && !GIVEN) {
+#pragma unroll
+            for (int k = 0; k < F; k++) t[k] *= ex2(open[k]); }
         // (Whether it is all there the threads must find together: another sample may be writing it, and what one of them reads another does not yet. What is not there makes the largest of their numbers NaN)
         bool whole = h.x == (int)g & h.y != -1;
 #pragma unroll
@@ -153,7 +177,7 @@ template <int P, int F, int T, int BY> struct Drawing : Racing<P, F, T> {
         } else return get(A.jump + ((long)l * A.signs + o.sign) * A.W + q);
     }
     // what is below the next level, a column after another; none: 0 everywhere
-    __device__ __forceinline__ const float* below(const DrawMore& M, const DrawOwn* o) const { return o && o->at >= 0 ? A.values + o->at : M.below; }
+    __device__ __forceinline__ const float* below(const DrawMore& M, const DrawOwn* o) const { return o && o->at >= 0 ? A.values + o->at : GATED && M.below ? M.below + own_of() * A.below_apart : M.below; }
 
     // log2 of what steps `to` weigh with each of the thread's latents, times 2^lt (`o` has a token: the one step by its own probability, in place of its set's)
     __device__ __forceinline__ void weigh(const DrawLevel& L, const DrawMore& M, const int2 (&to)[ATONCE], const DrawOwn* o, const float (&lt)[F], float (&y)[ATONCE][F]) {
@@ -253,9 +277,9 @@ template <int P, int F, int T, int BY> struct Drawing : Racing<P, F, T> {
             for (int r = 0; r < T; r++) reinterpret_cast<int2*>(rec)[1 + r] = make_int2(top[r].x, top[r].y | (r ? 0 : at.y << 16));
         }
     }
-    // RECORDS: that of column g of all, on level l (every column has a place of its own there, and whoever writes it writes the same)
-    __device__ __forceinline__ void write_all(int g, int l) {
-        const DrawLevel L = sL[l]; const DrawMore M = more(l); const int2 at = steps(M, g - L.base); float m[ROWS][F], lt[F]; int2 top[T];
+    // RECORDS: that of column q of level l (every column has a place of its own there, and whoever writes it writes the same)
+    __device__ __forceinline__ void write_all(int l, int q) {
+        const DrawLevel L = sL[l]; const DrawMore M = more(l); const int2 at = steps(M, q); const int g = number(L, q); float m[ROWS][F], lt[F]; int2 top[T];
 #pragma unroll
         for (int k = 0; k < F; k++) lt[k] = 0.f;
         const bool some = make(L, M, at, lt, m, top, nullptr);
@@ -265,7 +289,7 @@ template <int P, int F, int T, int BY> struct Drawing : Racing<P, F, T> {
 
     // ... made here (o: what is the sample's own, if something is; to: a row of what is below); NO_STEP: nothing goes on from there
     __device__ __forceinline__ int by_hand(const DrawLevel& L, int l, const float* theta, bool given, float (&t)[F], const float (&start)[F], int q, bool owns, int b, DrawOwn& own, const DrawOwn*& o, int2& got, int2& to, int2& at, int2 (&top)[T]) {
-        const DrawMore M = more(l); const unsigned g = L.base + q; const bool mine = !owns && claim(g);                         // (known when it is made)
+        const DrawMore M = more(l); const unsigned g = number(L, q); const bool mine = !owns && claim(g);                       // (known when it is made)
         if (owns) {
             const int4* const p = reinterpret_cast<const int4*>(A.own + (long)b * A.n + l);
 #pragma unroll
@@ -276,10 +300,11 @@ template <int P, int F, int T, int BY> struct Drawing : Racing<P, F, T> {
             const int c = led(M, *o, l, q);
             at = make_int2(c < 0 ? -1 : o->at >= 0 ? own_row(*o, c) : c, 1);
         } else at = steps(M, q);
-        if (!given) row(theta, L.N, t);
+        float open[F];
+        if (!given) { row(theta, L.N, t); if constexpr (GATED) gates(L, theta, open); }
         float m[ROWS][F], lt[F], with[F]; const uint4 u = random(l, 0); const float hurry = hurry_of(u.x), v = uniform_of(u.y);
 #pragma unroll
-        for (int k = 0; k < F; k++) { lt[k] = 0.f; with[k] = t[k]; }
+        for (int k = 0; k < F; k++) { lt[k] = 0.f; with[k] = GATED && !given ? t[k] * ex2(open[k]) : t[k]; }
 #pragma unroll 1
         for (bool logs = false;; logs = true) {
             if (!make(L, M, at, lt, m, top, o)) return NO_STEP;
@@ -288,7 +313,7 @@ template <int P, int F, int T, int BY> struct Drawing : Racing<P, F, T> {
             if (logs ? best - 32u < MOST - 32u : best - LEAST < MOST - LEAST) break;
             if (logs) return NO_STEP;
 #pragma unroll
-            for (int k = 0; k < F; k++) { lt[k] = given ? start[k] : logp(t[k]); with[k] = 1.f; }                             // (too small beside this latent's parameters: with these, in logs)
+            for (int k = 0; k < F; k++) { lt[k] = given ? start[k] : GATED ? logp(t[k]) + open[k] : logp(t[k]); with[k] = 1.f; }              // (too small beside this latent's parameters: with these, in logs)
         }
         return pick(got.y, top, to);
     }
@@ -366,14 +391,14 @@ template <int P, int F, int T, int BY> __device__ __noinline__ int3 slow_step(co
 }
 
 // the levels [n + 1], then what is MORE of each [n], then the arguments
-__device__ __forceinline__ DrawArgs* arguments(const DrawArgs& A, DrawLevel* sL) { return reinterpret_cast<DrawArgs*>(sL + (MORE + 1) * A.n + 1); }
+constexpr int tables_bytes(int n) { return 16 * (LEVEL * (n + 1) + MORE * n) + sizeof(DrawArgs); }
+__device__ __forceinline__ DrawArgs* arguments(const DrawArgs& A, DrawLevel* sL) { return reinterpret_cast<DrawArgs*>(reinterpret_cast<int4*>(sL + A.n + 1) + MORE * A.n); }
 __device__ __forceinline__ void tables(const DrawArgs& A, DrawLevel* sL, int tid) {
-    int4* const to = reinterpret_cast<int4*>(sL);
+    int4* const to = reinterpret_cast<int4*>(sL); const int levels = LEVEL * (A.n + 1);
     if (tid == 0) *arguments(A, sL) = A;
-    for (int k = tid; k < (MORE + 1) * A.n + 1; k += NT) { const int i = k - (A.n + 1), l = i / MORE; to[k] = i < 0 ? __ldg(reinterpret_cast<const int4*>(A.levels) + k) : __ldg(reinterpret_cast<const int4*>(A.more + l) + (i - MORE * l)); }
+    for (int k = tid; k < levels + MORE * A.n; k += NT) { const int i = k - levels, l = i / MORE; to[k] = i < 0 ? __ldg(reinterpret_cast<const int4*>(A.levels) + k) : __ldg(reinterpret_cast<const int4*>(A.more + l) + (i - MORE * l)); }
     __syncthreads();
 }
-constexpr int tables_bytes(int n) { return 16 * ((MORE + 1) * n + 1) + sizeof(DrawArgs); }
 
 // (P 8: a CTA a sample, of whom this many of QUICK's are on an SM at once)
 template <int P, int F, int T, int BY, bool QUICK> __global__ void __launch_bounds__(NT, !QUICK || P == 1 ? 1 : F == 4 ? 4 : F == 8 ? 3 : 2) pf_draw_kernel(const DrawArgs A) {            // CTA: a sample, or a warp one
@@ -387,18 +412,18 @@ template <int P, int F, int T, int BY, bool QUICK> __global__ void __launch_boun
     keep(d.seen);
 }
 
-struct RecordsArgs { DrawArgs A; int first, columns; };
+struct RecordsArgs { DrawArgs A; int first, columns, copies; };          // copies: GATED: the rows of the evidence that have records of their own
 template <int P, int F, int T, int BY> __global__ void __launch_bounds__(NT) pf_records_kernel(const RecordsArgs R) {      // CTA: a column of those from `first` on, or a warp one
     extern __shared__ __align__(16) DrawLevel sL[];
     __shared__ __align__(16) unsigned sT[2][8]; __shared__ int2 sC[2][8]; __shared__ __align__(16) float sM[2 * Drawing<P, F, T, BY>::ATONCE][8];
     const int tid = threadIdx.x, k = P == 1 ? WARPS * (int)blockIdx.x + (tid >> 5) : blockIdx.x; int l = 0;
     tables(R.A, sL, tid);
-    if (k >= R.columns) return;
-    const int g = R.first + k;
+    const int b = k / R.columns, g = R.first + k - b * R.columns;
+    if (b >= R.copies) return;
 #pragma unroll 1
     for (int left = R.A.n; left > 1;) { const int half = left >> 1; const bool on = sL[l + half].base <= g; l += on ? half : 0; left = on ? left - half : half; }                // (the last level that begins there or before)
-    Drawing<P, F, T, BY> d(R.A, sL, tid, 0, sT, sC, sM);
-    d.write_all(g, l);
+    Drawing<P, F, T, BY> d(R.A, sL, tid, b * R.A.each, sT, sC, sM);
+    d.write_all(l, g - sL[l].base);
     keep(d.seen);
 }
 
@@ -417,15 +442,15 @@ template <int BY> DrawKernels draw_kernels(int K) {
 
 // What a chain's session draws with besides
 struct ChainDrawer : Drawer {
-    std::vector<int> base; std::vector<int64_t> ways;                     // the number of every level's first column [n + 1]; how many steps a level's columns have [n]
+    std::vector<int> base; std::vector<int64_t> ways; int64_t copies = 1;  // the number of every level's first column [n + 1]; how many steps a level's columns have [n]; of how many rows each has records of its own (1: they are all rows')
     enum { UNTOLD, CLEARED, ALL }; std::vector<char> there;               // what a level's records hold: anything, nothing or what some sample left, those of every column
     torch::Tensor first, edges;                                           // an automaton's steps by its columns, if they are not on the device already
     static inline double AHEAD = 1 << 23;                                 // RECORDS: what it may read by level, at most (0.35 us a MB, and it saves the first sample there 4 to 6 us)
     static inline double QUICK_FROM = 1.;                                 // QUICK: for more samples than so many times those that a CTA of the other an SM holds
     // room for the records of the columns numbered by `base`, whose levels have so many `ways` on, none of them there: a place for each, if that is twice BYTES at most
-    void begin(std::vector<int> base1, std::vector<int64_t> ways1, int bytes, const at::TensorOptions& options) {
-        base = std::move(base1); ways = std::move(ways1);
-        const int64_t columns = base.back(); stride = bytes; int64_t slots = columns; shift = 0;
+    void begin(std::vector<int> base1, std::vector<int64_t> ways1, int bytes, const at::TensorOptions& options, int64_t copies1 = 1) {
+        base = std::move(base1); ways = std::move(ways1); copies = copies1;
+        const int64_t columns = copies * base.back(); stride = bytes; int64_t slots = columns; shift = 0;
         if (columns * bytes > 2 * BYTES) { int k = 2; while ((int64_t)bytes << (k + 1) <= BYTES) k++; slots = 1ll << k; shift = 32 - k; }
         pool = torch::empty({slots * bytes}, options.dtype(torch::kByte)); there.assign(ways.size(), shift ? CLEARED : UNTOLD);
         if (shift) clear(0, slots);
@@ -457,14 +482,14 @@ struct ChainDrawer : Drawer {
         for (const DrawRow& r : rows) if (r.column >= 0 && r.from <= r.to) { low = std::min(low, std::max(r.from, r.own)); high = std::max(high, r.to); }
         while (low <= high && there[low] == ALL) low++;
         while (low <= high && there[high] == ALL) high--;
-        for (int l = low; l <= high; l++) if (there[l] != ALL) { fresh++; read += 8. * ways[l] * levels[l].N; }
+        for (int l = low; l <= high; l++) if (there[l] != ALL) { fresh++; read += 8. * copies * ways[l] * levels[l].N; }
         if (!shift && fresh > 2 && read <= AHEAD * fresh) {
-            launch(kernels.all, tables_bytes(n), grid(base[high + 1] - base[low]), RecordsArgs{A, base[low], base[high + 1] - base[low]});
+            launch(kernels.all, tables_bytes(n), grid(copies * (base[high + 1] - base[low])), RecordsArgs{A, base[low], base[high + 1] - base[low], (int)copies});
             std::fill(there.begin() + low, there.begin() + high + 1, (char)ALL);
         }
         for (int l = low, l1; l <= high; l = l1) {
             for (l1 = l + 1; l1 <= high && there[l1] == there[l]; l1++) {}
-            if (there[l] == UNTOLD) { clear(base[l], base[l1] - base[l]); std::fill(there.begin() + l, there.begin() + l1, (char)CLEARED); }
+            if (there[l] == UNTOLD) { clear(base[l], base[l1] - base[l], copies, base.back()); std::fill(there.begin() + l, there.begin() + l1, (char)CLEARED); }
         }
         if (quick) { A.stops = reinterpret_cast<int4*>(d + a_stops); launch(kernels.quick, tables_bytes(n), grid(samples), A); }
         launch(kernels.walk, tables_bytes(n), grid(samples), A);
@@ -493,14 +518,17 @@ std::optional<torch::Tensor> Sweep::draw(const torch::Tensor& data, const torch:
     if (!d.pool.defined()) {
         std::vector<int> base; std::vector<int64_t> ways;
         for (int l = 0; l < n; l++) { base.push_back(l * W); ways.push_back(f.at[(int64_t)l * (W + 1) + W] - f.at[(int64_t)l * (W + 1)]); }
-        base.push_back(n * W); d.begin(std::move(base), std::move(ways), kernels.bytes, theta.options());
+        base.push_back(n * W); d.begin(std::move(base), std::move(ways), kernels.bytes, theta.options(), q.own);
         std::vector<int> first(f.at.begin(), f.at.end()), steps(f.out); Parcel p; p.add(d.first, first); p.add(d.edges, steps); p.send(theta.device());
     }
     std::vector<DrawLevel> levels(n + 1, DrawLevel{}); std::vector<DrawMore> more(n, DrawMore{}); std::vector<DrawRow> rows(B); std::vector<DrawOwn> own;
     for (int l = least; l < n; l++) {
         const Level& v = h.levels[l];
         levels[l] = {l > least ? matrix(l, false) : nullptr, v.N, d.base[l]};
-        more[l] = {masses_of(l), l + 1 < n ? q.free_at + (l + 1) * q.level1 : nullptr, rd<float>(probs[v.layer]) + v.at, v.step, l * (W + 1), 0, K, l + 1 == n};
+        more[l] = {masses_of(l), l + 1 < n ? q.free_of(0, l + 1) : nullptr, rd<float>(probs[v.layer]) + v.at, v.step, l * (W + 1), 0, K, l + 1 == n};
+#if PJ_GATED
+        if (l > least && on[l]) { levels[l].open = rd<float>(open) + v.cell; levels[l].grid = v.grid; levels[l].lgn = v.lgn; levels[l].lgc = v.lgc; }
+#endif
     }
     have(q);
     q.walk_only();
@@ -521,6 +549,7 @@ std::optional<torch::Tensor> Sweep::draw(const torch::Tensor& data, const torch:
         if (column >= 0) rows[b].start = l ? q.above_at + (int64_t)q.row_of(0, l, b, column) * K : q.root_of(b);
     }
     DrawArgs A{}; A.first = rd<int>(d.first); A.edges = rd<int>(d.edges); A.jump = rd<short>(f.d_jump); A.values = q.below_at; A.key = key; A.mask = mask; A.each = (int)each; A.signs = f.signs; A.W = W;
+    if (q.apart) { A.gates_apart = open.size(1); A.below_apart = q.free_size(); A.columns = n * W; }
     const torch::Tensor out = d.draw(kernels, A, h, levels, more, rows, own, r.told(q.x), group, f32());
     q.keep();
     return out;

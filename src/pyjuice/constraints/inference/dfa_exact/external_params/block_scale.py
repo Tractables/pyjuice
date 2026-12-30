@@ -42,6 +42,7 @@ class Cells:
     :ivar size: the cells of a row
     :ivar layers: the gated sum layers, by gated layer index (the PC's order)
     :ivar scopes: per layer, the intervals ``(a, b)`` (boundaries) of its node groups' scopes, each once
+    :ivar known: what :func:`layers_of` found for the last sessions' owners
     """
 
     base: dict
@@ -49,6 +50,7 @@ class Cells:
     size: int
     layers: list
     scopes: list
+    known: dict = field(default_factory = dict)
 
 
 def cells(pc) -> Cells:
@@ -302,18 +304,10 @@ def checked_gates(pc, value: dict, batch: int, layout: Optional[Cells] = None) -
 def session_gates(pc, layout: Cells, owners: dict, batch: int, runs: tuple = ()) -> SessionGates:
     """The gates of ``owners`` (storage owner -> its log gates [batch, node gates, child gates]; None where they are in
     ``runs``: ``(first cell, [batch, cells])``, those of several owners one after the other)."""
-    layers = np.zeros(len(layout.layers), dtype = bool)
-    gated, scopes = [], {}
-    for k, layer in enumerate(layout.layers):
-        on = [ns.parameterization.storage_owner(ns) in owners for ns in layer.nodes]
-        if any(on) and not all(on):
-            raise NotImplementedError(f"`sum_external_params` gates {sum(on)} of the {len(on)} gated node groups of a "
-                                      f"sum layer: as in the library, a layer's nodes are gated all or none.")
-        layers[k] = all(on)
-        if layers[k]:
-            gated += layer.nodes
-            scopes.update(dict.fromkeys(layout.scopes[k]))
-    if not runs and layout.base and all(owners.get(owner) is not None for owner in layout.base):
+    layers, gated, scopes = layers_of(layout, owners)
+    if len(runs) == 1 and runs[0][0] == 0 and runs[0][1].size(1) == layout.size:
+        values = runs[0][1].contiguous()                                        # (all of them, made for this session)
+    elif not runs and layout.base and all(owners.get(owner) is not None for owner in layout.base):
         values = _in_one(batch, [owners[owner] for owner in layout.base])       # (all of them, in the order of their cells)
     else:
         values = torch.zeros(batch, max(1, layout.size), dtype = torch.float32, device = pc.params.device)
@@ -323,7 +317,29 @@ def session_gates(pc, layout: Cells, owners: dict, batch: int, runs: tuple = ())
                 values[:, b0:b0 + t[0].numel()] = t.reshape(batch, -1)
         for b0, t in runs:
             values[:, b0:b0 + t.size(1)] = t
-    return SessionGates(values = values, batch = batch, layers = layers, scopes = sorted(scopes), nodes = gated)
+    return SessionGates(values = values, batch = batch, layers = layers, scopes = scopes, nodes = gated)
+
+
+def layers_of(layout: Cells, owners: dict) -> tuple:
+    """``(layers, nodes, scopes)`` of :class:`SessionGates` whose gates are those of ``owners``: found once, as most sessions give the same."""
+    key = frozenset(owners)
+    found = layout.known.get(key)
+    if found is None:
+        layers = np.zeros(len(layout.layers), dtype = bool)
+        gated, scopes = [], {}
+        for k, layer in enumerate(layout.layers):
+            on = [ns.parameterization.storage_owner(ns) in owners for ns in layer.nodes]
+            if any(on) and not all(on):
+                raise NotImplementedError(f"`sum_external_params` gates {sum(on)} of the {len(on)} gated node groups of a "
+                                          f"sum layer: as in the library, a layer's nodes are gated all or none.")
+            layers[k] = all(on)
+            if layers[k]:
+                gated += layer.nodes
+                scopes.update(dict.fromkeys(layout.scopes[k]))
+        if len(layout.known) >= 16:
+            layout.known.clear()
+        found = layout.known[key] = layers, gated, sorted(scopes)
+    return found
 
 
 def _in_one(batch: int, gates: list) -> torch.Tensor:

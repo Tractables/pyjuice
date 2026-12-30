@@ -2,7 +2,7 @@
 Strings from ``p(x | e, C)`` (:func:`sample`; a decoder's session: :meth:`~.decoder.DFAExactDecoder._sample`).
 
 They are drawn by kernels of their own, all of a call in two or three launches, once what the session's conditionals read too is there, and kept. Of a plain chain (an HMM: :mod:`.prefix`) a sample goes from
-latent to latent (``kernels/c/draws_chain.cuh``), of any other circuit from the root to the inputs (:mod:`.regions`, ``kernels/c/draws_net.cuh``), under a session's gates of a chain as well; of every sum on its way
+latent to latent (``kernels/c/draws_chain.cuh``), of any other circuit from the root to the inputs (:mod:`.regions`, ``kernels/c/draws_net.cuh``), of either under a session's gates as well; of every sum on its way
 it reads the parameters of one node, whatever their number. Then the tokens (``kernels/c/draws.cuh``). A chain of low-rank sums over slots, the Codpular HMM's, is drawn under its samples' own parameters by its
 session (:mod:`.chain`, ``kernels/c/draws_slots.cuh``). Under a session's soft evidence every row is a circuit of its own, drawn by the same (:mod:`.weighed`). Where no such kernels serve -- other
 external tensors, soft evidence beside gates or of too many rows; trees under automata of more than 256 columns; under the largest automata (over slots: of more than 64 columns) something observed behind the
@@ -22,16 +22,10 @@ from .answers import Answers, for_call
 
 
 class Strings:
-    """What draws a circuit's strings by kernels of their own, for a session or one call: what answers their questions (``answers``: an :class:`~.answers.Answers`), its sweep, or of more columns than sweeps take its walk;
-    ``net``: a sweep over a gated chain as a circuit (made when first asked for)."""
+    """What draws a circuit's strings by kernels of their own, for a session or one call: what answers their questions (``answers``: an :class:`~.answers.Answers`), its sweep, or of more columns than sweeps take its walk."""
 
     def __init__(self, answers: Answers):
-        self.answers, self.net = answers, None
-
-    def forget(self):
-        """Drop what was made with the parameters as they were (``answers``: a session's own to drop)."""
-        if self.net is not None:
-            self.net.forget()
+        self.answers = answers
 
     def draw(self, data: torch.Tensor, missing: torch.Tensor, wanted: torch.Tensor, each: int, mask_id: int, gates = None) -> Optional[torch.Tensor]:
         """Int64 [B * each, n]: ``each`` strings of a row after another's (``data``, ``missing``, ``wanted``: [B, n], on the host; wanted: some of the missing ones; ``gates``: None, or the session's, of one
@@ -40,23 +34,20 @@ class Strings:
         be, budget = answers.backend, answers.budget
         if not each or not wanted.any():
             return as_given(data, missing, each, mask_id)               # (nothing is to be drawn)
-        chain = None if be.by_passes else be.prefixes or be.regions if gates is None else be.nets
+        chain = None if be.by_passes else be.prefixes or be.regions
         if chain is None:
             return None
         key, data = random.getrandbits(64), data.long().contiguous()
         missing, wanted = missing.contiguous(), wanted.contiguous()
         try:
             if chain.sweeps(gates):
-                of, at = (answers, "sweep") if gates is None or be.prefixes is None else (self, "net")                      # (a gated chain's own sweeps draw no strings)
-                if getattr(of, at) is None:
-                    setattr(of, at, prefix.Sweep(be, chain, budget, gates, answers.masses))
-                return getattr(of, at).draw(data, missing, wanted, each, key, mask_id)
-            if not isinstance(chain, prefix.Chain) or chain.far() is None:
+                answers.sweep = answers.sweep or prefix.Sweep(be, chain, budget, gates, answers.masses)
+                return answers.sweep.draw(data, missing, wanted, each, key, mask_id)
+            if gates is not None or not isinstance(chain, prefix.Chain) or chain.far() is None:
                 return None
             answers.walk = answers.walk or prefix.Walk(be, chain, budget, answers.masses)
             return answers.walk.draw(data, missing, wanted, each, key, mask_id)
         except BaseException as failed:
-            self.forget()
             return answers.failed(failed)
 
 

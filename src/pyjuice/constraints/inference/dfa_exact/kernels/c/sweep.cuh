@@ -21,7 +21,7 @@
 // GATED (a module of its own): a sum's parameters are weighed by a session's gates, one for every block of its nodes and of its children, every sample's own or all samples',
 // and each node's add up to 1 then (`...external_params.block_scale`). NORMS makes what they add up to, once a session, and the gates relative to the largest of their node's,
 // which counts for nothing. A step's sums take these as factors, relative to the largest of an output's; the nodes' norms are taken off where a step has the nodes: its sums (up),
-// or its inputs (down). Under gates of its own nothing is another sample's too: a team walks for one, and `free` is not used
+// or its inputs (down). Under gates of its own nothing is another sample's too: a team walks for one, and every sample has a `free` of its own (`free.cuh`)
 #pragma once
 #include <cooperative_groups.h>
 
@@ -697,7 +697,7 @@ struct Columns {
     std::vector<Mask> every, onward, after;                              // the columns of a boundary, and those that some string is accepted from [n + 1]; the next ones of a column [n][W]
     std::vector<short> jump; std::vector<int> sign, set_ptr, set_items;  // the next column by a sign [n][signs][W] (-1: none); a class's sign [C]; the classes of the sets, then of the signs, as SETS reads them
     torch::Tensor d_jump, d_sign, d_ptr, d_items;                        // on the device
-    mutable torch::Tensor d_first, d_steps, d_order;                     // ... and the steps as `FreeT` has them: `at`, `out` and `most_steps_first` (made when first asked for)
+    mutable torch::Tensor d_first, d_steps, d_order; mutable std::vector<int> longest;      // ... and the steps as `FreeT` has them: `at`, `out` and `most_steps_first`; the most of a column, by variable (made when first asked for)
     int columns(int t) const { int k = 0; each(every[t], [&](int q) { k = q + 1; }); return k; }                                // how many a boundary has
     const short* leads(int t, int k) const { return jump.data() + ((int64_t)t * signs + sign[k]) * W; }
     Columns() = default;                                                 // (one that says it otherwise: `wide.cuh`)
@@ -741,7 +741,7 @@ bool has_rows(const Drawer& d);                                          // ... 
 // A session's questions of any kind: what stands above and below the latents under the last one's evidence
 struct Sweep {
     std::shared_ptr<const Chain> c; std::shared_ptr<const Columns> a;
-    torch::Tensor values, free, root;                                    // values: the samples' (`Rooms`), here those above and below, rows of K
+    torch::Tensor values, free, root;                                    // values: the samples' (`Rooms`), here those above and below, rows of K; free: with nothing observed [1, or, GATED, samples of gates of their own][n W + 1][K]
     Rooms rooms;                                                         // where they lie [above, below][n][B]
     // What the kernels read that is made from the parameters: a layer's distributions from one on, of so many latents: their sets' masses; a sum's parameters, up or down. Where a table is anybody may ask; what it holds is
     // there from when a question said that it reads it (`have`, `matrix`), all that are missing then made in a launch (`lay`)
@@ -921,12 +921,14 @@ struct Question {
     bool fits = false; int high = 0, low = 0, freed = 0;                 // what is there still: above up to level `high`, below from `low` on, free from `freed` on
     struct Target { int64_t b; int t, row; };                            // a sample, a variable, the row of the answer
     std::map<int, std::vector<Target>> targets; int R = 0, first = 0, last = 0;                      // by the group of their tokens' probabilities; how many, the first variable of them and the last
-    const bool apart;                                                    // GATED: whether every sample has gates of its own
+    const bool apart; const int64_t own;                                 // GATED: whether every sample has gates of its own; the samples of which `free` is made: all of these, or one that stands for all
     int bottom = 0, need = 0;                                            // below is read from level `bottom` on, free from `need`
     float *above_at = nullptr, *below_at = nullptr, *free_at = nullptr;
     const float* root_of(int64_t b) const { return rd<float>(s.root) + (apart ? b * K : 0); }
+    int64_t free_size() const { return n * level1 + K; }                 // (and what is below the last variable, 1, a row)
+    float* free_of(int64_t b, int l) const { return free_at + (apart ? b * free_size() : 0) + l * level1; }
 
-    Question(Sweep& s) : s(s), h(*s.c), f(*s.a), n(s.c->n), W(s.a->W), apart(GATED && s.gates.defined() && s.gates.size(0) > 1) { for (const Level& v : h.levels) K = std::max(K, v.N); }
+    Question(Sweep& s) : s(s), h(*s.c), f(*s.a), n(s.c->n), W(s.a->W), apart(GATED && s.gates.defined() && s.gates.size(0) > 1), own(apart ? s.gates.size(0) : 1) { for (const Level& v : h.levels) K = std::max(K, v.N); }
     int64_t boundary(int l, int64_t b) const { return b * (n + 1) + l; }     // where `live`, `Sweep::over`, .. have it, of sample b
     Mask& at(int l, int64_t b) { return live[boundary(l, b)]; }
     // what a circuit of another shape (`regions.cuh`), or an automaton of many columns (`wide.cuh`), says of itself
@@ -935,7 +937,7 @@ struct Question {
     virtual bool all_columns() const { return false; }                   // whether it reads what is live at every boundary
     // what stands beside the target variable l of sample b, as a target is told it
     virtual void beside(std::array<int, HEAD>& d, int64_t b, int l) {
-        tell(&d[4], l ? above_at + (int64_t)s.rooms.of[place_of(0, l, b)].at * K : root_of(b)); tell(&d[6], l + 1 == n ? nullptr : l + 1 < end ? below_at + (int64_t)s.rooms.of[place_of(1, l + 1, b)].at * K : free_at + (l + 1) * level1);
+        tell(&d[4], l ? above_at + (int64_t)s.rooms.of[place_of(0, l, b)].at * K : root_of(b)); tell(&d[6], l + 1 == n ? nullptr : l + 1 < end ? below_at + (int64_t)s.rooms.of[place_of(1, l + 1, b)].at * K : free_of(b, l + 1));
     }
 
     // ---- what it says; false: it asks for nothing, or for what is observed
@@ -980,7 +982,6 @@ struct Question {
     // From the left what a sample's first tokens lead to, as far as is read; then from the right those of it that lead on. As they were for the last question where nothing before changed, and nothing behind
     void reach() {
         for (int64_t b = 0; b < B; b++) for (int t = n; t > end; t--) if (x[b * n + t - 1] >= 0) end = t;
-        if (apart) end = n;                                              // (what is below with nothing observed is a sample's own too)
         const int far = R && !all_columns() ? std::max(last + 1, end) : n; const bool same = s.seen.size() == x.size();
         if (!same) { s.ahead.assign((n + 1) * B, Mask{}); s.live.assign((n + 1) * B, Mask{}); s.reached = 0; }
         if (s.path_of.size() >= PATHS) { s.path_of.clear(); s.paths.clear(); }
@@ -1035,7 +1036,7 @@ struct Question {
     }
     bool small_enough() {
         lay_out();
-        double size = 4. * K * s.rooms.taken + 4. * (n + 1) * level1;
+        double size = 4. * K * s.rooms.taken + 4. * own * free_size();
         std::map<const int*, double> sums;
         for (int l = 1; l < n; l++) sums[rd<int>(h.levels[l].first)] = 8. * h.levels[l].M * h.levels[l].N;
         for (const auto& [k, bytes] : sums) size += bytes;
@@ -1043,7 +1044,7 @@ struct Question {
         if (size > s.room || 4 * K > INPUTS) return false;
         const auto ok = [&](int l, bool alone) {
             int64_t rows = 0;
-            if (alone) rows = count(f.every[l]); else for (int64_t b = 0; b < B; b++) rows += count(at(l, b));
+            if (alone) rows = own * count(f.every[l]); else for (int64_t b = 0; b < B; b++) rows += count(at(l, b));
             return (double)rows * h.levels[l].M * h.levels[l].N <= s.large;
         };
         for (int l = high + 1; l <= last; l++) if (!ok(l, false)) return false;
@@ -1065,9 +1066,9 @@ struct Question {
     }
     void allocate() {
         s.rooms.grow(s.values, rows_kept, std::min<int64_t>(4 * n * B, 1 << 16), s.f32());
-        if (!s.free.defined()) {                                         // (and what is below the last variable, 1, a row)
-            s.free = torch::empty({(int64_t)n * W + 1, (int64_t)K}, s.f32()); s.freed = n;
-            TORCH_CHECK(cudaMemsetAsync(s.free.data_ptr<float>() + n * level1, 0, 4 * K, at::cuda::getCurrentCUDAStream()) == cudaSuccess, "a sweep's end");
+        if (!s.free.defined()) {
+            s.free = torch::empty({own, (int64_t)n * W + 1, (int64_t)K}, s.f32()); s.freed = n;
+            TORCH_CHECK(cudaMemset2DAsync(s.free.data_ptr<float>() + n * level1, 4 * free_size(), 0, 4 * K, own, at::cuda::getCurrentCUDAStream()) == cudaSuccess, "a sweep's end");
         }
         if (!s.root.defined()) { if (GATED && s.gates.defined()) s.norms(K); else { s.root = torch::empty({(int64_t)h.levels[0].N}, s.f32()); s.root_to(s.root.data_ptr<float>()); } }
         above_at = below_at = s.values.data_ptr<float>(); free_at = s.free.data_ptr<float>();
@@ -1165,31 +1166,49 @@ struct Question {
         return g;
     }
 #if PJ_FREE
-    // What is free, of many latents: before the steps, by a kernel of its own
-    FreeRun tiles;
-    bool by_tiles() {
-        if (K < FREE_FROM) return false;
-        if (!f.d_first.defined()) { std::vector<int> first(f.at.begin(), f.at.end()), steps(f.out), order = most_steps_first(f.at.data(), n, W); Parcel p; p.add(f.d_first, first); p.add(f.d_steps, steps); p.add(f.d_order, order); p.send(s.theta.device()); }
-        std::vector<FreeT> all;
+    // What is free: before the steps, in a launch of its own -- of many latents by tiles; else by other steps, but for few columns, which a team here takes at once
+    FreeRun tiles; FreeSteps runs;
+    void the_automaton() const {
+        if (f.d_first.defined()) return;
+        std::vector<int> first(f.at.begin(), f.at.end()), steps(f.out), order = most_steps_first(f.at.data(), n, W);
+        f.longest.assign(n, 0);
+        for (int t = 0; t < n; t++) for (int q = 0; q < W; q++) f.longest[t] = std::max(f.longest[t], first[(int64_t)t * (W + 1) + q + 1] - first[(int64_t)t * (W + 1) + q]);
+        Parcel p; p.add(f.d_first, first); p.add(f.d_steps, steps); p.add(f.d_order, order); p.send(s.theta.device());
+    }
+    bool ahead() {
+        int most = 0;
+        for (int l = freed - 1; l >= need; l--) most = std::max(most, f.columns(l));
+        if (!apart && (freed - need < 2 || K <= ALONE && most < FreeSteps::FROM)) return false;
+        the_automaton();
+        std::vector<FreeT> all; std::vector<FreeGates> gates; int longest = 1;
         for (int l = freed - 1; l >= need; l--) {
             const Level& v = h.levels[l]; const int64_t row = (int64_t)l * (W + 1), base = f.at[row];
-            all.push_back({s.matrix(l, true), s.masses_of(l), free_at + (l + 1) * level1, free_at + l * level1, rd<int>(f.d_first) + row, rd<int>(f.d_steps) + base, rd<int>(f.d_order) + (int64_t)l * W, v.N, v.M, f.columns(l + 1), f.columns(l), (int)(f.at[row + W] - base), (int)base, 0, K, K, 0});
+            all.push_back({s.matrix(l, true), s.masses_of(l), free_of(0, l + 1), free_of(0, l), rd<int>(f.d_first) + row, rd<int>(f.d_steps) + base, rd<int>(f.d_order) + (int64_t)l * W, v.N, v.M, f.columns(l + 1), f.columns(l), (int)(f.at[row + W] - base), (int)base, 0, K, K, 0});
+            longest = std::max(longest, f.longest[l]);
+            if constexpr (GATED) { if (s.on[l]) gates.push_back({rd<float>(s.open) + v.cell, rd<float>(s.norm) + (int64_t)l * (K + NORMS), v.grid, v.lgn, v.lgc, 0}); else gates.push_back({}); }
         }
-        if (tiles.plan(std::move(all), f.sets)) return true;
+        if (tiles.plan(all, f.sets, gates, own)) return true;
         tiles = FreeRun{};
+        if (runs.plan(std::move(all), std::move(gates), longest, own)) return true;
+        runs = FreeSteps{};
         return false;
     }
-    void free_first() { if (!tiles.levels.empty()) { tiles.launch(s.f32()); s.launched.push_back(tiles.launched()); } }
+    void free_first() {
+        const int64_t gates_apart = GATED && s.open.defined() ? s.open.size(1) : 0, norms_apart = GATED && s.norm.defined() ? s.norm.size(1) : 0;
+        if (!tiles.levels.empty()) { tiles.launch(s.f32(), free_size(), gates_apart, norms_apart); s.launched.push_back(tiles.launched()); }
+        if (!runs.levels.empty()) { runs.launch(free_size(), gates_apart, norms_apart, s.f32()); s.launched.push_back(runs.launched()); }
+    }
 #else
-    bool by_tiles() { return false; }
+    bool ahead() { return false; }
     void free_first() {}
 #endif
+    bool stuck = false;                                                  // whether something of it is not to be made here
     void walks() {
         slot.assign(f.sets, -1);
         int rank = 0;
         if (high < last) for (const auto& of : by_team(high + 1, last)) walk(0, of, true, high + 1, last, high ? above_at : root_of(of[0]), high > 0);
-        if (need < freed && !by_tiles()) rank = walk(0, {}, false, freed - 1, need, freed < n ? free_at + freed * level1 : nullptr, false) + 1;
-        if (bottom < low) for (const auto& of : by_team(bottom, low - 1)) walk(rank, of, false, low - 1, bottom, low == n ? nullptr : low == end ? free_at + low * level1 : below_at, low < end);
+        if (need < freed && !ahead()) { if (apart) stuck = true; else rank = walk(0, {}, false, freed - 1, need, freed < n ? free_at + freed * level1 : nullptr, false) + 1; }
+        if (bottom < low) for (const auto& of : by_team(bottom, low - 1)) walk(rank, of, false, low - 1, bottom, low == n ? nullptr : low == end ? free_of(of[0], low) : below_at, low < end);
         std::stable_sort(teams.begin(), teams.end(), [](const Team& p, const Team& q) { return p.rank < q.rank; });
     }
 
@@ -1295,6 +1314,7 @@ struct Question {
     struct Part { size_t from, to; int J, T, seg, steps, R, Q, weights, smem, G; bool solo; int64_t told, tops; int gates; };
     std::vector<Part> parts;
     bool divide() {
+        if (stuck) return false;
         const int all = heads.size() * blocks;
         for (size_t i = 0; i < teams.size() || parts.empty();) {
             size_t j = i; int seg = 0, steps = 0, rows = 4, weights = 1; std::array<int, 3> gates{};

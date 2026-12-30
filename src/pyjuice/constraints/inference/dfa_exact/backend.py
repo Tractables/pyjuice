@@ -76,7 +76,7 @@ class DFAExactBackend(Backend):
                  token_classes: Optional[distributions.TokenClasses] = None, translation = None):
         self.pc = pc
         self.translation = translation
-        self._chain = self._prefixes = self._regions = self._nets = self._weighed = None  # (see `chain`, `prefixes`, `regions`, `nets`, `weighed`)
+        self._chain = self._prefixes = self._regions = self._weighed = None         # (see `chain`, `prefixes`, `regions`, `weighed`)
         self._no_inputs = None                      # what a query without inputs reads on a translated PC (see `no_inputs`)
         self.held = None                            # what an open scope keeps of its answers (:func:`~.queries.answers.held`)
         self.device = pc.params.device
@@ -164,7 +164,7 @@ class DFAExactBackend(Backend):
 
     def to(self, device) -> None:
         device = torch.device(device)
-        self._chain = self._prefixes = self._regions = self._nets = self._weighed = self._no_inputs = self.held = None
+        self._chain = self._prefixes = self._regions = self._weighed = self._no_inputs = self.held = None
         user = self.pc if self.translation is None else self.translation.source              # (which has moved already)
         if device != self.device:
             analyze_structure(user).forget(self.device)
@@ -356,15 +356,6 @@ class DFAExactBackend(Backend):
         return self._regions[0]
 
     @property
-    def nets(self) -> Optional[regions.Circuit]:
-        """:attr:`regions`, of a plain chain too: by these, strings are drawn under a session's gates (:mod:`.queries.sample`)."""
-        if self.prefixes is None:
-            return self.regions
-        if self._nets is None:
-            self._nets = (regions.Circuit.of(self),) if regions.ENABLED else (None,)
-        return self._nets[0]
-
-    @property
     def weighed(self):
         """:attr:`prefixes`, or else :attr:`regions`, of a circuit some of whose inputs' tokens a session weighs (soft evidence): by these its strings are drawn (:mod:`.queries.weighed`)."""
         if self._weighed is None:
@@ -376,6 +367,12 @@ class DFAExactBackend(Backend):
     def by_passes(self) -> bool:
         """Whether :attr:`prefixes` and :attr:`regions` were found to be None: every query is the passes'."""
         return self._prefixes is not None and self._prefixes[0] is None and self._regions is not None and self._regions[0] is None
+
+    def parameters(self) -> torch.Tensor:
+        """The sums' parameters as they are now, for the kernels to read, those of the input nodes in place as well: of a translated PC the user's, copied there (inside a scope that fixes them, once)."""
+        if self.translation is not None:
+            self.translation.refresh()
+        return self.pc.params
 
     def query_inputs(self, external: Optional[ExternalInputs]) -> Optional[ExternalInputs]:
         """What a query under a session's ``external`` inputs (or None) reads: those -- and on a translated PC the

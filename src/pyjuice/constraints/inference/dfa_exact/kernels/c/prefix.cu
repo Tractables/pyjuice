@@ -777,11 +777,11 @@ struct Walk {
 };
 
 }  // namespace
-#define PJ_DRAWS (PJ_CIRCUITS ? !PJ_WIDE : !PJ_GATED)                      // (whether a module draws strings: `draws.cuh`)
-#define PJ_FREE (!PJ_CIRCUITS && !PJ_GATED && !PJ_WIDE)                    // (whether its sweeps are those that take `free.cuh`)
+#define PJ_DRAWS (!PJ_CIRCUITS || !PJ_WIDE)                                // (whether a module draws strings: `draws.cuh`)
+#define PJ_FREE (!PJ_CIRCUITS && !PJ_WIDE)                                 // (whether its sweeps are those that take `free.cuh`)
 #include "rooms.cuh"
 #include "sweep.cuh"
-#if !PJ_CIRCUITS && !PJ_GATED
+#if !PJ_CIRCUITS
 #include "draws_chain.cuh"
 #endif
 #if PJ_CIRCUITS
@@ -838,9 +838,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #endif
 #endif
     m.attr("COLUMNS") = (int)COLUMNS; m.attr("INPUTS") = (int)INPUTS;
+#if PJ_FREE
+    m.def("free_steps_from", [](int columns) { std::swap(columns, FreeSteps::FROM); return columns; });   // (what it was; for tests)
+#endif
     py::class_<Sweep>(m, "Sweep", local()).def("bind", &Sweep::bind).def("gate", &Sweep::gate).def("limit", &Sweep::limit).def("answer", &Sweep::answer).def_readwrite("once", &Sweep::once).def("forget", &Sweep::forget).def("rest", &Sweep::rest).def_readonly("launched", &Sweep::launched)
         .def_property_readonly("units", [](const Sweep& s) { return s.rooms.told(s.values); })          // (of the samples' values, rows: taken, of these nobody's any more, all there are)
-#if !PJ_CIRCUITS && !PJ_GATED && !PJ_WIDE
+#if !PJ_CIRCUITS && !PJ_WIDE
         .def("tokens", [](Sweep& s, const DrawnTables& t) { s.drawing().take(t, s); }).def("draw", &Sweep::draw).def("weigh", &Sweep::weigh)
 #endif
         ;

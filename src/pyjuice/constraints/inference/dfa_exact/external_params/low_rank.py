@@ -6,12 +6,12 @@ A low-rank sum weighs child ``j`` of node ``i`` in sample ``b`` by ``theta[i, j]
 a PC that has them is TRANSLATED when a constraint is compiled against it (:class:`Translation`) into a circuit of node
 groups the backend serves, over the same variables and of the same value for every input:
 
-* a low-rank sum over several variables becomes a gated one (:mod:`.block_scale`) with a gate of its own for every (node,
-  child): its log gates are ``S_b``;
-* a low-rank sum over ONE variable's Categorical input nodes ``p_j`` is itself a distribution over that variable's values
-  in every sample, ``q_b[i, v] = sum_j theta_b[i, j] p_j(v)``, and becomes input nodes that read it
-  (:class:`~pyjuice.constraints.distributions.sample_categorical.SampleCategorical`). As a sum it would hold a column for
-  every pair of automaton states its variable's token can join, for every one of its children besides;
+* a low-rank sum becomes a gated one (:mod:`.block_scale`) with a gate of its own for every (node, child): its log gates
+  are ``S_b``;
+* but one over ONE variable's Categorical input nodes ``p_j`` whose values are SLOTS (:func:`slot_nodes`; below) is itself
+  a distribution over these in every sample, ``q_b[i, v] = sum_j theta_b[i, j] p_j(v)``, and becomes input nodes that read
+  it (:class:`~pyjuice.constraints.distributions.sample_categorical.SampleCategorical`). As a sum it would hold a column
+  for every pair of automaton states its variable's token can join, for every one of its children besides;
 * every other node group is copied, tied where it was.
 
 The backend runs on the translated circuit; a PC without low-rank sums never comes here. The user's circuit keeps the
@@ -57,6 +57,12 @@ def refusal(ns) -> Optional[str]:
     return None
 
 
+def _room_for_one(kept: dict, most: int = 16):
+    """Of what follows from which node groups a session gives tensors to, only so many are kept."""
+    if len(kept) >= most:
+        kept.clear()
+
+
 def is_low_rank(ns) -> bool:
     return ns.is_sum() and type(getattr(ns, "parameterization", None)) is LowRank
 
@@ -74,7 +80,9 @@ def _reads_values(ns) -> bool:
 
 def slot_nodes(structure) -> Dict:
     """The input node groups that only low-rank sums over one variable read (``ns -> number of values``): their values may
-    be slots for a sample's candidates, so a constraint may range over another vocabulary."""
+    be slots for a sample's candidates, so a constraint may range over another vocabulary. Not those with as many values as
+    another input of the circuit has, which nothing makes slots: theirs are tokens too (an HMM's last variable, below its
+    last transition) -- a table of their own in every sample would be as wide as the vocabulary."""
     kept = structure.__dict__.get("_slot_nodes")
     if kept is None:
         readers = defaultdict(list)
@@ -88,6 +96,8 @@ def slot_nodes(structure) -> Dict:
             tops = [top for prod in readers[info.ns] for top in readers[prod]]
             if tops and all(is_low_rank(top) and _reads_values(top) for top in tops):
                 kept[info.ns] = info.ns.dist.num_cats
+        tokens = {getattr(info.ns.dist, "num_cats", None) for info in structure.nodes if info.kind == "input" and info.ns not in kept}
+        kept = {ns: K for ns, K in kept.items() if K not in tokens}
         structure.__dict__["_slot_nodes"] = kept
     return kept
 
@@ -114,35 +124,38 @@ class Translation:
 
     def __init__(self, pc, structure):
         self._source, self.num_vars = weakref.ref(pc), structure.num_vars
-        self.of, sources = {}, {}
+        self.of, sources, slots = {}, {}, slot_nodes(structure)
+        by_slots = lambda ns: is_low_rank(ns) and _reads_values(ns) and all(cs.chs[0] in slots for cs in ns.chs)
         needed, stack = set(), [pc.root_ns]
         while stack:                                                # what the translated circuit is made of: everything
             ns = stack.pop()                                        # but what lies under a sum that becomes input nodes
             if ns in needed:
                 continue
             needed.add(ns)
-            if not (is_low_rank(ns) and _reads_values(ns)):
+            if not by_slots(ns):
                 stack.extend(ns.chs)
         order = [info.ns for info in structure.nodes if info.ns in needed]
-        tables = [ns for ns in order if is_low_rank(ns) and _reads_values(ns)]
-        values = {ns.chs[0].chs[0].dist.num_cats for ns in tables}
+        tables = [ns for ns in order if by_slots(ns)]
+        values, read = {ns.chs[0].chs[0].dist.num_cats for ns in tables}, set(tables)
         if len(values) > 1:
             raise NotImplementedError(f"Low-rank sums over one variable that range over different numbers of values "
                                       f"({sorted(values)}) are not supported under a constraint.")
         self.num_values = values.pop() if values else 0
         for ns in order:
-            self.of[ns] = self._node(ns, sources)
+            self.of[ns] = self._node(ns, sources, ns in read)
         self.pc = juice.compile(self.of[pc.root_ns], verbose = False).to(pc.params.device)
-        self.gated = [ns for ns in order if is_low_rank(ns) and not _reads_values(ns)]
+        self.gated = [ns for ns in order if is_low_rank(ns) and ns not in read]
         self.table_layer = next((layer for layer in self.pc.input_layer_group
                                  if type(layer.dist) is SampleCategorical), None)
         self.tables = sorted(tables, key = lambda ns: self.of[ns]._output_ind_range[0])
         self.table_variables = sorted({ns.scope.to_list()[0] for ns in tables})
+        self._low = {*self.gated, *tables}
         self._copies = self._parameter_copies(sources)
         self._theta = {}                                            # where sums' weights are (`_theta_index`)
         self._children, self.place = None, {}                       # ... and their children's values (`_child_rows`)
         self._fresh = False                                         # the parameters copied, and kept by an open scope
         self._log_theta, self._child_values = {}, None              # (kept with them)
+        self._shapes, self._alike, self._runs = None, {}, {}        # what sessions share (`_as_given`, `_scales`, `Gates.gates`)
 
     @property
     def source(self):
@@ -152,13 +165,14 @@ class Translation:
     # The circuit
     # ---------------------------------------------------------------------------------------------
 
-    def _node(self, ns, sources: dict):
+    def _node(self, ns, sources: dict, table: bool):
         """The translated node group of ``ns`` (its children's made already). ``sources``: the owner of a set of
-        parameters -> the translated node group that holds them (the first met of those tied)."""
+        parameters -> the translated node group that holds them (the first met of those tied); ``table``: whether it is one
+        of :attr:`tables`."""
         chs = [self.of[cs] for cs in ns.chs if cs in self.of]
         if ns.is_prod():
             return ns.rebuild(ns.num_node_blocks, chs, ns.edge_ids.clone(), block_size = ns.block_size)
-        if is_low_rank(ns) and _reads_values(ns):
+        if table:
             return InputNodes(ns.num_node_blocks, scope = ns.scope.to_list(), block_size = ns.block_size,
                               dist = SampleCategorical(self.num_values))
         if ns.is_input():
@@ -318,7 +332,7 @@ class Translation:
         inputs, given, batch = dict(inputs), {}, 1
         if inputs.get("sum_external_params") is not None:
             given, batch = self._given(inputs.pop("sum_external_params"))
-        plain = {self.of[ns]: t for ns, t in given.items() if not is_low_rank(ns)}
+        plain = {self.of[ns]: t for ns, t in given.items() if ns not in self._low}
         scales = self._scales([ns for ns in self.gated if ns in given], given, batch)
         if scales:
             inputs["sum_external_params"] = Gates(self, plain, scales, batch)
@@ -330,9 +344,34 @@ class Translation:
             inputs["sample_tables"] = TokenTables(self, scales, batch if scales else 1, self._checked_ids(ids, vocab_size))
         return inputs
 
+    def _as_given(self, value) -> Optional[tuple]:
+        """:meth:`_given` of tensors that are all as they are to be already, for node groups that share none with another --
+        most sessions': a look at each --, or None."""
+        if self._shapes is None:
+            nodes = list(self.source.external_params_nodes)
+            alone = all(ns.parameterization.storage_owner(ns) is ns for ns in nodes)
+            self._shapes = {ns: [tuple(shape[1:]) for shape in ns.parameterization.tensor_shapes(ns, 1)] for ns in nodes} if alone else {}
+        given, batch, dev = {}, None, self.source.params.device
+        for ns, tensors in value.items():
+            shapes = self._shapes.get(ns)
+            tensors = (tensors,) if type(tensors) is torch.Tensor else tensors
+            if shapes is None or type(tensors) not in (tuple, list) or len(tensors) != len(shapes):
+                return None
+            for t, shape in zip(tensors, shapes):
+                if type(t) is not torch.Tensor or t.dtype is not torch.float32 or t.device != dev:
+                    return None
+                size = tuple(t.shape)
+                batch = size[0] if batch is None and size else batch
+                if size != (batch, *shape):
+                    return None
+            given[ns] = tuple(tensors)
+        return given, batch
+
     def _given(self, value) -> tuple:
         """``({the user's node group: its tensors}, their batch)`` of a session's ``sum_external_params``, checked: every
         tensor of the shape its parameterization declares, its batch the session's or 1."""
+        if type(value) is dict and value and (given := self._as_given(value)) is not None:
+            return given
         if not isinstance(value, dict) or len(value) == 0:
             raise ValueError(f"`sum_external_params` must be a non-empty dict of node groups (or registered groups of them) "
                              f"to their external tensors, got {type(value).__name__}.")
@@ -363,10 +402,14 @@ class Translation:
 
     def _scales(self, nodes: list, given: dict, batch: int) -> list:
         """``[(node groups of one shape and form, their log-scales [members, batch, nodes, children])]``."""
-        alike = defaultdict(list)
-        for ns in nodes:
-            alike[(ns.parameterization.get_signature(), ns.num_nodes, ns.num_ch_nodes)].append(ns)
-        return [(tuple(members), log_scale(members[0], [given[ns] for ns in members], batch)) for members in alike.values()]
+        key = tuple(nodes)
+        if key not in self._alike:
+            alike = defaultdict(list)
+            for ns in nodes:
+                alike[(ns.parameterization.get_signature(), ns.num_nodes, ns.num_ch_nodes)].append(ns)
+            _room_for_one(self._alike)
+            self._alike[key] = [tuple(members) for members in alike.values()]
+        return [(members, log_scale(members[0], [given[ns] for ns in members], batch)) for members in self._alike[key]]
 
     def _checked_ids(self, ids, vocab_size: int) -> Optional[torch.Tensor]:
         """The slots' tokens, int32 [batch or 1, table variables, slots] (None: the slots themselves)."""
@@ -403,25 +446,28 @@ class Gates:
 
     def gates(self, layout) -> block_scale.SessionGates:
         """With the other gated sums' (``layout``: the translated circuit's :class:`~.block_scale.Cells`)."""
-        of, pc = self.translation.of, self.translation.pc
+        of, pc, known = self.translation.of, self.translation.pc, self.translation._runs
         owners, runs = {}, []
         if self.plain:
             given = block_scale.checked_gates(pc, self.plain, self.batch)
             owners.update((ns.parameterization.storage_owner(ns), t) for ns, t in given.items())
         for members, scale in self.scales:
-            size, k = scale[0, 0].numel(), 0
-            first = {}
-            for m, ns in enumerate(members):                                     # (copies that share theirs: once)
-                first.setdefault(of[ns].parameterization.storage_owner(of[ns]), m)
-            base = [layout.base[owner] for owner in first]
-            own = list(first.values())
-            owners.update((owner, None) for owner in first)
-            while k < len(base):                                                 # neighbours together: one copy
-                e = k + 1
-                while e < len(base) and base[e] == base[k] + (e - k) * size and own[e] == own[k] + e - k:
-                    e += 1
-                runs.append((base[k], scale[own[k]:own[k] + e - k].transpose(0, 1).reshape(self.batch, -1)))
-                k = e
+            if members not in known:                                             # (whose, and which of them lie together: the first cell, the members)
+                size, k, first, together = scale[0, 0].numel(), 0, {}, []
+                for m, ns in enumerate(members):                                 # (copies that share theirs: once)
+                    first.setdefault(of[ns].parameterization.storage_owner(of[ns]), m)
+                base, own = [layout.base[owner] for owner in first], list(first.values())
+                while k < len(base):                                             # neighbours together: one copy
+                    e = k + 1
+                    while e < len(base) and base[e] == base[k] + (e - k) * size and own[e] == own[k] + e - k:
+                        e += 1
+                    together.append((base[k], own[k], own[k] + e - k))
+                    k = e
+                _room_for_one(known)
+                known[members] = dict.fromkeys(first), together
+            whose, together = known[members]
+            owners.update(whose)
+            runs += [(cell, scale[a:b].transpose(0, 1).reshape(self.batch, -1)) for cell, a, b in together]
         gates = block_scale.session_gates(pc, layout, owners, self.batch, runs)
         gates.low_rank = self
         return gates

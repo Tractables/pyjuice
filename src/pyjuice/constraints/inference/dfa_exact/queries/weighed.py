@@ -107,7 +107,7 @@ class _Row:
     def _bind(self, draws: bool = False):
         weights, pc = self.weights, self.backend.pc
         self.masses = weights.of_row(self.b)
-        self.sweep.bind(pc.params, [layer.params for layer in pc.input_layer_group], self.masses.table, self.masses.rows, list(range(self.backend.n)), self.chain.large(None), prefix.SCORE_MOST, self.room)
+        self.sweep.bind(self.backend.parameters(), [layer.params for layer in pc.input_layer_group], self.masses.table, self.masses.rows, list(range(self.backend.n)), self.chain.large(None), prefix.SCORE_MOST, self.room)
         weights.tell(self.sweep, self.b, self.seen)
 
     def draws(self) -> bool:

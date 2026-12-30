@@ -197,7 +197,7 @@ class Chain:
     def of(backend, dists: tuple = (Categorical,)) -> Optional["Chain"]:
         """The backend's, or None where its circuit (of inputs of ``dists``) or its automaton is not one for the kernels."""
         pc, layout = backend.pc, backend.layout
-        if backend.translation is not None or not backend.satisfiable or backend.device.type != "cuda" or pc.params.numel() >= 1 << 31 or layout.num_classes >= 1 << 15 or \
+        if backend.translation is not None and backend.translation.tables or not backend.satisfiable or backend.device.type != "cuda" or pc.params.numel() >= 1 << 31 or layout.num_classes >= 1 << 15 or \
                 any(of.params.dtype != torch.float32 for of in (pc, *pc.input_layer_group)):
             return None
         from ..kernels.c import get_prefix_module
@@ -470,11 +470,11 @@ class Sweep:
 
     def _bind(self, draws: bool = False):
         """The kernels have the parameters from here on (``draws``: the first question is a draw)."""
-        kind = self.chain.lists(self.gates)
+        kind, params = self.chain.lists(self.gates), self.backend.parameters()
         if (id(self.chain), kind) not in self.held:
             self.held[id(self.chain), kind] = Masses(self.backend, self.chain, kind, draws)
         masses = self.masses = self.held[id(self.chain), kind]
-        self.sweep.bind(self.backend.pc.params, masses.params, masses.table, masses.rows, groups_of(self.chain.score), self.chain.large(self.gates), SCORE_MOST, self.room)
+        self.sweep.bind(params, masses.params, masses.table, masses.rows, groups_of(self.chain.score), self.chain.large(self.gates), SCORE_MOST, self.room)
         if self.gates is not None:
             self.sweep.gate(self.gates.values, [gate is not None and bool(self.gates.layers[gate[0]]) for gate in self.chain.gates])
 
@@ -601,7 +601,7 @@ class Walk:
         g = int(chain.score.group_of[p]) if score else None
         pc, dev = self.backend.pc, self.backend.device
         if not self.bound:
-            self.walk.bind(pc.params, [layer.params for layer in pc.input_layer_group])
+            self.walk.bind(self.backend.parameters(), [layer.params for layer in pc.input_layer_group])
             self.bound = True
         tokens = _NONE if g is None else self.tokens.of(g, precision, chain.lies_evenly(p))
         most = SCORE_MOST if self.below is None else 1 << 60            # (the passes' scoring kernel reads tables of the automaton that these sessions do without)

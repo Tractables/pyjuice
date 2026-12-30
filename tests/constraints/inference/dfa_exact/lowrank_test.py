@@ -101,6 +101,7 @@ def log_joint(pc, given, B, n, K):
 # Every kind of PC
 # -------------------------------------------------------------------------------------------------
 
+@pytest.mark.usefixtures("either_way")
 @pytest.mark.parametrize("shared", [False, True])
 @pytest.mark.parametrize("form", list(FORMS))
 @pytest.mark.parametrize("kind", [k for k in KINDS if k != "hand_permuted"])   # (an edge block listed twice: pyjuice's own
@@ -114,6 +115,7 @@ def test_the_one_state_constraint_is_the_pcs_own_marginal(kind, form, shared, bu
         assert_close(decoder.marginal(data, missing), want, n)
 
 
+@pytest.mark.usefixtures("either_way")
 @pytest.mark.parametrize("form", list(FORMS))
 @pytest.mark.parametrize("kind", [k for k in KINDS if k != "hand_permuted"])
 def test_parameters_that_add_up_to_anything(kind, form, build_pc):
@@ -141,6 +143,7 @@ def test_parameters_that_add_up_to_anything(kind, form, build_pc):
     assert compared >= 2
 
 
+@pytest.mark.usefixtures("either_way")
 @pytest.mark.parametrize("constraint", list(CONSTRAINTS))
 @pytest.mark.parametrize("form", list(FORMS))
 @pytest.mark.parametrize("kind", ["hmm_untied", "pd", "hand", "hmm_block_sparse"])
@@ -172,6 +175,7 @@ def test_against_every_string(kind, form, constraint, build_pc):
     assert_close(cc.marginal(data, missing), want.float(), n)              # (no session: the parameters alone)
 
 
+@pytest.mark.usefixtures("either_way")
 @pytest.mark.parametrize("storage", ["dense", "compact"])
 @pytest.mark.parametrize("form", list(FORMS))
 @pytest.mark.parametrize("kind", list(KINDS))
@@ -188,6 +192,7 @@ def test_conditional_matches_the_reference(kind, form, storage, build_pc, refere
         assert_close(decoder.marginal(data, missing), reference.marginal(cc, data, missing, inputs = ins), n)
 
 
+@pytest.mark.usefixtures("either_way")
 def test_a_low_rank_scale_that_is_a_gate(build_pc):
     """A gate per pair of blocks as a product of factors of its rank: BlockScale's answers."""
     n, B = 6, 4
@@ -433,6 +438,7 @@ def test_the_constraints_of_a_circuit_share_its_translation():
     assert [r() for r in gone] == [None] * 3
 
 
+@pytest.mark.usefixtures("either_way")
 def test_tensors_for_some_sums_and_other_kinds():
     """A PC of low-rank, gated and plain sums: tensors for some of them; the rest have their parameters."""
     n, B = 4, 3

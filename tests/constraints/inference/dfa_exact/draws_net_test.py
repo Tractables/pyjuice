@@ -159,7 +159,7 @@ def test_the_same_strings_whoever_makes_a_record(circuit, H):
 @pytest.mark.parametrize("shared", [True, False])
 @pytest.mark.parametrize("kind", ["hmm", "hmm_untied", "hmm_block_sparse", "left_linear", "hand_left", "pd", "pd_prod_dominated", "pd_blockified"])
 def test_under_gates(kind, shared, child, node, build_pc, many):
-    """A session's gates, all samples' (whose records are kept) or a row its own; chains too, which no other kernels draw from then."""
+    """A session's gates, all samples' or a row its own; chains too, by kernels of theirs (``gated_draws_test``)."""
     n, S, B = KINDS[kind], 20000, 3
     size = 1 if shared else B
     pc, c = build_pc(kind, n, V3, perturbation = 4.0, precision = "fp32", gates = dict(child_gate = CHILD_GATES[child], node_gate = NODE_GATES[node])), constraint()

@@ -47,6 +47,12 @@ class Truth:
                                   for c in range(self.C)], 1) for p in self.P]                                            # [latents, classes]
         self.into = [(self.delta == s).nonzero(as_tuple = True) for s in range(self.S)]                                   # the (state, class) pairs that lead to a state
 
+    def through(self, t, v, up):
+        """What the sum of variable ``t`` makes of ``v`` [B, latents, states], ``up`` from its children to its nodes or down: some rows at a time, each of latents times latents times states."""
+        W, axis = self.W[t][:, :, :, None], 2 if up else 1
+        rows = max(1, (1 << 25) // (W.size(1) * W.size(2) * v.size(2)))
+        return torch.cat([torch.logsumexp((W if W.size(0) == 1 else W[b:b + rows]) + v[b:b + rows].unsqueeze(3 - axis), axis) for b in range(0, v.size(0), rows)])
+
     def __call__(self, x, missing, ts = None):
         """``([B], {t: [B, V]})`` for evidence ``x``, ``missing`` [B, n] (``ts``: the variables, every one)."""
         x, missing, B, n = x.to(DEV).long(), missing.to(DEV), x.size(0), self.n
@@ -61,7 +67,7 @@ class Truth:
         below = [None] * n + [ends[None, None].expand(B, self.P[-1].size(0), self.S)]                                      # below[t]: [B, latents of t - 1, states]
         for t in range(n - 1, 0, -1):
             here = torch.stack([torch.logsumexp(weigh[t] + below[t + 1][:, :, self.delta[s]], 2) for s in range(self.S)], 2)
-            below[t] = torch.logsumexp(self.W[t][:, :, :, None] + here[:, None], 2)
+            below[t] = self.through(t, here, True)
         above = torch.full((B, self.P[0].size(0), self.S), -INF, dtype = torch.float64, device = DEV)
         above[:, :, self.dfa.initial] = self.W[0][:, 0]
         total, out = None, {}
@@ -76,7 +82,7 @@ class Truth:
             if t + 1 < n:
                 moved = torch.stack([torch.logsumexp(above[:, :, s] + weigh[t][:, :, c], 2) if len(s) else torch.full(above.shape[:2], -INF, dtype = torch.float64, device = DEV)
                                      for s, c in self.into], 2)
-                above = torch.logsumexp(moved[:, :, None] + self.W[t + 1][:, :, :, None], 1)
+                above = self.through(t + 1, moved, False)
         return total, out
 
 
@@ -497,8 +503,8 @@ def test_evidence_taken_back(H, seed):
 
 
 def test_too_many_class_sets(monkeypatch):
-    """An automaton with thousands of different sets of classes a step: with nothing observed no CTA has room for them, and the passes answer;
-    where little is missing the sweeps do. What a refused question did not get made, of as many samples or of fewer, is not there for the next."""
+    """An automaton with thousands of different sets of classes a step: of what stands above a variable with nothing observed before it no CTA has room for them, and the passes answer; what stands
+    below is made by steps that need none of them there. Where little is missing the sweeps answer too. What a refused question did not get made, of as many samples or of fewer, is not there for the next."""
     chain, S, C = Plain([64] * 5, 400, seed = 4, block = 8), 110, 400
     g = torch.Generator().manual_seed(4)
     delta = torch.randint(0, S, (S, C), generator = g)
@@ -510,7 +516,7 @@ def test_too_many_class_sets(monkeypatch):
             missing = ~torch.tensor([t in seen for t in range(n)])[None].expand(B, n)
             ask(d, truth, x[:B], missing, missing & (torch.arange(n) == asked))
             passes.append(d._passes)
-    assert passes[0] and passes[2] and not passes[1] and not passes[3] and not passes[-1], passes
+    assert passes[0] and not any(passes[1:4]) and not passes[-1], passes
 
 
 @pytest.mark.parametrize("H", [16, 256])

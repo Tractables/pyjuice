@@ -215,7 +215,6 @@ class DFAExactDecoder(Decoder):
             self._answers.forget()
         else:                                                           # (a scope around the session keeps what follows from the parameters)
             self._answers.rest()
-        self._strings.forget()
         if self._weighed is not None:
             self._weighed.forget()
 

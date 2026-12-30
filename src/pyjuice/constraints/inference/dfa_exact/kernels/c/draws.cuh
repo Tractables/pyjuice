@@ -179,7 +179,11 @@ struct Drawer {
     std::vector<int> words;
     RowsArgs rows{}; std::vector<char> there; int lacks = 0;              // what the ROWS are made of; by group of variables, whether its are there, and how many are not
     std::unique_ptr<Weighed> weighed;                                     // of a row whose tokens are weighed: in place of all that
-    void clear(int64_t first, int64_t slots) const { TORCH_CHECK(cudaMemsetAsync(static_cast<char*>(pool.data_ptr()) + first * stride, 0xff, slots * stride, at::cuda::getCurrentCUDAStream()) == cudaSuccess, "a session's records"); }
+    // (`times`, each `apart` slots after the one before)
+    void clear(int64_t first, int64_t slots, int64_t times = 1, int64_t apart = 0) const {
+        char* const at = static_cast<char*>(pool.data_ptr()) + first * stride; const auto stream = at::cuda::getCurrentCUDAStream();
+        TORCH_CHECK((times == 1 ? cudaMemsetAsync(at, 0xff, slots * stride, stream) : cudaMemset2DAsync(at, apart * stride, 0xff, slots * stride, times, stream)) == cudaSuccess, "a session's records");
+    }
     // what it goes from a set to a token by, under a session's parameters
     void take(const DrawnTables& t, const Sweep& s) {
         const auto& [ptr, slots, alone, tiles, classes1, supers, by_group, part, starts1] = t; const Chain& h = *s.c; const int64_t G = by_group.size(), only = alone.numel(), stored = G ? classes1.numel() / (4 * G) : 0;

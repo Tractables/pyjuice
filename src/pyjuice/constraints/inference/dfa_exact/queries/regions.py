@@ -222,7 +222,7 @@ class Circuit:
     def of(backend, dists: tuple = (Categorical,)) -> Optional["Circuit"]:
         """The backend's, or None where its circuit (of inputs of ``dists``) or its automaton is not one for the kernels."""
         pc, layout = backend.pc, backend.layout
-        if backend.translation is not None or not backend.satisfiable or backend.device.type != "cuda" or pc.params.numel() >= 1 << 31 or layout.num_classes >= 1 << 15 or \
+        if backend.translation is not None and backend.translation.tables or not backend.satisfiable or backend.device.type != "cuda" or pc.params.numel() >= 1 << 31 or layout.num_classes >= 1 << 15 or \
                 automaton.most_columns(layout) > max(COLUMNS, wide.COLUMNS) or any(of.params.dtype != torch.float32 for of in (pc, *pc.input_layer_group)):
             return None
         shape = Shape.of(backend, ROOM, dists)

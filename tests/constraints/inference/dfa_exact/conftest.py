@@ -873,6 +873,14 @@ def by_the_passes(monkeypatch):
     monkeypatch.setattr(prefix, "ENABLED", False)
 
 
+@pytest.fixture(params = ["kernels", "passes"])
+def either_way(request):
+    """By the kernels of its own that a circuit has, where it has any for what is asked, and by the passes over the layers (:func:`by_the_passes`)."""
+    if request.param == "passes":
+        request.getfixturevalue("by_the_passes")
+    return request.param
+
+
 @pytest.fixture
 def wide_sums(monkeypatch):
     """Every sum by the kernels for many columns, for tests of those: sums over few have one of their own, the light one (light_sum_test.py)."""
