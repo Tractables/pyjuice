@@ -48,7 +48,7 @@ template <int P, int F, int T> struct NetWalk : Racing<P, F, T> {
     __device__ __forceinline__ NetWalk(const NetArgs& A, const NetPlace* sP, const unsigned* sN, const unsigned* sW, int tid, int s, unsigned (*sT)[8], int2 (*sC)[8], float (*sM)[8]) : Base(tid, sT, sC, sM), A(A), sP(sP), sN(sN), sW(sW), s(s), b(s / A.each) {}
     __device__ __forceinline__ uint4 random(int r, int kind) const { return philox4(A.key, (unsigned)s, (unsigned)r << 8 | (unsigned)me, (unsigned)kind); }
     __device__ __forceinline__ bool blank(int r) const { return sN[r >> 5] >> (r & 31) & 1u; }
-    __device__ __forceinline__ const Word* block(int r) const { return A.blocks + (2l * (blank(r) ? A.B : b) * A.R + r) * A.stride; }
+    __device__ __forceinline__ const Word* block(int r) const { return A.blocks + (2l * place_among(blank(r) ? A.B : b, A.B) * A.R + r) * A.stride; }
 
     // ---- the columns between two operands
     __device__ __forceinline__ static int rank(const Word (&x)[WORDS], int m) {                                              // (how many are before bit m)
@@ -546,7 +546,7 @@ std::optional<torch::Tensor> Regions::draw(const torch::Tensor& data, const torc
     q.reach(); q.plan();
     c10::cuda::CUDAGuard guard(theta.device());
     if (!q.measure() || !q.small_enough()) return std::nullopt;
-    q.allocate();
+    q.allocate(); have(q);
     if (!q.works.empty()) {
         if (!q.divide()) return std::nullopt;
         q.write_steps(q.members);

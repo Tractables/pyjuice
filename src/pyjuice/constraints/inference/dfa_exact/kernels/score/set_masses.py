@@ -27,6 +27,8 @@ SETS, ENTRIES = 1 << 11, 1 << 13
 TILE, TILES = 32, 16
 #: The parameters that are read twice in a row take this share of the GPU's L2 cache, those of a multiple of TURN rows (:func:`rows_at_once`)
 CACHED, TURN = 0.6, 64
+#: Two launches more cost about as much as reading so many parameters (some 4 us, at 2 TB/s)
+LAUNCH = 1 << 21
 
 
 class ClassSets:
@@ -81,7 +83,8 @@ def short_lists(classes, kind: str, columns: torch.Tensor, steps: torch.Tensor, 
 class SetMasses:
     """
     The table of a circuit's input nodes under an automaton (``sets``: its :class:`ClassSets`; ``classes``: its :class:`~pyjuice.constraints.distributions.TokenClasses`; ``score``: the circuit's
-    :class:`~.tables.ScoreTables`; ``firsts``: every input layer's first row of the class masses, :meth:`~..state.State.class_mass_rows`), made anew from the parameters by every call.
+    :class:`~.tables.ScoreTables`; ``firsts``: every input layer's first row of the class masses, :meth:`~..state.State.class_mass_rows`), made from the parameters: all of it, or the rows of some groups of variables
+    (:meth:`fill`), as a question needs them -- what a variable's tokens weigh counts only where some sample lacks it.
 
     :ivar rows_of: the rows of every group of variables in the table, int64 on the device; ``starts``: the first of each, on the host
     """
@@ -97,6 +100,7 @@ class SetMasses:
         self.starts = start.tolist()
         self.rows_of = list(torch.arange(int(many.sum()), dtype = torch.int64, device = dev).split(many.tolist()))
         self._of_group = list(zip(chunk_first[:, 0].tolist(), chunk_first[:, -1].tolist(), many.tolist()))
+        self._sizes, self._runs = ((chunks.shape[0], self.most[0]), (int(many.sum()), sets.first.size - 1)), {}
         self._turn = rows_at_once(self.V, dev)
         self._draws, self._told = None, (sets, chunk_first)
 
@@ -111,37 +115,65 @@ class SetMasses:
             self._draws = ptr, slots, self.token, self.tokens, classes, supers, many.tolist()
         return self._draws
 
+    def part(self) -> torch.Tensor:
+        """Room for the sums over every chunk of a class's tokens, fp32 [chunks, rows of the largest group], 2^64 times as large: a draw goes by them from a class to a token."""
+        return torch.empty(self._sizes[0], dtype = torch.float32, device = self.token.device)
+
     def sums(self, params: list) -> torch.Tensor:
-        """Those over every chunk of a class's tokens, fp32 [chunks, rows of the largest group], 2^64 times as large: a draw goes by them from a class to a token."""
-        part = torch.empty(self.chunks.size(0), self.most[0], dtype = torch.float32, device = self.chunks.device)
+        """:meth:`part`, all of it filled."""
+        part = self.part()
         get_class_weights_module().set_masses_tokens(params, self.chunks, self.rows, self.tokens, part, self.V, 0, self.most[0])
         return part
 
-    def __call__(self, params: list, copies: Optional[dict] = None, parts: Optional[list] = None) -> torch.Tensor:
+    def table(self) -> torch.Tensor:
+        """Room for the table, fp32 [rows, columns], natural logs."""
+        return torch.empty(self._sizes[1], dtype = torch.float32, device = self.token.device)
+
+    def fill(self, table: torch.Tensor, params: list, groups: Optional[list] = None, copies: Optional[dict] = None, part: Optional[torch.Tensor] = None) -> torch.Tensor:
         """
-        fp32 [rows, columns], natural logs, under the input layers' parameters ``params``. ``copies``: {group of variables: what else reads the parameters of its rows ``a .. b - 1``, called as ``(a, b)`` for all
-        of them, some at a time, each time right after these kernels read them}. ``parts``: a list that gets the :meth:`sums` they are made of.
+        The rows of some ``groups`` of variables (each once; None: of all) in the ``table`` (:meth:`table`), under the input layers' parameters ``params``: what tokens weigh under the others' is not read, but for groups between two of
+        these that are read in less time than another launch takes. ``copies``: {group of variables, one of these: what else reads the parameters of its rows ``a .. b - 1``, called as ``(a, b)`` for all of them, some at a time,
+        each time right after these kernels read them}. ``part``: a :meth:`part` for the sums they are made of, or None.
         """
-        mod, most, done = get_class_weights_module(), self.most[0], 0
-        part = torch.empty(self.chunks.size(0), most, dtype = torch.float32, device = self.chunks.device) if copies else self.sums(params)
-        if parts is not None:
-            parts.append(part)
+        mod, most, every = get_class_weights_module(), self.most[0], len(self._of_group)
+        part = self.part() if part is None else part
 
         def tokens(first: int, end: int, a: int, rows: int):
             if end > first:
-                mod.set_masses_tokens(params, self.chunks[first:end], self.rows, self.tokens, part[first:end], self.V, a, rows)
-        if not copies:                                                  # (one launch for all: nothing to cut)
-            done = self.chunks.size(0)
-        for g in sorted(copies or ()):
-            first, end, rows = self._of_group[g]
-            tokens(done, first, 0, most)
-            for a in range(0, rows, self._turn or rows):
-                b = min(a + self._turn, rows) if self._turn else rows
-                tokens(first, end, a, b - a)
-                copies[g](a, b)
-            done = end
-        tokens(done, self.chunks.size(0), 0, most)
-        return mod.set_masses_sets(params, self.rows, self.groups, self.chunk_first, self.token, self.first, self.slots, self.blocks, part, self.V, *self.most[1:])
+                whole = end - first == self._sizes[0][0]
+                mod.set_masses_tokens(params, self.chunks if whole else self.chunks[first:end], self.rows, self.tokens, part if whole else part[first:end], self.V, a, rows)
+        for g0, g1 in [(0, every)] if groups is None or len(groups) == every else _in_runs(sorted(groups), self._of_group):
+            done = self._of_group[g0][0]                                # (without copies one launch for all of a run: nothing to cut)
+            for g in sorted(g for g in copies if g0 <= g < g1) if copies else ():
+                first, end, rows = self._of_group[g]
+                tokens(done, first, 0, most)
+                for a in range(0, rows, self._turn or rows):
+                    b = min(a + self._turn, rows) if self._turn else rows
+                    tokens(first, end, a, b - a)
+                    copies[g](a, b)
+                done = end
+            tokens(done, self._of_group[g1 - 1][1], 0, most)
+            run = self._runs.get((g0, g1))
+            if run is None:
+                run = self._runs[g0, g1] = self.groups[g0:g1], self.chunk_first[g0:g1]
+            mod.set_masses_sets(params, self.rows, *run, self.token, self.first, self.slots, self.blocks, part, table, self.V, *self.most[1:])
+        return table
+
+    def __call__(self, params: list, copies: Optional[dict] = None) -> torch.Tensor:
+        """The table under the input layers' parameters ``params``, all of it filled."""
+        return self.fill(self.table(), params, None, copies)
+
+
+def _in_runs(groups: list, of: list) -> list:
+    """``[(first, last + 1)]`` of ``groups`` of variables, ascending: runs, one going on over groups that nobody asked for where their parameters are less than :data:`LAUNCH` (``of``: every group's first chunk, past its last,
+    its rows)."""
+    out = []
+    for g in groups:
+        if out and TILES * TILE * sum((end - first) * rows for first, end, rows in of[out[-1][1]:g]) < LAUNCH:
+            out[-1] = (out[-1][0], g + 1)
+        else:
+            out.append((g, g + 1))
+    return out
 
 
 def rows_at_once(V: int, device) -> int:

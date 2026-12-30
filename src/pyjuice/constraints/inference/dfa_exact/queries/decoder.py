@@ -56,7 +56,8 @@ from ..kernels.blocks import move_blocks, move_table
 from ..kernels.common import pack_aligned
 from ..kernels.compact import CompactLayout
 from ..kernels.live import Liveness
-from . import chain, prefix
+from . import chain
+from .answers import Answers, held
 from .conditional import check, conditional, host_mask
 from .marginal import marginal
 from .sample import Strings, by_slots
@@ -172,14 +173,20 @@ class DFAExactDecoder(Decoder):
         self._regions = None                        # see `_region_tables`
         self._layouts = {}                          # batch size -> (sum offsets, sum widths) as int64 arrays
         self._aranges = {}                          # batch size -> its rows' identity parents (see `_identity`)
-        self._walk = None                           # a plain chain's prefixes, as far as its queries came (`_along_chain`)
-        self._sweep = None                          # ... and what is kept for its other questions
-        self._strings = Strings(cc.backend, memory_budget)              # ... and what draws its samples, by these two
+        self._answers = Answers(cc.backend, memory_budget)              # what answers by kernels of its own, and keeps (`_by_kernels`)
+        self._strings = Strings(self._answers)                          # ... and what draws its samples, by these
+        self._scope_held = None                                         # the scope around the session whose answers these are, if any (:class:`~.answers.Held`)
         self._weighed = None                                            # ... or, under soft evidence, by its weights
         self._passes = True                         # whether the passes over the layers answered the last call
 
     def __enter__(self) -> "DFAExactDecoder":
+        scope = held(self.cc.backend)                                   # (before the session's own scope, inside of it)
         super().__enter__()
+        if scope is not None:
+            mine = self._external is None and self._memory_budget is None and not scope.busy
+            self._scope_held, scope.busy = scope if mine else None, scope.busy or mine
+            self._answers = scope.answers if mine else Answers(self.cc.backend, self._memory_budget, scope.masses)
+            self._strings.answers = self._answers
         if isinstance(self._external, chain.Session):
             self._external.begin()
         self.cc.backend.state.bf16_tokens = self._bf16_tokens
@@ -188,6 +195,8 @@ class DFAExactDecoder(Decoder):
 
     def __exit__(self, *exc) -> bool:
         self._forget()
+        if self._scope_held is not None:
+            self._scope_held.busy, self._scope_held = False, None
         if isinstance(self._external, chain.Session):
             self._external.close()
         self.cc.backend.state.bf16_tokens = False
@@ -198,52 +207,31 @@ class DFAExactDecoder(Decoder):
         self._kept, self._layouts = None, {}
         if self._external is not None:
             self._external.forget()
-        if self._walk:
-            self._walk.forget()
-        if self._sweep:
-            self._sweep.forget()
+        if self._scope_held is None:
+            self._answers.forget()
+        else:                                                           # (a scope around the session keeps what follows from the parameters)
+            self._answers.rest()
         self._strings.forget()
         if self._weighed is not None:
             self._weighed.forget()
+
+    @property
+    def _sweep(self):
+        """The session's :class:`~.prefix.Sweep`, if one was asked anything."""
+        return self._answers.sweep
+
+    @property
+    def _walk(self):
+        """... and its :class:`~.prefix.Walk`."""
+        return self._answers.walk
 
     def _remember(self, data: torch.Tensor, missing: torch.Tensor):
         if self._passes:                                        # (what kernels of their own answered is no call to continue)
             super()._remember(data, missing)
 
-    def _along_chain(self, data: torch.Tensor, missing: torch.Tensor, targets: Optional[torch.Tensor], precision: str, storage: str, external,
-                     candidates: Optional[torch.Tensor] = None, whole: bool = True) -> Optional[tuple]:
-        """A query of a plain chain, or of a circuit of few latents, by kernels of its own (:mod:`.prefix`, :mod:`.regions`; ``targets``: None for a marginal; ``whole``: whether the log marginal is wanted), or None: the passes' to answer.
-        About the token after every row's prefix, or the prefixes' own probability, where what stands below is kept, or an automaton of so many columns that no sweep takes it
-        (:meth:`.prefix.Walk.ask`); about anything else a sweep (:meth:`.prefix.Sweep.answer`)."""
-        be, gates = self.cc.backend, None
-        if be.by_passes or missing.dim() != 2 or data.shape != missing.shape or candidates is not None and candidates.size(2) == 0:
-            return None
-        chain = be.prefixes or be.regions
-        if chain is None:
-            return None
-        if external is not None:                                # (gates alone: sweeps under them)
-            gates = external.gates
-            if gates is None or external.layers or external.batch not in (1, data.size(0)):
-                return None
-        if targets is not None and (targets.shape != missing.shape or targets.device.type != "cpu"):
-            targets = torch.from_numpy(host_mask(targets, *missing.shape, "targets"))
-        p = None
-        if gates is None and isinstance(chain, prefix.Chain):
-            least = 1 if chain.far() is None else 0                     # (of the automata that no sweep takes, the walk's first question too)
-            if self._previous is not None or not least:
-                p = prefix.length_of(missing.numpy(), None if targets is None else targets.numpy(), candidates, least)
-        if p is None and not chain.sweeps(gates):
-            return None
-        check(be, data, precision, storage)
-        out = None
-        if p is not None:
-            if self._walk is None:
-                self._walk = prefix.Walk(be, chain, self._memory_budget)
-            out = self._walk.ask(data, p, targets is not None, precision, candidates, whole)
-        if out is None and chain.sweeps(gates):
-            if self._sweep is None:
-                self._sweep = prefix.Sweep(be, chain, self._memory_budget, gates)
-            out = self._sweep.answer(data, missing, targets, precision, candidates, whole)
+    def _by_kernels(self, data: torch.Tensor, missing: torch.Tensor, targets: Optional[torch.Tensor], precision: str, storage: str, external, candidates: Optional[torch.Tensor] = None, whole: bool = True) -> Optional[tuple]:
+        """A query of a plain chain, or of another circuit, by kernels of its own (:meth:`.answers.Answers.of`; ``targets``: None for a marginal; ``whole``: whether the log marginal is wanted), or None: the passes' to answer."""
+        out = self._answers.of(data, missing, targets, precision, storage, external, candidates, whole, first = self._previous is None)
         self._passes = out is None
         return out
 
@@ -266,7 +254,7 @@ class DFAExactDecoder(Decoder):
         session, external = self._chain(external, missing, None)
         if session is not None:
             return marginal(be, data, missing, precision, storage = storage, external = session)
-        found = self._along_chain(data, missing, None, precision, storage, external)
+        found = self._by_kernels(data, missing, None, precision, storage, external)
         if found is not None:
             return found[0][:, None]
         held, keep, compact, carry = self._reuse(data, missing, None, precision, storage, marginal = True,
@@ -288,7 +276,7 @@ class DFAExactDecoder(Decoder):
         if session is not None:
             return conditional(be, data, missing, targets, precision, return_log_marginal = return_log_marginal,
                                candidates = candidates, storage = storage, external = session)
-        found = self._along_chain(data, missing, missing if targets is None else targets, precision, storage, external, candidates, return_log_marginal)
+        found = self._by_kernels(data, missing, missing if targets is None else targets, precision, storage, external, candidates, return_log_marginal)
         if found is not None:
             return (found[1], found[0]) if return_log_marginal else found[1]
         held, keep, compact, carry = self._reuse(data, missing, targets, precision, storage, marginal = False,
@@ -328,14 +316,11 @@ class DFAExactDecoder(Decoder):
             if out is not None:
                 return out
         elif external is None or gates is not None and not external.layers and external.batch in (1, data.size(0)):
-            strings = self._strings
-            strings.sweep, strings.walk = self._sweep, self._walk
-            out = strings.draw(data, missing, wanted, each, mask_id, gates)
-            self._sweep, self._walk = strings.sweep, strings.walk
+            out = self._strings.draw(data, missing, wanted, each, mask_id, gates)
             if out is not None:
                 return out
         elif external.layers and gates is None:
-            self._weighed = self._weighed or weighed.Strings(be, external, self._strings.budget)
+            self._weighed = self._weighed or weighed.Strings(be, external, self._memory_budget)
             out = self._weighed.draw(data, missing, wanted, each, mask_id)
             if out is not None:
                 return out

@@ -57,15 +57,17 @@ __host__ __device__ constexpr int pair_units(int rows) { return (rows + 2 * UNIT
 
 // told: the work, level by level, of whose steps [count] each says which it is of and the first member it has rows of (`members`: `all` of them); `live` [B + 1][n + 1][D] bits: the columns a sample can be
 // at; `nothing` [B][2][words] bits: the regions with nothing observed, then those with nothing beside them. sources_most, slots: the most sources, and members, of a step
-// blocks [B + 1][2: inside, beside][regions][stride]: of a sample's own values, from question to question, {where they lie, floats; the columns at the second boundary they are for [D]; by column at the
+// blocks [1 + B][2: inside, beside][regions][stride] (`place_among`): of a sample's own values, from question to question, {where they lie, floats; the columns at the second boundary they are for [D]; by column at the
 // first, the rows before its, 16 bits each}
+// Where a sample's values are told of among those of B: behind those with nothing observed (sample B's), which stay where they are whatever the number of samples
+__host__ __device__ __forceinline__ long place_among(long b, long B) { return b == B ? 0 : b + 1; }
 struct RegionArgs : StepArgs {
     const RegionT* regions; const Source* sources; const Word* bits; const WorkT* works; const MemberT* members; const int2* step; const Word* live; const unsigned* nothing; Word* blocks;
     const int* set_first; const int* sets; const short* jump;            // a variable's steps, by their first column, then the next one: where a column's begin [n][W + 1], the set of classes of each; as SweepArgs'
     int all, R, B, n, W, D, stride, words, signs, sources_most, slots, root;
     const GateT* gate; const float* gates; long long apart; int factors; // GATED: by region; the samples', and how far on the next one's are (0: they are all samples'); the most gates of a step, its inputs' times its outputs' (0: no room for them)
     // the block that a sample reads
-    __device__ __forceinline__ Word* block(int r, int beside, int b, const unsigned* none) const { return blocks + ((2l * (b == B || none[beside * words + (r >> 5)] >> (r & 31) & 1 ? B : b) + beside) * R + r) * stride; }
+    __device__ __forceinline__ Word* block(int r, int beside, int b, const unsigned* none) const { return blocks + ((2l * place_among(b == B || none[beside * words + (r >> 5)] >> (r & 31) & 1 ? B : b, B) + beside) * R + r) * stride; }
     __device__ __forceinline__ const unsigned short* before(const Word* block) const { return reinterpret_cast<const unsigned short*>(block + 1 + D); }
 };
 
@@ -261,7 +263,7 @@ struct RegionStep : RegionSteps<RegionStep> {
             __syncthreads();
             sum1 -= rows1;
             for (int i = w & ~(wide - 1); i < w; i++) sum1 += sL[i];
-            Word* const to = A.blocks + ((2l * a.y + (a.x & 1)) * A.R + (a.x >> 1)) * A.stride; unsigned short* const pairs = reinterpret_cast<unsigned short*>(A.values + (long)room * UNIT);
+            Word* const to = A.blocks + ((2l * place_among(a.y, A.B) + (a.x & 1)) * A.R + (a.x >> 1)) * A.stride; unsigned short* const pairs = reinterpret_cast<unsigned short*>(A.values + (long)room * UNIT);
             if (on && c < of.x) reinterpret_cast<unsigned short*>(to + 1 + A.D)[c] = (unsigned short)sum1;
             if (on && c <= A.D) to[c] = c ? second : (Word)(room + pair_units(a.w)) * UNIT;
             for (int z = 0; z < A.D; z++) for (Word x = some[z]; x; x &= x - 1) pairs[sum1++] = (unsigned short)(c | (64 * z + __ffsll(x) - 1) << 8);
@@ -606,13 +608,22 @@ struct NetSession : Sweep {
     std::shared_ptr<const Net> net;
     torch::Tensor matrices, d_regions;                                   // the sums'; the circuit's `RegionT` with where this session's lie
     std::vector<const float*> by_node;                                   // by region, a sum's parameters [nodes][children, to a multiple of four] on the device
-    // (`values`: `StepArgs::values`; `rooms`: where they lie [samples + 1][inside, beside][regions], the last those with nothing observed: a row a pair of columns)
+    // (`values`: `StepArgs::values`; `rooms`: where they lie [samples + 1][inside, beside][regions], the first those with nothing observed: a row a pair of columns)
     std::vector<char> has, has_blank;                                    // whether the values are there, of a sample [samples][inside, beside][regions], and with nothing observed
     std::vector<char> says, wanted; std::vector<int> counted; std::vector<Made> found, made; std::vector<WorkT> works; std::vector<int2> step;             // (scratch)
     // GATED: the samples' gates and norms [samples, or 1: all theirs][floats of one]; by region the sums' (`GateT`), here and on the device, and whether what stands inside, or beside, is a sample's own whatever is observed
     torch::Tensor weights, d_gates; std::vector<GateT> gated; std::vector<char> own_in, own_out;
     int levels = 0, steps = 0; double work = 0;                          // the last question's, for tests
     void forget_net() { Sweep::forget(); matrices = d_regions = weights = d_gates = torch::Tensor(); has_blank.clear(); }
+    // (those with nothing observed lie in one block with the samples': made again where that is much larger than they need)
+    void rest() {
+        B = 0; held.clear(); seen.clear(); has.clear();
+        if (has_blank.empty() || !values.defined()) { values = torch::Tensor(); rooms.clear(0); return; }
+        rooms.keep(has_blank, has_blank.size());
+        if (values.numel() <= 2 * UNIT * rooms.taken + (1 << 20)) return;
+        const torch::Tensor old = values; const int64_t size = UNIT * std::max<int64_t>(rooms.taken, 1); values = torch::empty({size}, f32());
+        TORCH_CHECK(cudaMemcpyAsync(values.data_ptr<float>(), old.const_data_ptr<float>(), 4 * size, cudaMemcpyDeviceToDevice, at::cuda::getCurrentCUDAStream()) == cudaSuccess, "a session's values");
+    }
 
     // The sums' parameters both ways, and the regions as this session has them
     void begin() {
@@ -650,6 +661,14 @@ struct NetSession : Sweep {
 #if PJ_GATED
         if (gates.defined()) weigh(all);
 #endif
+    }
+    // room for what the device is told of the values, `each` longs a place: that of those with nothing observed goes along where there is too little
+    void told_of(torch::Tensor& of, int64_t each, int64_t samples) {
+        const int64_t R = net->regions.size(), size = 2 * R * (samples + 1) * each;
+        if (of.defined() && of.numel() >= size) return;
+        const torch::Tensor old = of; of = torch::empty({size}, theta.options().dtype(torch::kLong));
+        if (old.defined() && std::count(has_blank.begin(), has_blank.end(), 1))
+            TORCH_CHECK(cudaMemcpyAsync(of.data_ptr<int64_t>(), old.const_data_ptr<int64_t>(), 16 * R * each, cudaMemcpyDeviceToDevice, at::cuda::getCurrentCUDAStream()) == cudaSuccess, "a session's values");
     }
     // whose gates count: of every region's sum
     void whose() {
@@ -700,7 +719,8 @@ struct NetQuestion : Question {
     virtual int pieces_of(const WorkT&) const { return 0; }
     // ---- where a sample's values lie (`B`: those with nothing observed). `Regions` has them anew from here on: what it keeps counts again when this question is answered
     int64_t used = 0;                                                    // the units of what it has kept
-    int64_t room_of(int r, int beside, int64_t b) const { return (2 * b + beside) * R0 + r; }
+    int64_t room_of(int r, int beside, int64_t b) const { return (2 * b + beside) * R0 + r; }                // among the samples'
+    int64_t place_of_room(int r, int beside, int64_t b) const { return (2 * place_among(b, B) + beside) * R0 + r; }                        // ... and those with nothing observed (`Rooms`, and what the device is told of it)
 
     // (a draw: which variables of its rows are to be drawn [B][n]; then what stands inside the regions they are in, and inside their operands, is wanted, and no more)
     const bool* drawn = nullptr;
@@ -713,11 +733,11 @@ struct NetQuestion : Question {
     std::vector<int> kin_from, kin_list; int kins = 0;
 
     void plan() {
-        const int R1 = R0, len = 2 * n + 1; fits = B == t.B && !t.rooms.worn();
+        const int R1 = R0, len = 2 * n + 1; const bool worn = t.rooms.worn(); fits = B == t.B && !worn;
         if (!t.d_regions.defined()) t.whose();
         const char* const own_in = t.own_in.data(); const char* const own_out = t.own_out.data();
-        if (!fits || t.has_blank.empty()) t.has_blank.assign(2 * R1, 0); // (one block for all: another number of samples, all anew)
-        if (!fits) { t.rooms.clear(2 * R1 * (B + 1)); t.has.assign(2 * R1 * B, 0); renew(); }
+        if (worn || t.has_blank.empty()) { t.has_blank.assign(2 * R1, 0); t.rooms.clear(2 * R1 * (B + 1)); }                                  // (one block for all: all anew)
+        if (!fits) { t.rooms.keep(t.has_blank, 2 * R1 * (B + 1)); t.has.assign(2 * R1 * B, 0); renew(); }                                    // (.. or another number of samples: those with nothing observed stay)
         used = t.rooms.taken; t.B = 0;
         settle();                                                        // (an impossible string: -inf, by what it is made of)
         // what a sample says of every variable, bits: 1 it is observed, 2 it is other than it was, 4 it is asked for; then of every boundary: whether it can be at columns where it could not
@@ -886,7 +906,7 @@ struct RegionsQuestion : NetQuestion {
     }
     void beside(std::array<int, HEAD>& d, int64_t b, int l) override {
         const int r = c.leaf[l];
-        tell(&d[4], t.blocks.data_ptr<int64_t>() + room_of(r, 1, nothing[(2 * b + 1) * words + (r >> 5)] >> (r & 31) & 1 ? B : b) * c.stride()); tell(&d[6], rd<int64_t>(c.d_bits) + c.told[r].next);
+        tell(&d[4], t.blocks.data_ptr<int64_t>() + place_of_room(r, 1, nothing[(2 * b + 1) * words + (r >> 5)] >> (r & 31) & 1 ? B : b) * c.stride()); tell(&d[6], rd<int64_t>(c.d_bits) + c.told[r].next);
     }
     int beside_bytes(int) const override { return most_columns * (8 * c.D + 4) + 8 * c.D + 8; }
     int totals() const override { return R ? heads.size() : B; }
@@ -905,7 +925,7 @@ struct RegionsQuestion : NetQuestion {
                     if (q >= (1 << 16) - 1) return false;
                     if (!q) continue;                                    // (none: an impossible string's)
                     const int64_t y = r.kind == LEAF && !m.down && !blank ? x[b * n + r.var] : -1;
-                    members.push_back({m.region << 1 | m.down, (int)b, rows, q, t.rooms.take(room_of(m.region, m.down, b), Rooms::units(q, width) + pair_units(q)), (int)y, y >= 0 ? f.sign[h.kind[y]] : 0, 0});
+                    members.push_back({m.region << 1 | m.down, (int)b, rows, q, t.rooms.take(place_of_room(m.region, m.down, b), Rooms::units(q, width) + pair_units(q)), (int)y, y >= 0 ? f.sign[h.kind[y]] : 0, 0});
                     rows += q;
                 }
                 if (!rows) continue;
@@ -930,8 +950,7 @@ struct RegionsQuestion : NetQuestion {
     }
     void allocate() {
         begin_values();
-        const int64_t size = 2 * R0 * (B + 1) * c.stride();
-        if (!t.blocks.defined() || t.blocks.numel() < size) t.blocks = torch::empty({size}, s.theta.options().dtype(torch::kLong));            // (too few only where nothing is kept)
+        t.told_of(t.blocks, c.stride(), B);
     }
 
     int64_t a_work = 0, a_step = 0, a_done = 0, a_nothing = 0, a_live = 0;
@@ -977,6 +996,7 @@ std::optional<Sweep::Answer> Regions::answer(const torch::Tensor& data, const to
     q.allocate();
     if (q.R) q.ask();
     if (!q.divide()) return std::nullopt;
+    have(q);
     q.write_steps(q.members);
     q.launches(std::move(cand), whole, tokens); q.keep_regions();
     return q.score();

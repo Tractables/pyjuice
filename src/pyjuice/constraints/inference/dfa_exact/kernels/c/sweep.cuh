@@ -550,8 +550,14 @@ template <bool SOLO, int J> __global__ void __launch_bounds__(NT) pf_sweep_kerne
 }
 
 // A sum's parameters as a matrix [children][nodes] (`up`), or [nodes][children], or their logs; 0 where there is no edge
-struct MatrixArgs { const float* theta; const int* first; float* out; int blocks, lb, lc, M, N; bool up, logs; };
-__global__ void __launch_bounds__(NT) pf_matrix_kernel(const MatrixArgs A) {                                   // CTA (NT of the second, eight of the first)
+struct MatrixArgs {
+    const float* theta; const int* first; float* out; int blocks, lb, lc, M, N; bool up, logs;
+    dim3 grid() const { return dim3(((up ? M : N) + NT - 1) / NT, ((up ? N : M) + 7) / 8); }
+};
+constexpr int TOGETHER = 32;             // tables that a launch makes, at most: it is told each of them itself
+template <class A, int T> struct Several { A of[T]; };
+template <int T> __global__ void __launch_bounds__(NT) pf_matrix_kernel(const __grid_constant__ Several<MatrixArgs, T> S) {                // CTA (NT of the second, eight of the first, table)
+    const MatrixArgs& A = S.of[blockIdx.z];
     const int in = A.up ? A.N : A.M, out = A.up ? A.M : A.N, o = NT * blockIdx.x + threadIdx.x;
     if (o >= out) return;
     for (int k = 8 * blockIdx.y; k < min(in, 8 * (int)blockIdx.y + 8); k++) {
@@ -628,8 +634,12 @@ __global__ void __launch_bounds__(NT) pf_norms_kernel(const NormArgs A) {       
 }
 
 // The masses of sets k of classes under the latents: `items` [ptr[k] .. ptr[k + 1]) its classes, a column of the class masses, natural logs, or -1 - an only token
-struct SetsArgs { const float* table; const long long* rows; const int* ptr; const int* items; const float* probs; float* out; long long pid, step; int N, columns; };
-__global__ void __launch_bounds__(NT) pf_sets_kernel(const SetsArgs A) {                                       // CTA (NT latents, set)
+struct SetsArgs {
+    const float* table; const long long* rows; const int* ptr; const int* items; const float* probs; float* out; long long pid, step; int N, columns, sets;
+    dim3 grid() const { return dim3((N + NT - 1) / NT, sets); }
+};
+template <int T> __global__ void __launch_bounds__(NT) pf_sets_kernel(const __grid_constant__ Several<SetsArgs, T> S) {                    // CTA (NT latents, set, table)
+    const SetsArgs& A = S.of[blockIdx.z];
     const int j = NT * blockIdx.x + threadIdx.x, k = blockIdx.y;
     if (j >= A.N) return;
     const long long row = __ldg(A.rows + j) * A.columns, at = A.pid + j * A.step;
@@ -719,13 +729,20 @@ struct Columns {
 };
 
 struct Drawer;                                                           // (`draws.cuh`)
+#if PJ_DRAWS
+void have_rows(Drawer& d, const std::vector<int>& groups);              // what it goes by to the tokens of some groups of variables, there from here on
+bool has_rows(const Drawer& d);                                          // ... whether it has that of all
+#endif
 // A session's questions of any kind: what stands above and below the latents under the last one's evidence
 struct Sweep {
     std::shared_ptr<const Chain> c; std::shared_ptr<const Columns> a;
     torch::Tensor values, free, root;                                    // values: the samples' (`Rooms`), here those above and below, rows of K
     Rooms rooms;                                                         // where they lie [above, below][n][B]
-    std::map<std::array<int64_t, 3>, torch::Tensor> sets;                // a layer's distributions from one on, of so many latents: their sets' masses
-    std::map<std::pair<const int*, bool>, torch::Tensor> matrices;       // a sum's parameters, up or down
+    // What the kernels read that is made from the parameters: a layer's distributions from one on, of so many latents: their sets' masses; a sum's parameters, up or down. Where a table is anybody may ask; what it holds is
+    // there from when a question said that it reads it (`have`, `matrix`), all that are missing then made in a launch (`lay`)
+    struct Table1 { torch::Tensor at; bool there = false; int asked = 0; };
+    std::map<std::array<int64_t, 3>, Table1> sets; std::map<std::pair<const int*, bool>, Table1> matrices;
+    std::vector<std::pair<Table1*, MatrixArgs>> to_lay; int asking = 0, missing = -1;                       // (missing: how many tables of sets are not there; -1: not counted yet)
     std::vector<int64_t> held; std::vector<Mask> over, under;            // the tokens [B][n] (-1: missing) the values are of; the columns they are there for [n][B]
     int64_t B = 0; int high = 0, low = 0, freed = 0;                     // above: up to level `high`; below: from `low` on, as far as something is observed; free: from `freed` on
     // of the last question's samples `seen` [B][n]: the columns their strings reach, by themselves, up to boundary `reached`, and those that they can be accepted from [n + 1][B]
@@ -749,8 +766,10 @@ struct Sweep {
     torch::Tensor told; std::vector<int64_t> told_at;
     void weigh(const torch::Tensor& norm, const torch::Tensor& logw, const torch::Tensor& ids, const std::vector<int64_t>& row, const torch::Tensor& alone, const std::vector<int>& given, const std::vector<int>& tokens,
                const torch::Tensor& given_w, const std::vector<bool>& over, const std::vector<torch::Tensor>& lists);
-    void forget() { drawer.reset(); told = torch::Tensor(); values = free = root = torch::Tensor(); rooms.clear(0); theta = masses = gates = open = norm = torch::Tensor(); probs.clear(); rows_of.clear(); sets.clear(); matrices.clear(); held.clear(); seen.clear(); B = 0; }
+    void forget() { drawer.reset(); told = torch::Tensor(); values = free = root = torch::Tensor(); rooms.clear(0); theta = masses = gates = open = norm = torch::Tensor(); probs.clear(); rows_of.clear(); sets.clear(); matrices.clear(); to_lay.clear(); missing = -1; held.clear(); seen.clear(); B = 0; }
 
+    // the samples' values go: what follows from the parameters alone stays
+    void rest() { values = torch::Tensor(); rooms.clear(0); B = 0; held.clear(); seen.clear(); }
     // Of samples [B][n] (int64), which of their variables are missing, and which are asked for (bool; undefined: only p(evidence, constraint)); on the host: (p(evidence, constraint) by sample,
     // or by row, natural logs, if `whole`; natural log conditionals of the tokens of every variable asked for [rows][V], a sample's after another's, or of `cand` [B][n][k] there; what
     // `Walk::ask` says comes in place of them), or none, where it is too large, or asks for what is observed. tokens: the tokens' probabilities by group [V][N]
@@ -762,19 +781,44 @@ struct Sweep {
     Drawer& drawing();
 
     at::TensorOptions f32() const { return theta.options().dtype(torch::kFloat); }
-    torch::Tensor matrix_of(int l, bool up, bool logs) const {
-        const Level& v = c->levels[l]; const int in = up ? v.N : v.M, out = up ? v.M : v.N;
-        const torch::Tensor m = torch::empty({(int64_t)in, (int64_t)out}, f32());
-        launch(pf_matrix_kernel, 0, dim3((out + NT - 1) / NT, (in + 7) / 8), MatrixArgs{rd<float>(theta), rd<int>(v.first), m.data_ptr<float>(), (int)v.first.size(1), __builtin_ctz(v.block), __builtin_ctz(v.ch_block), v.M, v.N, up, logs});
-        return m;
+    MatrixArgs matrix_args(int l, bool up, bool logs, float* out) const {
+        const Level& v = c->levels[l];
+        return {rd<float>(theta), rd<int>(v.first), out, (int)v.first.size(1), __builtin_ctz(v.block), __builtin_ctz(v.ch_block), v.M, v.N, up, logs};
     }
-    // level l's parameters by [what is summed][what for]
-    const float* matrix(int l, bool up) {
+    // what the root's children are worth, log2 [N], to `out`
+    void root_to(float* out) const { const Level& v = c->levels[0]; launch(pf_matrix_kernel<1>, 0, dim3((v.N + NT - 1) / NT, 1), Several<MatrixArgs, 1>{{matrix_args(0, false, true, out)}}); }
+    // `all` tables of a kind, on the grids they are made on: TOGETHER a launch
+    template <class A, class One, class Many> static void launch_all(One one, Many many, const std::vector<A>& all) {
+        for (size_t i = 0; i < all.size(); i += TOGETHER) {
+            if (all.size() - i == 1) { launch(one, 0, all[i].grid(), Several<A, 1>{{all[i]}}); return; }
+            Several<A, TOGETHER> s{}; dim3 g(1, 1, (unsigned)std::min<size_t>(all.size() - i, TOGETHER));
+            for (size_t k = 0; k < g.z; k++) { s.of[k] = all[i + k]; const dim3 x = all[i + k].grid(); g.x = std::max(g.x, x.x); g.y = std::max(g.y, x.y); }
+            launch(many, 0, g, s);
+        }
+    }
+    // level l's parameters by [what is summed][what for]: where they are; `read`: a launch to come reads them (`lay` before it)
+    const float* matrix(int l, bool up, bool read = true) {
         const Level& v = c->levels[l];
         if (up && v.first.numel() == 1) return rd<float>(theta) + v.start;                           // (as they are)
-        torch::Tensor& m = matrices[{rd<int>(v.first), up}];
-        if (!m.defined()) m = matrix_of(l, up, false);
-        return rd<float>(m);
+        Table1& m = matrices[{rd<int>(v.first), up}];
+        if (!m.at.defined()) m.at = torch::empty({(int64_t)(up ? v.N : v.M), (int64_t)(up ? v.M : v.N)}, f32());
+        if (read && !m.there && !m.asked) { m.asked = 1; to_lay.push_back({&m, matrix_args(l, up, false, m.at.data_ptr<float>())}); }
+        return rd<float>(m.at);
+    }
+    static constexpr double AHEAD = 1 << 22;                             // numbers of matrices that are made at once, those nobody asked for yet among them: the next questions will (some 5 us)
+    void lay() {
+        if (to_lay.empty()) return;
+        double many = 0; bool ways[2] = {false, false};
+        for (const auto& [m, args] : to_lay) { many += (double)args.M * args.N; ways[args.up] = true; }
+        for (int l = 1; l < c->n; l++) for (bool up : {false, true}) {
+            const double more = (double)c->levels[l].M * c->levels[l].N;
+            if (ways[up] && many + more <= AHEAD) { const size_t had = to_lay.size(); matrix(l, up); if (to_lay.size() > had) many += more; }
+        }
+        std::vector<MatrixArgs> all;
+        for (const auto& [m, args] : to_lay) all.push_back(args);
+        launch_all(pf_matrix_kernel<1>, pf_matrix_kernel<TOGETHER>, all);
+        for (const auto& [m, args] : to_lay) m->there = true;
+        to_lay.clear();
     }
     // GATED: `open`, `norm` and `root`
     void norms(int K) {
@@ -792,17 +836,41 @@ struct Sweep {
         launch(pf_norms_kernel, 4 * (WARPS + K), dim3((most + NORMED - 1) / NORMED, n, B), NormArgs{reinterpret_cast<const NormLevel*>(levels.data_ptr<float>()), rd<float>(theta), rd<float>(gates), open.data_ptr<float>(), norm.data_ptr<float>(),
                                                                                                     root.data_ptr<float>(), (long long)gates.size(1), K, (int)stride});
     }
-    // the masses of the class sets, and of the signs, under the latents of variable t [sets + signs][N]
-    const float* masses_of(int t) {
-        if (told.defined()) return rd<float>(told) + told_at[t];
-        const Level& v = c->levels[t]; const int many = a->sets + a->signs;
-        torch::Tensor& m = sets[{v.layer, v.at, v.N}];
-        if (!m.defined()) {
-            m = torch::empty({(int64_t)many, (int64_t)v.N}, f32());
-            launch(pf_sets_kernel, 0, dim3((v.N + NT - 1) / NT, many), SetsArgs{rd<float>(masses), reinterpret_cast<const long long*>(rd<int64_t>(rows_of[group[t]])), rd<int>(a->d_ptr), rd<int>(a->d_items),
-                                                                                rd<float>(probs[v.layer]), m.data_ptr<float>(), v.at, v.step, v.N, (int)masses.size(1)});
+    Table1& sets_of(int t) {
+        const Level& v = c->levels[t]; Table1& m = sets[{v.layer, v.at, v.N}];
+        if (!m.at.defined()) m.at = torch::empty({(int64_t)a->sets + a->signs, (int64_t)v.N}, f32());
+        return m;
+    }
+    // the masses of the class sets, and of the signs, under the latents of variable t [sets + signs][N]: where they are, whoever reads them says so (`have`; their latents' rows of `masses` are there then)
+    const float* masses_of(int t) { return told.defined() ? rd<float>(told) + told_at[t] : rd<float>(sets_of(t).at); }
+    // ... those of the variables `ts`, and what else the launches to come read: there from here on
+    void have(const std::vector<int>& ts) {
+        lay();
+        if (told.defined()) return;
+        std::vector<Table1*> tables; std::vector<SetsArgs> all; const int now = ++asking;
+        if (missing < 0) { for (int t = 0; t < c->n; t++) sets_of(t); missing = sets.size(); }
+        for (int t : ts) {
+            if (!missing) break;
+            Table1& m = sets_of(t); const Level& v = c->levels[t];
+            if (m.there || m.asked == now) continue;
+            m.asked = now; tables.push_back(&m);
+            all.push_back({rd<float>(masses), reinterpret_cast<const long long*>(rd<int64_t>(rows_of[group[t]])), rd<int>(a->d_ptr), rd<int>(a->d_items), rd<float>(probs[v.layer]), m.at.data_ptr<float>(), v.at, v.step, v.N, (int)masses.size(1),
+                           a->sets + a->signs});
         }
-        return rd<float>(m);
+        launch_all(pf_sets_kernel<1>, pf_sets_kernel<TOGETHER>, all);
+        for (Table1* m : tables) m->there = true;
+        missing -= tables.size();
+#if PJ_DRAWS
+        if (drawer) { std::vector<int> groups; for (int t : ts) groups.push_back(group[t]); have_rows(*drawer, groups); }
+#endif
+    }
+    // ... what question q reads: nothing that is not there, most often
+    template <class Q> void have(const Q& q) {
+        bool all = told.defined() || !missing;
+#if PJ_DRAWS
+        all = all && (told.defined() || !drawer || has_rows(*drawer));
+#endif
+        if (all) lay(); else have(q.lacking());
     }
 };
 
@@ -880,6 +948,12 @@ struct Question {
             x[k] = v < 0 ? v + h.V : v;                                  // (a negative one counts from the end, as an index does)
         }
         return true;
+    }
+    // the variables that some sample does not observe: what a step crosses by its class sets is one of these
+    std::vector<int> lacking() const {
+        std::vector<int> ts;
+        for (int t = 0; t < n; t++) for (int64_t b = 0; b < B; b++) if (x[b * n + t] < 0) { ts.push_back(t); break; }
+        return ts;
     }
     // Both follow from the last question's: where a sample's first tokens are the same, what they reach is, and where its last are, what these accept. Of what is reached as far as is read
     void reach() {
@@ -964,7 +1038,7 @@ struct Question {
     void allocate() {
         s.rooms.grow(s.values, rows_kept, std::min<int64_t>(4 * n * B, 1 << 16), s.f32());
         if (!s.free.defined()) { s.free = torch::empty({(int64_t)n, (int64_t)W, (int64_t)K}, s.f32()); s.freed = n; }
-        if (!s.root.defined()) { if (GATED && s.gates.defined()) s.norms(K); else s.root = s.matrix_of(0, false, true)[0]; }
+        if (!s.root.defined()) { if (GATED && s.gates.defined()) s.norms(K); else { s.root = torch::empty({(int64_t)h.levels[0].N}, s.f32()); s.root_to(s.root.data_ptr<float>()); } }
         above_at = below_at = s.values.data_ptr<float>(); free_at = s.free.data_ptr<float>();
     }
 
@@ -1371,6 +1445,7 @@ std::optional<Sweep::Answer> Sweep::answer(const torch::Tensor& data, const torc
     c10::cuda::CUDAGuard guard(theta.device());
     q.allocate(); q.walks(); q.ask();
     if (!q.divide()) return std::nullopt;
+    have(q);
     q.launches(std::move(cand), whole, tokens); q.keep();
     return q.score();
 }

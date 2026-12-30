@@ -29,7 +29,7 @@ static_assert(sizeof(DrawMore) == 64);
 struct DrawTokens { const int* ptr; const int* slots; const int* alone; const int* tiles; const float* by_tile; int stored, sums, supers, width, across; };
 constexpr int CHUNK = 16;
 
-// ROWS, once a session: groups {its latents' distributions, `step` apart; its first row of the masses (natural logs [rows][columns]), how many; its first chunk of `part` [chunks][latents], how many; its first super}, supers {the
+// ROWS, once a session, of a group of variables when a string lacks one of these: groups {its latents' distributions, `step` apart; its first row of the masses (natural logs [rows][columns]), how many; its first chunk of `part` [chunks][latents], how many; its first super}, supers {the
 // first chunk among the group's, how many}
 struct RowsGroup { const float* probs; long long step; int start, many, chunk0, chunks, super0, supers; };
 struct RowsArgs { const RowsGroup* groups; const int2* supers; const int* alone; const float* masses; const float* part; float* out; long long columns; int stored, only, most, sums, first, width; };
@@ -177,6 +177,7 @@ struct Drawer {
     static inline double OFTEN = 2e-3; static constexpr int64_t LARGE = 1 << 26;            // TILES is made once so many tokens were drawn, by the numbers it reads (1.4 to 3 ps each; of many tokens at once it saves each 0.9 ns); the most
                                                                                             // bytes it may take
     std::vector<int> words;
+    RowsArgs rows{}; std::vector<char> there; int lacks = 0;              // what the ROWS are made of; by group of variables, whether its are there, and how many are not
     std::unique_ptr<Weighed> weighed;                                     // of a row whose tokens are weighed: in place of all that
     void clear(int64_t first, int64_t slots) const { TORCH_CHECK(cudaMemsetAsync(static_cast<char*>(pool.data_ptr()) + first * stride, 0xff, slots * stride, at::cuda::getCurrentCUDAStream()) == cudaSuccess, "a session's records"); }
     // what it goes from a set to a token by, under a session's parameters
@@ -185,20 +186,32 @@ struct Drawer {
         for (const torch::Tensor& x : {ptr, slots, alone, tiles, classes1, supers}) TORCH_CHECK(x.scalar_type() == torch::kInt && x.is_contiguous() && x.device().is_cuda(), "a draw's tables of tokens: int32");
         TORCH_CHECK(part.scalar_type() == torch::kFloat && part.dim() == 2 && part.is_contiguous() && s.masses.dim() == 2 && s.masses.is_contiguous() && (int64_t)starts1.size() == G, "a draw's tables of tokens: the masses");
         c10::cuda::CUDAGuard guard(s.theta.device());
-        int64_t chunks = 0, wide = 0, rows = 0; std::vector<RowsGroup> of(G);
+        int64_t chunks = 0, wide = 0, latents = 0; std::vector<RowsGroup> of(G);
         for (int l = 0; l < h.n; l++) {
             const Level& v = h.levels[l]; const int g = s.group[l]; const auto& [c0, c1, u0, u1] = by_group[g];
             of[g] = {rd<float>(s.probs[v.layer]) + v.at, v.step, (int)starts1[g], v.N, (int)c0, (int)c1, (int)u0, (int)u1};
-            chunks = std::max(chunks, c1); wide = std::max(wide, u1); most = std::max(most, v.N); rows = std::max<int64_t>(rows, starts1[g] + v.N);
+            chunks = std::max(chunks, c1); wide = std::max(wide, u1); most = std::max(most, v.N); latents = std::max<int64_t>(latents, starts1[g] + v.N);
         }
         const int64_t sums = (stored + only + 7) & ~7ll, first1 = (sums + chunks + 7) & ~7ll, width = (first1 + wide + 7) & ~7ll;
-        weights = torch::empty({rows, width}, s.f32()); classes = classes1; starts = starts1; count = G; all = (double)rows * tiles.numel();
+        weights = torch::empty({latents, width}, s.f32()); classes = classes1; starts = starts1; count = G; all = (double)latents * tiles.numel();
         groups = torch::empty({(int64_t)(sizeof(RowsGroup) * G)}, s.f32().dtype(torch::kByte));
         TORCH_CHECK(cudaMemcpyAsync(groups.data_ptr(), of.data(), sizeof(RowsGroup) * G, cudaMemcpyHostToDevice, at::cuda::getCurrentCUDAStream()) == cudaSuccess, "a draw's groups");
-        launch(pf_rows_kernel, 0, dim3(most, G), RowsArgs{static_cast<const RowsGroup*>(groups.data_ptr()), reinterpret_cast<const int2*>(rd<int>(supers)), rd<int>(alone), rd<float>(s.masses), rd<float>(part), weights.data_ptr<float>(),
-                                                          (long long)s.masses.size(1), (int)stored, (int)only, (int)part.size(1), (int)sums, (int)first1, (int)width});
+        rows = {static_cast<const RowsGroup*>(groups.data_ptr()), reinterpret_cast<const int2*>(rd<int>(supers)), rd<int>(alone), rd<float>(s.masses), rd<float>(part), weights.data_ptr<float>(),
+                (long long)s.masses.size(1), (int)stored, (int)only, (int)part.size(1), (int)sums, (int)first1, (int)width};
+        there.assign(G, 0); lacks = G;
         tokens = {rd<int>(ptr), rd<int>(slots), rd<int>(alone), rd<int>(tiles), nullptr, (int)stored, (int)sums, (int)first1, (int)width, (int)(tiles.numel() / 32)};
-        keep = {ptr, slots, alone, tiles};
+        keep = {ptr, slots, alone, tiles, supers, s.masses, part};
+    }
+    // the ROWS of some groups of variables, there from here on: what they are made of is
+    void have(std::vector<int> some) {
+        std::sort(some.begin(), some.end()); some.erase(std::unique(some.begin(), some.end()), some.end());
+        some.erase(std::remove_if(some.begin(), some.end(), [&](int g) { return there.at(g); }), some.end());
+        for (size_t i = 0, j; i < some.size(); i = j) {
+            for (j = i + 1; j < some.size() && some[j] == some[j - 1] + 1;) j++;
+            RowsArgs a = rows; a.groups += some[i];
+            launch(pf_rows_kernel, 0, dim3(most, (unsigned)(j - i)), a);
+        }
+        for (int g : some) { there[g] = 1; lacks--; }
     }
     // of variable l: its group's classes, its first latent's row
     void tell(DrawMore& m, int g) const { if (weighed) return; m.classes = reinterpret_cast<const int4*>(rd<int>(classes)) + (int64_t)g * tokens.stored; m.row = (int)starts[g]; }
@@ -220,6 +233,9 @@ struct Drawer {
         if (tokens.by_tile) launch(pf_tokens_kernel<true>, 0, grid, A); else launch(pf_tokens_kernel<false>, 0, grid, A);
     }
 };
+
+void have_rows(Drawer& d, const std::vector<int>& groups) { if (!d.weighed) d.have(groups); }
+bool has_rows(const Drawer& d) { return d.weighed || !d.lacks; }
 
 void Sweep::weigh(const torch::Tensor& norm, const torch::Tensor& logw, const torch::Tensor& ids, const std::vector<int64_t>& row, const torch::Tensor& alone, const std::vector<int>& given, const std::vector<int>& tokens,
                   const torch::Tensor& given_w, const std::vector<bool>& over, const std::vector<torch::Tensor>& lists) {

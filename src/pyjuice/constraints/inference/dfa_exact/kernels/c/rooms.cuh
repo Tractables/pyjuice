@@ -13,6 +13,15 @@ struct Rooms {
     static int64_t units(int64_t rows, int width) { return (rows * width + UNIT - 1) / UNIT; }
     void clear(size_t many, int unit1 = UNIT) { of.assign(many, Room{}); taken = waste = needed = 0; unit = unit1; }
     bool worn() const { return waste > taken / 2 || taken * unit * 4 > LARGE && needed < taken / 2; }                  // (better to begin anew)
+    // of the first rooms those that `stays` says stay where they are, the others go, and all after them; of `many` from here on
+    void keep(const std::vector<char>& stays, size_t many) {
+        of.resize(std::max(many, stays.size())); taken = needed = 0; int64_t all = 0;
+        for (size_t i = 0; i < of.size(); i++) {
+            if (i >= stays.size() || !stays[i]) { of[i] = Room{}; continue; }
+            taken = std::max<int64_t>(taken, of[i].at + of[i].size); all += of[i].size; needed += of[i].need;
+        }
+        waste = taken - all;
+    }
     int take(int64_t i, int64_t size) {
         Room& r = of[i];
         if (r.size < size) { waste += r.size; needed -= r.need; r = {(int)taken, (int)size, 0}; taken += size; }

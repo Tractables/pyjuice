@@ -139,6 +139,28 @@ def test_copies_on_the_way(turn, monkeypatch):
             assert seen[g] == [(a, min(a + step, rows)) for a in range(0, rows, step)]
 
 
+@pytest.mark.parametrize("launch", [0, 1 << 40])
+def test_rows_of_some_groups(launch, monkeypatch):
+    """The rows of the groups that are asked for, and of none that is not but between two of them; a token table on the way is that of one of these alone."""
+    monkeypatch.setattr(set_masses, "LAUNCH", launch)
+    case = Case(V = 900, classes = 50, one = 45, sets = 9, most = 40, layers = 3, groups = 7, sizes = (4, 12, 32, 100), n = 9)
+    params, sets = [p.view(-1) for p in case.params], set_masses.ClassSets.of(case.classes, case.columns, case.steps, case.ptr, case.items)
+    made = set_masses.SetMasses(sets, case.classes, case.score, case.firsts)
+    whole, sums = made(params), made.sums(params)
+    for groups in ([0], [6], [2, 3], [5, 1], [0, 2, 4, 6], [0, 1, 2, 3, 4, 5, 6]):
+        table, part, seen = made.table().fill_(float("nan")), made.part().fill_(float("nan")), []
+        made.fill(table, params, groups, {groups[-1]: lambda a, b: seen.append((a, b))}, part)
+        there = set(groups) if launch == 0 else set(range(min(groups), max(groups) + 1))
+        for g, rows in enumerate(made.rows_of):
+            first, end, many = made._of_group[g]
+            if g in there:
+                assert torch.equal(table[rows], whole[rows]) and torch.equal(part[first:end, :many], sums[first:end, :many]), (groups, g)
+            else:
+                assert torch.isnan(table[rows]).all() and torch.isnan(part[first:end]).all(), (groups, g)
+        assert sorted(a for a, _ in seen) == sorted({a for a, _ in seen}) and sum(b - a for a, b in seen) == len(case.rows[groups[-1]])
+    assert torch.isnan(made.fill(made.table().fill_(float("nan")), params, [])).all()
+
+
 def test_rows_at_once():
     """As many as the cache holds, by the parameters of one."""
     cache = getattr(torch.cuda.get_device_properties(DEV), "L2_cache_size", 0)
@@ -163,8 +185,8 @@ def test_masses_of_small_numbers():
 
 def kernels_of(seen, monkeypatch):
     """What a first question takes its masses from."""
-    make = set_masses.SetMasses.__call__
-    monkeypatch.setattr(set_masses.SetMasses, "__call__", lambda self, *args: (seen.append(self), make(self, *args))[1])
+    make = set_masses.SetMasses.table
+    monkeypatch.setattr(set_masses.SetMasses, "table", lambda self: (seen.append(self), make(self))[1])
 
 
 @pytest.mark.parametrize("short", [0, 2, 8, None])
@@ -199,8 +221,8 @@ def test_sessions(short, monkeypatch):
 def test_token_tables_made_on_the_way(bf16, precision, dtype, monkeypatch):
     """A first question that has a token table made: the table is the parameters by token, whether they are read some rows at a time or all at once, and the answers are the same."""
     V, dfa, calls = 80, random_automaton(80, 7, 40, 3, dead = 0.2), []
-    copy = set_masses.SetMasses.__call__
-    monkeypatch.setattr(set_masses.SetMasses, "__call__", lambda self, params, copies = None, *more: (calls.append(sorted(copies or ())), copy(self, params, copies, *more))[1])
+    fill = set_masses.SetMasses.fill
+    monkeypatch.setattr(set_masses.SetMasses, "fill", lambda self, table, params, groups = None, copies = None, part = None: (calls.append(sorted(copies or ())), fill(self, table, params, groups, copies, part))[1])
     for chain, tables in ((Plain([256] * 4, V, seed = 1), [0]), (Plain([192, 256, 256], V, tied = False, seed = 2), [0, 1, 2] if bf16 is True else [])):
         cc, x, missing, seen = jc.compile(dfa, chain.pc), torch.zeros(2, chain.n, dtype = torch.long), torch.ones(2, chain.n, dtype = torch.bool), []
         for turn in (0, 64):

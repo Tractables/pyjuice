@@ -79,9 +79,22 @@ class Weights:
             given_w = torch.where(torch.from_numpy(weights >= 0).to(self.logw.device), self._of(of, token)[:, 0], 0.0).contiguous()
         sweep.weigh(self.masses.lognorm, self.logw, _NONE if self.ids is None else self.ids, weights.tolist(), self.alone, given.tolist(), seen.tolist(), given_w, self.over, self.lists)
 
-    def rows_of(self, b: int) -> list:
-        """Every variable's latents' rows of the masses under sample ``b``'s."""
-        return [a.contiguous() for a in (self.rows if self.stride is None else self.rows + b * self.stride).split(self.sizes)]
+    def of_row(self, b: int) -> "_Given":
+        """The masses under sample ``b``'s weights."""
+        return _Given(self.masses.table, [a.contiguous() for a in (self.rows if self.stride is None else self.rows + b * self.stride).split(self.sizes)])
+
+
+class _Given:
+    """As :class:`~.prefix.Masses`: all there, every variable's latents' rows of them its own."""
+
+    def __init__(self, table: torch.Tensor, rows: list):
+        self.table, self.rows = table, rows
+
+    def whole(self) -> bool:
+        return True
+
+    def fill(self, lacks: np.ndarray, copies: dict):
+        pass
 
 
 class _Row:
@@ -91,15 +104,15 @@ class _Row:
         self.weights, self.b, self.seen = weights, b, seen
         return self
 
-    def _bind(self, groups: list, precision: str, draws: bool = False):
+    def _bind(self, draws: bool = False):
         weights, pc = self.weights, self.backend.pc
-        self.masses, self.rows = weights.masses.table, weights.rows_of(self.b)
-        self.sweep.bind(pc.params, [layer.params for layer in pc.input_layer_group], self.masses, self.rows, list(range(self.backend.n)), self.chain.large(None), prefix.SCORE_MOST, self.room)
+        self.masses = weights.of_row(self.b)
+        self.sweep.bind(pc.params, [layer.params for layer in pc.input_layer_group], self.masses.table, self.masses.rows, list(range(self.backend.n)), self.chain.large(None), prefix.SCORE_MOST, self.room)
         weights.tell(self.sweep, self.b, self.seen)
 
     def draws(self) -> bool:
         if self.masses is None:
-            self._bind([], "fp32", draws = True)
+            self._bind(draws = True)
         return True
 
 

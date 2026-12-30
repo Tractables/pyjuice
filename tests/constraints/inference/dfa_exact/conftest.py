@@ -854,6 +854,17 @@ def _build_pc(kind, n, V, seed, device, perturbation, input_dist, gates, **compi
     return juice.compile(ns, verbose = False, **compile_kwargs).to(device)
 
 
+@pytest.fixture(autouse = True)
+def one_off(request, monkeypatch):
+    """Who answers the calls outside of a session, ``cc.marginal`` and ``cc.conditional``: in these tests, which are about them, the ``"passes"``; the ``"kernels"`` of a session made for the call, as ever, where a module
+    says so (``ONE_OFF``) or asks for both (answers_test.py is about that)."""
+    from pyjuice.constraints.inference.dfa_exact.queries import answers
+    by = getattr(request, "param", getattr(request.module, "ONE_OFF", "passes"))
+    if by == "passes":
+        monkeypatch.setattr(answers, "alone", lambda *args, **kwargs: None)
+    return by
+
+
 @pytest.fixture
 def by_the_passes(monkeypatch):
     """Every query by the passes over the layers, a plain chain's prefixes too (they have kernels of their own, whose answers

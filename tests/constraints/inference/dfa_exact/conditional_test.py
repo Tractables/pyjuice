@@ -31,6 +31,9 @@ from pyjuice.constraints.inference.dfa_exact.queries.backend import plans as QP
 from pyjuice.constraints.distributions import TokenClasses
 from pyjuice.constraints.evidence import candidate_tensor
 
+#: What a caller sees, whoever answers calls outside of a session (``one_off``: conftest.py)
+either = pytest.mark.parametrize("one_off", ["passes", "kernels"], indirect = True)
+
 V = 3
 KINDS = {"hmm": 6, "hmm_untied": 6, "hmm_block_sparse": 6, "left_linear": 6, "pd": 8, "pd_prod_dominated": 8,
          "pd_blockified": 8, "hand": 5, "hand_permuted": 5, "hand_unit": 4, "hand_left": 5,
@@ -90,6 +93,7 @@ def row_samples(targets):
 @pytest.mark.parametrize("pattern", PATTERNS)
 @pytest.mark.parametrize("name", list(CONSTRAINTS))
 @pytest.mark.parametrize("kind", list(KINDS))
+@either
 def test_conditionals_match_the_reference(kind, name, pattern, sum_path, build_pc, reference):
     """Every missing position's row against the reference's; rows sum to 1 where finite; ``log p(C, e)`` is the
     marginal's."""
@@ -612,6 +616,7 @@ def test_the_two_class_weight_walks_give_the_same_bits(kind, name, pattern, stor
         assert torch.equal(a, b) and torch.equal(a, c)
 
 
+@either
 def test_targets(build_pc, reference):
     """Targets as a [n] mask and a [B, n] subset of the missing positions: the reference's rows for them, in the
     order ``dense[targets]``; a target that is observed raises."""
@@ -631,6 +636,7 @@ def test_targets(build_pc, reference):
         cc.conditional(data, missing, targets = ~missing, precision = "fp32")
 
 
+@either
 def test_evidence_and_targets_in_every_form(build_pc):
     """``mask_id``, a prefix, and ``mask_id`` with ``missing_mask`` give what the explicit ``missing_mask`` gives,
     conditionals and marginal alike; targets as positions ([k] or [B, k] with padding) what their mask gives."""
@@ -682,6 +688,7 @@ def test_evidence_on_the_host_or_the_device(kind, build_pc):
 
 @pytest.mark.parametrize("name", ["contains", "avoids"])
 @pytest.mark.parametrize("kind", list(KINDS))
+@either
 def test_candidates_are_columns_of_the_full_rows(kind, name, build_pc):
     """``candidates`` in every form -- shared, per sample, per sample and position, with repeats and padding (-1, and
     ids past the vocabulary) -- give the full rows' columns at them, -inf at padding; ``log p(C, e)`` is unchanged."""
@@ -730,6 +737,7 @@ def test_candidates_over_many_rows_and_bf16_tables(tiles, build_pc, monkeypatch)
     assert got.shape == (int(missing.sum()), 7) and torch.isneginf(got).all()
 
 
+@either
 def test_evidence_breaking_the_constraint(build_pc, reference):
     """A sample whose evidence no satisfying string agrees with gets rows of -inf and ``log p(C, e)`` -inf, the
     others in its batch their own rows; a constraint no string satisfies, rows of -inf."""

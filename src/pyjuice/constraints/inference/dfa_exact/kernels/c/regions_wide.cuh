@@ -36,7 +36,7 @@ __host__ __device__ constexpr int eights(int n) { return (n + 7) & ~7; }
 __host__ __device__ constexpr int wide_pair_units(int rows) { return (rows + UNIT - 1) / UNIT; }
 
 // live [B + 1][n + 1]: where the list begins among `lists` of the columns that a sample can be at, how many they are first (-1: any). piece: what `place` notes, a warp each {member, the first of 32 of what its rows are in the
-// order of}. heads [B + 1][2: inside, beside][regions]. member: which signs a class set has [sets][member_words]; parts .. own: `WideArgs`', but that `own`'s steps are rows
+// order of}. heads [1 + B][2: inside, beside][regions] (`place_among`). member: which signs a class set has [sets][member_words]; parts .. own: `WideArgs`', but that `own`'s steps are rows
 struct RegionsWideArgs : StepArgs {
     const RegionT* regions; const Source* sources; const SpanT* spans; const Word* bits; const unsigned short* ranks; const int* firsts; const WorkT* works; const PlaceT* members; const int2* step; const int2* piece;
     const unsigned* nothing; HeadT* heads; const int* live; const unsigned short* lists; const int* bases;
@@ -46,7 +46,7 @@ struct RegionsWideArgs : StepArgs {
     // the values that a sample reads
     __device__ __forceinline__ const HeadT* head(int r, int beside, int b) const {
         const bool every = b == B || __ldg(nothing + (2l * b + beside) * words + (r >> 5)) >> (r & 31) & 1;
-        return heads + (2l * (every ? B : b) + beside) * R + r;
+        return heads + (2l * place_among(every ? B : b, B) + beside) * R + r;
     }
 };
 
@@ -99,7 +99,7 @@ struct WideRegionStep : RegionSteps<WideRegionStep> {
         for (long k = (long)me * WARPS + w; k < A.pieces; k += (long)A.G * WARPS) {
             const int2 p = __ldg(A.piece + k); const int4* const h = reinterpret_cast<const int4*>(A.members + p.x); const int4 a = __ldg(h), b = __ldg(h + 1), c = __ldg(h + 2);
             const PlaceT m{a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w, c.x, c.y, c.z, c.w}; const int4* const g4 = reinterpret_cast<const int4*>(A.spans + (m.region >> 1)); const int4 g0 = __ldg(g4), g1 = __ldg(g4 + 1);
-            const SpanT g{g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w}; HeadT* const to = A.heads + (2l * m.b + (m.region & 1)) * A.R + (m.region >> 1); int* const pairs = reinterpret_cast<int*>(A.values + (long)m.at * UNIT);
+            const SpanT g{g0.x, g0.y, g0.z, g0.w, g1.x, g1.y, g1.z, g1.w}; HeadT* const to = A.heads + (2l * place_among(m.b, A.B) + (m.region & 1)) * A.R + (m.region >> 1); int* const pairs = reinterpret_cast<int*>(A.values + (long)m.at * UNIT);
             if (!p.y) {
                 const long long at = (long long)(m.at + wide_pair_units(m.rows)) * UNIT;
                 if (lane == 0) { to->at = at; to->order = m.order; to->firsts = m.firsts; to->seconds = m.seconds; }
@@ -509,7 +509,7 @@ struct WideRegionsQuestion : NetQuestion {
                     if (rows + p.rows >= 1 << 30) return false;
                     if (!p.rows) continue;                               // (none: an impossible string's)
                     const int64_t y = r.kind == LEAF && !m.down && !blank ? x[b * n + r.var] : -1;
-                    p.region = m.region << 1 | m.down; p.b = b; p.offset = rows; p.at = t.rooms.take(room_of(m.region, m.down, b), Rooms::units(p.rows, width) + wide_pair_units(p.rows)); p.token = y; p.sign = y >= 0 ? f.sign[h.kind[y]] : 0; if (blank) blank_units += Rooms::units(p.rows, width) + wide_pair_units(p.rows);
+                    p.region = m.region << 1 | m.down; p.b = b; p.offset = rows; p.at = t.rooms.take(place_of_room(m.region, m.down, b), Rooms::units(p.rows, width) + wide_pair_units(p.rows)); p.token = y; p.sign = y >= 0 ? f.sign[h.kind[y]] : 0; if (blank) blank_units += Rooms::units(p.rows, width) + wide_pair_units(p.rows);
                     for (int e = 0, k = p.order == ALL ? c.of(m.region).firsts : p.order == GRID ? p.rows : p.order == FIRSTS ? p.firsts : p.seconds; e < k; e += 32) piece.push_back({(int)members.size(), e});
                     members.push_back(p); rows += p.rows;
                 }
@@ -591,8 +591,7 @@ struct WideRegionsQuestion : NetQuestion {
     }
     void allocate() {
         begin_values();
-        const int64_t size = 2 * (int64_t)R0 * (B + 1) * sizeof(HeadT) / 8;
-        if (!t.heads.defined() || t.heads.numel() < size) t.heads = torch::empty({size}, s.theta.options().dtype(torch::kLong));  // (too few only where nothing is kept)
+        t.told_of(t.heads, sizeof(HeadT) / 8, B);
     }
 
     // ---- its launch
@@ -633,6 +632,7 @@ std::optional<Sweep::Answer> WideRegions::answer(const torch::Tensor& data, cons
     q.find(); q.plan();
     if (!q.measure() || !q.small_enough()) return q.none();
     const int observed = q.observed();
+    have(q);
     try {
         q.allocate();
         if (!q.divide()) return q.none(true);

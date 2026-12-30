@@ -330,6 +330,34 @@ def test_evidence_that_changes_at_one_variable(make, S):
             assert not d._passes
 
 
+@pytest.mark.parametrize("columns", [256, 0])
+@pytest.mark.parametrize("make", [lambda: halves(8, 16, 30, seed = 1), lambda: pd(6, 8, 30, seed = 1)])
+def test_another_number_of_samples(make, columns, monkeypatch):
+    """The values with nothing observed stay where they are when the samples are more, or fewer, than before: none of them is made again, and what the samples' own are made of is right -- when the block grows, too, or was
+    let go of but for them."""
+    from pyjuice.constraints.inference.dfa_exact.queries import regions
+    monkeypatch.setattr(regions, "COLUMNS", columns)
+    pc = make()
+    n = pc.num_vars
+    dfa = random_automaton(30, 9, 9, 11, dead = 0.1)
+    ref, cc = Float64Reference(pc, dfa, n), jc.compile(dfa, pc)
+    none = torch.arange(n)[None] >= 0
+    with cc.decoder(precision = "fp32") as d:
+        ask(d, ref, strings(dfa, 1, n, 0), none, none)
+        regions_made, x = d._sweep.sweep.made[0], strings(dfa, 40, n, 1)
+        assert regions_made > n
+        for k, B in enumerate((3, 1, 40, 2, 17, 17, 1)):
+            miss = none.expand(B, n)
+            ask(d, ref, x[:B], miss, miss)                              # (every variable of samples that observe nothing)
+            assert d._sweep.sweep.made[0] == 0, (k, B)
+            some = torch.rand(B, n, generator = torch.Generator().manual_seed(k)) < 0.6
+            some[:, k % n] = True
+            ask(d, ref, x[:B], some, some)
+            if k % 3 == 2:
+                d._sweep.rest()
+            assert not d._passes
+
+
 def test_many_samples():
     """More rows and targets than there are blocks for them."""
     pc = halves(6, 16, 30)

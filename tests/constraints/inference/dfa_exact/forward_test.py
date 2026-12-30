@@ -21,6 +21,9 @@ from pyjuice.constraints.inference.dfa_exact.kernels.common import _lse_step
 from pyjuice.constraints.inference.dfa_exact.kernels.prod.launches import _lse_step_one_exp
 from pyjuice.constraints.inference.dfa_exact.queries.marginal import marginal
 
+#: What a caller sees, whoever answers calls outside of a session (``one_off``: conftest.py)
+either = pytest.mark.parametrize("one_off", ["passes", "kernels"], indirect = True)
+
 V = 3
 KINDS = {"hmm": 6, "hmm_untied": 6, "hmm_block_sparse": 6, "left_linear": 6, "pd": 8, "pd_prod_dominated": 8, "pd_blockified": 8,
          "hand": 5, "hand_permuted": 5, "hand_unit": 4, "hand_left": 5, "hand_shared": 4}   # see conftest.py
@@ -74,6 +77,7 @@ def transitions(request, monkeypatch):
 @pytest.mark.parametrize("constraint", list(CONSTRAINTS))
 @pytest.mark.parametrize("B", [1, 3, 16])
 @pytest.mark.parametrize("kind", list(KINDS))
+@either
 def test_marginal_matches_the_reference(kind, B, constraint, sum_path, transitions, build_pc, reference):
     n = KINDS[kind]
     cc = jc.compile(CONSTRAINTS[constraint](), build_pc(kind, n, V))
@@ -142,6 +146,7 @@ def test_compact_inside_values_take_their_live_pairs_only(kind, build_pc):
 
 @pytest.mark.parametrize("storage", ["dense", "compact"])
 @pytest.mark.parametrize("kind", ["pd", "pd_prod_dominated", "pd_blockified", "hand"])
+@either
 def test_a_wide_automaton_matches_the_reference(kind, storage, sum_path, build_pc, reference):
     """A 48-state random automaton: interval nodes keep only the pairs of columns it joins -- a fraction of them on
     some intervals -- and the marginal matches the reference, which keeps every pair. Compact, a sample observing
@@ -282,6 +287,7 @@ def test_skipping_empty_tiles_changes_nothing(build_pc, monkeypatch):
 
 
 @pytest.mark.parametrize("kind", ["hmm", "left_linear", "hand_left"])
+@either
 def test_every_token_its_own_class(kind, transitions, build_pc, reference):
     """An automaton that sends every token of a 600-token vocabulary its own way: 600 token classes, so the
     class masses take the class-order pass and every column has far fewer successors than classes (an HMM reads
@@ -373,6 +379,7 @@ def spy_dense_sums(monkeypatch):
 @pytest.mark.usefixtures("wide_sums")
 @pytest.mark.parametrize("dense_pruning", [False, True])
 @pytest.mark.parametrize("tied", [True, False])
+@either
 def test_stacked_dense_weights(tied, dense_pruning, reference, monkeypatch):
     """Dense node blocks over the same children multiply their stacked weights in one product. Outside
     pyjuice.fast_inference a query stacks only the weights it reads more than once (an HMM's tied transitions),
@@ -416,6 +423,7 @@ def test_stacked_dense_weights(tied, dense_pruning, reference, monkeypatch):
 
 @pytest.mark.usefixtures("wide_sums")
 @pytest.mark.parametrize("dense_pruning", [False, True])
+@either
 def test_wide_products_are_not_stacked(dense_pruning, reference, monkeypatch):
     """A product wider than STACK_MAX_COLUMNS (here every one) runs one product per block, inside a
     pyjuice.fast_inference scope too, and copies no weights."""
@@ -455,6 +463,7 @@ def test_the_stacked_weights_are_what_is_multiplied(dense_pruning, monkeypatch):
 @pytest.mark.usefixtures("wide_sums")
 @pytest.mark.parametrize("stacked", [True, False])
 @pytest.mark.parametrize("tied", [True, False])
+@either
 def test_bf16_dense_products_multiply_bf16_weight_copies(tied, stacked, reference, monkeypatch):
     """A ``precision = "bf16"`` query's dense products on the live columns multiply bf16 copies of the weights --
     stacked, or block by block (a product wider than STACK_MAX_COLUMNS) --, one per distinct weights (an HMM's tied
@@ -752,6 +761,7 @@ def test_compact_groups_read_blocks_kept_once(kind, build_pc, monkeypatch):
     assert torch.equal(got, dense)
 
 
+@either
 def test_narrow_launches_run_one_step_per_program(build_pc, reference, monkeypatch):
     """A launch whose steps' outputs have at most GROUP_MIN_LANES lanes runs one step per program even where the
     Program grouped its steps; one just above it runs the groups."""

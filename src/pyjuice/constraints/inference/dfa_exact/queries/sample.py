@@ -18,24 +18,26 @@ import torch
 
 from ....draws import as_given
 from . import prefix
+from .answers import Answers, for_call
 
 
 class Strings:
-    """What draws a circuit's strings by kernels of their own, for a session or one call: a :class:`~.prefix.Sweep`, or of more columns than sweeps take a :class:`~.prefix.Walk`; ``net``: a sweep over a gated
-    chain as a circuit (each made when first asked for; ``budget``: the bytes that what it keeps may take, or None)."""
+    """What draws a circuit's strings by kernels of their own, for a session or one call: what answers their questions (``answers``: an :class:`~.answers.Answers`), its sweep, or of more columns than sweeps take its walk;
+    ``net``: a sweep over a gated chain as a circuit (made when first asked for)."""
 
-    def __init__(self, backend, budget: Optional[int] = None):
-        self.backend, self.budget, self.sweep, self.walk, self.net = backend, budget, None, None, None
+    def __init__(self, answers: Answers):
+        self.answers, self.net = answers, None
 
     def forget(self):
-        """Drop what was made with the parameters as they were (``sweep``, ``walk``: a session's own to drop)."""
+        """Drop what was made with the parameters as they were (``answers``: a session's own to drop)."""
         if self.net is not None:
             self.net.forget()
 
     def draw(self, data: torch.Tensor, missing: torch.Tensor, wanted: torch.Tensor, each: int, mask_id: int, gates = None) -> Optional[torch.Tensor]:
         """Int64 [B * each, n]: ``each`` strings of a row after another's (``data``, ``missing``, ``wanted``: [B, n], on the host; wanted: some of the missing ones; ``gates``: None, or the session's, of one
         row or of all), or None: another way has to."""
-        be = self.backend
+        answers = self.answers
+        be, budget = answers.backend, answers.budget
         if not each or not wanted.any():
             return as_given(data, missing, each, mask_id)               # (nothing is to be drawn)
         chain = None if be.by_passes else be.prefixes or be.regions if gates is None else be.nets
@@ -44,14 +46,14 @@ class Strings:
         key, data = random.getrandbits(64), data.long().contiguous()
         missing, wanted = missing.contiguous(), wanted.contiguous()
         if chain.sweeps(gates):
-            of = "sweep" if gates is None or be.prefixes is None else "net"                                                 # (a gated chain's own sweeps draw no strings)
-            if getattr(self, of) is None:
-                setattr(self, of, prefix.Sweep(be, chain, self.budget, gates))
-            return getattr(self, of).draw(data, missing, wanted, each, key, mask_id)
+            of, at = (answers, "sweep") if gates is None or be.prefixes is None else (self, "net")                          # (a gated chain's own sweeps draw no strings)
+            if getattr(of, at) is None:
+                setattr(of, at, prefix.Sweep(be, chain, budget, gates, answers.masses))
+            return getattr(of, at).draw(data, missing, wanted, each, key, mask_id)
         if not isinstance(chain, prefix.Chain) or chain.far() is None:
             return None
-        self.walk = self.walk or prefix.Walk(be, chain, self.budget)
-        return self.walk.draw(data, missing, wanted, each, key, mask_id)
+        answers.walk = answers.walk or prefix.Walk(be, chain, budget, answers.masses)
+        return answers.walk.draw(data, missing, wanted, each, key, mask_id)
 
 
 def by_slots(session, data: torch.Tensor, missing: torch.Tensor, wanted: torch.Tensor, each: int, mask_id: int) -> Optional[torch.Tensor]:
@@ -69,4 +71,4 @@ def sample(backend, data: torch.Tensor, missing: torch.Tensor, wanted: torch.Ten
     from .conditional import check
     check(backend, data, precision, storage)
     data, missing, wanted = data.cpu(), missing.cpu(), wanted.cpu()
-    return Strings(backend).draw(data, missing, wanted, each, mask_id) if backend.chain is None else by_slots(backend.chain.plain(), data, missing, wanted, each, mask_id)
+    return Strings(for_call(backend)).draw(data, missing, wanted, each, mask_id) if backend.chain is None else by_slots(backend.chain.plain(), data, missing, wanted, each, mask_id)

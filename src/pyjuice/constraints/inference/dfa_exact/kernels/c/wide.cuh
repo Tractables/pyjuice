@@ -734,7 +734,7 @@ struct Wide : Sweep {
         const Chain& h = *c; const int n = h.n; std::vector<WayT> w(2 * n, WayT{}); const auto stream = at::cuda::getCurrentCUDAStream();
         for (int l = 1; l < n; l++) for (int down : {0, 1}) {
             const int v = down ? l - 1 : l; const Level &x = h.levels[l], &u = h.levels[v];
-            w[down * n + l] = {matrix(l, !down), masses_of(v), rd<float>(probs[u.layer]) + u.at, u.step, down ? above_at[l - 1] : below_at[l + 1], down ? above_at[l] : below_at[l],
+            w[down * n + l] = {matrix(l, !down, false), masses_of(v), rd<float>(probs[u.layer]) + u.at, u.step, down ? above_at[l - 1] : below_at[l + 1], down ? above_at[l] : below_at[l],
                                rd<int>(t->d_first[down]) + (int64_t)v * (t->W + 1), rd<int>(t->d_edges[down]), u.N, down ? x.N : x.M, {0, 0}};
         }
         ways = torch::empty({(int64_t)(sizeof(WayT) * w.size() / 8)}, theta.options().dtype(torch::kLong));
@@ -752,8 +752,8 @@ struct Wide : Sweep {
         const Chain& h = *c; const int n = h.n; const auto stream = at::cuda::getCurrentCUDAStream();
         tell_ways();
         blank = torch::empty({size}, f32());
-        const Level& v = h.levels[0]; float* const to = blank.data_ptr<float>();
-        launch(pf_matrix_kernel, 0, dim3((v.N + NT - 1) / NT, 1), MatrixArgs{rd<float>(theta), rd<int>(v.first), to + above_at[0], (int)v.first.size(1), __builtin_ctz(v.block), __builtin_ctz(v.ch_block), v.M, v.N, false, true});
+        float* const to = blank.data_ptr<float>();
+        root_to(to + above_at[0]);
         TORCH_CHECK(cudaMemsetAsync(to + below_at[n], 0, 4 * h.levels[n - 1].N, stream) == cudaSuccess, "a chain's end");
     }
     // Levels with nothing observed, `ways` one after another, as `pf_free_kernel` is told them, but for where things are
@@ -1013,6 +1013,11 @@ struct WideQuestion : Question {
     void allocate_wide() {
         if (!w.blank.defined()) w.begin();
         if (blank_high && !w.blank_above.defined() && w.size_above) w.begin_above();
+        std::vector<char> goes(2 * n, 0);                                // (the sums it goes along, up and down)
+        for (const Step& m : made) if (m.t.way >= 0) goes[m.t.way] = 1;
+        for (const auto& [order, r] : runs) for (int way : order) goes[way] = 1;
+        for (int way = 0; way < 2 * n; way++) if (goes[way]) w.matrix(way % n, way < n);
+        w.have(*this);
         w.B = 0;                                                         // (what is kept counts again when this question is answered)
         int64_t first = 0;                                               // (at first four rows a level)
         for (int l = 0; l < n; l++) first += Rooms::units(4, width_of(l));
@@ -1133,6 +1138,7 @@ std::optional<torch::Tensor> Wide::draw(const torch::Tensor& data, const torch::
         rows[b] = {nullptr, l, r.to[b], r.to[b] < 0 ? -1 : column[b], std::max(seen1[b] + 1, 0), 0};
         if (rows[b].column >= 0) rows[b].start = l ? mine + (int64_t)rooms.of[(int64_t)(n + l) * B + b].at * UNIT + (int64_t)row[b] * h.levels[l].N : all + above_at[0];
     }
+    lay();
     DrawArgs A{}; A.first = rd<int>(f.d_first[0]); A.edges = rd<int>(f.d_edges[0]); A.member = reinterpret_cast<const unsigned*>(rd<int>(f.d_member)); A.words = f.words; A.values = mine; A.key = key; A.mask = mask; A.each = (int)each; A.signs = f.signs; A.W = f.W;
     return d.draw(kernels, A, h, levels, more, rows, own, x, group, f32(), lists);
 }

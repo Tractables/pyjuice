@@ -502,6 +502,7 @@ std::optional<torch::Tensor> Sweep::draw(const torch::Tensor& data, const torch:
         levels[l] = {l > least ? matrix(l, false) : nullptr, v.N, d.base[l]};
         more[l] = {masses_of(l), l + 1 < n ? q.free_at + (l + 1) * q.level1 : nullptr, rd<float>(probs[v.layer]) + v.at, v.step, l * (W + 1), 0, K, l + 1 == n};
     }
+    have(q);
     q.walk_only();
     if (q.end > least) {                                                 // (what is below then, as far as something is observed, is a sample's own)
         own.resize(B * n);

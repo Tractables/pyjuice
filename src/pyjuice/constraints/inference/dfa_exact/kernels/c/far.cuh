@@ -129,6 +129,8 @@ struct Far : Sweep {
             steps += many; before = many;
         }
         if (steps >= (1ll << 30)) return std::nullopt;
+        std::vector<int> crossed; for (int l = low <= 1 ? 0 : low; l < n; l++) crossed.push_back(l);
+        have(crossed);
         if (some) {
             const int64_t head = (sizeof(FarT) * told.size() + 255) / 256 * 64; const torch::Tensor block = torch::empty({head + (int64_t)told.size()}, theta.options().dtype(torch::kInt)); int* const o = block.data_ptr<int>();
             TORCH_CHECK(cudaMemcpyAsync(o, told.data(), sizeof(FarT) * told.size(), cudaMemcpyHostToDevice, stream) == cudaSuccess && cudaMemsetAsync(o + head, 0, 4 * told.size(), stream) == cudaSuccess, "a chain's levels");
@@ -140,8 +142,7 @@ struct Far : Sweep {
             cut_as = {cut.tile, cut.outputs, cut.G};
         }
         if (low <= 1) {                                                  // (strings begin at the first boundary's one column)
-            const Level& v = h.levels[0]; const torch::Tensor root = torch::empty({(int64_t)v.N}, f32());
-            launch(pf_matrix_kernel, 0, dim3((v.N + NT - 1) / NT, 1), MatrixArgs{rd<float>(theta), rd<int>(v.first), root.data_ptr<float>(), (int)v.first.size(1), __builtin_ctz(v.block), __builtin_ctz(v.ch_block), v.M, v.N, false, true});
+            const Level& v = h.levels[0]; const torch::Tensor root = torch::empty({(int64_t)v.N}, f32()); root_to(root.data_ptr<float>());
             launch(pf_far_root_kernel, 0, dim3(1), FarRootArgs{rd<float>(root), masses_of(0), n > 1 ? all + at[1] : all + end, t->marks_of(1), rd<int>(t->d_first), rd<int>(t->d_next), reinterpret_cast<const unsigned short*>(rd<int16_t>(t->d_set)),
                                                                all + whole, t->first_state, v.N, n == 1});
         }
@@ -172,6 +173,8 @@ torch::Tensor Far::draw(const torch::Tensor& data, const torch::Tensor& missing,
         levels[l] = {l > r.least ? matrix(l, false) : nullptr, v.N, d.base[l]};
         more[l] = {masses_of(l), l + 1 < n ? all + at[l + 1] : nullptr, rd<float>(probs[v.layer]) + v.at, v.step, (int)f.list_at[l], (l + 1) * f.words, v.N, l + 1 == n};
     }
+    std::vector<int> crossed; for (int l = r.least; l < n; l++) crossed.push_back(l);
+    have(crossed);
     std::vector<int64_t> x(B * n);
     for (int64_t k = 0; k < B * n; k++) x[k] = r.lacks[k] ? -1 : tokens[k] < 0 ? tokens[k] + h.V : tokens[k];
     for (int64_t b = 0; b < B; b++) rows[b] = {starts.const_data_ptr<float>() + b * starts.size(1), r.from[b], r.to[b], r.to[b] < 0 ? -1 : columns[b], 0, 0};

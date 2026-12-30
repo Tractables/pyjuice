@@ -483,14 +483,14 @@ void set_masses_tokens(const std::vector<torch::Tensor>& params, const torch::Te
     sm_tokens_kernel<<<dim3((unsigned)C, (unsigned)((count + SM_ROWS - 1) / SM_ROWS)), SM_ROWS * 32, 0, at::cuda::getCurrentCUDAStream()>>>(a);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
-// SETS, after TOKENS for all: [rows][sets], natural logs. most_chunks, most_sets, most_entries: what a CTA has at most
-torch::Tensor set_masses_sets(const std::vector<torch::Tensor>& params, const torch::Tensor& rows, const torch::Tensor& groups, const torch::Tensor& chunk_first, const torch::Tensor& token, const torch::Tensor& first,
-                              const torch::Tensor& slots, const torch::Tensor& blocks, const torch::Tensor& part, int64_t V, int64_t most_chunks, int64_t most_sets, int64_t most_entries) {
+// SETS, after TOKENS for all of some `groups` (with their `chunk_first`): their rows of `out` [rows][sets], natural logs. most_chunks, most_sets, most_entries: what a CTA has at most
+void set_masses_sets(const std::vector<torch::Tensor>& params, const torch::Tensor& rows, const torch::Tensor& groups, const torch::Tensor& chunk_first, const torch::Tensor& token, const torch::Tensor& first,
+                              const torch::Tensor& slots, const torch::Tensor& blocks, const torch::Tensor& part, torch::Tensor out, int64_t V, int64_t most_chunks, int64_t most_sets, int64_t most_entries) {
     const int64_t G = groups.numel() / 4, stored = chunk_first.numel() / G - 1, sets = first.numel() - 1, at_once = set_masses_rows(stored + token.numel(), stored, most_chunks, most_sets, most_entries),
                   bytes = sm_sets_bytes(at_once, stored + token.numel(), stored, most_chunks, most_sets, most_entries);
     TORCH_CHECK(at_once > 0, "set masses: a CTA has no room for the classes");
-    const torch::Tensor out = torch::empty({rows.numel(), sets}, params[0].options());
-    if (!sets) return out;
+    TORCH_CHECK(out.dim() == 2 && out.size(0) == rows.numel() && out.size(1) == sets && out.is_contiguous(), "set masses: the table");
+    if (!sets) return;
     SumSetsArgs a;
     std::memset(&a, 0, sizeof a);
     const torch::Tensor more = sm_params(a.params, params);
@@ -500,7 +500,6 @@ torch::Tensor set_masses_sets(const std::vector<torch::Tensor>& params, const to
     C10_CUDA_CHECK(cudaFuncSetAttribute(sm_sets_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bytes));
     sm_sets_kernel<<<dim3((unsigned)((part.size(1) + at_once - 1) / at_once), (unsigned)G, (unsigned)(blocks.numel() - 1)), 256, (size_t)bytes, at::cuda::getCurrentCUDAStream()>>>(a);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-    return out;
 }
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {

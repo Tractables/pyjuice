@@ -77,6 +77,7 @@ class DFAExactBackend(Backend):
         self.translation = translation
         self._chain = self._prefixes = self._regions = self._nets = self._weighed = None  # (see `chain`, `prefixes`, `regions`, `nets`, `weighed`)
         self._no_inputs = None                      # what a query without inputs reads on a translated PC (see `no_inputs`)
+        self.held = None                            # what an open scope keeps of its answers (:func:`~.queries.answers.held`)
         self.device = pc.params.device
         pc.free_activation_buffers()                # queries use buffers of their own
         self.constraint = constraint
@@ -163,7 +164,7 @@ class DFAExactBackend(Backend):
 
     def to(self, device) -> None:
         device = torch.device(device)
-        self._chain = self._prefixes = self._regions = self._nets = self._weighed = self._no_inputs = None
+        self._chain = self._prefixes = self._regions = self._nets = self._weighed = self._no_inputs = self.held = None
         user = self.pc if self.translation is None else self.translation.source              # (which has moved already)
         if device != self.device:
             analyze_structure(user).forget(self.device)
@@ -398,17 +399,20 @@ class DFAExactBackend(Backend):
                  precision: str = "fp32", storage: str = "auto",
                  external: Optional[ExternalInputs] = None) -> torch.Tensor:
         """
-        ``log p(C, e)`` for every sample (see :meth:`~pyjuice.constraints.ConstrainedCircuit.marginal`).
+        ``log p(C, e)`` for every sample (see :meth:`~pyjuice.constraints.ConstrainedCircuit.marginal`): by the kernels a decoder's session has for the circuit, made for this call (:func:`~.queries.answers.alone`: fp32,
+        whatever the ``precision``), else by the passes over its layers.
 
         :param precision: "fp32" (the default; fp32-level accuracy), "tf32", or "bf16" -- the CUDA fused sums' and
             the dense sums' live-column products on bfloat16 operands, every other product as at "tf32" -- for the sum
             layers' matrix products
         :param storage: "auto" (the default), "dense" or "compact" (see :meth:`conditional`; a marginal keeps inside
-            values only)
+            values only): one that is named is the passes'
         :param external: a decoder session's per-sample inputs (:meth:`external_inputs`)
         """
+        from .queries.answers import alone
         from .queries.marginal import marginal
-        return marginal(self, data, missing_mask, precision = precision, storage = storage, external = external)
+        out = alone(self, data, missing_mask, None, precision, storage) if external is None else None
+        return marginal(self, data, missing_mask, precision = precision, storage = storage, external = external) if out is None else out[0][:, None]
 
     def conditional(self, data: torch.Tensor, missing_mask: Optional[torch.Tensor] = None,
                     targets: Optional[torch.Tensor] = None, return_log_marginal: bool = False,
@@ -416,7 +420,7 @@ class DFAExactBackend(Backend):
                     external: Optional[ExternalInputs] = None):
         """
         ``log p(x_t = v | e, C)`` for every target, of every token or of the ``candidates`` (see
-        :meth:`~pyjuice.constraints.ConstrainedCircuit.conditional`).
+        :meth:`~pyjuice.constraints.ConstrainedCircuit.conditional`); who answers: as :meth:`marginal`'s.
 
         :param precision: "bf16" (the default, unlike :meth:`marginal`'s: the conditionals as accurate as at "tf32",
             the bf16 error cancelling in their normalization), "fp32" (fp32-level accuracy) or "tf32" (see
@@ -426,10 +430,14 @@ class DFAExactBackend(Backend):
         :param storage: "auto" (the default), "dense" or "compact": keep the per-sample values of every pair of
             automaton states, or under evidence only of each sample's live ones (far less memory when the evidence pins
             the automaton down, as a decoded prefix does; more where it joins few of them); "auto" picks the one whose
-            buffers are smaller, per query
+            buffers are smaller, per query. One that is named is the passes'
         :param external: a decoder session's per-sample inputs (:meth:`external_inputs`)
         """
+        from .queries.answers import alone
         from .queries.conditional import conditional
+        out = alone(self, data, missing_mask, missing_mask if targets is None else targets, precision, storage, candidates, return_log_marginal) if external is None and missing_mask is not None else None
+        if out is not None:
+            return (out[1], out[0]) if return_log_marginal else out[1]
         return conditional(self, data, missing_mask, targets, precision = precision,
                            return_log_marginal = return_log_marginal, candidates = candidates, storage = storage,
                            external = external)
