@@ -954,6 +954,30 @@ def test_what_a_table_to_come_does_in_so_many_tokens(part):
     assert some > 20
 
 
+@pytest.mark.parametrize("part", range(4))
+def test_strings_from_any_state_of_a_table_to_come(part, monkeypatch):
+    """The layout of the strings from any state on, where the most that may be read is what the automaton has: however many tokens lead to the last of its states, it is made, and is the written table's."""
+    rng, some = random.Random(20 + part), 0
+    for _ in range(12):
+        moves, row_at, row_len, first_at, first_moves, copies, K, T, C, pad = random_chains(rng)
+        order = token_lift._sparse_order(moves, row_at, row_len, first_at, first_moves, copies, K, T, C, pad)
+        accept = torch.tensor([rng.random() < 0.3 for _ in range(order.size)])
+        accept[np.flatnonzero(order == K)] = False                      # (the dead state's)
+        table = token_lift.TableToCome(moves, row_at, row_len, copies, order, first_moves, K, pad, T, C)
+        dense = token_lift.TableToCome(moves, row_at, row_len, copies, order, first_moves, K, pad, T, C).dense()
+        late, eager = (jc.DFA._of_classes(C, torch.arange(C), t, 0, accept) for t in (table, dense))
+        ends = copies.row_of + copies.u
+        monkeypatch.setattr(layout, "ANYWHERE", max(dense.numel(), int(row_len.sum()) + int(((copies.row_at[ends] - copies.row_at[copies.row_of]) * copies.extra).sum())))
+        for n in (1, 3):
+            a, b = (layout.build_layout(dfa, n, "cpu", anywhere = True) for dfa in (late, eager))
+            assert a is not None and b is not None and a.anywhere and b.anywhere and torch.equal(a.width, b.width)
+            if a.satisfiable:
+                assert torch.equal(a.state_id, b.state_id) and all(torch.equal(x, y) for x, y in zip(a.moves, b.moves))
+                some += 1
+        assert table.made is None
+    assert some > 12
+
+
 def test_a_token_past_every_copy():
     """A move on from any copy past the last, into the window, none staying among the copies (short chains so far leave out more copies than that). By hand: two copies
     of one state, a move three on; what would be a copy before the first is the padding's state, here with a place and a row of its own."""

@@ -1197,8 +1197,8 @@ def _sparse_table_parallel(moves, row_at, row_len, copies, order, place, K, pad,
 
 
 @njit(cache = True)
-def _reached_rows(moves, row_at, row_len, copies, order, place, K, pad, initial, n, most):
-    """:func:`~.dfa.reached_moves` of a table to come (``place``: :func:`_places`), its states numbered as it stands: nothing after more than ``most`` moves, or as soon as it looks like twice as many (every
+def _reached_rows(moves, row_at, row_len, copies, order, place, K, pad, initial, n, most, ahead):
+    """:func:`~.dfa.reached_moves` of a table to come (``place``: :func:`_places`), its states numbered as it stands: nothing after more than ``most`` moves, or (``ahead``) as soon as it looks like twice as many (every
     token yet to come leading on as the last one did)."""
     number, mask = np.full(order.size, -1, dtype = np.int32), (np.int64(1) << 32) - 1
     states, ptr = np.empty(order.size, dtype = np.int32), np.zeros(order.size + 1, dtype = np.int64)
@@ -1209,7 +1209,7 @@ def _reached_rows(moves, row_at, row_len, copies, order, place, K, pad, initial,
         end = R
         if done == end:
             break
-        if total + (n - t) * (total - before) > 2 * most:
+        if ahead and total + (n - t) * (total - before) > 2 * most:
             return states[:0].copy(), ptr[:1].copy(), classes[:0].copy(), to[:0].copy()
         before = total
         for i in range(done, end):
@@ -1340,7 +1340,9 @@ class TableToCome:
     def reached(self, initial: int, n: int, most: int) -> tuple:
         """What it does in ``n`` tokens, on the host, without the table (:func:`~.dfa.reached_moves`)."""
         moves, row_at, row_len, copies, order, _, K, pad, T = self.parts
-        return _reached_rows(moves, row_at, row_len, copies, order, _places(order, T), K, pad, initial, n, most)
+        ends = copies.row_of + copies.u
+        all_of_them = int(row_len.sum()) + int(((copies.row_at[ends] - copies.row_at[copies.row_of]) * copies.extra).sum())             # (or more: of states that no text leads to too)
+        return _reached_rows(moves, row_at, row_len, copies, order, _places(order, T), K, pad, initial, n, most, all_of_them > most)
 
     def states_after(self, token_class: np.ndarray, tokens: np.ndarray, first: np.ndarray, last: np.ndarray, states: np.ndarray) -> int:
         """:func:`~.dfa.states_after`, without the table."""
