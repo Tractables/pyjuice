@@ -1351,6 +1351,14 @@ class TableToCome:
             self.places = _places(order, T)
         return _states_after(moves, row_at, row_len, copies, order, self.places, K, pad, token_class, tokens, first, last, states)
 
+    def by_rows(self) -> tuple:
+        """``(arrays, K, pad)``: what a state's row is written out of (``StateRows`` of the constraints' ``kernels/c/reached.cuh``, which reads them where they are)."""
+        moves, row_at, row_len, copies, order, _, K, pad, T = self.parts
+        if self.places is None:
+            self.places = _places(order, T)
+        o = copies
+        return [torch.from_numpy(a) for a in (moves, row_at, row_len, order, self.places, o.first, o.u, o.extra, o.row_of, o.row_at, o.window_at, o.cls, o.g, o.v, o.window)], K, pad
+
     def _places_on(self, device) -> torch.Tensor:
         """Every state's place, the padding's state's being the padding's, -1 for a state of none."""
         order, K, pad, T = self.parts[4], self.parts[6], self.parts[7], self.parts[8]

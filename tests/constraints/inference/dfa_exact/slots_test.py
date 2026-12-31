@@ -16,6 +16,12 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason = "the ker
 KINDS = ["plain", "rank", "prior", "terms"]
 
 
+@pytest.fixture(autouse = True)
+def _all_of_the_automaton(monkeypatch):
+    """The kernels are told of all of it, however few of its columns a session's slots lead to: of few, they answer whatever is asked (``chain_test.py``)."""
+    monkeypatch.setattr(chains, "COLUMNS", 0)
+
+
 @pytest.fixture
 def passes(monkeypatch):
     """The questions that the layers' passes answer, so many."""
@@ -81,7 +87,7 @@ def test_any_question(seed, states, passes):
             missing = missing ^ some if k % 3 else torch.rand(B, n, generator = g).to(DEV) >= pick([0.2, 0.5, 0.8])
             missing[0, 0], missing[0, 1:2] = True, n < 2
             compare(d, chain, dfa, given, ids, x, missing, missing if k % 2 else missing & (torch.rand(B, n, generator = g).to(DEV) < 0.6), V, g)
-        if cc.backend.chain.wide and n > 1:
+        if n > 1:
             assert not passes and by(d) == ("few" if int(cc.backend.width_per_boundary[:-1].max()) <= slots.COLUMNS else "wide")
 
 

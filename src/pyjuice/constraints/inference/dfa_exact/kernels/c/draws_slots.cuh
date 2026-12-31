@@ -19,9 +19,9 @@
 namespace {
 
 struct DrawArgs {
-    ChainArgs c; const float* over; const float* own; const u16* book; const int* names;                                                    // `over` with nothing observed (F's), and under the rows' own evidence (below's)
+    ChainArgs c; const float* over; const float* own; const u16* book; const u16* told; const int* names;                                                    // `over` with nothing observed (F's), and under the rows' own evidence (below's)
     const int4* rows;                                                    // [rows]: the level a string starts at, the last one that something is wanted at (-1: nothing is, or no string goes on), the column there, the last level that something is observed at
-    const int* what;                                                     // [rows][levels + 2]: the class of a level's token; -1: it is missing; -2: the level has no variable
+    const int* what;                                                     // [rows][levels + 2]: the number of the class of a level's token among the slots'; -1: it is missing; -2: the level has no variable
     const int* x;                                                        // [rows][variables]: a token, -1: missing, -2: to be drawn
     int2* picked; long long* out;                                        // [strings][variables]: {the state | the variable's live move, or set, << 8 (-1: none), log2 of the move's mass there}; the strings
     unsigned long long key; long long mask; int strings, each, warps;    // what stands for a missing token; how many strings a row; warps a CTA
@@ -58,7 +58,7 @@ template <bool WIDE> struct Walk : Racing<1, 2, 1> {
         if constexpr (WIDE) {
             const long first = (A.marks ? (long)r.first : (A.sF ? b * A.marked : 0) + r.word) * 64;
             a.columns = A.columns + (long)var * (A.cols + 1); a.below = A.F + first; a.over = S.over + first; a.marks = A.marks ? A.mark(b, r.word) : nullptr;
-        } else { const bool own = l <= seen; const long first = ((own || A.sF ? b * A.NL : 0) + l) * A.cols * 64; a.next = A.nxt + (long)var * A.cols * A.s.C + max(r.what, 0); a.below = (own ? A.below : A.F) + first; a.over = (own ? S.own : S.over) + first; }
+        } else { const bool own = l <= seen; const long first = ((own || A.sF ? b * A.NL : 0) + l) * A.cols * 64; a.next = A.nxt + A.list(b, var) * A.s.W * A.kinds + max(r.what, 0); a.below = (own ? A.below : A.F) + first; a.over = (own ? S.own : S.over) + first; }
         return a;
     }
     // a column's number among those that have a row (-1: it has none)
@@ -138,7 +138,7 @@ template <bool WIDE> struct Walk : Racing<1, 2, 1> {
             // what every next state weighs with all that follows; the state's weights; the column's first moves, or where a token leads
             const bool open = a.what == -1; if (!open) many = 1;
             const float2 x = two_at(a.over + 64l * here, lane), d = two_at(a.D + 64l * i, lane); Words w = words(a, first, many); int to = q;
-            if constexpr (!WIDE) { const int c = get(a.next + (long)q * A.s.C); to = a.what >= 0 ? max(c, 0) : q; }              // (a wide automaton's evidence ends before)
+            if constexpr (!WIDE) { const int c = get(a.next + (long)q * A.kinds); to = a.what >= 0 ? max(c, 0) : q; }              // (a wide automaton's evidence ends before)
             fence();
             const Raw later = raw(l + 2); const At next = at(soon, l + 1, seen_at); const bool under = l + 1 < A.NL; const int2* const marks = under ? next.marks : nullptr;
             const uint4 r = philox4(S.key, (unsigned)s, (unsigned)l << 8 | (unsigned)lane, 0u); const float hurry = hurry_of(r.x), uniform = uniform_of(r.y);
@@ -176,7 +176,7 @@ template <bool WIDE> struct Walk : Racing<1, 2, 1> {
 // One of the slots of string i's variable t, by what WALK has picked for it; its token. sN, sB: [33], [32] of a warp
 template <bool TURNED> __device__ __forceinline__ void slot(const DrawArgs& S, int i, int t, int2 got, int lane, int* sN, int* sB) {
     const ChainArgs& A = S.c; const Shape& s = A.s; const long b = i / S.each, list = A.list(b, t), at = A.table(b, t);
-    const int z = got.x & 255, move = got.x >> 8; const Book m(S.book + list * s.book(), s); const int e0 = __ldg(m.mp + move), e1 = __ldg(m.mp + move + 1);
+    const int z = got.x & 255, move = got.x >> 8; const Book m(S.book + list * s.book(), S.told + list * s.told(), s); const int e0 = __ldg(m.mp + move), e1 = __ldg(m.mp + move + 1);
     const float all = __int_as_float(got.y) + __ldg(A.Z + at * 64 + z);  // log2 of what the move's slots weigh together
     const float* const L = TURNED ? S.turned + (((S.apart ? b * s.nv : 0) + t) * 64 + z) * s.K : A.L + at * s.K * 64 + z; float total = 0.f, hurry = 0.f; int mine = -1;
 #pragma unroll 1
@@ -233,7 +233,7 @@ template <bool WIDE> __global__ void __launch_bounds__(NT) ch_draw_kernel(const 
 struct SlotArgs { DrawArgs d; int first, many, warps; };                 // the variables from `first` on; warps a CTA
 __global__ void __launch_bounds__(NT) ch_turn_kernel(const SlotArgs P) {                                                      // CTA (64 slots, variable, row)
     const DrawArgs& S = P.d; const ChainArgs& A = S.c; const Shape& s = A.s; const int tid = threadIdx.x, t = P.first + blockIdx.y, i0 = 4 * (tid & 15), p0 = 64 * blockIdx.x + 4 * (tid >> 4); const long b = blockIdx.z;
-    const u16* const so = Book(S.book + A.list(b, t) * s.book(), s).so + p0; const float* const L = A.L + A.table(b, t) * s.K * 64 + i0; float* const to = S.turned + (((S.apart ? b * s.nv : 0) + t) * 64 + i0) * s.K + p0;
+    const u16* const so = S.book + A.list(b, t) * s.book() + 2 + p0; const float* const L = A.L + A.table(b, t) * s.K * 64 + i0; float* const to = S.turned + (((S.apart ? b * s.nv : 0) + t) * 64 + i0) * s.K + p0;
     int k[4]; float4 x[4];
 #pragma unroll
     for (int j = 0; j < 4; j++) k[j] = __ldg(so + j);

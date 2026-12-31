@@ -16,7 +16,7 @@ import pyjuice.nodes.distributions as dists
 from pyjuice.constraints.decoder import EXTERNAL_INPUTS, _Texts
 from pyjuice.constraints.inference.dfa_exact.backend import DFAExactBackend
 from pyjuice.constraints.inference.dfa_exact.kernels.c import get_chain_module
-from pyjuice.constraints.inference.dfa_exact.queries import prefix
+from pyjuice.constraints.inference.dfa_exact.queries import chain as chains, prefix
 
 from .blockscale_test import CHILD_GATES, NODE_GATES, make_gates
 from .chain_test import Chain, random_automaton, some_slots, truth
@@ -44,6 +44,8 @@ def _kernels_of_the_kind(request, monkeypatch):
     """The sizes that say which kernels answer, as a test's ``what`` has them."""
     what = getattr(request.node, "callspec", None)
     what = "" if what is None else what.params.get("what", "")
+    if "many columns" in what and what.startswith("slots"):
+        monkeypatch.setattr(chains, "COLUMNS", 0)
     if "many columns" in what and not what.startswith("slots"):
         for name, value in (("NARROW", 0), ("LIGHT", 1 << 20), ("ALONE", 0)):
             monkeypatch.setattr(prefix, name, value)

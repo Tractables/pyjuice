@@ -244,7 +244,8 @@ class DFAExactDecoder(Decoder):
         self._scope_held.busy, self._scope_held = False, None
 
     # Rows that go on from a text (`history`): at the states after it, by the kernels that are told where a row begins, of the backend of strings from any state (`DFAExactBackend.anywhere`), this session's from the
-    # first text on; what these do not take, and on every other circuit, by a session a state (`Elsewhere`)
+    # first text on. (A chain over a sample's slots, `chain.Session`, needs that backend's tables only where the slots lead to many states: under an automaton too large for them it answers the others all the same.) What
+    # these do not take, and on every other circuit, by a session a state (`Elsewhere`)
 
     def _backend_for(self, history: bool):
         return self.cc.backend.anywhere or self.cc.backend if history else self.cc.backend
@@ -257,12 +258,12 @@ class DFAExactDecoder(Decoder):
         self._place = backend
 
     def _elsewhere(self, query: str, data: torch.Tensor, missing: torch.Tensor, *args, **options):
-        states = self._history.states
-        if self._place.layout.anywhere:
+        states, anywhere = self._history.states, self._place.layout.anywhere
+        if anywhere or self._place.chain is not None:
             out = self._from_anywhere(query, states, data, missing, *args, **options)
             if out is not None:
                 return out
-        elif (states == self.cc.backend.automaton.initial).all():
+        if not anywhere and (states == self.cc.backend.automaton.initial).all():
             return getattr(self, query)(data, missing, *args, **options)
         if self._after_text is None:
             self._after_text = Elsewhere(self)
@@ -275,6 +276,8 @@ class DFAExactDecoder(Decoder):
         chained = external if isinstance(external, chain.Session) else None if external is not None or be.chain is None else be.chain.plain()
         if chained is not None:
             chained.begin_at(states)
+        elif not be.layout.anywhere:
+            return None
         else:
             self._answers.begins = states
         if query == "_marginal":
@@ -324,7 +327,10 @@ class DFAExactDecoder(Decoder):
         """The session of a query under ``external`` whose circuit and automaton are a chain over slots (:mod:`.chain`), whose kernels keep what they need of it themselves; or None."""
         if external is None and self.cc.backend.chain is not None:
             external = self.cc.backend.chain.plain()
-        return external if isinstance(external, chain.Session) else None
+        if not isinstance(external, chain.Session):
+            return None
+        external.begin_at(None)                                         # (after no text)
+        return external
 
     def _for_the_layers(self, session):
         """A chain's ``session`` as the passes over the layers take it: at their first question they read the caller's tensors, where they are."""
@@ -401,7 +407,7 @@ class DFAExactDecoder(Decoder):
         be = self.cc.backend
         check(be, data, precision, storage)
         gates, wanted = getattr(external, "gates", None), missing if targets is None else missing & targets.cpu()
-        session = external if isinstance(external, chain.Session) else be.chain.plain() if external is None and be.chain is not None else None
+        session = self._chain(external)
         if session is not None:
             out = by_slots(session, data, missing, wanted, each, mask_id)
             if out is not None:

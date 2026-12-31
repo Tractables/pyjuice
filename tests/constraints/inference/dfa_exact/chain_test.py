@@ -382,15 +382,31 @@ def test_as_many_slots_as_the_kernels_take():
         assert_marginals(one, each[:, k], 2)
 
 
+@pytest.fixture(params = ["the part", "all of it"])
+def told(request, monkeypatch):
+    """What the kernels are told of an automaton: the part that a session's slots lead to, where that has few columns; or, as where it has not, all of it."""
+    if request.param == "all of it":
+        monkeypatch.setattr(chains, "COLUMNS", 0)
+    return request.param
+
+
+@pytest.fixture
+def all_of_it(monkeypatch):
+    """... that."""
+    monkeypatch.setattr(chains, "COLUMNS", 0)
+
+
 def test_many_columns():
-    """An automaton as wide as fits a block of the device, every column with many next ones, and one state wider."""
+    """An automaton as wide as fits a block of the device, every column with many next ones that all differ, and one state wider; and automata whose columns a string's end does not tell apart, or in two."""
     chain, B = Chain([8] * 5, [True] * 5, 20, ["prior"] * 5, ["terms"] * 5), 2
-    given, most = chain.tensors(B), chains.COLUMNS
+    given, most, some = chain.tensors(B), chains.COLUMNS, (torch.rand(100, generator = torch.Generator().manual_seed(1)) < 0.6).nonzero()[:, 0].tolist()
     for S in (most, most + 1):
-        for step, accept in ((1, 1), (5, 2)):                                                           # (token v leads v states on, or further)
-            c = jc.DFA(20, torch.arange(20), (torch.arange(S)[:, None] * step + torch.arange(20)[None] + step // 5) % S, 0, list(range(0, S, accept)))
+        for step, accept, columns in ((1, range(S), 1), (5, range(0, S, 2), 2 if S % 2 == 0 else S // 5), (1, [q for q in some if q < S], S if S <= most else -1)):        # (token v leads v states on, or further)
+            c = jc.DFA(20, torch.arange(20), (torch.arange(S)[:, None] * step + torch.arange(20)[None] + step // 5) % S, 0, list(accept))
             cc = jc.compile(c, chain.pc)
-            assert cc.backend.chain.wide == (cc.backend.max_width > most)
+            with opened(cc, sum_external_params = given) as d:
+                d.marginal(torch.zeros(B, 5, dtype = torch.long), torch.ones(5, dtype = torch.bool))
+                assert d._external.made.columns == columns
             for share in (0.0, 0.3, 0.7):
                 x, missing = evidence(chain, c, None, B, 20, S, share)
                 total, want = truth(chain, given, c, None, x, missing, missing, 20)
@@ -410,7 +426,7 @@ def reached(request):
 
 
 @pytest.mark.parametrize("seed", range(12))
-def test_a_wide_automaton(seed, reached, monkeypatch):
+def test_a_wide_automaton(seed, reached, all_of_it, monkeypatch):
     """More states at a position than a block of the device takes: what decoding asks a level a launch, other questions by the
     layers' passes (or by sweeps: ``slots_test.py``), in one session, in any order -- the exact answers."""
     g = torch.Generator().manual_seed(seed)
@@ -424,7 +440,7 @@ def test_a_wide_automaton(seed, reached, monkeypatch):
     dfa = random_automaton(V, pick([150, 250, 400]), V, seed, dead = 0.02 if many else pick([0.1, 0.4]), initial = seed % 4 * 9)
     ids = None if own == 0 else some_slots(chain, B if own == 2 else 1, V, seed)
     given, cc = chain.tensors(1 if seed % 4 == 3 else B, seed), jc.compile(dfa, chain.pc)
-    assert max(cc.backend.width_per_boundary.tolist()[:-1]) > chains.COLUMNS and cc.backend.chain is not None and cc.backend.chain.wide
+    assert max(cc.backend.width_per_boundary.tolist()[:-1]) > 64 and cc.backend.chain is not None
     x, _ = evidence(chain, dfa, ids, B, V, seed)
     if seed % 2:
         x[1, 0] = (x[1, 0] + 1) % V                                                                     # (whatever: maybe of no string)
@@ -468,12 +484,12 @@ def test_a_wide_automaton(seed, reached, monkeypatch):
 
 
 @pytest.mark.parametrize("states, dead", [(20, 0.4), (150, 0.95)])
-def test_hundreds_of_classes(states, dead, reached):
+def test_hundreds_of_classes(states, dead, reached, told):
     """Most tokens a class of their own, under an automaton of few columns and of many."""
     chain = Chain([8] * 3, [True] * 3, 600, ["prior"] * 3, ["rank"] * 3, seed = 4)
     dfa = random_automaton(600, states, 600, 4, dead = dead)
     cc = jc.compile(dfa, chain.pc)
-    assert cc.backend.automaton.num_classes > 256 and cc.backend.chain.wide == (states > 64)
+    assert cc.backend.automaton.num_classes > 256
     given, (x, _) = chain.tensors(2, 4), evidence(chain, dfa, None, 2, 600, 4)
     for p in range(3):
         missing = (torch.arange(3, device = DEV) >= p).expand(2, 3)
@@ -486,7 +502,7 @@ def test_hundreds_of_classes(states, dead, reached):
 
 @pytest.mark.parametrize("states, classes, B", [(9000, 40, 2), (3000, 700, 3), (300, 30, 70)])
 @pytest.mark.parametrize("own", [True, False])
-def test_the_columns_that_the_slots_lead_to(states, classes, B, own):
+def test_the_columns_that_the_slots_lead_to(states, classes, B, own, all_of_it):
     """Thousands of columns; hundreds of moves from one, or thousands of columns that lead to the same few; more samples than blocks of the device at a boundary. Rows of the columns alone that a sample's
     slots lead to, or of every one: the same bits, for a session's first question and later ones, on along the string, back from it, and along another."""
     V, module = 900, get_chain_module()
@@ -499,7 +515,7 @@ def test_the_columns_that_the_slots_lead_to(states, classes, B, own):
     dfa = jc.DFA(V, torch.randint(0, classes, (V,), generator = g), delta, 0, list(range(states)))
     ids, given = some_slots(chain, B if own else 1, V, states), chain.tensors(B, 5)
     cc = jc.compile(dfa, chain.pc)
-    assert cc.backend.chain.wide and cc.backend.width_per_boundary.max() > (4000 if states > 5000 else 200)
+    assert cc.backend.width_per_boundary.max() > (4000 if states > 5000 else 200)
     x, _ = evidence(chain, dfa, ids, B, V, 1)
     y = torch.where(torch.rand(x.shape, device = DEV) < 0.3, torch.randint(0, V, x.shape, device = DEV), x)  # (another, partly of no slot)
     starts = [[0, 1, 2, 3], [2, 3, 1, 0], [3, 0]]
@@ -536,23 +552,26 @@ def test_the_columns_that_the_slots_lead_to(states, classes, B, own):
     assert held[False] == [int(cc.backend.width_per_boundary[:4].sum()) * B] * len(held[False]) and held[True][0] == rows < held[False][0]
 
 
-def test_a_wide_automaton_and_the_memory(monkeypatch):
+def test_a_wide_automaton_and_the_memory(all_of_it, monkeypatch):
     """What stands under the latents, of the columns of a wide automaton that a sample's slots lead to, may take a share of the device's memory, did they lead to all: a batch it is not enough for is the
     layers' passes'."""
     chain = Chain([8] * 3, [True] * 3, 20, ["prior"] * 3, ["rank"] * 3, seed = 3)
     dfa = random_automaton(20, 200, 20, 3, dead = 0.1)
     size = 4 * 64 * sum(jc.compile(dfa, chain.pc).backend.width_per_boundary.tolist()[:-1])
     monkeypatch.setattr(chains, "SHARE", 2.5 * size / torch.cuda.get_device_properties(DEV).total_memory)
-    cc = jc.compile(dfa, chain.pc)
-    assert cc.backend.chain.wide and cc.backend.chain.most_batch == 2
+    cc, passes, real = jc.compile(dfa, chain.pc), [], chains.Session.general
+    monkeypatch.setattr(slots, "ENABLED", False)
+    monkeypatch.setattr(chains.Session, "general", lambda session: passes.append(1) or real(session))
+    assert cc.backend.chain.widened() and cc.backend.chain.most_batch == 2
     for B in (1, 2, 3):
         given, x = chain.tensors(B, B), torch.zeros(B, 3, dtype = torch.long, device = DEV)
         missing = torch.ones(B, 3, dtype = torch.bool, device = DEV)
         targets = missing & (torch.arange(3, device = DEV) == 0)
         total, want = truth(chain, given, dfa, None, x, missing, targets, 20)
         with opened(cc, precision = "fp32", sum_external_params = given) as d:
-            assert isinstance(d._external, chains.Session) == (B <= 2)
+            assert isinstance(d._external, chains.Session)
             assert_conditionals(d.conditional(x, missing, targets = targets), want, total)
+            assert len(passes) == (B > 2)
 
 
 @pytest.mark.parametrize("on_host", [True, False])
@@ -927,17 +946,16 @@ def let_go_of_nans():
 
 @pytest.mark.parametrize("states", [9, 90], ids = ["few columns", "many columns"])
 @pytest.mark.parametrize("seed", range(3))
-def test_a_token_that_no_slot_has(seed, states):
+def test_a_token_that_no_slot_has(seed, states, told):
     """Observed behind positions with nothing observed, after a question about nothing observed: p is 0, whatever the memory held where nothing was written, the columns that no slot leads to."""
-    V, R, g, many = 12, 24, torch.Generator().manual_seed(seed), states > 64
+    V, R, g, many, few = 12, 24, torch.Generator().manual_seed(seed), states > 64, told == "the part"
     dfa, chain = random_automaton(V, states, 10 if many else 6, 300 + seed, dead = 0.05 if many else 0.15), Chain([8, 8, 8, 8], [True] * 4, 8, ["rank"] * 4, ["rank"] * 4, seed = seed)
     cc, ids = jc.compile(dfa, chain.pc), some_slots(chain, R, V, seed)
-    assert cc.backend.chain.wide == many
     lacks = lambda b, t: next(v for v in torch.randperm(V, generator = g).tolist() if v not in ids[b, t].tolist())
     let_go_of_nans()
     with opened(cc, sum_external_params = chain.tensors(R, seed), soft_evidence_cat_ids = ids, precision = "fp32") as d:
         d.marginal(torch.zeros(R, 4, dtype = torch.long), torch.ones(4, dtype = torch.bool))
-        for t in (0, 0, 0) if many else (0, 1, 2, 3, 1, 2):                 # (what kernels for many columns answer has nothing missing before it)
+        for t in (0, 1, 2, 3, 1, 2) if few and not many else (0, 0, 0):     # (what kernels for many columns answer has nothing missing before it)
             missing, x = torch.arange(4) != t, torch.zeros(R, 4, dtype = torch.long)
             x[:, t] = torch.tensor([lacks(b, t) for b in range(R)])
             let_go_of_nans()

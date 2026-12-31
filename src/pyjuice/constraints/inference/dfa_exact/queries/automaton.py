@@ -254,49 +254,6 @@ def next_columns(after, states, place, width, W):
 
 
 @njit(cache = True)
-def moves_by_column(first, kinds, to, place, states, width, W, C):
-    """
-    An automaton of at most 128 columns at any boundary, as a table: ``(nxt int8 [n, W, C], fmove int32, cptr int32 [moves + 1], clist int32, eoff int32 [n + 1, 2], fcol int32 [n, W + 1])`` -- the next
-    column of every one after a class (-1: none); its MOVES, the pairs of a column and a next one that some class leads along, by variable, column, then next column: ``fmove`` both (``column << 8 |
-    next``), ``cptr`` where the classes of each begin in ``clist``, in order; a variable's first move and the first of its classes, ``eoff``; a column's first among its variable's, ``fcol``.
-    """
-    n, total = states.shape[0] - 1, 0
-    for t in range(n):
-        for q in range(width[t]):
-            total += first[states[t, q] + 1] - first[states[t, q]]
-    nxt, eoff, fcol = np.full((n, W, C), -1, dtype = np.int8), np.zeros((n + 1, 2), dtype = np.int32), np.zeros((n, W + 1), dtype = np.int32)
-    fmove, cptr, clist, many = np.empty(total, dtype = np.int32), np.zeros(total + 1, dtype = np.int32), np.empty(total, dtype = np.int32), np.zeros(W + 1, dtype = np.int64)
-    moves, listed = 0, 0
-    for t in range(n):
-        for q in range(W):
-            fcol[t, q] = moves - eoff[t, 0]
-            if q >= width[t]:
-                continue
-            begin, end = first[states[t, q]], first[states[t, q] + 1]
-            many[:] = 0
-            for e in range(begin, end):
-                s = place[t + 1, to[e]]
-                if s >= 0:
-                    nxt[t, q, kinds[e]] = s
-                    many[s + 1] += 1
-            for s in range(W):                                          # (the classes that lead to a column: from many[s] on)
-                if many[s + 1]:
-                    fmove[moves] = q << 8 | s
-                    moves += 1
-                    cptr[moves] = cptr[moves - 1] + many[s + 1]
-                many[s + 1] += many[s]
-            for e in range(begin, end):
-                s = place[t + 1, to[e]]
-                if s >= 0:
-                    clist[listed + many[s]] = kinds[e]
-                    many[s] += 1
-            listed = cptr[moves]
-        fcol[t, W] = moves - eoff[t, 0]
-        eoff[t + 1, 0], eoff[t + 1, 1] = moves, listed
-    return nxt, fmove[:moves].copy(), cptr[:moves + 1].copy(), clist[:listed].copy(), eoff, fcol
-
-
-@njit(cache = True)
 def class_lists(begin, members, sign, signs, item):
     """``(ptr int32 [sets + signs + 1], items int32)``: the classes of the sets, then of the signs, in order, each as the kernels read its mass (``item``)."""
     sets, C = begin.size - 1, sign.size

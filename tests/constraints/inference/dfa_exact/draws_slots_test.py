@@ -12,7 +12,7 @@ from pyjuice.constraints.inference.dfa_exact.kernels.c import get_chain_module
 from pyjuice.constraints.inference.dfa_exact.queries import chain as chains
 
 from .conftest import opened
-from .chain_test import DEV, Chain, joint, random_automaton, reached, some_slots                          # noqa: F401 (reached: a fixture)
+from .chain_test import DEV, Chain, all_of_it, joint, random_automaton, reached, some_slots, told         # noqa: F401 (some are fixtures)
 from .sample_test import as_likely_as, every_string, frequencies
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason = "the kernels run on a GPU")
@@ -118,7 +118,7 @@ def test_every_string(seed, weights):
     ids = None if own == 0 else some_slots(chain, B if own == 2 else 1, V, seed)
     given = chain.tensors(1 if seed % 4 == 3 else B, seed, which = (lambda k: k % 3 != 1) if seed % 5 == 4 else (lambda k: True))
     cc, exact = satisfiable(lambda k: random_automaton(V, 2 + seed % 7, 2 + seed % 4, 100 * seed + k, dead = 0.2), chain, V, given, ids, B)
-    assert cc.backend.chain is not None and not cc.backend.chain.wide
+    assert cc.backend.chain is not None
     x, g = exact.some(seed), torch.Generator().manual_seed(seed)
     with opened(cc, precision = "fp32", **inputs(given, ids)) as d:
         assert isinstance(d._external, chains.Session)
@@ -144,14 +144,14 @@ def test_the_parameters_alone(seed, weights):
 
 
 @pytest.mark.parametrize("seed", range(8))
-def test_a_wide_automaton(seed, reached, weights):                                                               # noqa: F811
+def test_a_wide_automaton(seed, reached, weights, told):                                                         # noqa: F811
     """More states at a position than a block of the device takes, after prefixes of any length, every sample's its own."""
     pick, kinds, B, S, own = picker(seed), ["plain", "rank", "prior", "terms"], 3, 20000, seed % 3
     chain = Chain([pick([4, 8, 12, 32]) for _ in range(4)], [True] * 4, 12, [pick(kinds) for _ in range(4)], [pick(kinds[1:]) for _ in range(4)], seed = seed, tied = pick([True, False]))
     n, V = chain.n, chain.K if own == 0 else chain.K + 2
     ids, given = None if own == 0 else some_slots(chain, B if own == 2 else 1, V, seed), chain.tensors(1 if seed % 4 == 3 else B, seed)
     cc, exact = satisfiable(lambda k: random_automaton(V, 1200, V, 100 * seed + k, dead = 0.1), chain, V, given, ids, B)
-    assert max(cc.backend.width_per_boundary.tolist()[:-1]) > chains.COLUMNS and cc.backend.chain.wide
+    assert max(cc.backend.width_per_boundary.tolist()[:-1]) > 64
     x = exact.some(seed)
     with opened(cc, precision = "fp32", **inputs(given, ids)) as d:
         for ends in ([0] * 3, [1] * 3, [0, 1, 2], [3, 2, 1], [0] * 3):
@@ -257,7 +257,7 @@ def test_many_slots(K, weights):
 
 
 @pytest.mark.parametrize("K, V, states", [(300, 300, 1511), (512, 700, 3001)])
-def test_columns_of_hundreds_of_moves(K, V, states, reached, weights):                                  # noqa: F811
+def test_columns_of_hundreds_of_moves(K, V, states, reached, weights, all_of_it):                       # noqa: F811
     """Under a wide automaton, more of them than a warp looks at at once: tokens as often as the conditional says, wherever the class of each leads."""
     chain, B, S = Chain([32, 8, 64], [True] * 3, K, ["prior", "rank", "terms"], ["terms", "rank", "rank"], seed = 12), 2, 60000
     ids, given = None if K == V else some_slots(chain, B, V, 6), chain.tensors(B, 6)
@@ -265,7 +265,6 @@ def test_columns_of_hundreds_of_moves(K, V, states, reached, weights):          
     delta = (7 * torch.arange(states)[:, None] + 5 * torch.arange(V)[None] + 1) % states                # (every class of a state's leads to another one)
     dfa = jc.DFA(V, torch.randperm(V, generator = g), delta, 0, (torch.rand(states, generator = g) < 0.6).nonzero()[:, 0].tolist())
     cc = jc.compile(dfa, chain.pc)
-    assert cc.backend.chain.wide
     with opened(cc, precision = "fp32", **inputs(given, ids)) as d:
         x = d.sample().cpu()
         for t in range(3):
