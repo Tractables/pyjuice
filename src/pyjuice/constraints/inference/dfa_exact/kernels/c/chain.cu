@@ -825,7 +825,7 @@ __global__ void __launch_bounds__(NM) ch_suffix_kernel(const ChainArgs A) {
                         a.add(y);
                     }
                 } else {
-                    const int c = t < 0 ? q : A.next(t, q, kind[t]);
+                    const int c = t < 0 ? q : s.K[t] < 0 ? -1 : A.next(t, q, kind[t]);                                                    // (a token without a slot leads to no column)
                     const float2 f = c >= 0 ? Y[c * 32 + lane] : two(NEG, NEG);
                     a.x.add(f.x + here.x); a.y.add(f.y + here.y);
                 }
@@ -1210,7 +1210,7 @@ template <bool WIDE> __global__ void __launch_bounds__(NM) ch_prefix_kernel(cons
         const int t = v.var, x = t >= 0 ? observed[t] : -1;
         const float2 here = x >= 0 ? token(A, b, t, s.K[t], lane).log() : two(0.f, 0.f);
         const Moves m(s, A.s, max(t, 0));
-        auto after = [&](int q) { return t < 0 ? q : A.next(t, q, kind[t]); };                                                          // the column past no token, or an observed one
+        auto after = [&](int q) { return t < 0 ? q : s.K[t] < 0 ? -1 : A.next(t, q, kind[t]); };                                      // the column past no token, or an observed one (without a slot: none, and what F says of it was not written)
         const float2* const T = A.move(b, v.move) + lane;
         if (l == last) {                                                 // p(evidence, constraint), here: the outsides times what is under them
             const float2* const f = A.under(b, l, seen);

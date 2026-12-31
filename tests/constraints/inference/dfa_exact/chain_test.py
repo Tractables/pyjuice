@@ -917,6 +917,33 @@ def test_what_is_wrong_is_named():
         assert d.marginal(x[:, :2]).shape == (B, 1)                                                      # (a prefix: the rest missing)
 
 
+def let_go_of_nans():
+    """Whatever is allocated next holds NaNs, as far as it is memory that was let go of."""
+    held = [torch.full((size * part // 2,), float("nan"), device = DEV) for size in (1 << k for k in range(7, 23)) for part in (2, 3) for _ in range(6)]
+    del held
+
+
+@pytest.mark.parametrize("states", [9, 90], ids = ["few columns", "many columns"])
+@pytest.mark.parametrize("seed", range(3))
+def test_a_token_that_no_slot_has(seed, states):
+    """Observed behind positions with nothing observed, after a question about nothing observed: p is 0, whatever the memory held where nothing was written, the columns that no slot leads to."""
+    V, R, g, many = 12, 24, torch.Generator().manual_seed(seed), states > 64
+    dfa, chain = random_automaton(V, states, 10 if many else 6, 300 + seed, dead = 0.05 if many else 0.15), Chain([8, 8, 8, 8], [True] * 4, 8, ["rank"] * 4, ["rank"] * 4, seed = seed)
+    cc, ids = jc.compile(dfa, chain.pc), some_slots(chain, R, V, seed)
+    assert cc.backend.chain.wide == many
+    lacks = lambda b, t: next(v for v in torch.randperm(V, generator = g).tolist() if v not in ids[b, t].tolist())
+    let_go_of_nans()
+    with cc.decoder(sum_external_params = chain.tensors(R, seed), soft_evidence_cat_ids = ids, precision = "fp32") as d:
+        d.marginal(torch.zeros(R, 4, dtype = torch.long), torch.ones(4, dtype = torch.bool))
+        for t in (0, 0, 0) if many else (0, 1, 2, 3, 1, 2):                 # (what kernels for many columns answer has nothing missing before it)
+            missing, x = torch.arange(4) != t, torch.zeros(R, 4, dtype = torch.long)
+            x[:, t] = torch.tensor([lacks(b, t) for b in range(R)])
+            let_go_of_nans()
+            assert torch.isneginf(d.marginal(x, missing)).all()
+            rows, whole = d.conditional(x, missing, targets = [int(missing.nonzero()[0])], return_log_marginal = True)
+            assert torch.isneginf(rows).all() and torch.isneginf(whole).all()
+
+
 def test_a_nan_stays_one():
     """A tensor that is not a number does not pass for a small score."""
     chain, B, V = Chain([8] * 3, [True] * 3, 8, ["prior"] * 3, ["terms"] * 3), 2, 8
