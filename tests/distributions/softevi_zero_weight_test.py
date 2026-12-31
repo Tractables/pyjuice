@@ -328,8 +328,8 @@ def test_draws(way, C, by):
     if by == "queries":
         x = juice.queries.sample(m.pc, num_samples = S, conditional = False, **given)
     else:
-        with juice.decoder(m.pc, **given) as decoder:
-            x = decoder.sample(torch.zeros(S, V, dtype = torch.long, device = DEV), missing_mask = torch.ones(S, V, dtype = torch.bool, device = DEV))
+        with juice.decoder(m.pc) as decoder:
+            x = decoder.sample(torch.zeros(S, V, dtype = torch.long, device = DEV), missing_mask = torch.ones(S, V, dtype = torch.bool, device = DEV), **given)
     p = torch.einsum("l,vlc->vc", m.theta / m.theta.sum(), torch.softmax(m.P.log() + weights[0][:, None, :], dim = 2))
     for v in range(V):
         _as_often(x[:, v], p[v])
@@ -380,8 +380,8 @@ def test_the_queries_agree_on_the_ways():
     for given in ways:
         answers.append((juice.queries.marginal(m.pc, x, missing_mask = missing, **given).view(-1),
                         juice.queries.conditional(m.pc, data = x, missing_mask = missing, target_vars = [0], **given)))
-        with juice.decoder(m.pc, **given) as decoder:
-            answers.append((decoder.marginal(x, missing_mask = missing).view(-1), decoder.conditional(x, missing_mask = missing, target_vars = [0])))
+        with juice.decoder(m.pc) as decoder:
+            answers.append((decoder.marginal(x, missing_mask = missing, **given).view(-1), decoder.conditional(target_vars = [0])))
     first_ll, first = answers[0]
     assert torch.isneginf(first_ll).nonzero().view(-1).tolist() == [1]
     assert (first[1] == 0).all() and torch.allclose(first.sum(2).view(-1)[[0, 2, 3, 4, 5]], torch.ones(5, device = DEV))

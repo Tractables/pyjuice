@@ -24,6 +24,8 @@ from pyjuice.parameterizations import BlockScale, LowRank, LowRankTerm
 from pyjuice.queries.decoder import paths
 from pyjuice.queries.decoder import session as S
 
+from .conftest import opened
+
 
 def _kernels():
     return torch.cuda.is_available() and torch.cuda.get_device_capability() >= (9, 0)
@@ -128,7 +130,7 @@ def test_conditionals_answer_as_the_queries(form, H, E, C, up, monkeypatch):
         x = torch.randint(0, C, (batch, V), device = DEV)
         for name, steps in _orders(V, up, rng).items():
             got = []
-            with juice.decoder(pc, **given) as decoder:
+            with opened(pc, **given) as decoder:
                 for seen, t in steps:
                     t = t if t is not None else next(v for v in range(V) if v not in seen)
                     miss = torch.ones(batch, V, dtype = torch.bool, device = DEV)
@@ -151,7 +153,7 @@ def test_the_default_precision_reads_the_factors_whole(form):
     given = _params(nodes, batch)
     same = dict(sum_external_params = {b: given["sum_external_params"][a] for a, b in zip(nodes, twins)})
     x = torch.randint(0, C, (batch, V), device = DEV)
-    with juice.decoder(pc, **given) as decoder:
+    with opened(pc, **given) as decoder:
         got = []
         for t in range(V):
             miss = torch.ones(batch, V, dtype = torch.bool, device = DEV)
@@ -172,7 +174,7 @@ def test_a_step_computes_what_it_changes(up, E):
     batch, gen = 3, torch.Generator(device = DEV).manual_seed(5)
     x = torch.randint(0, 5, (batch, V), device = DEV)
     down = list(range(V - 1, -1, -1)) if up else list(range(V))
-    with juice.decoder(pc, sum_external_params = {ns: _draw(ns, batch, gen) for ns in nodes}) as decoder:
+    with opened(pc, sum_external_params = {ns: _draw(ns, batch, gen) for ns in nodes}) as decoder:
         for k, t in enumerate(down):
             miss = torch.ones(batch, V, dtype = torch.bool, device = DEV)
             miss[:, down[:k]] = False
@@ -288,7 +290,7 @@ def test_probabilities_of_zero(E, up):
         ts[2][torch.rand(ts[2].shape, device = DEV, generator = gen) < 0.3] = -float("inf")
     x = torch.randint(0, C, (batch, V), device = DEV, generator = gen)
     down, got, lls = list(range(V - 1, -1, -1)) if up else list(range(V)), [], []
-    with juice.decoder(pc, sum_external_params = given) as decoder:
+    with opened(pc, sum_external_params = given) as decoder:
         for k, t in enumerate(down):
             miss = torch.ones(batch, V, dtype = torch.bool, device = DEV)
             miss[:, down[:k]] = False
@@ -385,7 +387,7 @@ def test_evidence_far_below_the_range_of_a_float(up):
             log_p = log_p + w.sum(-1).log()
             w = w / w.sum(-1, keepdim = True)
     assert float(log_p.max()) < -1000
-    with juice.decoder(pc, sum_external_params = given) as decoder:
+    with opened(pc, sum_external_params = given) as decoder:
         got = [decoder.conditional(x, missing_mask = miss, target_vars = [down[-1]])]
         decoder.reset()
         for k in range(V):
@@ -451,7 +453,7 @@ def _check_far_apart(pc, nodes, given, x, H, E, C, up, gaps, monkeypatch):
     B, count = x.size(0), _served(monkeypatch)
     tol = 3e-6 + 5e-8 * torch.tensor(gaps, dtype = torch.float64, device = DEV)
     every = {ns: tuple(t.expand(B, *t.shape[1:]) if t.size(0) == 1 else t for t in ts) for ns, ts in given.items()}
-    with juice.decoder(pc, sum_external_params = given) as decoder:
+    with opened(pc, sum_external_params = given) as decoder:
         for seen in ([], [0], [0, 1], [0, 1, 2, 3], [4], [4, 3], [4, 3, 2, 1], [0, 4], [1, 3]):
             miss = torch.ones(B, 5, dtype = torch.bool, device = DEV)
             miss[:, seen] = False
@@ -557,7 +559,7 @@ def test_one_sum_alone_far_under_its_best(by, E, up, monkeypatch):
     miss, count = torch.ones(B, 5, dtype = torch.bool, device = DEV), _served(monkeypatch)
     miss[:, [2] if E else [first, 2]] = False
     want = _exact(pc, nodes, given, x, miss, H, E, C, up)
-    with juice.decoder(pc, sum_external_params = given) as decoder:
+    with opened(pc, sum_external_params = given) as decoder:
         for t in torch.nonzero(miss[0])[:, 0].tolist():
             off = (decoder.conditional(x, missing_mask = miss, target_vars = [t])[:, 0].double() - want(t)).abs().amax(1)
             assert bool((off < 2e-5).all()), (t, off)
@@ -596,7 +598,7 @@ def test_parameters_changed_on_the_way(form, E, up, monkeypatch):
     now, calls = {ns: _draw(ns, batch, gen) for ns in nodes}, []
     x, miss = torch.randint(0, C, (batch, V), device = DEV, generator = gen), torch.ones(batch, V, dtype = torch.bool, device = DEV)
     down = list(range(V - 1, -1, -1)) if up else list(range(V))
-    with juice.decoder(pc, sum_external_params = dict(now)) as decoder:
+    with opened(pc, sum_external_params = dict(now)) as decoder:
         for k in range(40):
             if k % 3 == 0:                                       # (the first few observed, from the root down)
                 miss = torch.ones_like(miss)
@@ -617,7 +619,7 @@ def test_parameters_changed_on_the_way(form, E, up, monkeypatch):
 def _asks(pc, calls, monkeypatch, atol = 1e-5, options = None, **given):
     """Every call's answer the query's; how many the kernels took."""
     count, got = _served(monkeypatch), []
-    with juice.decoder(pc, **(options or {}), **given) as decoder:
+    with opened(pc, **(options or {}), **given) as decoder:
         for x, miss, targets in calls:
             got.append(decoder.conditional(x.clone(), missing_mask = miss, target_vars = targets))
     for (x, miss, targets), g in zip(calls, got):
@@ -714,7 +716,7 @@ def test_draws_are_the_exact_distribution(E, certain, whole, monkeypatch):
     random.seed(7)
     torch.manual_seed(7)
     seen = torch.zeros(C ** (2 if whole else 1), device = DEV)
-    with juice.decoder(pc, **given) as decoder:
+    with opened(pc, **given) as decoder:
         for _ in range(rounds):
             if whole:
                 s = decoder.sample(x, missing_mask = miss)
@@ -751,7 +753,7 @@ def test_a_whole_draw_leaves_the_evidence_as_it_was():
     x = torch.randint(0, C, (batch, V), device = DEV)
     miss = torch.ones(batch, V, dtype = torch.bool, device = DEV)
     miss[:, :2] = False
-    with juice.decoder(pc, **given) as decoder:
+    with opened(pc, **given) as decoder:
         decoder.conditional(x, missing_mask = miss, target_vars = [2])
         drawn = decoder.sample(x, missing_mask = miss)
         got = [decoder.conditional(x, missing_mask = miss, target_vars = [t], changed_vars = []) for t in (4, 2, 3)]

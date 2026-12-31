@@ -5,7 +5,6 @@ directions, prompts, scores far apart, impossible values, other structures, para
 launch; many beams; what the session answers after it, and what it refuses.
 """
 
-import importlib.util
 import itertools
 import math
 import os
@@ -18,15 +17,11 @@ import pyjuice as juice
 import pyjuice.nodes.distributions as dists
 from pyjuice.queries.decoder import StepFunction
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
-# (the path kernels' and the walk's tests' helpers: loaded by path, their tests not collected again here)
-_spec = importlib.util.spec_from_file_location("_walk_test_helpers", os.path.join(_HERE, "walk_test.py"))
-W = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(W)
-P = W.P
+from . import paths_test as P, walk_test as W
+from .conftest import opened
 
 pytestmark, DEV = P.pytestmark, P.DEV
-FUNCTION = os.path.join(_HERE, "beam_function.cuh")
+FUNCTION = os.path.join(os.path.dirname(os.path.abspath(__file__)), "beam_function.cuh")
 _LOW = -80.0                                                     # (log-probabilities under it: of values of probability 0, to a float)
 
 
@@ -92,7 +87,7 @@ def test_every_step_is_the_likeliest(form, H, E, C, certain, up):
         allowed = [None, torch.rand(C, device = DEV, generator = gen) < 0.8, [torch.rand(C, device = DEV, generator = gen) < 0.7 if t % 2 else None for t in order]][k % 3]
         if allowed is not None and C < 10:
             allowed = None
-        with juice.decoder(pc, sum_external_params = given or None) as decoder:
+        with opened(pc, sum_external_params = given or None) as decoder:
             beam = decoder.beam(x, missing_mask = W._mask(x, seen), target_vars = order, width = width, branch = branch, allowed = allowed)
         assert beam.logp.shape[:2] == (batch, len(order))
         for b in range(batch):
@@ -122,7 +117,7 @@ def test_children_whose_scores_lie_far_apart(form, by, H, E, C, up):
                 every = {ns: tuple(u.expand(y.size(0), *u.shape[1:]) for u in us) for ns, us in given.items()}
                 miss = W._mask(y, seen + order[:t]).expand(y.size(0), -1)
                 return P._exact(pc, nodes, every, y, miss, H, E, C, up)(order[t])
-            with juice.decoder(pc, sum_external_params = given) as decoder:
+            with opened(pc, sum_external_params = given) as decoder:
                 beam = decoder.beam(x, missing_mask = W._mask(x, seen), target_vars = order, width = 12, branch = 4, allowed = cold if by != "prior" else None)
             _check(beam, 0, x, order, 12, 4, exact, cold if by != "prior" else None, tol = 1e-5 + 2e-7 * gap)
 
@@ -145,7 +140,7 @@ def test_probabilities_of_zero(E, C, certain, up):
         if not math.isfinite(float(juice.queries.marginal(pc, data = x, missing_mask = W._mask(x, seen), sum_external_params = given)[0, 0])):
             continue
         order = [t for t in down if t not in seen]
-        with juice.decoder(pc, sum_external_params = given) as decoder:
+        with opened(pc, sum_external_params = given) as decoder:
             beam = decoder.beam(x, missing_mask = W._mask(x, seen), target_vars = order, width = 32, branch = min(C, 8))
         far += _check(beam, 0, x, order, 32, min(C, 8), _asked(pc, seen, order, _own(given, 0)))
     assert far > 0 or C > 8
@@ -231,7 +226,7 @@ def test_priors_made_by_a_function(form, E):
     pc, tensors, function, conditional = _made(form, V, E, batch, 1)
     order, x = list(range(V)), torch.zeros(batch, V, dtype = torch.long, device = DEV)
     for width, branch in ((1, 1), (6, 3), (31, 4), (32, 8)):
-        with juice.decoder(pc, sum_external_params = tensors) as decoder:
+        with opened(pc, sum_external_params = tensors) as decoder:
             beam = decoder.beam(x, missing_mask = W._mask(x, []), target_vars = order, width = width, branch = branch, step_function = function)
         for b in range(batch):
             _check(beam, b, x[b:b + 1], order, width, branch, conditional(b), tol = 4e-5)
@@ -244,13 +239,13 @@ def test_more_beams_than_a_launch_holds():
     W._certain(pc, C)
     given, order = W._rows(P._params(nodes, 1)["sum_external_params"], batch, gen), [1, 2, 4, 5]
     x = torch.randint(0, C, (batch, V), device = DEV, generator = gen)
-    with juice.decoder(pc, sum_external_params = given) as decoder:
+    with opened(pc, sum_external_params = given) as decoder:
         beam = decoder.beam(x, missing_mask = W._mask(x, [0, 3]), target_vars = order, width = 6, branch = 3)
     for b in range(0, batch, 7):
         _check(beam, b, x[b:b + 1], order, 6, 3, _asked(pc, [0, 3], order, _own(given, b)))
     batch, order, x = 20, list(range(V)), torch.zeros(20, V, dtype = torch.long, device = DEV)
     pc, tensors, function, conditional = _made("prior", V, E, batch, 5)
-    with juice.decoder(pc, sum_external_params = tensors) as decoder:
+    with opened(pc, sum_external_params = tensors) as decoder:
         beam = decoder.beam(x, missing_mask = W._mask(x, []), target_vars = order, width = 9, branch = 4, step_function = function)
     for b in range(batch):
         _check(beam, b, x[b:b + 1], order, 9, 4, conditional(b), tol = 4e-5)
@@ -265,7 +260,7 @@ def test_rows_selected_on_the_way(batch):
     given = W._rows(P._params(nodes, 1)["sum_external_params"], batch, gen)
     for first, then in (([0], [1]), ([0, 1], [2, 5]), ([6, 7], []), ([3], [0, 7])):
         x, pick = torch.randint(0, C, (batch, V), device = DEV, generator = gen), torch.randint(0, batch, (batch,), device = DEV, generator = gen)
-        with juice.decoder(pc, sum_external_params = given) as decoder:
+        with opened(pc, sum_external_params = given) as decoder:
             for t in (V - 1, 0, 4):                              # (messages and normalizers of many groups, at the old rows)
                 if t not in first:
                     decoder.conditional(x, missing_mask = W._mask(x, first), target_vars = [t])
@@ -285,7 +280,7 @@ def test_a_beam_leaves_the_session_its_evidence():
     W._certain(pc, C)
     given = W._rows(P._params(nodes, 1)["sum_external_params"], batch, gen)
     every, x = {ns: tuple(t.expand(batch, *t.shape[1:]).contiguous() for t in ts) for ns, ts in given.items()}, torch.randint(0, C, (batch, V), device = DEV, generator = gen)
-    with juice.decoder(pc, sum_external_params = given) as decoder:
+    with opened(pc, sum_external_params = given) as decoder:
         for seen, targets in (([0, 1], [2, 3, 4]), ([], list(range(V))), ([5], [6, 7, 2])):
             miss = W._mask(x, seen)
             grown = [decoder.beam(x, missing_mask = miss, target_vars = targets, width = 5, branch = 2)]
@@ -310,7 +305,7 @@ def test_what_is_refused():
     given, x = P._params(nodes, 1), torch.randint(0, C, (2, V), device = DEV)
     given = {"sum_external_params": {ns: tuple(t if t.dim() == 3 else t.expand(2, -1).contiguous() for t in ts) for ns, ts in given["sum_external_params"].items()}}
     miss = W._mask(x, [0])
-    with juice.decoder(pc, **given) as decoder:
+    with opened(pc, **given) as decoder:
         ask = lambda **k: decoder.beam(x, **{**dict(missing_mask = miss, target_vars = [1, 2], width = 4, branch = 2), **k})
         for kwargs in (dict(width = 33), dict(branch = 9), dict(target_vars = [0, 1]), dict(missing_mask = torch.stack([miss, W._mask(x, [])]))):
             with pytest.raises(NotImplementedError):
@@ -320,7 +315,7 @@ def test_what_is_refused():
                 ask(**kwargs)
         _check(ask(), 1, x[1:], [1, 2], 4, 2, _asked(pc, [0], [1, 2], _own(given["sum_external_params"], 1)))
     pc, nodes = P._chain("lowrank", V, 32, 0, 7)                  # (the samples' own factors)
-    with juice.decoder(pc, **P._params(nodes, 2)) as decoder, pytest.raises(NotImplementedError):
+    with opened(pc, **P._params(nodes, 2)) as decoder, pytest.raises(NotImplementedError):
         decoder.beam(x % 7, missing_mask = miss, target_vars = [1, 2], width = 4, branch = 2)
 
 
@@ -331,7 +326,7 @@ def test_priors_made_that_rule_out_the_best(form, E):
     for gap in (0.0, 90.0, 125.0, 140.0, 175.0, 260.0, 700.0):
         pc, tensors, function, conditional = _made(form, 5, E, 2, 3, gap)
         x, order = torch.ones(2, 5, dtype = torch.long, device = DEV), list(range(5))
-        with juice.decoder(pc, sum_external_params = tensors) as decoder:
+        with opened(pc, sum_external_params = tensors) as decoder:
             beam = decoder.beam(x, missing_mask = W._mask(x, []), target_vars = order, width = 12, branch = 4, step_function = function)
         for b in range(2):
             _check(beam, b, x[b:b + 1], order, 12, 4, conditional(b), tol = 4e-5 + 2e-7 * gap)
@@ -341,7 +336,7 @@ def test_priors_made_count_up_to_a_constant():
     """A function's priors 400 nats up in some rows and down in others: the same beam."""
     pc, tensors, function, conditional = _made("prior", 5, 1024, 1, 7, shift = 400.0)
     x, order = torch.zeros(1, 5, dtype = torch.long, device = DEV), list(range(5))
-    with juice.decoder(pc, sum_external_params = tensors) as decoder:
+    with opened(pc, sum_external_params = tensors) as decoder:
         beam = decoder.beam(x, missing_mask = W._mask(x, []), target_vars = order, width = 31, branch = 4, step_function = function)
     _check(beam, 0, x, order, 31, 4, conditional(0), tol = 1e-4)
 
@@ -356,7 +351,7 @@ def test_fewer_values_allowed_than_offers(form, E, C):
         W._certain(pc, C)
     given, x, order = P._params(nodes, 1).get("sum_external_params"), torch.zeros(1, V, dtype = torch.long, device = DEV), list(range(V))
     for allowed in ([allow(3), None, allow(0, C - 1), None, allow(5), None], [None, allow(1, 2), allow(7), allow(), None, None]):
-        with juice.decoder(pc, sum_external_params = given) as decoder:
+        with opened(pc, sum_external_params = given) as decoder:
             beam = decoder.beam(x, missing_mask = W._mask(x, []), target_vars = order, width = 20, branch = 8, allowed = allowed)
         far = _check(beam, 0, x, order, 20, 8, _asked(pc, [], order, _own(given, 0) if given else None), [torch.ones(C, dtype = torch.bool, device = DEV) if a is None else a for a in allowed])
         assert far > 0
@@ -373,7 +368,7 @@ def test_evidence_its_own_prior_rules_out():
     for ruled_out in (False, True):
         if ruled_out:
             given[emit] = (*given[emit][:-1], given[emit][-1].index_fill(1, x[0, :1], -float("inf")))
-        with juice.decoder(pc, sum_external_params = given) as decoder:
+        with opened(pc, sum_external_params = given) as decoder:
             beam = decoder.beam(x, missing_mask = W._mask(x, [0]), target_vars = [1, 2, 3], width = 6, branch = 3)
         for t, n in enumerate(beam.rows):
             assert bool((torch.isinf(beam.logp[0, t, :n]) == ruled_out).all()), (ruled_out, t)

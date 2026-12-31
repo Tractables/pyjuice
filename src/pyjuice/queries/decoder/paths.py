@@ -289,7 +289,7 @@ class Paths:
         under sums the kernels take, sums whose shared parameters do not add up to 1 (a synchronization), no kernels."""
         pc = decoder.pc
         if not ENABLED or not decoder.early_stop or pc.num_root_nodes != 1 or not pc.params.is_cuda or \
-                decoder._other_inputs() or not all(ns.parameterization.reads_in_place(ns) for ns in pc.external_params_nodes):
+                decoder._inputs or not all(ns.parameterization.reads_in_place(ns) for ns in pc.external_params_nodes):
             return None
         shapes = _Shapes.of(pc, decoder._structure)
         some = any(shapes.target(t) is not None and shapes.above(shapes.target(t).g) is not None and

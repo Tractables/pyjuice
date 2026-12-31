@@ -5,10 +5,8 @@ the sums, sizes, directions, prompts, scores far apart, impossible evidence, oth
 session answers after it; lists longer than a launch holds; and `sample`'s frequencies.
 """
 
-import importlib.util
 import itertools
 import math
-import os
 import random
 
 import numpy as np
@@ -19,11 +17,8 @@ import pyjuice as juice
 import pyjuice.nodes.distributions as dists
 from pyjuice.queries.decoder import session, walk
 
-# (the path kernels' tests' circuits: loaded by path, its tests not collected again here)
-_spec = importlib.util.spec_from_file_location(
-    "_paths_test_helpers", os.path.join(os.path.dirname(os.path.abspath(__file__)), "paths_test.py"))
-P = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(P)
+from . import paths_test as P
+from .conftest import opened
 
 pytestmark, DEV = P.pytestmark, P.DEV
 
@@ -102,16 +97,16 @@ def test_the_path_kernels_answers_and_draws(form, H, E, C, certain, up):
         x = torch.randint(0, C, (batch, V), device = DEV, generator = gen)
         order = [t for t in (range(V - 1, -1, -1) if up else range(V)) if t not in seen]
         rng = _numbers(order, batch)
-        with juice.decoder(pc, sum_external_params = given or None) as decoder:
+        with opened(pc, sum_external_params = given or None) as decoder:
             _as_of(decoder, x, seen, order[0], whole = batch == 40)
             y, got = _walked(decoder, x, seen, order, rng)
-        with juice.decoder(pc, sum_external_params = given or None) as decoder:
+        with opened(pc, sum_external_params = given or None) as decoder:
             decoder.conditional(x, missing_mask = _mask(x, seen), target_vars = [order[0]])
             want = _one_by_one(decoder, y, order, rng)
         for t, g, (w, drawn) in zip(order, got, want):
             assert g.shape == w.shape and float((g - w).abs().max()) < 1.5e-5, (batch, seen, t)
             assert drawn is None or float((drawn == y[:, t]).float().mean()) > 0.97, (batch, seen, t)
-        with juice.decoder(pc, sum_external_params = given or None) as decoder:
+        with opened(pc, sum_external_params = given or None) as decoder:
             decoder.conditional(x, missing_mask = _mask(x, seen), target_vars = [order[0]])
             z, first = _walked(decoder, x, seen, order[:2], rng[:2])
             z[:, order[2:]] = y[:, order[2:]]
@@ -146,7 +141,7 @@ def test_children_whose_scores_lie_far_apart(form, by, H, E, C, up):
         down = list(range(4, -1, -1)) if up else list(range(5))
         for seen in ([], down[:1], down[:3], [down[-1]], [down[0], down[4]], down[2:]):
             order = [t for t in down if t not in seen]
-            with juice.decoder(pc, sum_external_params = given) as decoder:
+            with opened(pc, sum_external_params = given) as decoder:
                 _as_of(decoder, x, seen, order[0], whole = False)
                 y, got = _walked(decoder, x, seen, order, _numbers(order))
             every = {ns: tuple(t.expand(batch, *t.shape[1:]) if t.size(0) == 1 else t for t in ts) for ns, ts in given.items()}
@@ -175,7 +170,7 @@ def test_probabilities_of_zero(E, C, certain, up):
     every = {ns: tuple(t.expand(batch, *t.shape[1:]).contiguous() for t in ts) for ns, ts in given.items()}
     for seen in ([], down[:1], down[:2], down[3:]):
         order = [t for t in down if t not in seen]
-        with juice.decoder(pc, sum_external_params = given) as decoder:
+        with opened(pc, sum_external_params = given) as decoder:
             _as_of(decoder, x, seen, order[0], whole = False)
             y, got = _walked(decoder, x, seen, order, _numbers(order))
         miss = _mask(x, seen).expand(batch, -1).clone()
@@ -245,7 +240,7 @@ def test_rows_selected_on_the_way(E, C, certain, monkeypatch):
     given, got = _rows(P._params(nodes, 1)["sum_external_params"], batch, gen), _kept(monkeypatch)
     for k, (first, then) in enumerate((([0], [1]), ([0, 1], [2, 5]), ([6, 7], []), ([3], [0, 7]))):
         x, pick = torch.randint(0, C, (batch, V), device = DEV, generator = gen), torch.randint(0, batch, (batch,), device = DEV, generator = gen)
-        with juice.decoder(pc, sum_external_params = given) as decoder:
+        with opened(pc, sum_external_params = given) as decoder:
             for t in (V - 1, 0, 4):                              # (messages and normalizers of many groups, at the old rows)
                 if t not in first:
                     decoder.conditional(x, missing_mask = _mask(x, first), target_vars = [t])
@@ -364,7 +359,7 @@ def test_more_than_a_launch_holds(monkeypatch):
     monkeypatch.setattr(walk, "draw", lambda *args, **kwargs: launches.append(real(*args, **kwargs)) or launches[-1])
     x = torch.randint(0, C, (batch, V), device = DEV)
     miss = _mask(x, [3, 4])
-    with juice.decoder(pc, sum_external_params = given) as decoder:
+    with opened(pc, sum_external_params = given) as decoder:
         for on in (True, False):
             monkeypatch.setattr(walk, "ENABLED", on)
             random.seed(11)
@@ -388,7 +383,7 @@ def test_a_draw_of_some_variables(E, C, certain, monkeypatch):
     x = torch.randint(0, C, (1, V), device = DEV).repeat(batch, 1)
     miss, seen = _mask(x, [3]), torch.zeros(C * C, device = DEV)
     random.seed(5)
-    with juice.decoder(pc, sum_external_params = given) as decoder:
+    with opened(pc, sum_external_params = given) as decoder:
         for _ in range(rounds):
             s = decoder.sample(x, missing_mask = miss, target_vars = [4, 1])
             assert torch.equal(s[:, [0, 2, 3, 5]], x[:, [0, 2, 3, 5]])
@@ -413,7 +408,7 @@ def test_a_draw_leaves_the_session_its_evidence(monkeypatch):
     every = {ns: tuple(t.expand(batch, *t.shape[1:]).contiguous() for t in ts) for ns, ts in given.items()}
     drawn, real, x = [], walk.draw, torch.randint(0, C, (batch, V), device = DEV)
     monkeypatch.setattr(walk, "draw", lambda *args, **kwargs: drawn.append(real(*args, **kwargs)) or drawn[-1])
-    with juice.decoder(pc, sum_external_params = given) as decoder:
+    with opened(pc, sum_external_params = given) as decoder:
         for seen, targets in (([0, 1], None), ([0, 1, 2], [3, 4]), ([], None), ([5], [6, 7, 2])):
             miss = _mask(x, seen)
             s = decoder.sample(x, missing_mask = miss, target_vars = targets)
@@ -457,7 +452,7 @@ def test_the_samples_own_factors_are_drawn_one_by_one(monkeypatch):
     drawn, real, count = [], walk.draw, P._served(monkeypatch)
     monkeypatch.setattr(walk, "draw", lambda *args, **kwargs: drawn.append(real(*args, **kwargs)) or drawn[-1])
     x = torch.randint(0, C, (batch, V), device = DEV)
-    with juice.decoder(pc, **P._params(nodes, batch)) as decoder:
+    with opened(pc, **P._params(nodes, batch)) as decoder:
         s = decoder.sample(x, missing_mask = _mask(x, [2]))
     assert set(drawn) == {0} and count["served"] == V - 1 and torch.equal(s[:, 2], x[:, 2])
     assert math.isfinite(float(juice.queries.marginal(pc, data = s, **P._params(nodes, batch)).sum()))

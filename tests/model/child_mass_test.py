@@ -31,6 +31,9 @@ from pyjuice.parameterizations import BlockScale, LowRank, LowRankTerm
 from pyjuice.parameterizations.lowrank import forward as lowrank_forward
 from pyjuice.parameterizations.lowrank import shared_rows
 
+from ..queries.decoder import paths_test as P
+from ..queries.decoder.conftest import opened
+
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a GPU")
 DEV = torch.device("cuda:0")
 
@@ -45,7 +48,6 @@ def _module(*path):
 
 
 R = _module("layer", "lowrank_shared_rows_test.py")
-P = _module("queries", "decoder", "paths_test.py")
 N, S, RE, RT = R.N, R.S, R.RE, R.RT
 
 
@@ -620,7 +622,7 @@ def test_decoder_sessions(given, how, monkeypatch):
     kw = {} if first is None else dict(external_params = first, **({"child_mass": masses(first)} if given else {}))
     want = {} if first is None else dict(external_params = {twin[ns]: ts for ns, ts in _by_hand(first, pairs, B).items()})
     got = []
-    with juice.decoder(pc, **kw) as decoder:
+    with opened(pc, **kw) as decoder:
         for t in range(V):
             miss = torch.ones(B, V, dtype = torch.bool, device = DEV)
             miss[:, :t] = False
@@ -642,8 +644,9 @@ def test_decoder_sessions(given, how, monkeypatch):
                 assert float((again - got[-1][3]).abs().max()) < 2e-7 and len(folds) == n + 1
                 assert decoder._given[into[t]].tensors[2] is made
         if first is not None:                                   # (a draw without evidence: of the session's parameters)
+            decoder.reset()
             assert decoder.sample(num_samples = B).shape == (B, V)
-    with juice.decoder(ref, **want) as decoder:
+    with opened(ref, **want) as decoder:
         for miss, t, by_hand, g in got:
             w_ = decoder.conditional(x, missing_mask = miss, target_vars = [t],
                                      **({"external_params": by_hand} if by_hand else {}))
@@ -651,7 +654,7 @@ def test_decoder_sessions(given, how, monkeypatch):
 
 
 def test_a_sessions_draw_before_any_call():
-    """A session's unconditional draw with the parameters it was opened with: the masses in once."""
+    """A session's unconditional draw with the parameters it gives: the masses in once."""
     pc, em, tr, last, C = _prior_chain()
     ref, em_r, tr_r, last_r, _ = _prior_chain()
     pairs = list(zip(tr, em))
@@ -664,8 +667,8 @@ def test_a_sessions_draw_before_any_call():
     for circuit, params in ((pc, ext), (ref, {twin[ns]: ts for ns, ts in _by_hand(ext, pairs, 1).items()})):
         random.seed(3)
         torch.manual_seed(3)
-        with juice.decoder(circuit, external_params = params) as decoder:
-            draws.append(decoder.sample(num_samples = B).clone())
+        with juice.decoder(circuit) as decoder:
+            draws.append(decoder.sample(num_samples = B, external_params = params).clone())
     assert torch.equal(*draws)
 
 

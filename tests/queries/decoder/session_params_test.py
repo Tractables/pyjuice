@@ -10,8 +10,6 @@ each step's parameters given when it comes -- its conditionals the same whatever
 product the likelihood --; how many layers such a step runs; draws; a session's restarts, refusals and failed calls.
 """
 
-import importlib.util
-import os
 import random
 
 import numpy as np
@@ -25,12 +23,8 @@ from pyjuice.nodes import inputs, multiply, summate
 from pyjuice.parameterizations import BlockScale, LowRank, LowRankTerm
 from pyjuice.queries.decoder import paths
 
-# (the session tests' circuits, sequences and modes: loaded by path -- the suite's importlib mode puts no test directory
-# on `sys.path` --, its tests not collected again here)
-_spec = importlib.util.spec_from_file_location(
-    "_session_test_helpers", os.path.join(os.path.dirname(os.path.abspath(__file__)), "session_test.py"))
-S = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(S)
+from . import session_test as S
+from .conftest import opened
 
 restrict = S.restrict
 
@@ -153,14 +147,14 @@ def _play(pc, steps, params, early_stop, how, monkeypatch):
     monkeypatch.setattr(S.session.Planner, "reset", lambda self: starts.append(1) or reset(self))
     mine = {ns: tuple(t.clone() for t in ts) for ns, ts in params[0][0].items()} if how == "written" else None
     out = []
-    with juice.decoder(pc, early_stop = early_stop, sum_external_params = params[0][0] if mine is None else mine) as decoder:
-        for i, ((x, miss, query, targets), (given, _)) in enumerate(zip(steps, params)):
+    with juice.decoder(pc, early_stop = early_stop) as decoder:
+        for (x, miss, query, targets), (given, _) in zip(steps, params):
             if mine is not None and given is not None:
                 for ns, ts in given.items():
                     for t, new in zip(mine[ns], ts):
                         t.copy_(new)
                 given = {ns: mine[ns] for ns in given}
-            kw = {} if given is None or i == 0 else dict(sum_external_params = given)
+            kw = {} if given is None else dict(sum_external_params = given)
             out.append(_ask(decoder, query, x, miss, targets, **kw))
     monkeypatch.undo()
     return out, len(starts)
@@ -196,7 +190,7 @@ def test_changes_under_group_runs_and_restricted_fills(kind, early_stop, restric
         params = _params_by_step(pc, nodes, steps, batch, "changed", rng)
         want = [_ask(pc, query, x, miss, targets, sum_external_params = full)
                 for (x, miss, query, targets), (_, full) in zip(steps, params)]
-        with juice.decoder(pc, early_stop = early_stop, sum_external_params = params[0][0]) as decoder:
+        with opened(pc, early_stop = early_stop, sum_external_params = params[0][0]) as decoder:
             for i, ((x, miss, query, targets), (given, _), w) in enumerate(zip(steps, params, want)):
                 _close(query, _ask(decoder, query, x, miss, targets, sum_external_params = given), w, early_stop, i)
 
@@ -346,7 +340,7 @@ def test_a_group_given_again_takes_back_the_node_given_others():
     group = {"all": tuple(torch.cat(slot, dim = 1) for slot in zip(*(now[ns] for ns in nodes)))}
     one = {nodes[1]: _draw(nodes[1], batch, gen)}
     want = [_ask(pc, "conditional", x, miss, [2], sum_external_params = full) for full in (now, {**now, **one}, now)]
-    with juice.decoder(pc, sum_external_params = group) as decoder:
+    with opened(pc, sum_external_params = group) as decoder:
         got = [decoder.conditional(x, missing_mask = miss, target_vars = [2], sum_external_params = given)
                for given in (group, one, group)]
     assert float((want[0] - want[1]).abs().max()) > 1e-2
@@ -367,13 +361,14 @@ def test_draws_after_a_change(kind):
     miss[:, 1] = False
     now = {ns: _draw(ns, batch, gen) for ns in nodes}
     got = []
-    with juice.decoder(pc, sum_external_params = dict(now)) as decoder:
+    with opened(pc, sum_external_params = dict(now)) as decoder:
         decoder.sample(x, missing_mask = miss)                       # (a process's first passes take random numbers too)
         for i in range(4):
             given = {ns: _draw(ns, batch, gen) for ns in nodes[i::4]}
             now.update(given)
-            got.append((dict(now), S._seeded(lambda: decoder.sample(x, missing_mask = miss, sum_external_params = given), i),
-                        S._seeded(lambda: decoder.sample(), 100 + i)))
+            drawn = S._seeded(lambda: decoder.sample(x, missing_mask = miss, sum_external_params = given), i)
+            decoder.reset()                                          # (its evidence, not its parameters)
+            got.append((dict(now), drawn, S._seeded(lambda: decoder.sample(), 100 + i)))
     for i, (full, conditional, free) in enumerate(got):
         juice.queries.marginal(pc, data = x, missing_mask = miss, sum_external_params = full)
         want = S._seeded(lambda: juice.queries.sample(pc, conditional = True, sum_external_params = full), i)
@@ -396,7 +391,7 @@ def test_a_restart_keeps_the_parameters(kind):
     other = {ns: _draw(ns, batch, gen) for ns in nodes}
     full = {**now, **change}
     want = [_ask(pc, "conditional", x, miss, [3], sum_external_params = full), _ask(pc, "marginal", x, miss, None, sum_external_params = full)]
-    with juice.decoder(pc, sum_external_params = now) as decoder:
+    with opened(pc, sum_external_params = now) as decoder:
         decoder.marginal(x, missing_mask = miss)
         decoder.marginal(x, missing_mask = miss, sum_external_params = change)
         for between in (lambda: _ask(pc, "conditional", x, miss, [1], sum_external_params = other), decoder.reset):
@@ -418,7 +413,7 @@ def test_a_batch_size_that_changes_takes_every_parameter_anew(kind):
     now = {ns: _draw(ns, batch, gen) for ns in nodes}
     mine = {ns: tuple(t[:half].clone() for t in ts) for ns, ts in now.items()}
     want = _ask(pc, "conditional", x, miss, [2], sum_external_params = now)
-    with juice.decoder(pc, sum_external_params = now) as decoder:
+    with opened(pc, sum_external_params = now) as decoder:
         _close("conditional", decoder.conditional(x, missing_mask = miss, target_vars = [2]), want, True, 0)
         for given in (None, {nodes[0]: mine[nodes[0]]}):
             with pytest.raises(ValueError, match = "another batch size"):
@@ -444,7 +439,7 @@ def test_tensors_read_in_place_and_written_to_are_noticed(kind, as_group):
         pc.register_external_params_group("all", same)
         given = {ns: ts for ns, ts in now.items() if ns not in same}
         given["all"] = tuple(torch.cat(slot, dim = 1) for slot in zip(*(now[ns] for ns in same)))
-    with juice.decoder(pc, sum_external_params = given) as decoder:
+    with opened(pc, sum_external_params = given) as decoder:
         decoder.conditional(x, missing_mask = miss, target_vars = [1])
         if as_group:
             now[same[0]] = _draw(same[0], batch, gen)
@@ -478,7 +473,7 @@ def test_tensors_copied_by_the_session_are_the_callers_to_write():
     miss = torch.ones(batch, V, dtype = torch.bool, device = DEV)
     now = {ns: _draw(ns, batch, gen) for ns in nodes}
     kept = {ns: tuple(t.clone() for t in ts) for ns, ts in now.items()}
-    with juice.decoder(pc, sum_external_params = now) as decoder:
+    with opened(pc, sum_external_params = now) as decoder:
         first = decoder.conditional(x, missing_mask = miss, target_vars = [1])
         now[nodes[1]][0].mul_(-1.0)
         assert torch.allclose(decoder.conditional(x, missing_mask = miss, target_vars = [1]), first, atol = 1e-6)
@@ -497,7 +492,7 @@ def test_a_refused_call_changes_nothing(kind):
     miss = torch.ones(batch, V, dtype = torch.bool, device = DEV)
     now = {ns: _draw(ns, batch, gen) for ns in nodes}
     new = {ns: _draw(ns, batch, gen) for ns in nodes[:3]}
-    with juice.decoder(pc, sum_external_params = now) as decoder:
+    with opened(pc, sum_external_params = now) as decoder:
         decoder.conditional(x, missing_mask = miss, target_vars = [1])
         bad = dict(new)
         bad[nodes[2]] = tuple(t[:, :-1] for t in new[nodes[2]])
@@ -512,11 +507,13 @@ def test_a_refused_call_changes_nothing(kind):
     for query, mask, g in zip(("conditional", "marginal", "marginal"), (miss, None, None), as_before):
         _close(query, g, _ask(pc, query, x, mask, [1], sum_external_params = now), True, query)
     _close("conditional", got, _ask(pc, "conditional", x, miss, [1], sum_external_params = {**now, **new}), True, 0)
-    # ... the parameters a session is opened with refused at its first call: at every call, never run without them
-    with juice.decoder(pc, sum_external_params = {**now, **bad}) as decoder:
+    # ... refused at a first call: at every call that gives them, the session having none
+    with juice.decoder(pc) as decoder:
         for _ in range(2):
             with pytest.raises(AssertionError):
-                decoder.conditional(x, missing_mask = miss, target_vars = [1])
+                decoder.conditional(x, missing_mask = miss, target_vars = [1], sum_external_params = {**now, **bad})
+        got = decoder.conditional(x, missing_mask = miss, target_vars = [1])
+    _close("conditional", got, _ask(pc, "conditional", x, miss, [1]), True, 1)
 
 
 @pytest.mark.parametrize("kind", ["chain_lowrank", "emissions_prior", "emissions_blockscale"])
@@ -532,7 +529,7 @@ def test_a_refused_call_of_another_batch_size_changes_nothing(kind):
     first, then = ({ns: _draw(ns, batch, gen) for ns in nodes} for _ in range(2))
     mine = {ns: tuple(t[:half].clone() for t in ts) for ns, ts in then.items()}
     pc.register_external_params_group("one", nodes[:1])
-    with juice.decoder(pc, sum_external_params = first) as decoder:
+    with opened(pc, sum_external_params = first) as decoder:
         got = [decoder.conditional(x, missing_mask = miss, target_vars = [2], sum_external_params = then)]
         for bad, error in (({**mine, nodes[-1]: tuple(t[:, :-1] for t in mine[nodes[-1]])}, AssertionError),
                            ({**mine, "one": mine[nodes[0]]}, ValueError)):
@@ -557,9 +554,9 @@ def test_a_draw_after_a_refused_first_call(kind):
         torch.manual_seed(3)
         return draw(*args, num_samples = batch, **kw)
 
-    with juice.decoder(pc, sum_external_params = given) as decoder:
+    with opened(pc, sum_external_params = given) as decoder:
         first = seeded(decoder.sample)
-        with pytest.raises(AssertionError, match = "takes tensors of shapes"):
+        with pytest.raises(ValueError, match = "another batch size"):
             decoder.marginal(torch.zeros(batch + 1, V, dtype = torch.long, device = DEV))
         then = seeded(decoder.sample)
     want = seeded(juice.queries.sample, pc, sum_external_params = given)
@@ -592,7 +589,7 @@ def test_untied_mixture_sums(H, rank, batch, dtype):
     for session in range(8):
         now, calls = {ns: draw(ns) for ns in nodes}, []
         x = torch.randint(0, C, (batch, V), device = DEV, generator = gen)
-        with juice.decoder(pc, sum_external_params = dict(now)) as decoder:
+        with opened(pc, sum_external_params = dict(now)) as decoder:
             for _ in range(8):
                 new = {ns: draw(ns) for ns in nodes if rng.random() < 0.3}
                 now.update(new)
@@ -605,8 +602,8 @@ def test_untied_mixture_sums(H, rank, batch, dtype):
 
 
 def test_names_and_refusals(monkeypatch):
-    """`external_params` is the same keyword; a node of no external parameterization, both names at once, parameters for a
-    draw without evidence, and some of a layer's groups under a parameterization that has no neutral value are refused."""
+    """`external_params` is the same keyword; a node of no external parameterization, both names at once, and some of a layer's
+    groups under a parameterization that has no neutral value are refused."""
     pc, V, batch, nodes = _circuit("emissions_prior")
     gen = torch.Generator(device = DEV).manual_seed(5)
     x = torch.randint(0, C, (batch, V), device = DEV, generator = gen)
@@ -614,15 +611,14 @@ def test_names_and_refusals(monkeypatch):
     now = {ns: _draw(ns, batch, gen) for ns in nodes}
     new = {nodes[-1]: _draw(nodes[-1], batch, gen)}
     want = _ask(pc, "conditional", x, miss, [1], sum_external_params = {**now, **new})
-    with juice.decoder(pc, external_params = now) as decoder:
+    with opened(pc, external_params = now) as decoder:
         decoder.marginal(x, missing_mask = miss)
         _close("conditional", decoder.conditional(x, missing_mask = miss, target_vars = [1], external_params = new), want, True, 0)
         with pytest.raises(AssertionError, match = "not both"):
             decoder.marginal(x, missing_mask = miss, external_params = new, sum_external_params = new)
         with pytest.raises(AssertionError, match = "did not compile with"):
             decoder.marginal(x, missing_mask = miss, sum_external_params = {pc.root_ns: new[nodes[-1]]})
-        with pytest.raises(TypeError, match = "without `data`"):
-            decoder.sample(sum_external_params = new)
+        assert decoder.sample(external_params = new).shape == (batch, V)                  # (given the evidence it has)
         _close("conditional", decoder.conditional(x, missing_mask = miss, target_vars = [1]), want, True, 1)
     monkeypatch.setattr(LowRank, "zeros_are_neutral", False)
     with juice.decoder(pc) as decoder:

@@ -7,7 +7,6 @@ layers' passes, whose values and parameters are gathered where the others are re
 a reset forgets, per-sample inputs of the input layers, and the refusals.
 """
 
-import importlib.util
 import os
 import random
 
@@ -17,20 +16,11 @@ import torch
 import pyjuice as juice
 from pyjuice.queries.decoder import paths, session
 
-# (the session tests' circuits, the path tests' chains: loaded by path -- the suite's importlib mode puts no test directory on
-# `sys.path` --, their tests not collected again here)
-
-
-def _module(name):
-    spec = importlib.util.spec_from_file_location(f"_{name}_helpers", os.path.join(os.path.dirname(os.path.abspath(__file__)), name + ".py"))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-S, P, T = _module("session_test"), _module("session_params_test"), _module("paths_test")
+from . import paths_test as T, session_test as S
+from .conftest import opened
 
 DEV = T.DEV
+_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))        # (of the repository)
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a GPU")
 
 
@@ -103,7 +93,7 @@ def test_a_tree_of_continuations(form, E, up, route):
     now = {ns: T._draw(ns, 1, gen) for ns in nodes}
     twin = _Twin(pc, 1, V, now)
     order = list(range(V - 1, -1, -1)) if up else list(range(V))
-    with juice.decoder(pc, **(dict(sum_external_params = now) if now else {})) as decoder:
+    with opened(pc, **(dict(sum_external_params = now) if now else {})) as decoder:
         for k, (t, batch) in enumerate(zip(order, (4, 11, 3, 17, 6))):
             twin.asked("conditional", decoder.conditional(twin.x, missing_mask = twin.miss, target_vars = [t]), [t])
             rows = torch.randint(0, twin.x.size(0), (batch,), device = DEV, generator = gen)
@@ -169,7 +159,7 @@ def test_rows_selected_through_the_layers(kind):
     take = lambda v, rows: {k: take(t, rows) for k, t in v.items()} if isinstance(v, dict) else \
         tuple(t[rows] for t in v) if isinstance(v, tuple) else v[rows]
     calls = []
-    with juice.decoder(pc, **inputs) as decoder:
+    with opened(pc, **inputs) as decoder:
         for t in range(V):
             for query, targets in (("conditional", [t]), ("marginal", None), ("conditional", list(range(t, V)))):
                 got = decoder.marginal(x, missing_mask = miss) if query == "marginal" else \
@@ -195,7 +185,7 @@ def test_evidence_compared_with_the_row_continued(route):
     gen = torch.Generator(device = DEV).manual_seed(3)
     now = {ns: T._draw(ns, 3, gen) for ns in nodes}
     twin = _Twin(pc, 3, V, now)
-    with juice.decoder(pc, sum_external_params = now) as decoder:
+    with opened(pc, sum_external_params = now) as decoder:
         twin.observe(0, torch.tensor([1, 2, 3], device = DEV))
         twin.asked("conditional", decoder.conditional(twin.x, missing_mask = twin.miss, target_vars = [1]), [1])
         rows = torch.tensor([2, 1, 2, 1], device = DEV)
@@ -215,7 +205,7 @@ def test_one_value_changed_again_and_again(E, route):
     gen, batch = torch.Generator(device = DEV).manual_seed(3), 5
     now = {ns: T._draw(ns, batch, gen) for ns in nodes}
     twin = _Twin(pc, batch, V, now)
-    with juice.decoder(pc, sum_external_params = now) as decoder:
+    with opened(pc, sum_external_params = now) as decoder:
         twin.asked("conditional", decoder.conditional(twin.x, missing_mask = twin.miss, target_vars = [0]), [0])
         for k in range(4):
             rows = torch.randint(0, batch, (batch,), device = DEV, generator = gen)
@@ -237,7 +227,7 @@ def test_a_group_then_one_of_its_nodes(route):
     if name not in pc.external_params_groups:
         pc.register_external_params_group(name, nodes)
     twin = _Twin(pc, 4, V, first)
-    with juice.decoder(pc, sum_external_params = first) as decoder:
+    with opened(pc, sum_external_params = first) as decoder:
         twin.give(group)
         twin.asked("conditional", decoder.conditional(twin.x, missing_mask = twin.miss, target_vars = [1], sum_external_params = {
             name: tuple(torch.cat(slot, 1) for slot in zip(*(group[ns] for ns in nodes)))}), [1])
@@ -263,7 +253,7 @@ def test_a_tensor_written_to_is_refused_where_it_is_read(form):
     twin = _Twin(pc, 4, V, {ns: tuple(t.clone() for t in ts) for ns, ts in now.items()})
     emit, into = nodes[0::2][::-1], nodes[1::2][::-1]            # (by variable; into[t]: the sum into variable t + 1's latent)
     ask = lambda t, **kw: decoder.conditional(twin.x, missing_mask = twin.miss, target_vars = [t], **kw)
-    with juice.decoder(pc, sum_external_params = now) as decoder:
+    with opened(pc, sum_external_params = now) as decoder:
         twin.asked("conditional", ask(0), [0])
         twin.observe(0, torch.tensor([1, 2, 3, 4], device = DEV))
         twin.asked("conditional", ask(1), [1])
@@ -291,7 +281,7 @@ def test_many_selections_without_a_reset(route, monkeypatch):
     gen, batch = torch.Generator(device = DEV).manual_seed(3), 5
     now = {ns: T._draw(ns, batch, gen) for ns in nodes}
     twin = _Twin(pc, batch, V, now)
-    with juice.decoder(pc, sum_external_params = now) as decoder:
+    with opened(pc, sum_external_params = now) as decoder:
         for k in range(40):
             if k % 9 == 4:                                       # (the last variables' values left alone for many selections)
                 v = (k // 9) % 3
@@ -314,7 +304,7 @@ def test_a_reset_after_selections(most, route, monkeypatch):
     gen, batch = torch.Generator(device = DEV).manual_seed(3), 5
     now = {ns: T._draw(ns, batch, gen) for ns in nodes}
     twin = _Twin(pc, batch, V, now)
-    with juice.decoder(pc, sum_external_params = now) as decoder:
+    with opened(pc, sum_external_params = now) as decoder:
         for k in range(9):
             if k == 4:                                           # (some of them of another time)
                 given = {nodes[1]: T._draw(nodes[1], twin.x.size(0), gen)}
@@ -339,7 +329,7 @@ def test_parameters_given_again_after_a_selection(route):
     gen, batch = torch.Generator(device = DEV).manual_seed(3), 4
     now, rows = {ns: T._draw(ns, batch, gen) for ns in nodes}, torch.tensor([2, 2, 0, 1], device = DEV)
     twin = _Twin(pc, batch, V, now)
-    with juice.decoder(pc, sum_external_params = now) as decoder:
+    with opened(pc, sum_external_params = now) as decoder:
         twin.asked("conditional", decoder.conditional(twin.x, missing_mask = twin.miss, target_vars = [0]), [0])
         twin.observe(0, torch.tensor([1, 2, 3, 4], device = DEV))
         twin.asked("conditional", decoder.conditional(twin.x, missing_mask = twin.miss, target_vars = [1]), [1])
@@ -421,7 +411,7 @@ def test_calls_that_say_what_changed(route):
     gen, batch = torch.Generator(device = DEV).manual_seed(9), 5
     now = {ns: T._draw(ns, batch, gen) for ns in nodes}
     twin = _Twin(pc, batch, V, now)
-    with juice.decoder(pc, sum_external_params = now) as decoder:
+    with opened(pc, sum_external_params = now) as decoder:
         changed = []
         for k, (v, t, how) in enumerate([(0, 1, "says"), (1, 2, "says"), (2, 3, "compares"), (0, 4, "says"), (3, 4, "more"),
                                          (3, 4, "compares"), (1, 4, "compares"), (2, 4, "says")]):
@@ -440,7 +430,7 @@ def test_a_variable_that_goes_missing_again(route):
     gen, batch = torch.Generator(device = DEV).manual_seed(9), 3
     now = {ns: T._draw(ns, batch, gen) for ns in nodes}
     twin = _Twin(pc, batch, V, now)
-    with juice.decoder(pc, sum_external_params = now) as decoder:
+    with opened(pc, sum_external_params = now) as decoder:
         for says in (True, False):
             for v in range(4):
                 twin.observe(v, torch.randint(0, C, (batch,), device = DEV, generator = gen))
@@ -477,7 +467,7 @@ def test_a_variable_drawn_and_its_conditional(route):
                 decoder.sample(twin.x, missing_mask = partly, target_vars = [2]),
                 decoder.sample(twin.x, missing_mask = partly, target_vars = [1, 2])]
 
-    with juice.decoder(pc, sum_external_params = now) as decoder:
+    with opened(pc, sum_external_params = now) as decoder:
         (a, probs), b, c, d = first = draws(decoder)
         twin.asked("conditional", probs, [1])
         twin.asked("conditional", decoder.conditional(twin.x, missing_mask = twin.miss, target_vars = [1]), [1])
@@ -506,15 +496,17 @@ def test_draws_without_evidence(route):
 
     def drawn(twin, say = False):
         n = twin.x.size(0)
+        decoder.reset()                                          # (a draw that is given no evidence is of the last call's, if there was one)
         draws.append((n, dict(twin.now), seeded(decoder.sample, **(dict(num_samples = n) if say or not twin.now else {}))))
 
     for evidence_between in (False, True):                       # (between the changes: calls answered by either way, or none)
         twin = _Twin(pc, batch, V, now)
         ask = lambda: twin.asked("conditional", decoder.conditional(twin.x, missing_mask = twin.miss, target_vars = [1]), [1])
-        with juice.decoder(pc, sum_external_params = now) as decoder:
+        with opened(pc, sum_external_params = now) as decoder:
             drawn(twin)
             ask()
             drawn(twin)
+            ask()
             rows = torch.tensor([5, 0, 0], device = DEV)
             decoder.select(rows)
             twin.select(rows)
@@ -542,20 +534,21 @@ def test_draws_without_evidence(route):
             drawn(twin)
         twin.check()
     one = {ns: tuple(t[:1].clone() for t in ts) for ns, ts in now.items()}
-    with juice.decoder(pc, sum_external_params = one) as decoder:        # (one row for all the samples drawn)
+    with opened(pc, sum_external_params = one) as decoder:        # (one row for all the samples drawn)
         draws.append((7, {ns: tuple(t.expand(7, *t.shape[1:]).contiguous() for t in ts) for ns, ts in one.items()},
                       seeded(decoder.sample, num_samples = 7)))
     some = {nodes[0]: now[nodes[0]]}                             # (one node of a layer's: the others' the circuit's own)
     layer = next(layer for lg in pc.inner_layer_groups for layer in lg if nodes[0] in layer.nodes)
     assert len(layer.nodes) > 1
     zeros = {ns: tuple(torch.zeros(sh, device = DEV) for sh in ns.parameterization.tensor_shapes(ns, batch)) for ns in layer.nodes}
-    with juice.decoder(pc, sum_external_params = some) as decoder:
+    with opened(pc, sum_external_params = some) as decoder:
         for _ in range(2):
+            decoder.reset()
             draws.append((batch, {**zeros, **some}, seeded(decoder.sample)))
             decoder.conditional(torch.zeros(batch, V, dtype = torch.long, device = DEV), missing_mask = torch.ones(V, dtype = torch.bool, device = DEV),
                                 target_vars = [1])
-    with juice.decoder(pc, sum_external_params = some) as decoder:       # (a first call refused: they are the session's still)
-        with pytest.raises(AssertionError, match = "takes tensors of shapes"):
+    with opened(pc, sum_external_params = some) as decoder:       # (a first call refused: they are the session's still)
+        with pytest.raises(ValueError, match = "another batch size"):
             decoder.marginal(torch.zeros(batch + 1, V, dtype = torch.long, device = DEV))
         draws.append((batch, {**zeros, **some}, seeded(decoder.sample)))
     for k, (n, params, got) in enumerate(draws):
@@ -573,7 +566,7 @@ def test_a_reset_that_forgets_the_parameters(route):
     now = {ns: T._draw(ns, batch, gen) for ns in nodes}
     rows = torch.tensor([5, 0, 0], device = DEV)
     twin = _Twin(pc, batch, V, now)
-    with juice.decoder(pc, sum_external_params = now) as decoder:
+    with opened(pc, sum_external_params = now) as decoder:
         twin.asked("conditional", decoder.conditional(twin.x, missing_mask = twin.miss, target_vars = [0]), [0])
         decoder.select(rows)
         twin.select(rows)
@@ -621,8 +614,10 @@ def test_what_is_refused(route):
             ask(decoder, sum_external_params = {nodes[0]: tuple(t[:2] for t in now[nodes[0]])})
         with pytest.raises(TypeError, match = "one variable drawn"):
             decoder.sample(x, missing_mask = miss, return_conditional = True)
-        with pytest.raises(TypeError, match = "given evidence"):
-            decoder.sample(target_vars = [1])
+        with pytest.raises(TypeError, match = "`missing_mask` without `data`"):
+            decoder.sample(missing_mask = miss)
+        with pytest.raises(TypeError, match = "`changed_vars` without `data`"):
+            decoder.sample(changed_vars = [1])
         assert torch.allclose(ask(decoder), want, atol = 1e-7)                        # (nothing changed by any of them)
         rows = torch.tensor([3, 2, 1, 0], device = DEV)
         decoder.select(rows)
@@ -638,17 +633,17 @@ def test_a_row_outside_on_the_device_is_an_error(what, route):
     import subprocess
     import sys
     code = f"""
-import importlib.util, torch
+import sys, torch
 import pyjuice as juice
 from pyjuice.queries.decoder import paths
-spec = importlib.util.spec_from_file_location("R", {os.path.abspath(__file__)!r}); R = importlib.util.module_from_spec(spec); spec.loader.exec_module(R)
+sys.path.insert(0, {_ROOT!r}); import tests.queries.decoder.session_rows_test as R
 paths.ENABLED = {route == "paths"}
 pc, nodes, V, C = R._circuit("prior", 0)
 x, miss = torch.zeros(4, V, dtype = torch.long, device = R.DEV), torch.ones(4, V, dtype = torch.bool, device = R.DEV)
 now = {{ns: R.T._draw(ns, 4, torch.Generator(device = R.DEV)) for ns in nodes}}
 last = int(__import__("sys").argv[1])
 rows = torch.tensor([0, 1, 2, last], device = R.DEV)
-with juice.decoder(pc, sum_external_params = now) as decoder:
+with R.opened(pc, sum_external_params = now) as decoder:
     if {what == "select"}:
         decoder.conditional(x, missing_mask = miss, target_vars = [1])
         decoder.select(rows)

@@ -29,6 +29,8 @@ from pyjuice.layer.kernels import autotune
 from pyjuice.nodes import inputs, multiply, summate
 from pyjuice.parameterizations import BlockScale, LowRank, LowRankTerm
 
+from .conftest import opened
+
 
 cuda_only = pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a GPU")
 
@@ -206,7 +208,7 @@ def _session(pc, steps, inputs, early_stop, monkeypatch):
     reset = session.Planner.reset
     monkeypatch.setattr(session.Planner, "reset", lambda self: starts.append(1) or reset(self))
     out = []
-    with juice.decoder(pc, early_stop = early_stop, **inputs) as decoder:
+    with opened(pc, early_stop = early_stop, **inputs) as decoder:
         for x, miss, query, targets in steps:
             if query == "marginal":
                 out.append(decoder.marginal(x, missing_mask = miss))
@@ -312,7 +314,7 @@ def test_other_passes_between_calls(kind):
     in -- between every two of the session's calls: the session starts over, and answers right."""
     pc, V, B, inputs, soft = _model(kind)
     steps = _steps("left_to_right", B, V, soft, inputs, np.random.default_rng(4))
-    with juice.decoder(pc, early_stop = True, **inputs) as decoder:
+    with opened(pc, early_stop = True, **inputs) as decoder:
         for x, miss, query, targets in steps:
             if query == "marginal":
                 got = decoder.marginal(x, missing_mask = miss)
@@ -349,7 +351,7 @@ def test_repeated_conditionals_through_external_parameter_layers():
     miss = torch.zeros(B, V, dtype = torch.bool, device = DEV)
     miss[:, 2] = True
     want_m = juice.queries.marginal(pc, data = x, missing_mask = miss, **inputs).detach()
-    with juice.decoder(pc, early_stop = False, **inputs) as decoder:
+    with opened(pc, early_stop = False, **inputs) as decoder:
         first = decoder.conditional(x, missing_mask = miss, target_vars = [2])
         for _ in range(30):
             # the backward's atomics vary its answer by a few 1e-8; drift would grow with the calls
@@ -422,7 +424,7 @@ def test_a_session_reads_only_the_flows_it_fills(kind, sequence, early_stop, poi
     pc, V, B, inputs, soft = _model(kind)
     steps = _steps(sequence, B, V, soft, inputs, np.random.default_rng(9))
     want = _queries(pc, steps, inputs)
-    with juice.decoder(pc, early_stop = early_stop, **inputs) as decoder:
+    with opened(pc, early_stop = early_stop, **inputs) as decoder:
         for i, ((x, miss, query, targets), w) in enumerate(zip(steps, want)):
             pc.node_flows.fill_(poison)
             pc.element_flows.fill_(poison)
@@ -453,7 +455,7 @@ def test_the_insides_a_session_holds_valid_are_a_forwards(kind, sequence, early_
     # into a graph -- and capture declines to tune, so the graph holds the default tiles where the session's eager
     # launches hold the tuned ones (they agree to ~1e-7 only, and the tuned choice departs from the default under a
     # noisy GPU: this test failed once in a loaded suite)
-    with juice.decoder(pc, early_stop = early_stop, allow_cudagraph = False, **inputs) as decoder:
+    with opened(pc, early_stop = early_stop, allow_cudagraph = False, **inputs) as decoder:
         for i, (x, miss, query, targets) in enumerate(steps):
             if query == "marginal":
                 decoder.marginal(x, missing_mask = miss)
@@ -488,7 +490,7 @@ def test_a_session_samples_from_its_forward(kind, early_stop, restrict):
     queries'."""
     pc, V, B, inputs, soft = _model(kind)
     steps = _steps("left_to_right", B, V, soft, inputs, np.random.default_rng(3))
-    with juice.decoder(pc, early_stop = early_stop, **inputs) as decoder:
+    with opened(pc, early_stop = early_stop, **inputs) as decoder:
         for i, (x, miss, query, targets) in enumerate(steps):
             if query == "conditional":
                 got = decoder.conditional(x, missing_mask = miss, target_vars = targets)
@@ -533,7 +535,7 @@ def test_a_session_draws_under_its_own_external_parameters(kind, before):
     if before == "inputs_unrun":
         pc.__dict__["_inputs_unrun"] = frozenset([0])
     state = pc.__dict__.get("_staged_external_params"), pc.__dict__.get("external_params")
-    with juice.decoder(pc, **inputs) as decoder:
+    with opened(pc, **inputs) as decoder:
         got = [_seeded(lambda: decoder.sample(x, missing_mask = miss), 10 + i) for i in range(3)]
         assert (pc.__dict__.get("_staged_external_params"), pc.__dict__.get("external_params"))[0] is state[0]
         assert pc.__dict__.get("external_params") is state[1]
@@ -556,7 +558,7 @@ def test_external_parameters_made_under_inference_mode(kind):
                for ns, ts in inputs["sum_external_params"].items()}
         steps = [(x.clone(), miss.clone(), query, targets) for x, miss, query, targets in steps]
         once = _queries(pc, steps[:2], dict(sum_external_params = ext))
-        with juice.decoder(pc, sum_external_params = ext) as decoder:
+        with opened(pc, sum_external_params = ext) as decoder:
             got = [decoder.marginal(x, missing_mask = miss) if query == "marginal" else
                    decoder.conditional(x, missing_mask = miss, target_vars = targets) for x, miss, query, targets in steps]
             assert decoder.sample(steps[0][0], missing_mask = steps[0][1]).shape == (B, V)
@@ -566,7 +568,7 @@ def test_external_parameters_made_under_inference_mode(kind):
 
 @cuda_only
 def test_unconditional_samples_and_the_refusals():
-    """Without evidence a session draws as `juice.queries.sample` does, under the same seed, its per-sample inputs as
+    """A session that has no evidence draws as `juice.queries.sample` does, under the same seed, its per-sample inputs as
     one gate per drawn sample and giving the count; the forms that mean nothing are refused."""
     pc, V, B, inputs, soft = _model("hmm")
     x = torch.randint(0, C, (B, V), device = DEV)
@@ -578,11 +580,17 @@ def test_unconditional_samples_and_the_refusals():
             decoder.sample()                                         # no per-sample inputs to take the count from
         with pytest.raises(TypeError, match = "missing_mask"):
             decoder.sample(missing_mask = torch.ones(B, V, dtype = torch.bool, device = DEV))
-        with pytest.raises(TypeError, match = "num_samples"):
-            decoder.sample(x, num_samples = 3)
-        decoder.sample(x, missing_mask = torch.ones(B, V, dtype = torch.bool, device = DEV))   # all missing: fine
+        for more in (dict(target_vars = [1]), dict(return_conditional = True), dict(changed_vars = [])):
+            with pytest.raises(TypeError, match = "given evidence"):
+                decoder.sample(num_samples = 3, **more)
+        with pytest.raises(TypeError, match = "categorical_evidence_logp.*not a per-sample input"):
+            decoder.sample(num_samples = 3, categorical_evidence_logp = torch.zeros(3, V, C))
+        got = decoder.sample(x, missing_mask = torch.ones(B, V, dtype = torch.bool, device = DEV))   # all missing: fine
+        assert got.shape == (B, V) and decoder.sample(num_samples = 3).shape == (B, 3, V)              # (of the evidence it has)
+        decoder.reset()
+        assert decoder.sample(num_samples = 3).shape == (3, V)
     pc, V, B, inputs, soft = _model("blockscale")
-    with juice.decoder(pc, **inputs) as decoder:
+    with opened(pc, **inputs) as decoder:
         got = _seeded(lambda: decoder.sample(), 6)                   # the gates' batch: 16 samples
         want = _seeded(lambda: juice.queries.sample(pc, num_samples = B, **inputs), 6)
         assert got.shape == (B, V) and torch.equal(got, want)
