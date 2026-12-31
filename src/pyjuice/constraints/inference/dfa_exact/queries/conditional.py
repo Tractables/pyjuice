@@ -258,6 +258,9 @@ def of_a_chain(backend, session, data: torch.Tensor, missing: torch.Tensor, targ
     if session.batch not in (1, data.size(0)):
         raise ValueError(f"The decoder's per-sample inputs have a batch of {session.batch}: a query's must be the "
                          f"same (or theirs 1), got {data.size(0)}.")
+    found = session.ask(data, missing, None if marginal else missing if targets is None else targets, candidates, return_log_marginal)
+    if found is not None:
+        return found[0] if marginal else found[::-1] if return_log_marginal else found[1]
     if marginal:
         miss = host_mask(missing, *data.shape)
         return session.marginal(data, miss)

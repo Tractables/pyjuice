@@ -1352,7 +1352,7 @@ class TableToCome:
         return _states_after(moves, row_at, row_len, copies, order, self.places, K, pad, token_class, tokens, first, last, states)
 
     def by_rows(self) -> tuple:
-        """``(arrays, K, pad)``: what a state's row is written out of (``StateRows`` of the constraints' ``kernels/c/reached.cuh``, which reads them where they are)."""
+        """``(arrays, K, pad)``: what a state's row is written out of (``StateRows`` of the constraints' ``c/states.h``, which reads them where they are)."""
         moves, row_at, row_len, copies, order, _, K, pad, T = self.parts
         if self.places is None:
             self.places = _places(order, T)

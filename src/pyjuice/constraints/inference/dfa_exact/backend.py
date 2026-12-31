@@ -12,6 +12,7 @@ import numpy as np
 import torch
 
 from ... import distributions
+from ...c import front
 from . import external_params
 from ...language.base import Constraint
 from ...structure import PCStructure, _runs, analyze_structure
@@ -76,7 +77,7 @@ class DFAExactBackend(Backend):
                  token_classes: Optional[distributions.TokenClasses] = None, translation = None):
         self.pc = pc
         self.translation = translation
-        self._chain = self._prefixes = self._regions = self._anywhere = None         # (see `chain`, `prefixes`, `regions`, `anywhere`)
+        self._chain = self._prefixes = self._regions = self._anywhere = self._reader = None                 # (see `chain`, `prefixes`, `regions`, `anywhere`, `reader`)
         self._no_inputs = None                      # what a query without inputs reads on a translated PC (see `no_inputs`)
         self.held = None                            # what an open scope keeps of its answers (:func:`~.queries.answers.held`)
         self.device = pc.params.device
@@ -335,6 +336,14 @@ class DFAExactBackend(Backend):
         if self._chain is None:
             self._chain = (chains.Chain.of(self),)
         return self._chain[0]
+
+    @property
+    def reader(self):
+        """What reads texts with the automaton in one go (``Reader`` of the constraints' ``c/front.cpp``), or None: Python does."""
+        if self._reader is None:
+            native = front()
+            self._reader = (None if native is None else native.Reader(*self.automaton._by_rows(), self.automaton._token_class),)
+        return self._reader[0]
 
     @property
     def prefixes(self) -> Optional[prefixes.Chain]:

@@ -17,6 +17,8 @@ import numpy as np
 import torch
 from numba import njit
 
+from .c import front
+
 
 def current_device(device):
     """A query's context on ``device``: Triton launches kernels on the CURRENT device, whatever device their tensors
@@ -53,6 +55,12 @@ def evidence(data, missing_mask, mask_id: int, n: int):
     return data, missing
 
 
+def nothing(B: int, n: int, mask_id: int) -> tuple:
+    """:func:`evidence` of ``B`` rows that observe nothing, on the host."""
+    native = front()
+    return (torch.full((B, n), mask_id, dtype = torch.long), torch.ones((B, n), dtype = torch.bool)) if native is None else native.nothing(B, n, mask_id)
+
+
 def texts(history, mask_id: int) -> tuple:
     """
     ``(tokens, ptr)``, int64 on the host: the texts of ``history``, one after the other, row ``i``'s from ``ptr[i]`` to ``ptr[i + 1]``.
@@ -86,6 +94,10 @@ def target_mask(targets, B: int, n: int) -> Optional[torch.Tensor]:
     """
     if targets is None:
         return None
+    native = front()
+    found = None if native is None else native.targets(targets, B, n)
+    if found is not None:
+        return found
     if isinstance(targets, torch.Tensor):
         if targets.dtype == torch.bool:
             return targets

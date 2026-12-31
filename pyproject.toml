@@ -60,6 +60,7 @@ readme = {file = "README.md"}
 "pyjuice.parameterizations.lowrank.kernels.c" = ["*.cu", "*.cuh"]
 "pyjuice.constraints.inference.dfa_exact.kernels.c" = ["*.cu", "*.cuh"]
 "pyjuice.utils.c" = ["*.cpp", "*.cuh"]
+"pyjuice.constraints.c" = ["*.cpp", "*.h"]
 
 [tool.pytest.ini_options]
 addopts = [

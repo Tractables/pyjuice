@@ -35,8 +35,9 @@ from numba import njit
 from pyjuice.layer.parameterized_sum_layer import tensor_version, tensor_versions
 from pyjuice.utils.fast_inference import fast_inference
 
+from .c import front
 from .draws import in_turn, number_of, request
-from .evidence import candidate_tensor, current_device, evidence, target_mask, texts
+from .evidence import candidate_tensor, current_device, evidence, nothing, target_mask, texts
 
 #: the options of the :func:`pyjuice.fast_inference` scope a decoder opens; every other option is a query default
 FAST_INFERENCE_OPTIONS = ("allow_param_copy", "allow_bf16_params", "allow_cudagraph")
@@ -291,10 +292,6 @@ class Decoder:
         self._forget()
         self._external = external
 
-    def _set_about(self, external):
-        """Begin with what follows from per-sample inputs that a call gives, if a device can while the host reads the rest of the
-        call -- which may be refused yet: they are not the session's until :meth:`_change_inputs`."""
-
     def _backend_for(self, history: bool):
         """The backend that answers the session's questions, and reads its per-sample inputs, after a ``history`` (False: without one)."""
         return self.cc.backend
@@ -347,8 +344,6 @@ class Decoder:
             self._refuse_written(self._seen)
             inputs = self._inputs
         external = self._external if inputs is None else place.external_inputs(inputs)
-        if self._external is None and external is not None:             # (where others are in use, once these are let go of: `_change_inputs`)
-            self._set_about(external)
         told = self._told if data is None and history is None else None if data is None else self._evidence(data, missing_mask, mask_id)
         begins = self._history if history is None else self._read(history, mask_id)
         texts1, samples = 1 if begins is None else begins.states.size, 1 if external is None else external.batch
@@ -368,7 +363,7 @@ class Decoder:
         self._read_again = False
         self._told, self._history = told, begins
         if told is None:                                                # (nothing is observed)
-            return torch.full((B, self.cc.n), mask_id, dtype = torch.long), torch.ones((B, self.cc.n), dtype = torch.bool), self._options(options)
+            return *nothing(B, self.cc.n, mask_id), self._options(options)
         return told[0], missing, self._options(options)
 
     def _options(self, options: dict) -> dict:
@@ -385,6 +380,10 @@ class Decoder:
     def _evidence(self, data, missing_mask, mask_id: int) -> tuple:
         """The evidence of a call (:func:`~pyjuice.constraints.evidence.evidence`), on the host if the decoder remembers it, never
         the caller's tensors."""
+        native = front() if self.remembers else None
+        found = None if native is None else native.evidence(data, missing_mask, mask_id, self.cc.n)
+        if found is not None:
+            return found
         given = data if type(data) is torch.Tensor else torch.as_tensor(data)
         if self.remembers:
             given = given.cpu()
@@ -411,9 +410,13 @@ class Decoder:
     def _read(self, history, mask_id: int) -> "_Texts":
         """What :attr:`_history` is after a call gives ``history``: every row's text, and the automaton's state after it -- read on from
         the last one's where that is how it begins."""
-        automaton, was = getattr(self.cc.backend, "automaton", None), self._history
+        automaton, reader, was = getattr(self.cc.backend, "automaton", None), getattr(self.cc.backend, "reader", None), self._history
         if automaton is None:
             raise NotImplementedError(f"The {self.cc.backend.name} backend does not take `history`.")
+        if reader is not None and type(history) is list:
+            kept = reader.read(history, None if was is None or was.mask_id != mask_id else was.kept, mask_id)
+            if kept is not None:
+                return _Texts.of_kept(kept, mask_id)
         now = _Texts.of_lists(history, mask_id, was, automaton.initial) if isinstance(history, (list, tuple)) else None
         if now is None:
             now = _Texts.of(history, mask_id, was, automaton.initial)
@@ -505,11 +508,24 @@ class _Noted:
 
 class _Texts:
     """The texts before a session's variables, a row each: the automaton's ``states`` after them (int64), and what the next call's are compared with -- ``rows``, copies of the lists they came as, or None
-    and ``tokens``, all of them one after the other, row ``i``'s up to ``ptr[i + 1]``. Until they are read: row ``i`` from ``first[i]`` on, ``states`` the one it is at there."""
-    __slots__ = ("rows", "mask_id", "tokens", "ptr", "first", "states")
+    and ``tokens``, all of them one after the other, row ``i``'s up to ``ptr[i + 1]``. Until they are read: row ``i`` from ``first[i]`` on, ``states`` the one it is at there.
+    Or ``kept``, what ``Reader.read`` of ``c/front.cpp`` returned for lists that it could read."""
+    __slots__ = ("_rows", "mask_id", "tokens", "ptr", "first", "states", "kept")
 
     def __init__(self, rows, mask_id: int, tokens: np.ndarray, ptr: np.ndarray, first: np.ndarray, states: np.ndarray):
-        self.rows, self.mask_id, self.tokens, self.ptr, self.first, self.states = rows, mask_id, tokens, ptr, first, states
+        self._rows, self.mask_id, self.tokens, self.ptr, self.first, self.states, self.kept = rows, mask_id, tokens, ptr, first, states, None
+
+    @staticmethod
+    def of_kept(kept: tuple, mask_id: int) -> "_Texts":
+        out = _Texts(None, mask_id, None, None, None, kept[2])
+        out.kept = kept
+        return out
+
+    @property
+    def rows(self) -> Optional[list]:
+        if self._rows is None and self.kept is not None:
+            self._rows = [row[:k] for row, k in zip(*self.kept[:2])]
+        return self._rows
 
     @staticmethod
     def of(history, mask_id: int, was: Optional["_Texts"], initial: int) -> "_Texts":

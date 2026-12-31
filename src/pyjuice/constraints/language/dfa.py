@@ -197,6 +197,12 @@ class DFA(Constraint):
             self._device_tables[device] = (self._token_class.to(device), table, self._accept.to(device))
         return self._device_tables[device]
 
+    def _by_rows(self) -> tuple:
+        """What C++ steps through it by (``StateRows`` of ``c/states.h``), which reads it where it is: ``(tensors, K, pad, accept, classes, initial)``."""
+        table = self._table
+        parts = ([table.contiguous()], 0, 0) if isinstance(table, torch.Tensor) else table.by_rows()
+        return *parts, self._accept.contiguous(), self.num_classes, self._initial
+
     def _reached(self, n: int, most: int) -> Optional[tuple]:
         """``(states, ptr, classes, to)``, NumPy (:func:`~.backend.dfa.reached_moves`): the states that a string of at most ``n`` tokens leads to, and their moves; None where that would be more than
         ``most`` of them."""

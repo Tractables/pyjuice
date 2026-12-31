@@ -180,6 +180,7 @@ class DFAExactDecoder(Decoder):
         self._scope_held = None                                         # the scope around the session whose answers these are, if any (:class:`~.answers.Held`)
         self._weighed = None                                            # ... or, under soft evidence, by its weights
         self._after_text = None                                         # what answers the rows that a text comes before (`history`), once there are some
+        self._leaving = None                                            # a chain's session (:class:`.chain.Session`) whose inputs are no longer the decoder's
         self._passes = True                         # whether the passes over the layers answered the last call
 
     def __enter__(self) -> "DFAExactDecoder":
@@ -204,8 +205,10 @@ class DFAExactDecoder(Decoder):
             self._after_text.close()
         if self._scope_held is not None:
             self._scope_held.busy, self._scope_held = False, None
-        if isinstance(self._external, chain.Session):
-            self._external.close()
+        for session in (self._external, self._leaving):
+            if isinstance(session, chain.Session):
+                session.close()
+        self._leaving = None
         self.cc.backend.state.bf16_tokens = False
         self.cc.backend.state.set_prior_budget(None)
         return super().__exit__(*exc)
@@ -225,17 +228,21 @@ class DFAExactDecoder(Decoder):
 
     def _change_inputs(self, external):
         if isinstance(self._external, chain.Session):
-            self._external.close()
+            if self._external.made.columns > 0 and self._leaving is None:                                                       # (it holds little: it goes once the call has launched its query, `_note`)
+                self._leaving = self._external
+            else:
+                self._external.close()
         self._external, self._kept, self._layouts, self._weighed = external, None, {}, None
         if self._scope_held is not None:                                # (the scope's answers are of sessions without inputs)
             self._leave_the_scope()
         else:
             self._answers.others()
-        self._set_about(external)
 
-    def _set_about(self, external):
-        if isinstance(external, chain.Session):                         # (the device makes what follows from them while the host prepares the query)
-            external.begin()
+    def _note(self):
+        super()._note()
+        if self._leaving is not None:
+            self._leaving.close()
+            self._leaving = None
 
     def _leave_the_scope(self):
         """The scope around the session has its answers back; what they read of the tokens stays shared."""

@@ -27,7 +27,6 @@ answers agree to float rounding.
 
 from __future__ import annotations
 
-import math
 import weakref
 from typing import Optional
 
@@ -49,7 +48,6 @@ SMALL, SLOTS, RANK, COLUMNS = 64, 1024, 128, 64
 WIDE = (1 << 16) - 1
 #: The share of the device's memory that what stands under the latents may take for a batch, under a wider automaton, did every sample's slots lead to all of its columns
 SHARE = 1 / 8
-LN2 = math.log(2.0)
 _READ = ("sum_external_params", "soft_evidence_cat_ids")            # (the inputs the kernels read)
 _NONE, _NOWHERE = torch.Tensor(), np.zeros((0, 0), dtype = bool)
 
@@ -179,9 +177,7 @@ class Chain:
     def __init__(self, backend, circuit: Sums, mod):
         tr, dfa, self.dev = backend.translation, backend.automaton, backend.device
         self.translation, self.leaves, self.place, self._plain = weakref.proxy(tr), circuit.leaves[0], circuit.place, None
-        table = dfa._table
-        parts, K, pad = ([table.contiguous()], 0, 0) if torch.is_tensor(table) else table.by_rows()
-        rows = mod.StateRows(parts, K, pad, dfa._accept.contiguous(), dfa.num_classes, dfa.initial)
+        rows = mod.StateRows(*dfa._by_rows())
         self.kernels = mod.Chain(circuit.up, circuit.emit, torch.from_numpy(_level_table(circuit)), circuit.leaves[1], torch.from_numpy(backend.token_classes.host()), rows, backend.token_classes.token_class, tr.num_values)
         self.backend, self.initial, self._circuit, self._widened, self.most_batch = weakref.proxy(backend), np.array([dfa.initial], dtype = np.int64), circuit, None, 0
         self.others = None                                              # what the sweeps read of it (:class:`.slots.Circuit`), once a session asks
@@ -207,19 +203,14 @@ class Chain:
                 given is not None and (not isinstance(given, dict) or not given) or \
                 ids is not None and (not torch.is_tensor(ids) or ids.numel() == 0):
             return None
-        place = self.place
+        rest = _NONE if ids is None else ids, self.leaves.params, self.translation.source.params
         try:
-            if given is None:
-                found = []
-            else:
-                try:
-                    found = [(place[ns], t) for ns, t in given.items()]
-                except KeyError:                                    # (registered groups among them, or no sums of the chain's)
-                    found = [(place[ns], t) for ns, t in self._expanded(given).items()]
-            made = self.kernels.open(found, _NONE if ids is None else ids, self.leaves.params, self.translation.source.params)
+            made = self.kernels.open_from({} if given is None else given, self.place, *rest)
+            if made is NotImplemented:                              # (registered groups among them, or no sums of the chain's)
+                made = self.kernels.open([(self.place[ns], t) for ns, t in self._expanded(given).items()], *rest)
         except (KeyError, TypeError, AttributeError, IndexError, AssertionError, NotImplementedError):   # (not such tensors, or nodes)
             return None
-        return None if made is None else Session(self, made, inputs)
+        return None if made is None else Session(self, made, inputs)                                    # (the device is at its weights already)
 
     def _expanded(self, given: dict) -> dict:
         """With every registered group's tensors as its nodes' slices of them."""
@@ -361,15 +352,7 @@ class Session:
     def begin_at(self, states: Optional[np.ndarray]):
         """The rows' strings begin at these ``states`` of the automaton (int64, one a row, or one for all; None: at its initial one)."""
         self._states, self._begins = self.chain.initial if states is None else states, None
-        self.made.begin_at(self._states.tolist())
-
-    def begin(self):
-        """Make the weights from the parameters as they are, unless they are there (else the first query does): while the device is
-        at it the host prepares that query."""
-        try:
-            self.made.begin(self.chain.translation.source.params)
-        except torch.cuda.OutOfMemoryError:                             # (the query makes them anew, or says so)
-            self.made.forget()
+        self.made.begin_at(self._states)
 
     def forget(self):
         """Drop what was made with the parameters as they were: the next query makes it again."""
@@ -383,27 +366,36 @@ class Session:
         """Drop everything: no query comes."""
         self.made = self._general = self._others = self.inputs = None
 
-    def _query(self, data: torch.Tensor, miss: np.ndarray, asked: np.ndarray, candidates: torch.Tensor = _NONE) -> tuple:
+    def _call(self, how, *args):
+        """What a method of the kernels' ``how`` returns, of the parameters as they are."""
         try:
-            return self.made.query(self.chain.translation.source.params, data.cpu().numpy(), miss, asked, candidates)
+            return how(self.chain.translation.source.params, *args)
         except BaseException:                                           # (what it was making is not told from what is there: the next one begins anew)
             self.forget()
             raise
+
+    def ask(self, data: torch.Tensor, missing: torch.Tensor, targets: Optional[torch.Tensor], candidates: Optional[torch.Tensor] = None, whole: bool = True) -> Optional[tuple]:
+        """A question in one go, of tensors on the host (``targets``: None for a marginal): ``(log p(evidence, constraint)`` of every row [batch, 1], or, if it is wanted (``whole``), of every target; the logs of what is asked
+        for``)`` -- where the slots lead to few of the automaton's columns, and what is asked for is some missing position. None: :meth:`marginal` and :meth:`conditional` read it."""
+        return self._call(self.made.ask, data, missing, targets, candidates, whole, COLUMNS)
+
+    def strings(self, data: torch.Tensor, missing: torch.Tensor, wanted: Optional[torch.Tensor], each: int, key: int, mask_id: int) -> Optional[torch.Tensor]:
+        """As :meth:`draw`, of tensors on the host (``wanted``: None for all that is missing), where the slots lead to few of the automaton's columns and something is wanted; else None."""
+        return self._call(self.made.strings, data, missing, wanted, each, key, mask_id, COLUMNS)
+
+    def _query(self, data: torch.Tensor, miss: np.ndarray, asked: np.ndarray, candidates: torch.Tensor = _NONE) -> tuple:
+        return self._call(self.made.query, data.cpu().numpy(), miss, asked, candidates)
 
     def draw(self, data: torch.Tensor, miss: np.ndarray, wanted: np.ndarray, each: int, key: int, mask_id: int) -> torch.Tensor:
         """Strings int64 [batch * each, variables], ``each`` of a row after another's (``miss``, ``wanted``: bool [batch, variables], on the host; wanted: some of the missing ones, one at least): these drawn
         together given what the row observes and the constraint, the others summed over and ``mask_id``; a row that no string goes on from is as it was given. ``key``: of the random numbers. Of rows that
         :meth:`serves` says (``wanted`` aside)."""
-        try:
-            return self.made.draw(self.chain.translation.source.params, data.cpu().numpy(), miss, wanted, each, key, mask_id)
-        except BaseException:
-            self.forget()
-            raise
+        return self._call(self.made.draw, data.cpu().numpy(), miss, wanted, each, key, mask_id)
 
     def marginal(self, data: torch.Tensor, miss: np.ndarray) -> Optional[torch.Tensor]:
         """``log p(evidence, constraint)`` [batch, 1] (``miss``: bool [batch, variables], on the host), or None: the general passes' to answer."""
         if self.serves(miss):
-            return self._query(data, miss, _NOWHERE)[0][:, None] * LN2
+            return self._query(data, miss, _NOWHERE)[0][:, None]
         found = self._behind(data, miss)
         return None if found is None else found[0][:, None]
 
@@ -421,4 +413,4 @@ class Session:
             found = self._behind(data, miss, targets, candidates, return_log_marginal)
             return None if found is None else (found[1], found[0]) if return_log_marginal else found[1]
         total, out, rows = self._query(data, miss, targets, _NONE if candidates is None else candidates)
-        return (out, total[rows.long()] * LN2) if return_log_marginal else out
+        return (out, total[rows.long()]) if return_log_marginal else out

@@ -78,6 +78,27 @@ def test_as_few_columns_as_tell_the_strings_apart(seed):
                 assert [first.index(k) for k in first] == [begins.index(k) for k in begins]
 
 
+@pytest.mark.parametrize("K", [256, 300, 1024])
+def test_every_slot_counts(K):
+    """One token whose class leads elsewhere than the others', at any place among a sample's slots, or at none: a column more there, and its strings."""
+    V, n, places = K + 5, 3, [None] + [p for p in (0, 31, 32, 255, 256, 299, 511, 512, 767, 768, 1023) if p < K]
+    kinds = torch.cat([torch.zeros(V // 2, dtype = torch.long), torch.ones(V - V // 2 - 1, dtype = torch.long), torch.tensor([2])])               # (small tokens, large ones, the last one)
+    dfa = jc.DFA(V, kinds, torch.tensor([[1, 1, 2], [3, 4, 4], [4, 3, 4], [3, 3, 3], [4, 4, 4]]), 0, [3])                                        # (small ones after any, large ones after the last)
+    chain, B, g = Chain([8] * n, [True] * n, K, ["prior"] * n, ["rank"] * n, seed = K), len(places), torch.Generator().manual_seed(K)
+    ids = torch.stack([torch.stack([torch.randperm(V - 1, generator = g)[:K] for _ in range(n)]) for _ in range(B)])
+    for b, at in enumerate(places):
+        if at is not None:
+            ids[b, 0, at] = V - 1
+    given, x, missing = chain.tensors(B, 1), torch.zeros(B, n, dtype = torch.long), torch.ones(B, n, dtype = torch.bool)
+    with opened(jc.compile(dfa, chain.pc), precision = "fp32", **told(given, ids.to(DEV))) as d:
+        total, want = truth(chain, given, dfa, ids.to(DEV), x.to(DEV), missing.to(DEV), missing.to(DEV), V)
+        assert_marginals(d.marginal(x, missing), total, n)
+        assert d._external.made.part()[0] == sum(([1, 1 if at is None else 2, 1, 1] for at in places), [])
+        assert_conditionals(d.conditional(x, missing), want, total.repeat_interleave(n))
+        y = d.sample(num_samples = 200)
+        assert all(dfa.accepts(row) for rows in y.tolist() for row in rows)
+
+
 def rows_truth(chain, given, dfa, states, ids, x, missing, targets, V):
     """:func:`~.chain_test.truth`, row ``b``'s strings beginning at the state ``states[b]``."""
     one, total, rows = lambda t, b: t[b:b + 1] if t.size(0) > 1 else t, [], []
@@ -325,3 +346,93 @@ def test_what_is_made_once(monkeypatch):
         assert launches(lambda: (d.sample(), d.marginal(), d.conditional(torch.zeros(B, n, dtype = torch.long), torch.arange(n) > 1, targets = [2]))) == (0, 0, 0, 0)
         assert launches(lambda: d.marginal(history = [list(one)])) == (0, 0, 0, 0)
         assert launches(lambda: d.sample(history = [other])) == (0, 0, 1, 1)
+
+
+@pytest.mark.parametrize("seed", range(24))
+def test_along_a_string(seed):
+    """Decoding: every question's walk goes on from where the last one's ended, if its rows' first tokens do -- each row's own, of weights that are its own; else any row's --, and gives the bits that a session of its own gives. Rows on
+    different positions, some tokens at a time, other tokens instead, rows in another order, another text."""
+    g, pick = torch.Generator().manual_seed(seed), picker(900 + seed)
+    n, B, own, wide = pick([4, 7]), pick([1, 3, 5]), seed % 3, seed % 4 == 3
+    reads = [True] * n
+    if seed % 2:
+        reads.insert(pick(range(n - 1)), False)
+    L = len(reads)
+    chain = Chain([pick([4, 16, 64]) for _ in range(L)], reads, 20, [pick(KINDS) for _ in range(L)], [pick(KINDS[1:]) for _ in range(L)], seed = seed)
+    V = chain.K + (6 if own else 0)
+    dfa = random_automaton(V, 150, V, seed, dead = 0.05) if wide else random_automaton(V, 9, 5, seed, dead = 0.15)
+    ids, given, one = None if own == 0 else some_slots(chain, B if own == 2 else 1, V, seed, none = 0.0), chain.tensors(B if own == 2 else 1, seed), torch.arange(n)
+    cc, went, text = jc.compile(dfa, chain.pc), 0, []
+    with opened(cc, precision = "fp32", **told(given, ids)) as d, opened(jc.compile(dfa, chain.pc), precision = "fp32", **told(given, ids)) as fresh:
+        x, at = torch.randint(0, V, (B, n), generator = g), torch.zeros(B, dtype = torch.long)
+        for step in range(3 * n):
+            for b in range(B):                                                                          # (tokens that go on somewhere, as a rule)
+                q, live = dfa.run(text + x[b, :at[b]].tolist()), dfa.live_states()
+                has = range(V) if ids is None else [v for v in ids[b if ids.size(0) > 1 else 0, min(int(at[b]), n - 1)].tolist() if v >= 0]
+                good = [v for v in has if live[dfa.step(q, v)]]
+                if at[b] < n and good:
+                    x[b, at[b]] = pick(good)
+            missing = one >= at[:, None]
+            targets, says = one == at[:, None], dict(history = [text]) if text else {}
+            ask = (lambda d: d.conditional(x, missing, targets = targets, return_log_marginal = True, **says)) if targets.any() else (lambda d: (d.marginal(x, missing, **says),))
+            got = ask(d)
+            went += d._external.made.start >= 0
+            fresh._external.made.forget()
+            for a, b in zip(got, ask(fresh)):
+                assert torch.equal(a, b)
+            assert fresh._external.made.start == -1
+            if step % 3 == 0:
+                fresh._external.made.forget()
+                assert torch.equal(d.marginal(x, missing), fresh.marginal(x, missing))
+                fresh._external.made.forget()
+                assert torch.equal(d.conditional(x, missing, targets = missing), fresh.conditional(x, missing, targets = missing)) or wide or not missing.any()
+            what = pick(["on"] * 6 + ["apart", "back", "other", "order", "text"])
+            if what == "on":
+                at = at + pick([1, 1, 1, 2])
+            elif what == "apart":
+                at = at + torch.randint(0, 2, (B,), generator = g)
+            elif what == "back":
+                at = torch.zeros(B, dtype = torch.long) + pick(range(n))
+            elif what == "other":
+                x = torch.where(torch.rand(B, n, generator = g) < 0.3, torch.randint(0, V, (B, n), generator = g), x)
+            elif what == "order":                                                                       # (what a row goes on from under weights of its own is never another's)
+                x, at = x[(rows := torch.randint(0, B, (B,), generator = g))], at[rows]
+            elif what == "text" and not wide:
+                text = torch.randint(0, V, (pick([1, 3]),), generator = g).tolist()
+                at = torch.zeros(B, dtype = torch.long)
+            at = at.clamp(max = n) if int(at.min()) < n else torch.zeros(B, dtype = torch.long)
+        level, y = [l for l, read in enumerate(reads) if read], d.sample(x, torch.ones(n, dtype = torch.bool)).cpu()
+        for t in range(n if (y >= 0).all() else 0):                                                     # (one token after another: always from the one before)
+            d.conditional(y, one >= t, targets = [t])
+            assert d._external is None or d._external.made.start == (level[t - 1] if t > 1 else -1)
+    assert went
+
+
+def test_what_may_not_be_asked_for():
+    """A position that is given, by a session that has just answered: refused as by one that has not, and the next question answered."""
+    chain, V, n, one = Chain([8] * 4, [True] * 4, 12, ["prior"] * 4, ["rank"] * 4, seed = 5), 12, 4, torch.arange(4)
+    dfa, given, x = random_automaton(V, 9, 5, 1, dead = 0.1), chain.tensors(2, 5), torch.zeros(2, n, dtype = torch.long)
+    with opened(jc.compile(dfa, chain.pc), precision = "fp32", sum_external_params = given) as d:
+        x = d.sample().cpu()
+        assert (x >= 0).all()
+        want = d.conditional(x, one >= 2, targets = [2])
+        for targets in ([1], [1, 2], torch.tensor([[False, True, False, False], [False, False, True, False]])):
+            with pytest.raises(ValueError, match = "missing"):
+                d.conditional(x, one >= 2, targets = targets)
+        assert torch.equal(d.conditional(x, one >= 2, targets = [2]), want)
+
+
+def test_a_walk_that_ends_somewhere_else():
+    """Where a row's tokens lead to no string from one state, the walk has left nothing: after another text, from whose end they do, it begins at the root; and so for a row whose tokens another row had, from another state."""
+    chain, V, n = Chain([8] * 4, [True] * 4, 8, ["prior"] * 4, ["rank"] * 4, seed = 3), 8, 4
+    dfa = jc.DFA(V, torch.arange(V) // 4, torch.tensor([[0, 2], [0, 1], [2, 2]]), 1, [0, 1])             # (state 1: anything, 0: small tokens alone)
+    x, missing = torch.tensor([[7, 1, 0, 0]]), torch.arange(4)[None] >= 2
+    given, y = chain.tensors(1, 3), x.expand(2, -1).contiguous()
+    with opened(jc.compile(dfa, chain.pc), precision = "fp32", sum_external_params = given) as d:
+        for texts, states, x1 in (([[1]], [0], x), ([[]], [1], x), ([[1], []], [0, 1], y), ([[], [1]], [1, 0], y)):
+            miss = missing.expand(len(x1), -1)
+            total, want = rows_truth(chain, given, dfa, states, None, x1.to(DEV), miss.to(DEV), miss.to(DEV), V)
+            assert torch.isfinite(total).tolist() == [q == 1 for q in states]
+            for _ in range(2):
+                assert_marginals(d.marginal(x1, miss, history = texts), total, n)
+                assert_conditionals(d.conditional(x1, miss), want, total.repeat_interleave(2))
