@@ -169,8 +169,9 @@ def truth(chain, given, dfa, ids, x, missing, targets, V):
     xs, ms = x[rows[:, 0]].repeat_interleave(V, 0), missing[rows[:, 0]].repeat_interleave(V, 0)
     at = torch.arange(M * V, device = DEV)
     xs[at, rows[:, 1].repeat_interleave(V)], ms[at, rows[:, 1].repeat_interleave(V)] = torch.arange(V, device = DEV).repeat(M), False
-    each = torch.cat([joint(chain, given, dfa, ids, xs[k:k + 64], ms[k:k + 64], rows[:, 0].repeat_interleave(V)[k:k + 64])
-                      for k in range(0, M * V, 64)]).view(M, V)
+    many = max(4, min(64, (1 << 24) // (dfa.delta.size(0) * chain.K * max(up.num_ch_nodes for up, _, _ in chain.levels))))  # (rows at once: 128 MB a tensor)
+    each = torch.cat([joint(chain, given, dfa, ids, xs[k:k + many], ms[k:k + many], rows[:, 0].repeat_interleave(V)[k:k + many])
+                      for k in range(0, M * V, many)]).view(M, V)
     return total, each - lse(each, 1)[:, None]
 
 
