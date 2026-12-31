@@ -230,7 +230,8 @@ def _pairs(g, q, s, G, W):
                 P += 1
             end += 1
         if P - start > 32:
-            pair_s[start:P] = np.sort(pair_s[start:P])
+            mine = pair_s[start:P]
+            pair_s[start:P] = mine[np.argsort(mine)]                     # (never np.sort in a cached function: tests/misc/cached_functions_test.py)
         else:
             for i in range(start + 1, P):
                 v = pair_s[i]

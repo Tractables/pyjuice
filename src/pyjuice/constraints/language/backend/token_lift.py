@@ -829,7 +829,8 @@ def _sparse_rows(table, dead, states, remap, gptr, gclass, gnode, class_at, itse
             moves[at + n] = (end_class << 32) | (K + 1)
             n += 1
         if n > 32:
-            moves[at:at + n] = np.sort(moves[at:at + n])
+            mine = moves[at:at + n]
+            moves[at:at + n] = mine[np.argsort(mine)]                    # (never np.sort in a cached function: tests/misc/cached_functions_test.py)
         else:
             for a in range(at + 1, at + n):
                 x = moves[a]

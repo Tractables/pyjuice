@@ -162,7 +162,8 @@ def _closure(buf, num, eps_ptr, eps_dst, stamp, mark):
 def _sorted_states(buf, k):
     """``buf[:k]`` ascending, in place (the sets of a subset construction are small, as a rule)."""
     if k > 32:
-        buf[:k] = np.sort(buf[:k])
+        mine = buf[:k]
+        buf[:k] = mine[np.argsort(mine)]                                 # (never np.sort in a cached function: tests/misc/cached_functions_test.py)
         return
     for i in range(1, k):
         x = buf[i]
