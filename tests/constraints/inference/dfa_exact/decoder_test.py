@@ -27,6 +27,8 @@ from pyjuice.constraints.inference.dfa_exact.kernels.live import liveness
 from pyjuice.constraints.inference.dfa_exact.queries import decoder as QD, prefix
 from pyjuice.utils.fast_inference import is_active
 
+from .chain_test import random_automaton
+
 pytestmark = pytest.mark.usefixtures("by_the_passes")               # (what a session reuses, to the bit)
 
 V = 3
@@ -334,6 +336,27 @@ def test_a_compact_call_moves_the_held_values_it_reads(scenario, build_pc, monke
             assert not (moved & ~call["held"]).any() and not (read & ~call["moved"]).any()
     if scenario != "any order":
         assert any(p.any() for p in parked)
+
+
+@pytest.mark.parametrize("storage", ["compact", "auto", "dense"])
+@pytest.mark.parametrize("kind, n", [("hand", 5), ("pd", 8), ("hand_left", 5), ("left_linear", 6)])
+def test_only_rows_that_observe_nothing_go_on(kind, n, storage, build_pc):
+    """Of a batch whose rows observe different things those are left that observe nothing: what each of them had above its variables is every row's now, and made once -- no row has a place that its own could be
+    moved to."""
+    pc, g = build_pc(kind, n, V, perturbation = 3.0, precision = "fp32"), torch.Generator().manual_seed(0)
+    dfa = random_automaton(V, 7, V, 100, dead = 0.12)
+    for state in range(0, 7, 2):
+        cc = jc.compile(jc.DFA(V, dfa.token_class, dfa.delta, state, dfa.accept), pc)
+        for _ in range(3):
+            x, missing = torch.randint(V, (3, n), generator = g), torch.ones(3, n, dtype = torch.bool)
+            missing[2, int(torch.randint(n, (), generator = g))] = False
+            targets = missing & (torch.rand(3, n, generator = g) < 0.6)
+            rows = int(torch.randint(1, 5, (), generator = g))
+            blank, asked = torch.ones(rows, n, dtype = torch.bool), torch.rand(rows, n, generator = g) < 0.6
+            with cc.decoder(storage = storage, precision = "fp32") as d:
+                d.conditional(x, missing, targets)
+                got = d.conditional(torch.zeros(rows, n, dtype = torch.long), blank, asked)
+                torch.testing.assert_close(got, cc.conditional(torch.zeros(rows, n, dtype = torch.long), blank, asked, precision = "fp32", storage = "dense"), atol = 1e-5, rtol = 1e-5)
 
 
 @pytest.mark.parametrize("kind", ["hmm", "pd", "hand_left"])

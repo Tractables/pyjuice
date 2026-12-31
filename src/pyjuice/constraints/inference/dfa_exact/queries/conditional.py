@@ -384,8 +384,10 @@ def weights_of(backend, data: torch.Tensor, missing: torch.Tensor, positions: np
         if lv is not None:
             lv.order(per_sample_intervals(prog, plan))
         bufs = backend.state.buffers(B)
-    if compact is not None and carry is not None and carry["regions"].any():
-        flows = regather_into(backend.state, prog, carry["layout"], compact, carry["regions"], carry["parents"],
+    # (of the held top-down values those that are still a sample's own: where no row observes anything any more, every sample's are the same, made once, and have no rows here)
+    moved = None if compact is None or carry is None else carry["regions"] & plan.top_down.per_sample
+    if moved is not None and moved.any():
+        flows = regather_into(backend.state, prog, carry["layout"], compact, moved, carry["parents"],
                               lambda: backend.state.flows(B, bufs, compact))
     else:
         flows = backend.state.flows(B, bufs, compact)
