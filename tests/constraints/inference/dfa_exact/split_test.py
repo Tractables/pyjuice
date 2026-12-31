@@ -17,6 +17,8 @@ import pyjuice.nodes.distributions as dists
 from pyjuice.constraints.inference.dfa_exact.kernels import sum as lifted_sum
 from pyjuice.nodes import inputs, multiply, summate
 
+from .conftest import opened
+
 pytestmark = pytest.mark.usefixtures("wide_sums", "by_the_passes")                                  # (whatever the columns: the light kernel is light_sum_test.py's)
 
 V = 3
@@ -112,7 +114,7 @@ def queries(cc, data, missing, kw):
     """A session's marginals and conditionals, dense and compact, at fp32 (where two kernels' sums agree to 1e-5)."""
     out = []
     for storage in ("dense", "compact"):
-        with cc.decoder(storage = storage, precision = "fp32", **kw) as decoder:
+        with opened(cc, storage = storage, precision = "fp32", **kw) as decoder:
             out += [decoder.marginal(data, missing), decoder.conditional(data, missing)]
     return out
 

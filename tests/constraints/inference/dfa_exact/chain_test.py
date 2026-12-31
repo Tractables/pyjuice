@@ -20,7 +20,7 @@ from pyjuice.constraints.inference.dfa_exact.queries import automaton, chain as 
 from pyjuice.nodes import inputs, multiply, summate
 from pyjuice.parameterizations import LowRank, LowRankTerm
 
-from .conftest import low_rank_scale, sum_weights
+from .conftest import low_rank_scale, opened, sum_weights
 
 DEV = torch.device("cuda:0")
 INF = float("inf")
@@ -212,7 +212,7 @@ def evidence(chain, dfa, ids, B, V, seed, share = 0.5):
 def ask(cc, given, ids, x, missing, targets, **kw):
     args = dict(sum_external_params = given) if given else {}
     args |= {} if ids is None else dict(soft_evidence_cat_ids = ids)
-    with cc.decoder(precision = "fp32", **args) as d:
+    with opened(cc, precision = "fp32", **args) as d:
         rows, logz = d.conditional(x, missing, targets = targets, return_log_marginal = True, **kw)
         return d.marginal(x, missing), rows, logz
 
@@ -432,7 +432,7 @@ def test_a_wide_automaton(seed, reached, monkeypatch):
     monkeypatch.setattr(chains.Session, "general", lambda session: passes.append(1) or real(session))
     args = dict(sum_external_params = given) | ({} if ids is None else dict(soft_evidence_cat_ids = ids))
     one = torch.arange(n, device = DEV)
-    with cc.decoder(precision = "fp32", **args) as d:
+    with opened(cc, precision = "fp32", **args) as d:
         assert isinstance(d._external, chains.Session)
         for p in torch.randperm(n + 1, generator = g).tolist():
             each = torch.tensor([p, p, min(p + 1, n)] if pick([0, 1]) else [p] * 3, device = DEV)          # (a sample's prefix may be longer)
@@ -506,7 +506,7 @@ def test_the_columns_that_the_slots_lead_to(states, classes, B, own):
         was, out = module.few(*((-1, 0) if packed else (1 << 30, 0))), []
         try:
             for order in starts:
-                with cc.decoder(precision = "fp32", sum_external_params = given, soft_evidence_cat_ids = ids) as d:
+                with opened(cc, precision = "fp32", sum_external_params = given, soft_evidence_cat_ids = ids) as d:
                     for k, p in enumerate(order):
                         for z in (x, y) if k else (x,):
                             each = (torch.arange(B, device = DEV) % 2 * (p < 3) + p)[:, None]             # (every other sample a token on)
@@ -548,7 +548,7 @@ def test_a_wide_automaton_and_the_memory(monkeypatch):
         missing = torch.ones(B, 3, dtype = torch.bool, device = DEV)
         targets = missing & (torch.arange(3, device = DEV) == 0)
         total, want = truth(chain, given, dfa, None, x, missing, targets, 20)
-        with cc.decoder(precision = "fp32", sum_external_params = given) as d:
+        with opened(cc, precision = "fp32", sum_external_params = given) as d:
             assert isinstance(d._external, chains.Session) == (B <= 2)
             assert_conditionals(d.conditional(x, missing, targets = targets), want, total)
 
@@ -698,7 +698,7 @@ def test_a_vocabulary_of_over_a_million_tokens():
         for _ in range(20):
             busy = busy @ busy
         with pytest.raises(ValueError, match = "distinct"):
-            cc.decoder(sum_external_params = given, soft_evidence_cat_ids = wrong)
+            opened(cc, sum_external_params = given, soft_evidence_cat_ids = wrong).__enter__()
     assert isinstance(cc.backend.external_inputs(dict(sum_external_params = given, soft_evidence_cat_ids = ids)), chains.Session)
     x, _ = evidence(chain, dfa, ids, B, V, 0)
     missing = torch.tensor([[True, True], [False, True]], device = DEV)
@@ -797,7 +797,7 @@ def test_copies_that_share_their_tensors():
     cc = jc.compile(jc.DFA.anything(K), pc)
     assert isinstance(cc.backend.external_inputs(dict(sum_external_params = given)), chains.Session)
     x, missing = torch.randint(0, K, (B, n), device = DEV), torch.rand(B, n, device = DEV) < 0.5
-    with cc.decoder(sum_external_params = given) as d:
+    with opened(cc, sum_external_params = given) as d:
         assert float((d.marginal(x, missing) - pc(x, missing_mask = missing, sum_external_params = given)).abs().max()) < 1e-4
 
 
@@ -814,7 +814,7 @@ def test_a_session_and_the_parameters():
             chain.pc.params.mul_(torch.exp(torch.randn(chain.pc.params.shape, device = DEV, generator = torch.Generator(device = DEV).manual_seed(seed))))
             chain.pc._normalize_parameters(chain.pc.params)
     now = lambda tensors: joint(chain, tensors, dfa, None, x, missing, torch.arange(B, device = DEV))
-    with cc.decoder(sum_external_params = given) as d:
+    with opened(cc, sum_external_params = given) as d:
         before = now(given)
         assert_marginals(d.marginal(x, missing), before, chain.n)
         change(0)
@@ -832,7 +832,7 @@ def test_a_session_and_the_parameters():
     gc.collect()
     torch.cuda.synchronize()
     held = torch.cuda.memory_allocated()
-    with cc.decoder(sum_external_params = given) as d:
+    with opened(cc, sum_external_params = given) as d:
         d.marginal(x, missing)
         assert torch.cuda.memory_allocated() > held
     assert torch.cuda.memory_allocated() <= held + 4096
@@ -845,7 +845,7 @@ def test_a_session_decodes_token_by_token():
     ids, given = some_slots(chain, B, V, 4, none = 0.0), chain.tensors(B)
     cc = jc.compile(dfa, chain.pc)
     x, g = torch.zeros(B, chain.n, dtype = torch.long, device = DEV), torch.Generator(device = DEV).manual_seed(0)
-    with cc.decoder(sum_external_params = given, soft_evidence_cat_ids = ids) as d:
+    with opened(cc, sum_external_params = given, soft_evidence_cat_ids = ids) as d:
         steps = []
         for t in range(chain.n):
             miss = torch.arange(chain.n, device = DEV).expand(B, chain.n) >= t
@@ -854,7 +854,7 @@ def test_a_session_decodes_token_by_token():
             x[:, t] = torch.multinomial(row.exp(), 1, generator = g)[:, 0]
     assert all(dfa.accepts(s) for s in x.tolist())
     for xs, miss, t, row in steps:
-        with cc.decoder(sum_external_params = given, soft_evidence_cat_ids = ids) as d:
+        with opened(cc, sum_external_params = given, soft_evidence_cat_ids = ids) as d:
             assert torch.equal(d.conditional(xs, miss, targets = [t]), row)
 
 
@@ -869,7 +869,7 @@ def test_a_session_whose_evidence_changes():
         torch.cuda.empty_cache()
         full = torch.full((1 << 25,), float("nan"), device = DEV)
         del full
-        with cc.decoder(sum_external_params = given) as d:
+        with opened(cc, sum_external_params = given) as d:
             for observed in ([0], [0], [0, 1, 2], [0, 1, 3], [1], [], [4, 5], [2, 0], []):
                 x = torch.randint(0, V, (3, chain.n), generator = g).to(DEV)
                 missing = torch.ones(3, chain.n, dtype = torch.bool, device = DEV)
@@ -900,7 +900,7 @@ def test_what_is_wrong_is_named():
     chain, B, V = Chain([8] * 3, [True] * 3, 8, ["rank"] * 3, ["terms"] * 3), 3, 8
     cc, given = jc.compile(jc.DFA.anything(V), chain.pc), chain.tensors(B)
     x, missing = torch.zeros(B, 3, dtype = torch.long, device = DEV), torch.ones(B, 3, dtype = torch.bool, device = DEV)
-    with cc.decoder(sum_external_params = given) as d:
+    with opened(cc, sum_external_params = given) as d:
         with pytest.raises(ValueError, match = "missing position"):
             d.conditional(x, torch.zeros_like(missing), targets = [1])
         for token in (V, -V - 1):
@@ -933,7 +933,7 @@ def test_a_token_that_no_slot_has(seed, states):
     assert cc.backend.chain.wide == many
     lacks = lambda b, t: next(v for v in torch.randperm(V, generator = g).tolist() if v not in ids[b, t].tolist())
     let_go_of_nans()
-    with cc.decoder(sum_external_params = chain.tensors(R, seed), soft_evidence_cat_ids = ids, precision = "fp32") as d:
+    with opened(cc, sum_external_params = chain.tensors(R, seed), soft_evidence_cat_ids = ids, precision = "fp32") as d:
         d.marginal(torch.zeros(R, 4, dtype = torch.long), torch.ones(4, dtype = torch.bool))
         for t in (0, 0, 0) if many else (0, 1, 2, 3, 1, 2):                 # (what kernels for many columns answer has nothing missing before it)
             missing, x = torch.arange(4) != t, torch.zeros(R, 4, dtype = torch.long)
@@ -951,6 +951,6 @@ def test_a_nan_stays_one():
     for ns in chain.tensors(B):
         given = chain.tensors(B)
         given[ns][0][1, 0, 0] = float("nan")
-        with cc.decoder(sum_external_params = given) as d:
+        with opened(cc, sum_external_params = given) as d:
             out = d.marginal(torch.zeros(B, 3, dtype = torch.long, device = DEV), torch.ones(B, 3, dtype = torch.bool, device = DEV))
         assert bool(torch.isfinite(out[0])) and bool(torch.isnan(out[1])), out

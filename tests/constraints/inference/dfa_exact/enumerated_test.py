@@ -28,6 +28,8 @@ from pyjuice.constraints.distributions import TokenClasses, categorical, softevi
 from pyjuice.constraints.inference.dfa_exact.kernels import live, prod_top_down
 from pyjuice.constraints.inference.dfa_exact.kernels.c import get_module
 
+from .conftest import opened
+
 pytestmark = pytest.mark.usefixtures("by_the_passes")               # (the passes' own kernels: a plain chain's sessions have others)
 
 V = 12
@@ -91,7 +93,7 @@ def assert_close(got, want, n, tol = 1e-5):
 
 
 def queries(cc, data, missing, inputs, storage):
-    with cc.decoder(storage = storage, precision = "fp32", **inputs) as decoder:
+    with opened(cc, storage = storage, precision = "fp32", **inputs) as decoder:
         marginal = decoder.marginal(data, missing)
         conditional, log_marginal = decoder.conditional(data, missing, return_log_marginal = True)
     return marginal, conditional, log_marginal
@@ -340,7 +342,7 @@ def test_transition_masses_with_enumerated_classes_match_a_float64_brute_force(b
         cc = jc.compile(dfa, pc)
         assert cc.backend.token_classes.num_enumerated == 7
         data, missing, inputs = evidence(n, B, ev)
-        with cc.decoder(precision = "fp32", **inputs) as decoder:
+        with opened(cc, precision = "fp32", **inputs) as decoder:
             decoder.marginal(data, missing)
             prog = cc.backend.program()
             masses = cc.backend.state._session[2] if ev != "none" else cc.backend.state.masses()
@@ -429,7 +431,7 @@ def test_a_sessions_support_follows_its_candidates(build_pc, monkeypatch):
     supports = []
     real = live.class_support
     monkeypatch.setattr(live, "class_support", lambda *a: (lambda c: supports.append(c) or c)(real(*a)))
-    with cc.decoder(**inputs) as decoder:
+    with opened(cc, **inputs) as decoder:
         decoder.marginal(data, missing)
     C = cc.backend.num_classes
     cls = cc.backend.token_classes.token_class[inputs["soft_evidence_cat_ids"].long()].long()
@@ -460,7 +462,7 @@ def test_the_support_rules_out_a_token_no_node_gives_probability(build_pc, monke
     supports = []
     real = live.class_support
     monkeypatch.setattr(live, "class_support", lambda *a: (lambda c: supports.append(c) or c)(real(*a)))
-    with cc.decoder(**inputs) as decoder:
+    with opened(cc, **inputs) as decoder:
         decoder.marginal(data, missing)
     en = cc.backend.program().enum
     assert 3 in en.tok.tolist() and 4 in en.tok.tolist()                   # (both live at some boundary)
@@ -498,7 +500,7 @@ def test_the_support_reads_every_positions_own_nodes(kind, build_pc, monkeypatch
     supports = []
     real = live.class_support
     monkeypatch.setattr(live, "class_support", lambda *a: (lambda c: supports.append(c) or c)(real(*a)))
-    with cc.decoder(categorical_evidence_logp = torch.randn(B, n, V, device = DEV)) as decoder:
+    with opened(cc, categorical_evidence_logp = torch.randn(B, n, V, device = DEV)) as decoder:
         decoder.marginal(data, missing)
     en = cc.backend.program().enum
     ptr, tok = en.ptr_host, en.tok.cpu().tolist()
@@ -617,7 +619,7 @@ def test_singletons_live_nowhere_in_a_session(transitions, evidence_kind, build_
         monkeypatch.setattr(BE, "ENUMERATE_MAX_TOKENS", enumerate_max)
         cc = jc.compile(late_singleton_automaton(n), pc)
         got = []
-        with cc.decoder(storage = "compact", precision = "fp32", **inputs) as decoder:
+        with opened(cc, storage = "compact", precision = "fp32", **inputs) as decoder:
             for t in range(n):
                 missing = torch.ones_like(data, dtype = torch.bool)
                 missing[:, :t] = False
@@ -743,7 +745,7 @@ def test_candidates_of_enumerated_classes_are_columns_of_the_full_rows(enumerate
     candidates[:, :, 0] = 1                                                  # an enumerated class's token everywhere
     candidates[:, :, 1] = 11                                                 # a stored class's
     candidates[0, :, 2] = V                                                  # padding
-    with cc.decoder(storage = "dense", precision = "fp32", **inputs) as decoder:
+    with opened(cc, storage = "dense", precision = "fp32", **inputs) as decoder:
         full, logm = decoder.conditional(data, missing, return_log_marginal = True)
         got, logm_c = decoder.conditional(data, missing, candidates = candidates, return_log_marginal = True)
     assert torch.isfinite(full).any() and torch.equal(logm, logm_c)
@@ -806,7 +808,7 @@ def test_the_cuda_walk_reads_the_enumerated_masses(kind, evidence_kind, build_pc
     out = {}
     for cuda in (False, True):
         monkeypatch.setattr(prod_top_down.walk, "INPUT_BLOCK_CUDA", cuda)
-        with cc.decoder(storage = "compact", **inputs) as decoder:
+        with opened(cc, storage = "compact", **inputs) as decoder:
             out[cuda] = [decoder.conditional(data, mk) for mk in masks]
     assert taken and all(taken)
     assert any(torch.isfinite(got).any() for got in out[True])

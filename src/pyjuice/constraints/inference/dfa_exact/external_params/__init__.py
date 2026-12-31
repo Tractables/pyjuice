@@ -1,7 +1,7 @@
 """
 External sum parameterizations under a constraint, in the dfa_exact backend (:mod:`pyjuice.parameterizations`):
 sum node groups whose weights a query's per-sample inputs change (``pc(x, sum_external_params = ...)``), as
-:mod:`pyjuice.constraints.distributions` are the input nodes'. A decoder takes those inputs for its whole session (see
+:mod:`pyjuice.constraints.distributions` are the input nodes'. A decoder's calls take those inputs (see
 :meth:`~pyjuice.constraints.ConstrainedCircuit.decoder`), with the library's own rules: keyed by node group, or by a
 group registered with ``pc.register_external_params_group``; a sum layer given none is a plain sum layer.
 

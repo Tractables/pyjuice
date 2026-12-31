@@ -9,9 +9,6 @@ dispatch: a bf16 HMM decode session with the fused kernel forced against the flo
 and against the chain forced; the same bits twice; what it declines (tf32 queries, 64 lanes and more, misaligned
 weights). Skipped where the extension cannot build.
 """
-import importlib.util
-import os
-
 import pytest
 import torch
 
@@ -20,12 +17,7 @@ from pyjuice.constraints.inference.dfa_exact.kernels import sum as lifted_sum
 from pyjuice.constraints.inference.dfa_exact.kernels import c as dfa_c
 from pyjuice.layer.kernels import autotune
 
-# strong_check_test's session harness and float64 reference (the tests import under importlib: by path)
-_spec = importlib.util.spec_from_file_location("strong_check_test", os.path.join(os.path.dirname(__file__), "strong_check_test.py"))
-strong = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(strong)
-Float64Reference, check_against_reference, run_session, schedule, small_case = (
-    strong.Float64Reference, strong.check_against_reference, strong.run_session, strong.schedule, strong.small_case)
+from .strong_check_test import Float64Reference, check_against_reference, run_session, schedule, small_case
 
 pytestmark = pytest.mark.usefixtures("wide_sums", "by_the_passes")                                  # (whatever the columns: the light kernel is light_sum_test.py's)
 

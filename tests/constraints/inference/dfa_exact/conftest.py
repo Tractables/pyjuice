@@ -57,6 +57,7 @@ import torch
 
 import pyjuice as juice
 import pyjuice.nodes.distributions as dists
+from pyjuice.constraints.decoder import EXTERNAL_INPUTS
 from pyjuice.constraints.inference.dfa_exact.kernels import sum as _lifted_sum
 from pyjuice.nodes import inputs, multiply, summate
 from pyjuice.nodes.distributions import Categorical, SoftEvidenceCategorical
@@ -65,6 +66,28 @@ from pyjuice.parameterizations import LowRank
 
 
 DTYPE = torch.float32
+
+
+class opened:
+    """``cc.decoder(...)`` with per-sample inputs among its options: the session's from before its first call on, as if that gave them (every call of a session may give some:
+    ``history_test.py``)."""
+
+    def __init__(self, cc, **options):
+        self.inputs = {k: options.pop(k) for k in EXTERNAL_INPUTS if options.get(k) is not None}
+        self.decoder = cc.decoder(**options)
+
+    def __enter__(self):
+        decoder = self.decoder.__enter__()
+        try:
+            decoder._take(None, None, None, None, dict(self.inputs))
+            decoder._note()
+        except BaseException:
+            decoder.__exit__(None, None, None)
+            raise
+        return decoder
+
+    def __exit__(self, *exc):
+        return self.decoder.__exit__(*exc)
 
 
 # -------------------------------------------------------------------------------------------------

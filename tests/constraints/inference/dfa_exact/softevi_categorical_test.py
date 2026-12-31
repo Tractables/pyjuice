@@ -26,6 +26,8 @@ import pyjuice.nodes.distributions as dists
 from pyjuice.nodes import inputs, multiply, summate
 from pyjuice.constraints.distributions import TokenClasses, categorical, softevi_categorical
 
+from .conftest import opened
+
 V = 3
 KINDS = {"hmm": 6, "hmm_untied": 6, "hmm_block_sparse": 6, "left_linear": 6, "pd": 6, "pd_prod_dominated": 6,
          "pd_blockified": 6, "hand": 5, "hand_permuted": 5, "hand_unit": 4, "hand_left": 5, "hand_shared": 4}
@@ -152,7 +154,7 @@ def test_the_one_state_constraint_is_the_pcs_own_marginal(kind, shared, build_pc
     n = KINDS[kind]
     data, missing, E = evidence(n, 4, Be = 1 if shared else None)
     cc = jc.compile(jc.DFA.anything(V), pc)
-    with cc.decoder(categorical_evidence_logp = E) as decoder:
+    with opened(cc, categorical_evidence_logp = E) as decoder:
         got = decoder.marginal(data, missing)
     want = pc(data, missing_mask = missing, categorical_evidence_logp = E.expand(4, -1, -1).contiguous())
     assert_close(got, want, n)
@@ -168,7 +170,7 @@ def test_marginal_matches_a_brute_force(kind, constraint, sum_path, transitions,
     data, missing, E = evidence(n, 3)
     c = CONSTRAINTS[constraint]()
     cc = jc.compile(c, pc)
-    with cc.decoder(categorical_evidence_logp = E, storage = "dense") as decoder:
+    with opened(cc, categorical_evidence_logp = E, storage = "dense") as decoder:
         got = decoder.marginal(data, missing)
     assert_close(got, brute_force(pc, c, data, missing, E), n)
 
@@ -185,7 +187,7 @@ def test_compact_storage_and_shared_evidence(kind, build_pc):
     for storage in ("dense", "compact"):
         for rows in ("shared", "per_row"):
             ev = E if rows == "shared" else E.expand(5, -1, -1).contiguous()
-            with cc.decoder(categorical_evidence_logp = ev, storage = storage) as decoder:
+            with opened(cc, categorical_evidence_logp = ev, storage = storage) as decoder:
                 got[storage, rows] = decoder.marginal(data, missing)
     assert torch.equal(got["dense", "shared"], got["dense", "per_row"])
     assert torch.equal(got["compact", "shared"], got["compact", "per_row"])
@@ -208,10 +210,10 @@ def test_a_session_reuses_only_what_its_rows_inputs_allow(storage, topk, build_p
     order = torch.tensor([2, 0, 1, 3], device = DEV)
     calls = [(data, prefix(t)) for t in range(n)] + [(data[order], prefix(n - 1))]
     for kw in (inputs, {key: t[:1] for key, t in inputs.items()}):
-        with cc.decoder(storage = storage, **kw) as decoder:
+        with opened(cc, storage = storage, **kw) as decoder:
             session = [decoder.marginal(x, m) for x, m in calls]
         for (x, m), got in zip(calls, session):
-            with cc.decoder(storage = storage, **kw) as decoder:
+            with opened(cc, storage = storage, **kw) as decoder:
                 assert_close(got, decoder.marginal(x, m), n)
 
 
@@ -261,7 +263,7 @@ def test_a_session_of_one_row_whose_evidence_prunes(kind, build_pc):
     c = CONSTRAINTS["contains"]()
     cc = jc.compile(c, pc)
     prefix = lambda t: (torch.arange(n, device = DEV)[None, :] >= t)
-    with cc.decoder(storage = "compact", **inputs) as decoder:
+    with opened(cc, storage = "compact", **inputs) as decoder:
         for t in range(n):
             got = decoder.marginal(data, prefix(t))
             assert_close(got, brute_force(pc, c, data, prefix(t), inputs), n)
@@ -291,7 +293,7 @@ def test_grouping_is_the_querys(build_pc, monkeypatch):
     assert prog.trans.grouped and prog.trans_layout is None and prog._ungrouped is None
     assert prog.transition_buffer().numel() == prog.trans_size
     want = brute_force(pc, c, data, missing, E)
-    with cc.decoder(categorical_evidence_logp = E, precision = "fp32") as decoder:    # each sample's own masses
+    with opened(cc, categorical_evidence_logp = E, precision = "fp32") as decoder:    # each sample's own masses
         got = decoder.marginal(data, missing)
         masses = cc.backend.state._session[2]
         assert live_successors(prog, masses) is not None
@@ -324,7 +326,7 @@ def test_a_plain_query_inside_a_session(build_pc):
     c = CONSTRAINTS["contains"]()
     cc = jc.compile(c, pc)
     plain = cc.marginal(data, missing)                                      # no evidence: w = 1, q = p
-    with cc.decoder(categorical_evidence_logp = E[:1]) as decoder:
+    with opened(cc, categorical_evidence_logp = E[:1]) as decoder:
         first = decoder.marginal(data, missing)
         assert_close(cc.marginal(data, missing), plain, n)
         assert_close(decoder.marginal(data, missing), first, n)
@@ -349,7 +351,7 @@ def test_mixed_input_layers(build_pc):
     missing[1, :2] = False                                             # an observed prefix: kept once after it
     for c in (CONSTRAINTS["anything"](), CONSTRAINTS["contains_either_and_not"]()):
         cc = jc.compile(c, pc)
-        with cc.decoder(categorical_evidence_logp = E) as decoder:
+        with opened(cc, categorical_evidence_logp = E) as decoder:
             got = decoder.marginal(data, missing)
         assert_close(got, brute_force(pc, c, data, missing, E), n)
 
@@ -399,7 +401,7 @@ def test_language_model_evidence_against_the_reference(kind, build_pc, reference
     c = jc.DFA.contains([[7, 31]], Vm) & jc.Not(jc.DFA.contains([[44]], Vm))
     E = lm_evidence(3, n, Vm, hot = [(1, 7), (2, 31), (n - 1, 44)])
     cc = jc.compile(c, pc)
-    with cc.decoder(categorical_evidence_logp = E) as decoder:
+    with opened(cc, categorical_evidence_logp = E) as decoder:
         for m in masks(n, 3):
             data = draw(E)
             want = reference.marginal(cc, data, m, dict(categorical_evidence_logp = E))
@@ -419,7 +421,7 @@ def test_codpula_vocabulary(kind, build_pc, reference):
     c = CODD_CONSTRAINT()
     cc = jc.compile(c, pc)
     E = lm_evidence(2, n, CODD_V, hot = [(1, 50000), (2, 100000), (n - 2, 126000)])
-    with cc.decoder(categorical_evidence_logp = E) as decoder:
+    with opened(cc, categorical_evidence_logp = E) as decoder:
         for m in masks(n, 2):
             data = draw(E)
             want = reference.marginal(cc, data, m, dict(categorical_evidence_logp = E))
@@ -431,7 +433,7 @@ def test_codpula_vocabulary(kind, build_pc, reference):
     plain.params.data.copy_(pc.params.data)
     cc_plain = jc.compile(c, plain)
     data, m = draw(E), masks(n, 2)[3]
-    with cc.decoder(categorical_evidence_logp = torch.zeros(1, n, CODD_V, device = DEV)) as decoder:
+    with opened(cc, categorical_evidence_logp = torch.zeros(1, n, CODD_V, device = DEV)) as decoder:
         assert_close(decoder.marginal(data, m), cc_plain.marginal(data, m), n)
 
     strings = torch.full((3, n), 7, device = DEV)                            # accepted, rejected twice
@@ -439,7 +441,7 @@ def test_codpula_vocabulary(kind, build_pc, reference):
     strings[1, 2] = 99999
     strings[2, n - 1] = 126000
     one_hot = torch.full((3, n, CODD_V), -float("inf"), device = DEV).scatter_(2, strings[:, :, None], 0.0)
-    with cc.decoder(categorical_evidence_logp = one_hot) as decoder:
+    with opened(cc, categorical_evidence_logp = one_hot) as decoder:
         got = decoder.marginal(strings, torch.ones(3, n, dtype = torch.bool, device = DEV)).view(-1)
     assert got[0].abs() < 1e-5 and torch.isneginf(got[1:]).all(), got
 
@@ -469,7 +471,7 @@ def test_conditional_matches_the_reference(kind, shared, sum_path, transitions, 
     data = draw(E.expand(3, -1, -1).contiguous())
     m = masks(n, 3)[3]
     m[0] = True
-    with cc.decoder(categorical_evidence_logp = E, storage = "dense", precision = "fp32") as decoder:
+    with opened(cc, categorical_evidence_logp = E, storage = "dense", precision = "fp32") as decoder:
         got, lm = decoder.conditional(data, m, return_log_marginal = True)
         marg = decoder.marginal(data, m)
         cand = torch.randint(0, Vm + 3, (3, n, 6), device = DEV)
@@ -516,7 +518,7 @@ def test_score_weights_paths(shared, columns, rows, reference, monkeypatch):
     data = draw(E.expand(3, -1, -1).contiguous())
     m = masks(n, 3)[3]
     m[0] = True
-    with cc.decoder(categorical_evidence_logp = E, precision = "fp32") as decoder:
+    with opened(cc, categorical_evidence_logp = E, precision = "fp32") as decoder:
         got = decoder.conditional(data, m)
     assert_rows_close(got, reference.conditional(cc, data, m, inputs = dict(categorical_evidence_logp = E)), n)
     split = rows == "shared"
@@ -541,7 +543,7 @@ def test_codpula_vocabulary_conditionals(kind, build_pc, reference):
     E = lm_evidence(2, n, CODD_V, hot = [(1, 50000), (2, 100000), (n - 2, 126000)])
     inputs = dict(categorical_evidence_logp = E)
     data = draw(E)
-    with cc.decoder(categorical_evidence_logp = E, precision = "fp32") as decoder:
+    with opened(cc, categorical_evidence_logp = E, precision = "fp32") as decoder:
         for m in masks(n, 2)[:3] + [masks(n, 2)[3] | (torch.arange(n, device = DEV) == 1)]:
             if m.any():
                 assert_rows_close(decoder.conditional(data, m), reference.conditional(cc, data, m, inputs = inputs), n)
@@ -551,13 +553,13 @@ def test_codpula_vocabulary_conditionals(kind, build_pc, reference):
         a.params.data.copy_(b.params.data)
     plain.params.data.copy_(pc.params.data)
     m = masks(n, 2)[3] | (torch.arange(n, device = DEV) == 0)
-    with cc.decoder(categorical_evidence_logp = torch.zeros(1, n, CODD_V, device = DEV), precision = "fp32") as decoder:
+    with opened(cc, categorical_evidence_logp = torch.zeros(1, n, CODD_V, device = DEV), precision = "fp32") as decoder:
         assert_rows_close(decoder.conditional(data, m), jc.compile(c, plain).conditional(data, m, precision = "fp32"), n)
 
     strings = torch.full((1, n), 7, device = DEV)
     strings[0, 1], strings[0, 2] = 50000, 100000
     one_hot = torch.full((1, n, CODD_V), -float("inf"), device = DEV).scatter_(2, strings[:, :, None], 0.0)
-    with cc.decoder(categorical_evidence_logp = one_hot, precision = "fp32") as decoder:
+    with opened(cc, categorical_evidence_logp = one_hot, precision = "fp32") as decoder:
         got = decoder.conditional(strings, torch.ones(1, n, dtype = torch.bool, device = DEV))
     assert torch.equal(got.argmax(dim = 1), strings[0]) and (got.max(dim = 1).values.abs() < 1e-5).all()
 
@@ -573,10 +575,10 @@ def test_a_session_of_conditionals(build_pc):
     order = torch.tensor([2, 0, 1, 3], device = DEV)
     calls = [(data, prefix(t)) for t in range(n)] + [(data[order], prefix(n - 1))]
     for ev in (E, E[:1]):
-        with cc.decoder(categorical_evidence_logp = ev) as decoder:
+        with opened(cc, categorical_evidence_logp = ev) as decoder:
             session = [decoder.conditional(x, m, targets = [min(n - 1, int(m[0].int().argmax()))]) for x, m in calls]
         for (x, m), got in zip(calls, session):
-            with cc.decoder(categorical_evidence_logp = ev) as decoder:
+            with opened(cc, categorical_evidence_logp = ev) as decoder:
                 fresh = decoder.conditional(x, m, targets = [min(n - 1, int(m[0].int().argmax()))])
             assert_rows_close(got, fresh, n)
 
@@ -597,7 +599,7 @@ def test_scoring_columns_follow_the_session(build_pc, reference):
         m[:, 1:] = True
         inputs = dict(categorical_evidence_logp = E)
         got = []
-        with cc.decoder(precision = "fp32", **inputs) as decoder:
+        with opened(cc, precision = "fp32", **inputs) as decoder:
             for t in (1, 2, 3):
                 got.append(decoder.conditional(data, m, targets = [t]))
                 if t == 1:
@@ -626,7 +628,7 @@ def test_topk_the_one_state_constraint_is_the_pcs_own_marginal(kind, shared, bui
     n = KINDS[kind]
     data, missing, inputs = topk_evidence(n, 4, Be = 1 if shared else None)
     cc = jc.compile(jc.DFA.anything(V), pc)
-    with cc.decoder(**inputs) as decoder:
+    with opened(cc, **inputs) as decoder:
         got = decoder.marginal(data, missing)
     want = pc(data, missing_mask = missing, **{key: t.expand(4, -1, -1).contiguous() for key, t in inputs.items()})
     assert torch.isneginf(want).any() and torch.isfinite(want).any()
@@ -647,7 +649,7 @@ def test_topk_marginal_matches_a_brute_force(kind, constraint, build_pc):
         data, missing, inputs = topk_evidence(n, 3, K = K, seed = K)
         want = brute_force(pc, c, data, missing, inputs)
         for storage, copies in itertools.product(("dense", "compact"), (True, False)):
-            with cc.decoder(storage = storage, allow_param_copy = copies, **inputs) as decoder:
+            with opened(cc, storage = storage, allow_param_copy = copies, **inputs) as decoder:
                 assert_close(decoder.marginal(data, missing), want, n)
 
 
@@ -668,7 +670,7 @@ def test_topk_conditional_matches_the_reference(kind, shared, build_pc, referenc
     data = draw(dense.expand(3, -1, -1).contiguous())
     m = masks(n, 3)[3]
     m[0] = True
-    with cc.decoder(precision = "fp32", **inputs) as decoder:
+    with opened(cc, precision = "fp32", **inputs) as decoder:
         got, lm = decoder.conditional(data, m, return_log_marginal = True)
         marg = decoder.marginal(data, m)
         cand = torch.randint(0, Vm + 3, (3, n, 9), device = DEV)
@@ -701,7 +703,7 @@ def test_codpula_vocabulary_topk(kind, build_pc, reference):
     got = {}
     for copies in (True, False):
         for name, kw in (("topk", inputs), ("dense", dict(categorical_evidence_logp = dense))):
-            with cc.decoder(allow_param_copy = copies, precision = "fp32", **kw) as decoder:
+            with opened(cc, allow_param_copy = copies, precision = "fp32", **kw) as decoder:
                 got[copies, name] = [(decoder.marginal(data, m), decoder.conditional(data, m)) for m in ms]
                 if name == "topk":
                     assert (pc.input_layer_group[0]._fast_inference_params is not None) == copies
@@ -715,7 +717,7 @@ def test_codpula_vocabulary_topk(kind, build_pc, reference):
     strings[:, 1], strings[:, 2] = 50000, 100000
     strings[1, 2] = 99999
     strings[2, n - 1] = 126000
-    with cc.decoder(categorical_evidence_logp = torch.zeros(3, n, 1, device = DEV), soft_evidence_cat_ids = strings, precision = "fp32") \
+    with opened(cc, categorical_evidence_logp = torch.zeros(3, n, 1, device = DEV), soft_evidence_cat_ids = strings, precision = "fp32") \
             as decoder:
         got = decoder.marginal(strings[..., 0], torch.ones(3, n, dtype = torch.bool, device = DEV)).view(-1)
     assert got[0].abs() < 1e-5 and torch.isneginf(got[1:]).all(), got
@@ -750,7 +752,7 @@ def test_value_mask_the_one_state_constraint_is_the_pcs_own_marginal(kind, share
     n = KINDS[kind]
     data, missing, inputs = masked_evidence(n, 4, Be = 1 if shared else None, topk = topk)
     cc = jc.compile(jc.DFA.anything(V), pc)
-    with cc.decoder(**inputs) as decoder:
+    with opened(cc, **inputs) as decoder:
         got = decoder.marginal(data, missing)
     want = pc(data, missing_mask = missing, **{key: t.expand(4, *t.shape[1:]).contiguous() for key, t in inputs.items()})
     assert_close(got, want, n)
@@ -772,7 +774,7 @@ def test_value_mask_matches_a_brute_force(kind, constraint, build_pc):
         free = ~inputs["soft_evidence_value_mask"]
         want = brute_force(pc, c, data, free, dict(inputs, soft_evidence_value_mask = ~free | True))
         for storage in ("dense", "compact"):
-            with cc.decoder(storage = storage, **inputs) as decoder:
+            with opened(cc, storage = storage, **inputs) as decoder:
                 assert_close(decoder.marginal(data), want, n)
 
 
@@ -796,7 +798,7 @@ def test_value_mask_conditional_matches_the_reference(kind, shared, build_pc, re
     m[:, 2], m[0, n - 1] = True, True
     for inputs in (dict(categorical_evidence_logp = lm), dict(categorical_evidence_logp = E, soft_evidence_cat_ids = ids)):
         inputs = dict(inputs, soft_evidence_value_mask = vm)
-        with cc.decoder(precision = "fp32", **inputs) as decoder:
+        with opened(cc, precision = "fp32", **inputs) as decoder:
             marg = decoder.marginal(data, m)
             got = decoder.conditional(data, m)
             got_t = decoder.conditional(data, targets = ~vm)                 # the free positions alone
@@ -822,7 +824,7 @@ def test_codpula_vocabulary_value_mask(kind, build_pc, reference):
     vm[:, 1], vm[1, n - 2] = False, False
     for inputs in (dict(categorical_evidence_logp = lm), dict(categorical_evidence_logp = E, soft_evidence_cat_ids = ids)):
         inputs = dict(inputs, soft_evidence_value_mask = vm)
-        with cc.decoder(**inputs) as decoder:
+        with opened(cc, **inputs) as decoder:
             assert_close(decoder.marginal(data), reference.marginal(cc, data, None, inputs), n)
             got = decoder.conditional(data, targets = ~vm)
         assert_rows_close(got, reference.conditional(cc, data, None, ~vm, inputs = inputs), n)
@@ -842,10 +844,10 @@ def test_a_session_under_a_value_mask(build_pc):
     calls = [(data, prefix(t)) for t in range(n)] + [(data[order], prefix(n - 1))]
     query = lambda decoder, x, m: (decoder.marginal(x, m), decoder.conditional(x, m))
     for kw in (inputs, dict(inputs, categorical_evidence_logp = inputs["categorical_evidence_logp"][:1])):
-        with cc.decoder(**kw) as decoder:
+        with opened(cc, **kw) as decoder:
             session = [query(decoder, x, m) for x, m in calls]
         for (x, m), (marg, cond) in zip(calls, session):
-            with cc.decoder(**kw) as decoder:
+            with opened(cc, **kw) as decoder:
                 fresh = query(decoder, x, m)
             assert_close(marg, fresh[0], n)
             assert_rows_close(cond, fresh[1], n)
@@ -866,11 +868,11 @@ def test_a_session_ignores_the_data_at_free_positions(build_pc, monkeypatch):
     for t in range(n):
         x = torch.where(vm, data, t % V)                                    # another token at every free position
         calls.append((x, (torch.arange(n, device = DEV)[None, :] >= t) & vm))
-    with cc.decoder(**inputs) as decoder:
+    with opened(cc, **inputs) as decoder:
         session = [decoder.marginal(x, m) for x, m in calls]
     assert any(h is not None and h.any() for h in held[1:n])
     for (x, m), got in zip(calls, session):
-        with cc.decoder(**inputs) as decoder:
+        with opened(cc, **inputs) as decoder:
             assert_close(got, decoder.marginal(x, m), n)
 
 
@@ -887,7 +889,7 @@ def test_codpula_shape(reference):
     cc = jc.compile(CODD_CONSTRAINT(), pc)
     E = lm_evidence(1, n, CODD_V, hot = [(5, 50000), (6, 100000), (20, 126000)])
     data = draw(E)
-    with cc.decoder(categorical_evidence_logp = E) as decoder:
+    with opened(cc, categorical_evidence_logp = E) as decoder:
         for t in range(n):
             m = (torch.arange(n, device = DEV) >= t)[None, :]
             got = decoder.marginal(data, m)
@@ -1047,7 +1049,7 @@ def test_queries_compute_the_inputs_their_launches_read(kind, n, evidence_kind, 
 
     def session(values):
         monkeypatch.setattr(module, "input_values", values)
-        with cc.decoder(storage = storage, **inputs) as d:
+        with opened(cc, storage = storage, **inputs) as d:
             out = [d.conditional(x, m, targets = tg) for x, m, tg in calls]
             out += [d.marginal(x, m) for x, m, _ in calls[::3]]
         return out
@@ -1071,35 +1073,36 @@ def test_inputs_checked_and_refused(build_pc):
     cc = jc.compile(CONSTRAINTS["contains"](), pc)
     ids = torch.arange(V, device = DEV).expand(2, n, V).contiguous()
     with pytest.raises(ValueError, match = "needs `categorical_evidence_logp`"):
-        cc.decoder(soft_evidence_cat_ids = ids)
+        opened(cc, soft_evidence_cat_ids = ids).__enter__()
     for bad in (ids[..., :2], ids.float(), ids.cpu()):
         with pytest.raises(ValueError, match = "soft_evidence_cat_ids"):
-            cc.decoder(categorical_evidence_logp = E, soft_evidence_cat_ids = bad)
+            opened(cc, categorical_evidence_logp = E, soft_evidence_cat_ids = bad).__enter__()
     for value in (0, -1, V):                                               # a duplicate, out of range twice
         bad = ids.clone()
         bad[1, n - 1, 1] = value
         with pytest.raises(ValueError, match = "distinct tokens"):
-            cc.decoder(categorical_evidence_logp = E, soft_evidence_cat_ids = bad)
+            opened(cc, categorical_evidence_logp = E, soft_evidence_cat_ids = bad).__enter__()
     with pytest.raises(ValueError, match = "needs `categorical_evidence_logp`"):
-        cc.decoder(soft_evidence_value_mask = missing)
+        opened(cc, soft_evidence_value_mask = missing).__enter__()
     for bad in (missing.float(), missing[:, :1], missing.expand(3, 2, n)):
         with pytest.raises(ValueError, match = "soft_evidence_value_mask"):
-            cc.decoder(categorical_evidence_logp = E, soft_evidence_value_mask = bad)
-    with cc.decoder(categorical_evidence_logp = E, soft_evidence_value_mask = ~missing) as decoder:
+            opened(cc, categorical_evidence_logp = E, soft_evidence_value_mask = bad).__enter__()
+    with opened(cc, categorical_evidence_logp = E, soft_evidence_value_mask = ~missing) as decoder:
         with pytest.raises(ValueError, match = "one way"):                  # missing where the mask frees it
             decoder.marginal(data, missing)
         decoder.marginal(data, missing & ~missing)
     with pytest.raises(ValueError, match = "sum_external_params"):
-        cc.decoder(sum_external_params = {})
+        opened(cc, sum_external_params = {}).__enter__()
     with pytest.raises(ValueError, match = "K <="):
-        cc.decoder(categorical_evidence_logp = torch.zeros(2, n, V + 1, device = DEV))
+        opened(cc, categorical_evidence_logp = torch.zeros(2, n, V + 1, device = DEV)).__enter__()
     with pytest.raises(ValueError, match = r"\[batch"):
-        cc.decoder(categorical_evidence_logp = torch.zeros(2, n, device = DEV))
-    with cc.decoder(categorical_evidence_logp = E) as decoder:
+        opened(cc, categorical_evidence_logp = torch.zeros(2, n, device = DEV)).__enter__()
+    with opened(cc, categorical_evidence_logp = E) as decoder:
         with pytest.raises(ValueError, match = "batch of 2"):
             decoder.marginal(data[:1], missing[:1])
-        with pytest.raises(TypeError, match = "whole session"):
-            decoder.marginal(data, missing, categorical_evidence_logp = E)
+        with pytest.raises(ValueError, match = "K <="):                  # (of a call's inputs too: the session goes on with those it had)
+            decoder.marginal(data, missing, categorical_evidence_logp = torch.zeros(2, n, V + 1, device = DEV))
+        decoder.marginal(data, missing)
     plain = jc.compile(CONSTRAINTS["contains"](), build_pc("hmm", n, V))
     with pytest.raises(ValueError, match = "No input layer"):
-        plain.decoder(categorical_evidence_logp = E)
+        opened(plain, categorical_evidence_logp = E).__enter__()

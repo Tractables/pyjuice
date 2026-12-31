@@ -24,7 +24,7 @@ module provides
   enumerated class's mass is read from (else they are taken from ``token_probs``' whole table).
 
 A distribution that also reads per-sample inputs at query time -- keyword arguments of ``pc(x, ...)``, such as soft
-evidence; a decoder takes them for its whole session (see :meth:`~pyjuice.constraints.ConstrainedCircuit.decoder`) --
+evidence; a decoder's calls take them (see :meth:`~pyjuice.constraints.ConstrainedCircuit.decoder`) --
 provides besides
 
 * ``KEYWORDS``: the keywords it reads;

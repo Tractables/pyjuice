@@ -24,6 +24,8 @@ import pyjuice.constraints.inference.dfa_exact.queries.marginal as M
 import pyjuice.constraints.inference.dfa_exact.compiled.program as P
 from pyjuice.constraints.inference.dfa_exact.kernels.live import liveness, sample_successors
 
+from .conftest import opened
+
 pytestmark = pytest.mark.usefixtures("by_the_passes")               # (the passes' own kernels: a plain chain's sessions have others)
 
 V = 3
@@ -276,7 +278,7 @@ def test_a_sessions_candidates_prune_its_queries(storage, shared, build_pc, monk
     for on in (True, False):
         monkeypatch.setattr(live, "LIVE_SUPPORT", on)
         live_counts.clear()
-        with cc.decoder(storage = storage, **inputs) as decoder:
+        with opened(cc, storage = storage, **inputs) as decoder:
             out[on] = (decoder.marginal(data, missing), decoder.conditional(data, missing), sum(live_counts))
     assert_close(out[True][0], out[False][0], n)
     assert_close(out[True][1], out[False][1], n)
@@ -712,7 +714,7 @@ def test_successor_lists_change_nothing(kind, form, storage, evidence_kind, buil
         else:
             monkeypatch.setattr(L.Liveness, "successor_lists", real)
             monkeypatch.setattr(L, "SUCCESSOR_LIST_MAX_LIVE", 2.0 if arm == "always" else -1.0)
-        with cc.decoder(storage = storage, precision = "fp32", **inputs) as d:
+        with opened(cc, storage = storage, precision = "fp32", **inputs) as d:
             marg = d.marginal(data, missing)
             cond, logm = d.conditional(data, missing, return_log_marginal = True)
         out[arm], seen[arm] = (marg, cond, logm), modes

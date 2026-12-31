@@ -22,7 +22,9 @@ def current_device(device):
     """A query's context on ``device``: Triton launches kernels on the CURRENT device, whatever device their tensors
     are on, and :meth:`TensorCircuit.to` does not change it -- a kernel launched there faults on the tensors of another
     GPU ("an illegal memory access", at a later launch, as the launches are asynchronous)."""
-    return torch.cuda.device(device) if device.type == "cuda" else contextlib.nullcontext()
+    if device.type != "cuda":
+        return contextlib.nullcontext()
+    return torch.cuda.device(device if device.index is None else device.index)          # (a number: nothing to look up)
 
 
 def evidence(data, missing_mask, mask_id: int, n: int):
@@ -35,21 +37,45 @@ def evidence(data, missing_mask, mask_id: int, n: int):
     :param mask_id: the token id that marks a missing position (never a real token)
     :param n: the number of positions
     """
-    data = torch.as_tensor(data)
+    data = data if type(data) is torch.Tensor else torch.as_tensor(data)
     if data.dim() != 2 or data.size(1) > n:
         raise ValueError(f"`data` must be [batch, {n}] or a prefix [batch, L] with L <= {n}, got {list(data.shape)}.")
-    B, L = data.shape
-    if L < n:
-        data = torch.cat([data, data.new_full((B, n - L), mask_id)], dim = 1)
+    if data.size(1) < n:
+        data = torch.cat([data, data.new_full((data.size(0), n - data.size(1)), mask_id)], dim = 1)
     missing = data == mask_id
     if missing_mask is not None:
-        m = torch.as_tensor(missing_mask, device = data.device)
-        if m.dim() == 1:
-            m = m[None, :]
-        if m.dim() != 2 or m.size(1) != n or m.size(0) not in (1, B):
-            raise ValueError(f"`missing_mask` must be [{n}] or [{B}, {n}], got {list(m.shape)}.")
+        m = missing_mask if type(missing_mask) is torch.Tensor and missing_mask.device == data.device else torch.as_tensor(missing_mask, device = data.device)
+        if m.shape != data.shape:
+            m = m[None, :] if m.dim() == 1 else m
+            if m.dim() != 2 or m.size(1) != n or m.size(0) not in (1, data.size(0)):
+                raise ValueError(f"`missing_mask` must be [{n}] or [{data.size(0)}, {n}], got {list(m.shape)}.")
         missing = missing | m.bool()
     return data, missing
+
+
+def texts(history, mask_id: int) -> tuple:
+    """
+    ``(tokens, ptr)``, int64 on the host: the texts of ``history``, one after the other, row ``i``'s from ``ptr[i]`` to ``ptr[i + 1]``.
+
+    :param history: token ids [B, L] (a tensor or an array), where ``mask_id`` is no token, wherever it stands; or a list of B texts, each a
+        sequence of token ids of any length
+    """
+    if torch.is_tensor(history):
+        history = history.cpu().numpy()
+    if isinstance(history, np.ndarray):
+        if history.ndim != 2 or history.dtype.kind not in "iu":
+            raise ValueError(f"`history` must be token ids [batch, L], or a list of texts, one for every row; got an array of shape {list(history.shape)}, {history.dtype}.")
+        there = history != mask_id
+        return history[there].astype(np.int64), np.append(0, np.cumsum(there.sum(axis = 1, dtype = np.int64)))
+    rows = []
+    for text in history:
+        row = np.asarray(text.cpu() if torch.is_tensor(text) else text)
+        if row.ndim != 1 or row.size and row.dtype.kind not in "iu":
+            raise ValueError("`history` must be token ids [batch, L], or a list of texts, one for every row: a text is a sequence of token ids (one text alone: `[text]`).")
+        rows.append(row[row != mask_id].astype(np.int64))
+    if not rows:
+        raise ValueError("`history` has no rows: give a text for every row, an empty one where nothing comes before.")
+    return np.concatenate(rows), np.append(0, np.cumsum(np.array([row.size for row in rows], dtype = np.int64)))
 
 
 def target_mask(targets, B: int, n: int) -> Optional[torch.Tensor]:

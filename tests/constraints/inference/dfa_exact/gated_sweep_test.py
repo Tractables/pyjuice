@@ -10,6 +10,7 @@ import pyjuice.constraints as jc
 from pyjuice.constraints.inference.dfa_exact.queries import prefix
 from pyjuice.parameterizations import BlockScale
 
+from .conftest import opened
 from .chain_test import DEV, INF
 from .prefix_test import Plain, random_automaton, strings
 from .sweep_test import Truth, ask, questions
@@ -65,7 +66,7 @@ def test_random_questions(circuit, seed, monkeypatch):
     own = seed % 2 == 0
     gates = gates_of(chain, B if own else 1, seed, spread = [1.0, 3.0, 2.0, 8.0][seed], shut = [0.0, 0.1, 0.0, 0.2][seed])
     truth, g = Truth(chain, dfa, gates), torch.Generator().manual_seed(seed)
-    with jc.compile(dfa, chain.pc).decoder(precision = "fp32", sum_external_params = gates) as d:
+    with opened(jc.compile(dfa, chain.pc), precision = "fp32", sum_external_params = gates) as d:
         for q, (x, missing, targets) in enumerate(questions(dfa, chain.n, B, 14, seed + 10, others = not own)):
             few = torch.randint(-1, chain.V + 3, [(11,), (x.size(0), 5), (x.size(0), chain.n, 37)][q % 3], generator = g)
             ask(d, truth, x, missing, targets, few = few)
@@ -92,7 +93,7 @@ def test_gates_far_apart(sizes, block, node, child, apart):
     dfa = random_automaton(chain.V, 6, 5, 2, dead = 0.1)
     truth, x = Truth(chain, dfa, gates), torch.randint(0, 9, (B, n), generator = torch.Generator().manual_seed(0))
     x[0, -1] = x[1, n // 2] = x[2, 0] = x[3, 1] = 9
-    with jc.compile(dfa, chain.pc).decoder(precision = "fp32", sum_external_params = gates) as d:
+    with opened(jc.compile(dfa, chain.pc), precision = "fp32", sum_external_params = gates) as d:
         for order in (range(n), reversed(range(n)), torch.randperm(n, generator = torch.Generator().manual_seed(1)).tolist()):
             missing = torch.ones(B, n, dtype = torch.bool)
             for p in order:
@@ -120,7 +121,7 @@ def test_gates_of_all_but_some_nodes_far_apart(H, apart):
     delta[0, :6], delta[1, :6] = torch.tensor([0, 1, 0, 1, 1, 0]), torch.tensor([1, 0, 1, 1, 0, 1])
     dfa = jc.DFA(V, torch.arange(V), delta, 0, [0, 1])
     truth, x, missing = Truth(chain, dfa, gates), torch.randint(0, 6, (B, n), generator = torch.Generator().manual_seed(0)), at >= 0
-    with jc.compile(dfa, chain.pc).decoder(precision = "fp32", sum_external_params = gates) as d:
+    with opened(jc.compile(dfa, chain.pc), precision = "fp32", sum_external_params = gates) as d:
         for p in (n - 1, 0, 2, 3, 1):
             ask(d, truth, x, missing, missing)
             assert not d._passes
@@ -143,7 +144,7 @@ def test_small_parameters_and_gates(sizes, first, least):
         v[:, 1:, 1:] -= 30.0
     dfa = random_automaton(chain.V, 8, 6, 3, dead = 0.1)
     truth = Truth(chain, dfa, gates)
-    with jc.compile(dfa, chain.pc).decoder(precision = "fp32", sum_external_params = gates) as d:
+    with opened(jc.compile(dfa, chain.pc), precision = "fp32", sum_external_params = gates) as d:
         for x, missing, targets in questions(dfa, chain.n, 3, 16, 4, others = False):
             ask(d, truth, x, missing, targets)
             assert not d._passes
@@ -161,7 +162,7 @@ def test_as_the_passes(precision, batch, monkeypatch):
     for on in (True, False):
         monkeypatch.setattr(prefix, "ENABLED", on)
         cc.backend._prefixes = None
-        with cc.decoder(precision = precision, sum_external_params = gates) as d:
+        with opened(cc, precision = precision, sum_external_params = gates) as d:
             out.append([d.marginal(x, m) if t is None else d.conditional(x, m, targets = t, return_log_marginal = True) for x, m, t in asked])
             assert d._passes != on
     for a, b in zip(*out):
@@ -183,7 +184,7 @@ def test_nodes_without_an_open_gate(sizes, block, node):
     gates[chain.sums[2]][3] = -INF
     dfa = random_automaton(chain.V, 8, 6, 3, dead = 0.1)
     truth = Truth(chain, dfa, gates)
-    with jc.compile(dfa, chain.pc).decoder(precision = "fp32", sum_external_params = gates) as d:
+    with opened(jc.compile(dfa, chain.pc), precision = "fp32", sum_external_params = gates) as d:
         for x, missing, targets in questions(dfa, chain.n, 4, 10, 4, others = False):
             ask(d, truth, x, missing, targets)
             assert not d._passes
@@ -199,7 +200,7 @@ def test_some_sums_given_gates():
     for some in (lambda t: t in (1, 4), lambda t: t == 0, None):
         gates = None if some is None else gates_of(chain, 3, 2, some = some)
         truth = Truth(chain, dfa, gates)
-        with cc.decoder(precision = "fp32", **({} if gates is None else dict(sum_external_params = gates))) as d:
+        with opened(cc, precision = "fp32", **({} if gates is None else dict(sum_external_params = gates))) as d:
             for q, m, t in questions(dfa, chain.n, 3, 8, 6, others = False):
                 ask(d, truth, q, m, t)
                 assert not d._passes
@@ -215,14 +216,14 @@ def test_sessions_of_their_own():
     dfa = random_automaton(chain.V, 9, 8, 3, dead = 0.1)
     cc = jc.compile(dfa, chain.pc)
     several = [gates_of(chain, B, 10 + k) for k, B in enumerate([2, 2, 1])]
-    truths, sessions = [Truth(chain, dfa, g) for g in several], [cc.decoder(precision = "fp32", sum_external_params = g) for g in several]
+    truths, sessions = [Truth(chain, dfa, g) for g in several], [opened(cc, precision = "fp32", sum_external_params = g) for g in several]
     asked = list(questions(dfa, chain.n, 2, 8, 6, others = False))
-    for d, truth in zip(sessions, truths):
-        with d:
+    for session, truth in zip(sessions, truths):
+        with session as d:
             for q in asked:
                 ask(d, truth, *q)
                 assert not d._passes
-    with cc.decoder(precision = "fp32", sum_external_params = several[0]) as d:
+    with opened(cc, precision = "fp32", sum_external_params = several[0]) as d:
         with pytest.raises(ValueError, match = "batch"):
             d.conditional(strings(dfa, 3, chain.n, 1), torch.ones(3, chain.n, dtype = torch.bool), targets = [0])
         ask(d, truths[0], *asked[0])
@@ -233,7 +234,7 @@ def test_parameters_that_change():
     chain = gated([64] * 4, 30, 16, 16, 16, tied = False, seed = 3)
     dfa, gates = random_automaton(chain.V, 9, 8, 3, dead = 0.1), gates_of(chain, 2, 1)
     cc, asked = jc.compile(dfa, chain.pc), list(questions(dfa, chain.n, 2, 5, 6, others = False))
-    with cc.decoder(precision = "fp32", sum_external_params = gates) as d:
+    with opened(cc, precision = "fp32", sum_external_params = gates) as d:
         for k in range(2):
             truth = Truth(chain, dfa, gates)
             for q in asked:

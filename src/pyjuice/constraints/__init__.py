@@ -23,6 +23,12 @@ The package is conventionally imported as ``jc``::
         for t in range(12):
             logp = decoder.conditional(x[:, :t], targets = [t])    # log p(x_t = v | x_<t, C), [batch, V]
 
+    # a text of any length, 12 tokens at a time: what the session is told holds, so `sample()` goes on from it
+    with cc.decoder() as decoder:
+        for _ in range(4):
+            decoder.marginal(history = text)                       # the text so far, [batch, any]: the constraint has read it
+            text = torch.cat([text, decoder.sample()], dim = 1)
+
     # whole strings from p(x | C), or given evidence (in a session: `decoder.sample`)
     y = cc.sample(num_samples = 64)                                # [64, 12]
     y = cc.sample(x[:, :4], num_samples = 16)                      # 16 that go on from every row's first 4 tokens, [batch, 16, 12]

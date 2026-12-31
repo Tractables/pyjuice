@@ -25,6 +25,7 @@ class Answers:
     def __init__(self, backend, budget: Optional[int] = None, masses: Optional[dict] = None, once: bool = False):
         self.backend, self.budget, self.once, self.walk, self.sweep = backend, budget, once, None, None
         self.masses, self.scope, self.weights = {} if masses is None else masses, masses is not None, None                          # (weights: `under`)
+        self.begins = None                                              # the automaton's state that each row's strings begin at, or one for all, under a layout that has them begin anywhere
 
     def forget(self):
         """Drop what was made with the parameters as they were."""
@@ -35,6 +36,10 @@ class Answers:
             self.weights = self.sweep = None
         if not self.scope:
             self.masses.clear()
+
+    def others(self):
+        """The session's inputs are others from here on: what was made under the ones before goes; what the parameters alone say of the tokens stays."""
+        self.walk = self.sweep = self.weights = None
 
     def rest(self):
         """A session is over whose scope is not: the samples' values go."""
@@ -63,7 +68,7 @@ class Answers:
         under = gates if gates is not None else weights
         if under is None and isinstance(chain, prefix.Chain):
             least = 1 if chain.far() is None else 0                     # (of the automata that no sweep takes, the walk's first question too)
-            if not first or not least:
+            if (not first or not least) and self.begins is None:
                 p = prefix.length_of(missing.numpy(), None if targets is None else targets.numpy(), candidates, least)
         if p is None and not chain.sweeps(under):
             return None
@@ -104,6 +109,8 @@ class Answers:
         if self.sweep is None:
             self.sweep = prefix.Sweep(self.backend, chain, self.budget, gates, self.masses, weights)
             self.sweep.sweep.once = self.once
+        if self.begins is not None:
+            self.sweep.sweep.begin_at(self.backend.layout.first_columns[self.begins, 0].tolist())
         return self.sweep
 
     def failed(self, how: BaseException):
@@ -122,7 +129,10 @@ class Held:
         self.answers = Answers(backend, None, self.masses)
 
     def _release_fast_inference_params(self, poison: bool = False):
-        """The scope is over: the parameters may change from here on (``poison``: as for its layers' copies)."""
+        """The scope is over: the parameters may change from here on (``poison``: as for its layers' copies). Safe to call again: a
+        scope has it on its list until it closes, but not the backend, which may be gone before (:mod:`.elsewhere`)."""
+        if self.backend is None:
+            return
         if poison:
             for masses in self.masses.values():
                 masses.table.fill_(float("nan"))
@@ -130,6 +140,7 @@ class Held:
         self.masses.clear()
         if self.backend.held is self:
             self.backend.held = None
+        self.backend = self.answers = None
 
 
 def held(backend) -> Optional[Held]:

@@ -325,8 +325,10 @@ def test_seeds():
         out = []
         for seed in (3, 3, 4):
             random.seed(seed)
+            d.reset()                                                   # (its evidence: x, since the last one)
             out.append((d.sample(num_samples = 200), d.sample(x, num_samples = 100), d.sample(x)))
         assert all(torch.equal(a, b) for a, b in zip(out[0], out[1])) and not any(torch.equal(a, b) for a, b in zip(out[0][:2], out[2][:2]))
+        d.reset()
         assert not torch.equal(*d.sample(num_samples = 400).chunk(2)) and not torch.equal(d.sample(num_samples = 200), d.sample(num_samples = 200))
 
 

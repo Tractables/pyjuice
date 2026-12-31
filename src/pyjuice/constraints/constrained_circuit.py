@@ -22,8 +22,9 @@ class ConstrainedCircuit:
     compiled from the pair, which answers the queries -- its methods.
 
     Everything the backend compiled depends only on the constraint and the PC's STRUCTURE, never on parameter values
-    or evidence, so it stays valid while the PC's parameters change (e.g. between training steps), and whatever
-    per-sample inputs its decoders take (e.g. CoDD's soft evidence at every step, see :meth:`decoder`).
+    or evidence, so it stays valid while the PC's parameters change (e.g. between training steps), whatever
+    per-sample inputs its decoders' calls give (e.g. CoDD's soft evidence at every step), and wherever in a text its
+    variables stand (their ``history``, see :meth:`decoder`).
     The PC itself is fixed: :attr:`pc` cannot be reassigned (:meth:`with_pc` puts the same constraint on another PC
     with the same structure), and it moves to another device together with the backend, through :meth:`to`. A PC
     moved on its own makes every query raise.
@@ -261,6 +262,34 @@ class ConstrainedCircuit:
         reuses to their rows' new places. The ``dfa_exact`` backend reuses values; a backend that cannot computes every
         call afresh.
 
+        **What a call is told holds** until another call says otherwise: the evidence, the per-sample inputs, and
+        ``history``, the text before the circuit's variables. So a call may leave out what has not changed, and a
+        ``sample()`` goes on from the evidence of the call before it::
+
+            with cc.decoder() as decoder:
+                decoder.marginal(prompts)                       # log p(C, the prompts)
+                x = decoder.sample()                            # strings that go on from the prompts
+                y = decoder.sample(num_samples = 8)             # eight more for each
+
+        Evidence is given whole: another call's replaces all of it. Where none was given, nothing is observed, and
+        ``sample(num_samples = k)`` draws strings from ``p(x | C)``. A drawn token is evidence once a call gives it.
+
+        **A text longer than the circuit.** Where the circuit's variables are a block of a text -- the next few tokens, drafted
+        together --, ``history`` is the text before them: the constraint has read it when it comes to the block, which it
+        starts anew, nothing of it observed. The same compiled circuit serves every block; every row's text may have a length
+        of its own (a list of token sequences, or a tensor [B, L] in which ``mask_id`` is no token). The constraint holds for
+        the text up to the block's end; where that need not be the text's end, let the automaton accept whatever it can still
+        accept something after (its live states)::
+
+            going_on = jc.DFA(V, dfa.token_class, dfa.delta, dfa.initial, dfa.live_states())
+            cc = jc.compile(going_on, pc)
+            with cc.decoder() as decoder:
+                for _ in range(blocks):
+                    given = network(texts)                                      # the parameters of the texts' next blocks
+                    decoder.marginal(history = texts, sum_external_params = given)      # log p(C, nothing of the block yet)
+                    draft = decoder.sample()                                    # a block for every text, given all of that
+                    texts = [t + accepted(row) for t, row in zip(texts, draft.tolist())]
+
         The session is a :func:`pyjuice.fast_inference` scope: parameters must not change inside it, unless
         ``decoder.reset()`` follows (and no outer ``fast_inference`` scope is open) -- it forgets everything the
         session kept (reused values, the last call's evidence, what the scope kept), so the next call starts afresh.
@@ -322,12 +351,16 @@ class ConstrainedCircuit:
         **Per-sample inputs** -- the keyword arguments ``pc(x, ...)`` takes for the PC's layers: the soft evidence of
         ``SoftEvidenceCategorical`` input nodes (``categorical_evidence_logp``, with ``soft_evidence_cat_ids`` and
         ``soft_evidence_value_mask``) and the external tensors of ``BlockScale`` and ``LowRank`` sum nodes
-        (``sum_external_params``) -- hold for the whole session: the decoder takes them, and every query in it runs
-        under them, as ``pc(x, ...)`` would::
+        (``sum_external_params``) -- are given to any call, and every query from there on runs under them, as
+        ``pc(x, ...)`` would::
 
-            with cc.decoder(categorical_evidence_logp = E) as decoder:     # E: [B or 1, n, V] log-weights
-                logp = decoder.marginal(x, missing)                        # log p(C, x_observed) under E
+            with cc.decoder() as decoder:
+                logp = decoder.marginal(x, missing, categorical_evidence_logp = E)     # log p(C, x_observed) under E: [B or 1, n, V] log-weights
+                logp_t = decoder.conditional(targets = [t])                            # log p(x_t = v | x_observed, C), under E still
 
+        Of ``sum_external_params`` a call names the entries that change, all or some; the same tensors given again, not
+        written to since, change nothing. The gates' and factors' tensors are read when they are given; soft evidence is read
+        where it lies, and a session refuses to go on with one that was written to.
         Their batch is every query's (row ``b`` reads row ``b``) or 1 (every row reads the same). A token missing at a
         position with soft evidence takes the evidence's weights too: the constraint sees the same per-position
         distribution ``q(v) = p(v) w(v) / Z`` an observed token's value comes from; where a value mask is False, the
@@ -338,13 +371,13 @@ class ConstrainedCircuit:
         every slot stands for (-1: none, impossible under the constraint) -- the constraint, ``x``, ``candidates`` and
         the results are over tokens, however many slots the PC has::
 
-            with cc.decoder(sum_external_params = given, soft_evidence_cat_ids = ids) as decoder:    # given[ns] = (A, B)
-                logp = decoder.conditional(x[:, :t], targets = [t], candidates = ids)           # of x_t's K tokens
+            with cc.decoder() as decoder:                                                       # given[ns] = (A, B)
+                logp = decoder.conditional(x[:, :t], targets = [t], candidates = ids,           # of x_t's K tokens
+                                           sum_external_params = given, soft_evidence_cat_ids = ids)
 
-        :param options: ``allow_param_copy``, ``allow_bf16_params`` and ``allow_cudagraph`` for the
-            :func:`pyjuice.fast_inference` scope; the per-sample inputs above; any other keyword (e.g. ``mask_id``,
-            ``precision``) is a default for every query, which a query's own keyword overrides. Each backend sets its
-            own defaults.
+        :param options: the session's settings: ``allow_param_copy``, ``allow_bf16_params`` and ``allow_cudagraph`` for the
+            :func:`pyjuice.fast_inference` scope; any other keyword (e.g. ``mask_id``, ``precision``) is a default for every
+            query, which a query's own keyword overrides. Each backend sets its own defaults.
         """
         self._check_pc_unchanged()
         return self.backend.decoder(self, **options)

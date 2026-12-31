@@ -1,6 +1,6 @@
 """
 Questions that find no device memory, wherever in the middle of them: some other way answers, or the caller is told; and what is asked after it is answered as by a session that had room, of the
-kernels' tables that were half made none is read. A session that has no room to begin is not open.
+kernels' tables that were half made none is read. So where a session's first call has none.
 """
 from contextlib import contextmanager, nullcontext
 
@@ -12,6 +12,7 @@ import pyjuice.constraints as jc
 from pyjuice.constraints.inference.dfa_exact.queries import prefix, regions, wide
 
 from . import chain_test, gated_regions_test, gated_sweep_test
+from .conftest import opened
 from .prefix_test import DEV, Plain, random_automaton, strings
 from .regions_test import around, halves, pd
 
@@ -93,7 +94,7 @@ def test_what_is_asked_after_it(kind, how, monkeypatch):
     pc, n, V, inputs = make()
     dfa = random_automaton(V, 12, max(2, min(9, V - 1)), 11, dead = 0.1)
     cc, questions, fp32, ended = jc.compile(dfa, pc), asked(dfa, n), dict(precision = "fp32"), 0
-    with cc.decoder(**fp32, **inputs) as d:
+    with opened(cc, **fp32, **inputs) as d:
         want = [ask(d, *q) for q in questions]
     if how == "calls" and inputs:
         pytest.skip("inputs are a session's")
@@ -110,7 +111,7 @@ def test_what_is_asked_after_it(kind, how, monkeypatch):
                 assert all(alike(ask(cc, *q, **fp32), right) for q, right in zip(questions, want))
                 continue
             for again in range(2 if how == "scope" else 1):
-                with cc.decoder(**fp32, **inputs) as d:
+                with opened(cc, **fp32, **inputs) as d:
                     if not again:
                         for q, right in zip(questions[:k % 3], want):
                             assert alike(ask(d, *q), right)
@@ -126,21 +127,14 @@ def test_what_is_asked_after_it(kind, how, monkeypatch):
 
 
 @pytest.mark.parametrize("kind", ["a chain", "a gated tree", "slots"])
-def test_a_session_without_room_to_begin(kind):
-    """It is not open: the circuit has another, which answers."""
+def test_a_first_call_without_room(kind):
+    """The caller is told; the next call, which has room and tells the session the same, is answered as if there had been no other."""
     pc, n, V, inputs = SESSIONS[kind][0]()
     dfa = random_automaton(V, 12, max(2, min(9, V - 1)), 11, dead = 0.1)
     cc, questions = jc.compile(dfa, pc), asked(dfa, n)
-    with cc.decoder(precision = "fp32", **inputs) as d:
+    with opened(cc, precision = "fp32", **inputs) as d:
         want = [ask(d, *q) for q in questions]
-    d, open = cc.decoder(precision = "fp32", **inputs), True
-    with only(0):
-        try:
-            d.__enter__()
-        except FULL:
-            open = False
-    assert open == (kind != "slots")                                    # (it makes its tables as it is opened)
-    if open:
-        d.__exit__(None, None, None)
-    with cc.decoder(precision = "fp32", **inputs) as d:
-        assert all(alike(ask(d, *q), right) for q, right in zip(questions, want))
+    with cc.decoder(precision = "fp32") as d:
+        with only(0), pytest.raises(FULL):
+            ask(d, *questions[0], **inputs)
+        assert all(alike(ask(d, *q, **({} if k else inputs)), right) for k, (q, right) in enumerate(zip(questions, want)))

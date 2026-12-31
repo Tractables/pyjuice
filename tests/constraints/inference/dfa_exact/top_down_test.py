@@ -29,6 +29,8 @@ from pyjuice.constraints.inference.dfa_exact.kernels.live import liveness
 from pyjuice.constraints.inference.dfa_exact.queries.backend.plans import (per_sample_intervals, prior_regions,
                                                                          query_plan, top_down_prior)
 
+from .conftest import opened
+
 V = 3
 KINDS = {"hmm": 6, "hmm_untied": 6, "hmm_block_sparse": 6, "left_linear": 6, "pd": 8, "pd_prod_dominated": 8,
          "pd_blockified": 8, "hand": 5, "hand_permuted": 5, "hand_unit": 4, "hand_left": 5,
@@ -637,7 +639,7 @@ def test_cuda_walk_on_per_sample_class_masses(kind, build_pc, walk_launches, by_
     E = (torch.randn(B, n, V, generator = g) * 2).cuda()
 
     def session():
-        with cc.decoder(categorical_evidence_logp = E, storage = "compact") as decoder:
+        with opened(cc, categorical_evidence_logp = E, storage = "compact") as decoder:
             return [decoder.conditional(data, (torch.arange(n, device = data.device) >= t)[None, :].expand(B, n))
                     for t in range(n)]
 
@@ -675,7 +677,7 @@ def test_cuda_walk_on_wide_automata_reading_few_codes(build_pc, walk_launches, b
     masks = [torch.ones(B, n, dtype = torch.bool).cuda(), (torch.rand(B, n, generator = g) < 0.5).cuda()]
 
     def session():
-        with cc.decoder(categorical_evidence_logp = logp.cuda(), soft_evidence_cat_ids = ids.cuda(),
+        with opened(cc, categorical_evidence_logp = logp.cuda(), soft_evidence_cat_ids = ids.cuda(),
                         storage = "compact") as decoder:
             return [decoder.conditional(data, m) for m in masks]
 

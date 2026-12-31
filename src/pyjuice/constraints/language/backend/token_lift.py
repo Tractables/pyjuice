@@ -1248,6 +1248,34 @@ def _reached_rows(moves, row_at, row_len, copies, order, place, K, pad, initial,
 
 
 @njit(cache = True)
+def _states_after(moves, row_at, row_len, copies, order, place, K, pad, token_class, tokens, first, last, states):
+    """:func:`~.dfa.states_after` of a table to come (``place``: :func:`_places`)."""
+    V, mask = token_class.size, (np.int64(1) << 32) - 1
+    for i in range(states.size):
+        s = states[i]
+        for j in range(first[i], last[i]):
+            if not 0 <= tokens[j] < V:
+                return j
+            c, q, t = token_class[tokens[j]], np.int64(order[s]), np.int64(K)
+            if q > K + 1:
+                r = np.searchsorted(copies.first, q, side = "right") - 1
+                k = (q - copies.first[r]) // copies.u[r]
+                local = copies.row_of[r] + q - copies.first[r] - k * copies.u[r]
+                for e in range(copies.row_at[local], copies.row_at[local + 1]):
+                    if copies.cls[e] == c:
+                        t = copy_target(copies, r, k + 1, e)
+                        break
+            else:
+                for e in range(row_at[q], row_at[q] + row_len[q]):
+                    if moves[e] >> 32 == c:
+                        t = moves[e] & mask
+                        break
+            s = place[pad if t == K + 1 else t]
+        states[i] = s
+    return -1
+
+
+@njit(cache = True)
 def _written_moves(moves, row_at, row_len, K):
     """The moves of the first ``K`` states: from which state, of which class, to which, in three arrays."""
     total = 0
@@ -1293,7 +1321,7 @@ class TableToCome:
     def __init__(self, moves, row_at, row_len, copies, order, first_moves, K, pad, T, C):
         self.parts = (moves, row_at, row_len, copies, order, first_moves, K, pad, T)
         self.rows, self.classes = order.size, C
-        self.made, self.written_on = None, None
+        self.made, self.written_on, self.places = None, None, None
 
     @few_threads
     def dense(self) -> torch.Tensor:
@@ -1313,6 +1341,13 @@ class TableToCome:
         """What it does in ``n`` tokens, on the host, without the table (:func:`~.dfa.reached_moves`)."""
         moves, row_at, row_len, copies, order, _, K, pad, T = self.parts
         return _reached_rows(moves, row_at, row_len, copies, order, _places(order, T), K, pad, initial, n, most)
+
+    def states_after(self, token_class: np.ndarray, tokens: np.ndarray, first: np.ndarray, last: np.ndarray, states: np.ndarray) -> int:
+        """:func:`~.dfa.states_after`, without the table."""
+        moves, row_at, row_len, copies, order, _, K, pad, T = self.parts
+        if self.places is None:                                 # (kept: a text is read on, a few tokens at a time)
+            self.places = _places(order, T)
+        return _states_after(moves, row_at, row_len, copies, order, self.places, K, pad, token_class, tokens, first, last, states)
 
     def _places_on(self, device) -> torch.Tensor:
         """Every state's place, the padding's state's being the padding's, -1 for a state of none."""

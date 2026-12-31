@@ -752,7 +752,7 @@ struct Columns {
         const short* const g = signs_of.data_ptr<short>(); sign.assign(g, g + C);
         every.assign(n + 1, Mask{}); after.assign((int64_t)n * W, Mask{});
         back.assign((int64_t)n * (W + 1), 0); in.resize(out.size());
-        put(every[0], 0);
+        for (int q = 0; q < W; q++) if (n && at[q + 1] > at[q]) put(every[0], q);                    // (of strings from one state: its column)
         std::vector<int64_t> size(W + 1);
         int64_t from = 0;
         for (int t = 0; t < n; t++) {
@@ -828,6 +828,10 @@ struct Sweep {
 
     // the samples' values go: what follows from the parameters alone stays
     void rest() { values = torch::Tensor(); rooms.clear(0); B = 0; held.clear(); seen.clear(); }
+    // Of an automaton whose strings may begin at any state: at which column of the first boundary every row's do (-1: none is accepted), or one for all (none: at column 0). What stands above the latents is of that
+    std::vector<int> first_column;
+    int first_of(int64_t b) const { return first_column.empty() ? 0 : first_column[first_column.size() > 1 ? b : 0]; }
+    void begin_at(std::vector<int> columns) { if (columns == first_column) return; first_column = std::move(columns); seen.clear(); high = 0; }
     // Of samples [B][n] (int64), which of their variables are missing, and which are asked for (bool; undefined: only p(evidence, constraint)); on the host: (p(evidence, constraint) by sample,
     // or by row, natural logs, if `whole`; natural log conditionals of the tokens of every variable asked for [rows][V], a sample's after another's, or of `cand` [B][n][k] there; what
     // `Walk::ask` says comes in place of them), or none, where it is too large, or asks for what is observed. tokens: the tokens' probabilities by group [V][N]
@@ -1051,7 +1055,7 @@ struct Question {
             const int kept = z ? std::min<int>(std::mismatch(y, y + n, z).first - y, s.reached) : -1;                               // (up to this boundary it leads to the same)
             int open = n, other = n; while (open > 0 && y[open - 1] < 0) open--;                                                    // (nothing is observed from here on; nothing changed)
             if (z) while (other > 0 && y[other - 1] == z[other - 1]) other--;
-            if (!z) ahead[0] = f.every[0];
+            if (!z) { ahead[0] = Mask{}; if (const int k = s.first_of(b); k >= 0) put(ahead[0], k); }
             int to_here = far;                                           // (past this boundary all is as it was)
             for (int t = std::max(kept, 0); t < far; t++) {
                 if (B > 1 && t >= open && t + 1 < far && count(ahead[t]) == 1) { const Mask* const path = path_from(t, ahead[t]); std::copy(path + t + 1, path + far + 1, ahead + t + 1); break; }
@@ -1161,7 +1165,7 @@ struct Question {
         Team m;
         auto open = [&](int other, const float* start) {                 // (a program that starts from boundary `other`)
             m = Team{}; m.rank = rank; m.from = start;
-            for (size_t i = 0; i < samples; i++) { prev[i] = m.first; each(here(other, i), [&](int q) { m.tables.push_back(by_sample ? row_of(!down, other, of[i], q) : q); m.first++; }); }
+            for (size_t i = 0; i < samples; i++) { prev[i] = m.first; each(here(other, i), [&](int q) { m.tables.push_back(by_sample ? row_of(!down, other, of[i], q) : down && !other ? 0 : q); m.first++; }); }       // (the root's: one row)
             m.rows = m.first;
         };
         open(down ? l0 - 1 : l0 + 1, from);

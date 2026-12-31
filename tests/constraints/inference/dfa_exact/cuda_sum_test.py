@@ -27,6 +27,8 @@ from pyjuice.constraints.inference.dfa_exact.queries.backend import forward as f
 from pyjuice.constraints.inference.dfa_exact.queries.backend import top_down as top_down_queries
 from pyjuice.nodes import inputs as input_nodes, multiply, summate
 
+from .conftest import opened
+
 pytestmark = pytest.mark.usefixtures("wide_sums", "by_the_passes")                # (whatever the columns: the light kernel is light_sum_test.py's; and the passes' own, chains' too)
 
 V = 3
@@ -80,14 +82,14 @@ def calls(cc, B, kw, precision, storage, n = N, **options):
     g = torch.Generator().manual_seed(1)
     data = torch.randint(0, V, (B, n), generator = g).to(DEV)
     out = []
-    with cc.decoder(precision = precision, storage = storage, **kw, **options) as decoder:
+    with opened(cc, precision = precision, storage = storage, **kw, **options) as decoder:
         for t in range(n):
             missing = torch.arange(n, device = DEV)[None, :].expand(B, n) >= t
             out.append(decoder.marginal(data, missing))
             out.append(decoder.conditional(data, missing, targets = [t]))
     missing = torch.rand(B, n, generator = g).to(DEV) < 0.5
     for query in ("marginal", "conditional"):                           # (a session's first call holds nothing)
-        with cc.decoder(precision = precision, storage = storage, **kw, **options) as decoder:
+        with opened(cc, precision = precision, storage = storage, **kw, **options) as decoder:
             out.append(getattr(decoder, query)(data, missing))
     return out
 
@@ -244,7 +246,7 @@ def test_the_weights_in_fragment_order(external, precision, gate_sums, set_split
     data = torch.randint(0, V, (B, N), generator = g).to(DEV)
     missing = [torch.rand(B, N, generator = g).to(DEV) < 0.5 for _ in range(2)]
     builds.clear()
-    with cc.decoder(precision = precision, **kw) as decoder:           # copied once a session, a tile set once
+    with opened(cc, precision = precision, **kw) as decoder:           # copied once a session, a tile set once
         decoder.conditional(data, missing[0])
         first = list(builds)
         decoder.conditional(data, missing[1])                           # (other evidence: every launch again)
@@ -257,9 +259,9 @@ def test_the_weights_in_fragment_order(external, precision, gate_sums, set_split
     assert same(calls(cc, B, kw, precision, "dense"), updated)
 
     def queries():
-        with cc.decoder(precision = precision, **kw) as decoder:
+        with opened(cc, precision = precision, **kw) as decoder:
             marginal = decoder.marginal(data, missing[0])
-        with cc.decoder(precision = precision, **kw) as decoder:
+        with opened(cc, precision = precision, **kw) as decoder:
             return marginal, decoder.conditional(data, missing[0])
 
     marginal, conditional = queries()
@@ -292,7 +294,7 @@ def test_tf32_products_round_to_nearest(reference, monkeypatch):
     missing = torch.rand(B, n, generator = g).to(DEV) < 0.5
     want = reference.marginal(cc, data, missing, inputs = kw).view(-1).double()
     monkeypatch.setattr(lifted_sum.fused_cuda, "CUDA_MIN_TILES", 0)
-    with cc.decoder(precision = "tf32", **kw) as decoder:
+    with opened(cc, precision = "tf32", **kw) as decoder:
         got = decoder.marginal(data, missing).view(-1).double()
     fin = torch.isfinite(want)
     assert torch.equal(torch.isfinite(got), fin)

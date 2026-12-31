@@ -16,6 +16,8 @@ if not torch.cuda.is_available():
 from pyjuice.constraints.inference.dfa_exact.compiled import program as P
 from pyjuice.utils import launches
 
+from .conftest import opened
+
 if launches.core() is None:
     pytest.skip("the native launches do not build here", allow_module_level = True)
 
@@ -66,7 +68,7 @@ def answers(cc, calls, inputs: dict, **options) -> list:
             if new:
                 stack.close()
                 stack = contextlib.ExitStack()
-                decoder = stack.enter_context(cc.decoder(**inputs))
+                decoder = stack.enter_context(opened(cc, **inputs))
             if isinstance(ask, str):
                 out.append(decoder.marginal(x, miss, **options))
             else:

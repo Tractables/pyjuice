@@ -4,10 +4,11 @@ import contextlib
 
 import torch
 import torch.nn as nn
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from pyjuice.nodes import ParameterizedSumNodes
 from pyjuice.utils import launch_plans
+from pyjuice.utils.c import launch_bind
 from pyjuice.utils.launch_plans import LaunchPlans
 from pyjuice.utils.parameter_list import FastParamList
 from . import deferred_par
@@ -265,6 +266,17 @@ def tensor_version(t: torch.Tensor) -> Optional[int]:
     """`t`'s version counter (`Tensor._version`: what an in-place write to it or to a view of it moves), None where it has
     none -- a tensor made under `torch.inference_mode`, whose in-place writes cannot be told."""
     return None if t.is_inference() else t._version
+
+
+def tensor_versions(entries: Iterable) -> list:
+    """:func:`tensor_version` of every tensor of ``entries``, one after the other: an entry is a tensor, or a tuple or a list
+    of tensors (None: for something that is no tensor either). In one call where `pyjuice.utils.c` is built."""
+    entries, native = tuple(entries), launch_bind()
+    versions = native.versions(entries) if native is not None and hasattr(native, "versions") else None
+    if versions is None:
+        each = [t for e in entries for t in (e if isinstance(e, (tuple, list)) else (e,))]
+        versions = [tensor_version(t) if torch.is_tensor(t) else None for t in each]
+    return versions
 
 
 def slot_shapes(ns, parameterization, batch_size: int, call_batch: Optional[int] = None) -> Tuple:

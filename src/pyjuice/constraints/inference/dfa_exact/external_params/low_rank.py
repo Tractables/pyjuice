@@ -17,7 +17,7 @@ groups the backend serves, over the same variables and of the same value for eve
 The backend runs on the translated circuit; a PC without low-rank sums never comes here. The user's circuit keeps the
 parameters: they are copied over by the first query that needs them, and kept inside a :func:`pyjuice.fast_inference`
 scope (:meth:`Translation.refresh`). A decoder's ``sum_external_params`` name the user's node groups (or registered groups
-of them) and hold what ``pc(x, ...)`` takes, for the whole session; a node group given nothing has its own parameters.
+of them) and hold what ``pc(x, ...)`` takes, from the call that gives them on; a node group given nothing has its own parameters.
 
 **Candidates.** Where a variable's low-rank sums range over slots -- ``K`` input nodes certain of a value each --, the
 token a slot stands for may be the sample's own: ``soft_evidence_cat_ids`` (int [batch or 1, variables, K], as a

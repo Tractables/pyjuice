@@ -44,7 +44,7 @@ def host_mask(mask: Optional[torch.Tensor], B: int, n: int, name: str = "missing
     """A mask [n] or [B, n] as bool [B, n] on the host (None: False everywhere)."""
     if mask is None:
         return np.zeros((B, n), dtype = bool)
-    m = mask.detach().cpu().numpy().astype(bool)
+    m = mask.numpy().copy() if mask.dtype is torch.bool and mask.device.type == "cpu" else mask.detach().cpu().numpy().astype(bool)
     if m.ndim == 1:
         m = m[None, :].repeat(B, axis = 0)
     if m.shape != (B, n):
@@ -59,7 +59,7 @@ def _masks(missing_mask: Optional[torch.Tensor], targets: Optional[torch.Tensor]
     if targets is None:
         return missing, missing
     tgt = host_mask(targets, B, n, "targets")
-    if (tgt & ~missing).any():
+    if np.count_nonzero(tgt & ~missing):
         raise ValueError("Every target must be a missing position (marginalized in `missing_mask`).")
     return missing, tgt
 
@@ -248,6 +248,21 @@ def check(backend, data: torch.Tensor, precision: str, storage: str = "dense"):
                                   f"{backend.device}. Move it with `cc.to('cuda')`.")
     if data.dim() != 2 or data.size(1) != backend.n:
         raise ValueError(f"`data` must be [batch, {backend.n}], got {list(data.shape)}.")
+
+
+def of_a_chain(backend, session, data: torch.Tensor, missing: torch.Tensor, targets: Optional[torch.Tensor], precision: str, storage: str,
+               return_log_marginal: bool = False, candidates: Optional[torch.Tensor] = None, marginal: bool = False):
+    """:func:`conditional` (or :func:`~.marginal.marginal`) of evidence on the host under a chain's ``session`` (:class:`~.chain.Session`), if its kernels answer the
+    question; else None."""
+    check(backend, data, precision, storage)
+    if session.batch not in (1, data.size(0)):
+        raise ValueError(f"The decoder's per-sample inputs have a batch of {session.batch}: a query's must be the "
+                         f"same (or theirs 1), got {data.size(0)}.")
+    if marginal:
+        miss = host_mask(missing, *data.shape)
+        return session.marginal(data, miss) if session.serves(miss) else None
+    miss, tgt = _masks(missing, targets, *data.shape)
+    return session.conditional(data, miss, tgt, return_log_marginal, candidates) if session.serves(miss, tgt) else None
 
 
 def class_weights(backend, *args, **kwargs):

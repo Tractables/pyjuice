@@ -82,7 +82,7 @@ class Backend(ABC):
         return in_turn(lambda x, miss, asked: self.conditional(x, miss, asked, **options), data, missing_mask, wanted, each, mask_id, self.constraint.vocab_size)
 
     def external_inputs(self, inputs: Dict[str, Any]):
-        """The per-sample inputs of a decoder's session (``inputs``: keyword -> value, as ``pc(x, ...)`` takes them,
+        """The per-sample inputs that a decoder's calls gave (``inputs``: keyword -> value, as ``pc(x, ...)`` takes them,
         see :meth:`~pyjuice.constraints.ConstrainedCircuit.decoder`), checked against the PC: what the backend's
         queries take as ``external``. Where the inputs leave positions free (marginalized under their weights whatever
         a query's data holds there, as a soft evidence's value mask does), it has ``free``: bool [batch or 1, n], which

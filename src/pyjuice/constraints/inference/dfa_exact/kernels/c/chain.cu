@@ -559,6 +559,7 @@ struct ChainArgs {
     const Level* lv; const signed char* nxt; const int* rows; const int* tokens; const u16* spots;                                      // rows, tokens, spots: ORDER's
     const float* W; const float* U; const float* D; const float* L; const float* Z; const float* T; const float* F; const int* ask;     // F: below, with nothing observed
     float* below; float* out; float* total; int* head;
+    const unsigned* begins;                                              // SUFFIX, with nothing observed: the columns of the first boundary that strings begin at, bits [samples of F][2] (none: as the record says)
     float* over;                                                         // SUFFIX: over[l][q][z], beside below[l]: the sum over column q's moves at level l under its child z, log2 (none: nobody draws)
     int NL, E, B, QS, sW, sT, sF, own, words;                            // sW, sT, sF, own: 1 where a sample has its own; QS: columns of a table in shared memory
     int cols, outs;                                                      // columns of a boundary: of F, of below; that `out` has room for
@@ -736,7 +737,8 @@ __global__ void __launch_bounds__(NM) ch_suffix_kernel(const ChainArgs A) {
     const int* const seen = s.R + RECORD; const int* const kind = seen + A.s.nv; const int* const path = kind + A.s.nv;
     if (!A.whole) { e = eight(A.U + A.weights(b, hi), tid); find_slots(A, b, tid, s); }
     // the columns some string reaches, a level's in order. Along the tokens observed in a row: one
-    const int from = min(hi, s.R[WALK]), column = path[s.L[from].at];
+    const bool several = A.whole && A.blank >= 0 && A.begins;            // (from wherever its samples' strings begin)
+    const int from = several ? 0 : min(hi, s.R[WALK]), column = several ? 0 : path[s.L[from].at];
     if (column < 0) return;
     if (tid < from) { s.Q[tid * W] = (unsigned char)path[s.L[tid].at]; s.N[tid] = 1; }
     float2* const X = reinterpret_cast<float2*>(s.X); float2* const Y = reinterpret_cast<float2*>(s.Y);
@@ -753,6 +755,7 @@ __global__ void __launch_bounds__(NM) ch_suffix_kernel(const ChainArgs A) {
     }
     if (w == 0) {                                                        // (one warp, a lane a column: a level's columns' next ones together)
         unsigned here0 = column < 32 ? 1u << column : 0u, here1 = column < 32 ? 0u : 1u << (column - 32);
+        if (several) { const unsigned* const at = A.begins + (A.sF ? 2 * b : 0); here0 = __ldg(at); here1 = __ldg(at + 1); }
         const unsigned under = (1u << lane) - 1u;
         for (int l = from; ; l++) {
             unsigned char* const Q = s.Q + l * W;
@@ -1500,6 +1503,8 @@ struct Session {
     int BW = 1, BT = 1, BF = 1, low = 0;                                 // F is made from level `low` on ..
     std::vector<int> base;                                               // .. under these tokens (-1: missing) of every sample (none: of nothing)
     bool own = false, begun = false, marked = false;
+    std::vector<int> at_columns, at_states;                              // where every row's strings begin (one: all rows'), under an automaton that they may begin anywhere of: the column of the first boundary (-1: none is accepted) and
+                                                                         // the state (none: its only one)
     std::vector<int> words_;                                             // what the last batch's kernels were told
 
     ChainArgs args() const {
@@ -1516,6 +1521,14 @@ struct Session {
         A.parts = !c->wide && 4 * message_words(A.s, A.QS, A.NL, A.words, true) <= c->most;
         launch(kernel, 4 * message_words(A.s, A.QS, A.NL, A.words, A.parts, c->wide), dim3(samples), NM, A);
     }
+
+    void begin_at(std::vector<int> columns, std::vector<int> states) {
+        if (columns == at_columns && states == at_states) return;
+        at_columns = std::move(columns); at_states = std::move(states);
+        if (every) return;                                               // (F has a row for every column)
+        base.clear(); marked = false; low = c->NL;                       // (it is of the columns that strings lead to from where they began)
+    }
+    int column_of(int64_t b) const { return at_columns.empty() ? 0 : at_columns[at_columns.size() > 1 ? b : 0]; }
 
     static bool apart(const Sum& x) { return x.sA[0] || x.sA[1] || x.sB[0] || x.sB[1] || x.sC; }
     int64_t samples() const { return std::any_of(sums.begin(), sums.end(), apart) ? batch : own ? lists / c->s.nv : 1; }       // that have an F of their own
@@ -1574,7 +1587,7 @@ struct Session {
             marks = reinterpret_cast<int2*>(places.take<int>(2ll * sets * words)); columns = places.take<u16>(32ll * sets * words);
         }
         int from = s.nv - 1;
-        if (marked) { starts.assign(sets, make_int2(0, 0)); base.clear(); } else base = x;
+        if (marked) { for (size_t b = 0; b < starts.size(); b++) starts[b] = make_int2(0, column_of(b)); base.clear(); } else base = x;
         for (size_t b = 0; b < starts.size(); b++) {
             const int t = starts[b].x, q = starts[b].y;
             if (t < 0 || t >= s.nv || q < 0) { starts[b] = make_int2(-1, 0); continue; }         // (at the end there is one column)
@@ -1663,8 +1676,9 @@ struct Session {
         for (int64_t i = 0; some && i < B * n; i++) M += ask[i];
         const int words = record_words(n, some ? NL : 0);
         const int64_t at = ((B + 1) * words + 3) & ~3ll;                 // (a record more: of nothing)
-        const int64_t size = at + 4 * M + (h.wide ? M * s.C : 0);
+        const int64_t begins = at + 4 * M + (h.wide ? M * s.C : 0), size = begins + (at_columns.empty() ? 0 : 2 * B);                       // (.. the columns that F's samples begin at)
         words_.resize(size);
+        TORCH_CHECK(at_columns.size() <= 1 || (int64_t)at_columns.size() == B, "chain: where the rows' strings begin");
         int* const all = words_.data(); int* row = all + at;
         int* next = all + at + 4 * M;                                    // (wide: the column after a target by its token's class)
         std::vector<int> seen_tokens(B * n);
@@ -1673,9 +1687,9 @@ struct Session {
         bool below = false;                                              // something observed past a sample's first target?
         for (int64_t b = 0; b < B; b++, x += n, miss += n, ask += some ? n : 0) {
             int* const r = all + b * words; int* const token = r + RECORD; int* const kind = token + n; int* const path = kind + n; int* const want = path + n + 1;
-            int seen = -1, first = NL, last = -1, q = 0, walk = 0, state = h.automaton.start;
+            int seen = -1, first = NL, last = -1, q = column_of(b), walk = 0, state = at_states.empty() ? h.automaton.start : at_states[at_states.size() > 1 ? b : 0];
             if (some) std::fill(want, want + NL, 0);
-            path[0] = 0;
+            path[0] = q;
             for (int64_t t = 0; t < n; t++) {
                 token[t] = -1; kind[t] = 0; path[t + 1] = -2;
                 if (!miss[t]) {
@@ -1719,6 +1733,10 @@ struct Session {
         std::fill(blank, all + at, 0);
         blank[SEEN] = -1; blank[WALK] = h.level_of[0];
         std::fill(blank + RECORD, blank + RECORD + n, -1); std::fill(blank + RECORD + 2 * n + 1, blank + RECORD + 3 * n + 1, -2);
+        if (!at_columns.empty()) {                                       // (of a sample's own F its own one, else those of all rows)
+            const bool alone = samples() > 1; int* const to = all + begins; std::fill(to, to + 2 * B, 0);
+            for (int64_t b = 0; b < B && !h.wide; b++) if (const int k = column_of(b); k >= 0) to[(alone ? 2 * b : 0) + (k >> 5)] |= (int)(1u << (k & 31));
+        }
         c10::cuda::CUDAGuard guard(theta.device());
         const auto f = theta.options().dtype(torch::kFloat);
         const int64_t room = h.wide ? (size + 1) / 2 * 2 : size;         // (then where the samples stand, or their slots' first columns)
@@ -1729,7 +1747,7 @@ struct Session {
         number(theta);
         if (strings) draws(theta);
         ChainArgs A = args();
-        A.ask = rd<int>(dev); A.words = words; A.blank = B;
+        A.ask = rd<int>(dev); A.words = words; A.blank = B; A.begins = at_columns.empty() ? nullptr : reinterpret_cast<const unsigned*>(rd<int>(dev) + begins);
         reach(A, need, seen_tokens);
         A.blank = -1;
         torch::Tensor total = torch::empty({B}, f), q, which;
@@ -1856,7 +1874,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("few", [](int rows, int each) { const auto was = std::make_pair(FEW_ROWS, FEW_EACH); FEW_ROWS = rows; FEW_EACH = each; return was; });         // (for the tests: fewer, or more)
     m.def("turn_from", [](int64_t strings) { const int64_t was = TURN; TURN = strings; return was; });
     py::class_<Spec>(m, "Sum").def(py::init([](torch::Tensor first, int block, int ch_block, std::vector<std::tuple<int, int, torch::Tensor>> terms, bool prior, int M, int N, int place) { return Spec{first, block, ch_block, terms, prior, M, N, place}; }));
-    py::class_<Session, std::shared_ptr<Session>>(m, "Session").def("begin", &Session::begin).def("query", [](Session& s, const torch::Tensor& theta, const Session::Host<int64_t>& data, const Session::Host<bool>& missing, const Session::Host<bool>& asked, torch::Tensor cand) { return s.query(theta, data, missing, asked, std::move(cand)); }).def("draw", &Session::draw).def("forget", &Session::forget)
+    py::class_<Session, std::shared_ptr<Session>>(m, "Session").def("begin", &Session::begin).def("begin_at", &Session::begin_at).def("query", [](Session& s, const torch::Tensor& theta, const Session::Host<int64_t>& data, const Session::Host<bool>& missing, const Session::Host<bool>& asked, torch::Tensor cand) { return s.query(theta, data, missing, asked, std::move(cand)); }).def("draw", &Session::draw).def("forget", &Session::forget)
         .def_readonly("rows", &Session::held)                            // (of what stands below the columns of a wide automaton)
         .def_property_readonly("batch", [](const Session& s) { return std::max<int64_t>(s.batch, s.own ? s.lists / s.c->s.nv : 1); });
     py::class_<Chain, std::shared_ptr<Chain>>(m, "Chain")

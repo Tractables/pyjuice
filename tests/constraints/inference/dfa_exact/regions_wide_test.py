@@ -10,6 +10,7 @@ import pyjuice.constraints as jc
 from pyjuice.constraints.inference.dfa_exact.queries import regions
 
 from . import gated_regions_test as gated
+from .conftest import opened
 from .gated_regions_test import (Reference, gates_of, test_gates_far_apart, test_nodes_without_an_open_gate, test_products_that_are_no_numbers, test_sums_of_some_blocks, test_tied_sums, test_what_is_every_samples)              # noqa: F401
 from .prefix_test import DEV, random_automaton, strings
 from .regions_test import (CIRCUITS, around, ask, halves, pd, test_as_the_passes, test_evidence_that_changes_at_one_variable, test_exact_zeros, test_kinds_far_apart, test_many_columns, test_many_samples, test_parameters_that_change, test_random_questions, test_samples_alike,        # noqa: F401
@@ -44,7 +45,7 @@ def test_automata_of_many_states(circuit, S, dead, gates):
     given = {} if gates is None else dict(sum_external_params = gates_of(pc, 2 if gates == "their own" else 1, 1))
     ref, cc = Reference(pc, dfa, n, given.get("sum_external_params")), jc.compile(dfa, pc)
     assert cc.backend.max_width > 256 and cc.backend.regions._wide
-    with cc.decoder(precision = "fp32", **given) as d:
+    with opened(cc, precision = "fp32", **given) as d:
         for x, missing, targets in questions(dfa, n, 2, 8, 4, others = gates != "their own"):
             ask(d, ref, x, missing, targets)
             assert not d._passes

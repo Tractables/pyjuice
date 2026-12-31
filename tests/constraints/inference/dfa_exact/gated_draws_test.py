@@ -10,6 +10,7 @@ import torch
 import pyjuice.constraints as jc
 from pyjuice.constraints.inference.dfa_exact.kernels.c import get_prefix_module
 
+from .conftest import opened
 from .draws_test import Follow
 from .gated_sweep_test import gated, gates_of
 from .lowrank_sweep_test import FORMS, Weighed, low_rank, tensors_of
@@ -79,7 +80,7 @@ def test_every_token(H, block, node, child, own, records):
         for v in gates.values():
             v[1::2] = torch.where(torch.isfinite(v[::2]), -v[::2], -INF)
     truths = [Truth(chain, dfa, {ns: v[b:b + 1] for ns, v in gates.items()}) for b in range(B if own else 1)]
-    with jc.compile(dfa, chain.pc).decoder(precision = "fp32", sum_external_params = gates) as d:
+    with opened(jc.compile(dfa, chain.pc), precision = "fp32", sum_external_params = gates) as d:
         follow(d, truths, x, torch.ones(B, n, dtype = torch.bool), S)
         follow(d, truths, x, evidence(n, B), S)
         d.conditional(x, evidence(n, B))                                 # (what a session's other questions keep is the draws' too)
@@ -93,7 +94,7 @@ def test_low_rank_sums(form, own, records):
     chain = low_rank([64] * n, 12, 8, form, seed = 1)
     dfa, tensors = random_automaton(12, 9, 7, 3, dead = 0.2), tensors_of(chain, B if own else 1, 2)
     truths = [Weighed(chain, dfa, {ns: tuple(t[b:b + 1] for t in ts) for ns, ts in tensors.items()}) for b in range(B if own else 1)]
-    with jc.compile(dfa, chain.pc).decoder(precision = "fp32", sum_external_params = tensors) as d:
+    with opened(jc.compile(dfa, chain.pc), precision = "fp32", sum_external_params = tensors) as d:
         follow(d, truths, strings(dfa, B, n, 4), torch.ones(B, n, dtype = torch.bool), 200, 2)
 
 
@@ -117,7 +118,7 @@ def test_gates_far_apart(H, apart):
     delta[0, :6], delta[1, :6] = torch.tensor([0, 1, 0, 1, 1, 0]), torch.tensor([1, 0, 1, 1, 0, 1])
     dfa = jc.DFA(V, torch.arange(V), delta, 0, [0, 1])                   # (the tokens of the latents behind alone, at every variable)
     truths = [Truth(chain, dfa, {ns: v[b:b + 1] for ns, v in gates.items()}) for b in range(B)]
-    with jc.compile(dfa, chain.pc).decoder(precision = "fp32", sum_external_params = gates) as d:
+    with opened(jc.compile(dfa, chain.pc), precision = "fp32", sum_external_params = gates) as d:
         follow(d, truths, torch.zeros(B, n, dtype = torch.long), torch.ones(B, n, dtype = torch.bool), 100 if H == 64 else 40)
 
 
@@ -127,6 +128,6 @@ def test_a_row_that_no_string_goes_on_from():
     gates = gates_of(chain, 3, 3)
     gates[chain.sums[2]][1] = -INF
     dfa, x = random_automaton(12, 6, 6, 3, dead = 0.1), torch.zeros(3, 4, dtype = torch.long)
-    with jc.compile(dfa, chain.pc).decoder(precision = "fp32", sum_external_params = gates) as d:
+    with opened(jc.compile(dfa, chain.pc), precision = "fp32", sum_external_params = gates) as d:
         out = d.sample(x, torch.ones(3, 4, dtype = torch.bool), num_samples = 50)
         assert (out[1] == -1).all() and (out[0] >= 0).all() and (out[2] >= 0).all()

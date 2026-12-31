@@ -13,6 +13,7 @@ import pyjuice.constraints as jc
 from pyjuice.constraints.inference.dfa_exact.kernels.c import get_prefix_module
 from pyjuice.constraints.inference.dfa_exact.queries import prefix
 
+from .conftest import opened
 from .gated_sweep_test import GATED, gated, gates_of
 from .prefix_test import DEV, INF, Plain, random_automaton, strings
 from .sweep_test import SWEEPS, Truth, ask, questions
@@ -91,7 +92,7 @@ def test_under_gates(circuit, states, own, way_or_many):
     dfa, B = random_automaton(chain.V, states, 12, 4, dead = 0.3), 5
     gates = gates_of(chain, B if own else 1, 7, spread = 3.0, shut = 0.1)
     truth = Truth(chain, dfa, gates)
-    with jc.compile(dfa, chain.pc).decoder(precision = "fp32", sum_external_params = gates) as d:
+    with opened(jc.compile(dfa, chain.pc), precision = "fp32", sum_external_params = gates) as d:
         at = torch.arange(chain.n)[None].expand(B, -1)
         ask(d, truth, strings(dfa, B, chain.n, 1), at >= 0, at == 0)
         assert ahead(d, way_or_many) == chain.n - 1 or not own and way_or_many == "a team"
@@ -117,7 +118,7 @@ def test_of_many_latents_under_gates(circuit, states, B, own, gated_by):
     dfa, n = random_automaton(30, states, 9, 4, dead = 0.4), chain.n
     gates = gates_of(chain, B if own else 1, 7, spread = 3.0, shut = 0.05)
     truth, at = Truth(chain, dfa, gates), torch.arange(n)[None].expand(B, -1)
-    with made("tiles"), jc.compile(dfa, chain.pc).decoder(precision = "fp32", sum_external_params = gates) as d:
+    with made("tiles"), opened(jc.compile(dfa, chain.pc), precision = "fp32", sum_external_params = gates) as d:
         x = strings(dfa, B, n, 1)
         ask(d, truth, x, at >= 0, at == 0)
         assert not d._passes and ahead(d, "tiles") == n - 1
@@ -134,7 +135,7 @@ def test_some_levels_for_every_question(H, own, way):
     dfa, B, at = random_automaton(30, 20, 9, 2, dead = 0.2), 3, torch.arange(9)[None].expand(3, -1)
     gates = gates_of(chain, B if own else 1, 3)
     truth, x = Truth(chain, dfa, gates), strings(dfa, B, 9, 4)
-    with jc.compile(dfa, chain.pc).decoder(precision = "fp32", sum_external_params = gates) as d:
+    with opened(jc.compile(dfa, chain.pc), precision = "fp32", sum_external_params = gates) as d:
         for t in range(7, -1, -2):
             ask(d, truth, x, at >= 0, at == t)
             assert not d._passes and (not own or ahead(d, way) == (1 if t == 7 else 2))
@@ -152,7 +153,7 @@ def test_as_many_columns_as_there_can_be(H, states, way):
     assert int(cc.backend.width_per_boundary.max()) > states // 2
     for gates in (None, own):
         truth = Truth(chain, dfa, gates)
-        with cc.decoder(precision = "fp32", **({} if gates is None else dict(sum_external_params = gates))) as d:
+        with opened(cc, precision = "fp32", **({} if gates is None else dict(sum_external_params = gates))) as d:
             for q in questions(dfa, 4, 2, 5, 3, others = False):
                 ask(d, truth, *q)
                 assert not d._passes
@@ -164,7 +165,7 @@ def test_many_samples_of_their_own(H, B, gated_by):
     chain = gated([H] * 5, 30, 8, 16, 16, tied = False, seed = 3)
     dfa, gates = random_automaton(30, 40, 9, 2, dead = 0.4), gates_of(chain, B, 3)
     truth = Truth(chain, dfa, gates)
-    with jc.compile(dfa, chain.pc).decoder(precision = "fp32", sum_external_params = gates) as d:
+    with opened(jc.compile(dfa, chain.pc), precision = "fp32", sum_external_params = gates) as d:
         for q in questions(dfa, 5, B, 5, 3, others = False):
             ask(d, truth, *q)
             assert not d._passes
@@ -197,7 +198,7 @@ def test_what_no_factor_holds(H, node, child, apart, way_or_many):
     x, at = torch.randint(0, 6, (B, n), generator = torch.Generator().manual_seed(0)), torch.arange(n)[None].expand(B, -1)
     for given in (gates, {ns: v[:1] for ns, v in gates.items()}):
         truth = Truth(chain, dfa, given)
-        with jc.compile(dfa, chain.pc).decoder(precision = "fp32", sum_external_params = given) as d:
+        with opened(jc.compile(dfa, chain.pc), precision = "fp32", sum_external_params = given) as d:
             for p in range(n):
                 ask(d, truth, x, at >= p, at == p)
                 assert not d._passes

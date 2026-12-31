@@ -4,8 +4,6 @@ pairs, set by set; the conditionals are the classes' own up to rounding on every
 bars of the float64 reference; where the rule takes them, and what falls back to the classes' walks, to the bit.
 """
 import dataclasses
-import importlib.util
-import os
 import types
 from fractions import Fraction
 
@@ -20,18 +18,10 @@ from pyjuice.constraints.inference.dfa_exact.kernels.transitions import host as 
 from pyjuice.constraints.inference.dfa_exact.kernels.transitions import tables as TT
 from pyjuice.constraints.inference.dfa_exact.queries import conditional as CO
 
+from . import strong_check_test as strong, transition_signatures_test as signatures
+
 pytestmark = pytest.mark.usefixtures("by_the_passes")               # (the passes' own kernels: a plain chain's sessions have others)
 
-
-def _load(name):
-    spec = importlib.util.spec_from_file_location(name, os.path.join(os.path.dirname(__file__), name + ".py"))
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-strong = _load("strong_check_test")
-signatures = _load("transition_signatures_test")
 
 DEV = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 cuda_only = pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a GPU")

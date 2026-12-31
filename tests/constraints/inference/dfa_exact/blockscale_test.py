@@ -20,6 +20,8 @@ import pyjuice.nodes.distributions as dists
 from pyjuice.nodes import inputs, multiply, summate
 from pyjuice.parameterizations import BlockScale, LowRank
 
+from .conftest import opened
+
 pytestmark = pytest.mark.usefixtures("by_the_passes")               # (the passes' own gated sums: a gated HMM's kernels are gated_sweep_test.py's)
 
 V = 3
@@ -133,7 +135,7 @@ def test_the_one_state_constraint_is_the_pcs_own_marginal(kind, shared, child_ga
     data, missing = evidence(n, 4)
     gates = make_gates(pc, 1 if shared else 4)
     cc = jc.compile(jc.DFA.anything(V), pc)
-    with cc.decoder(sum_external_params = gates) as decoder:
+    with opened(cc, sum_external_params = gates) as decoder:
         got = decoder.marginal(data, missing)
     want = pc(data, missing_mask = missing, sum_external_params = expand(gates, 4))
     if any(gates[ns].size(2) > 1 for ns in gates):                           # a node of several gates: they matter
@@ -154,7 +156,7 @@ def test_marginal_matches_a_brute_force(kind, constraint, sum_path, build_pc):
     cc = jc.compile(c, pc)
     want = brute_force(pc, c, data, missing, gates)
     for storage in ("dense", "compact"):
-        with cc.decoder(sum_external_params = gates, storage = storage) as decoder:
+        with opened(cc, sum_external_params = gates, storage = storage) as decoder:
             assert_close(decoder.marginal(data, missing), want, n)
 
 
@@ -170,7 +172,7 @@ def test_storage_and_shared_gates(kind, build_pc):
     got = {}
     for storage, rows, fi in itertools.product(("dense", "compact"), ("shared", "per_row"), (False, True)):
         with juice.fast_inference() if fi else torch.no_grad():
-            with cc.decoder(sum_external_params = gates if rows == "shared" else expand(gates, 5),
+            with opened(cc, sum_external_params = gates if rows == "shared" else expand(gates, 5),
                             storage = storage) as decoder:
                 got[storage, rows, fi] = decoder.marginal(data, missing)
     want = brute_force(pc, CONSTRAINTS["contains"](), data, missing, gates)
@@ -220,7 +222,7 @@ def test_gates_and_soft_evidence(build_pc, reference):
             ev = dict(zip(("categorical_evidence_logp", "soft_evidence_cat_ids"), torch.topk(E, Vm - 2, dim = 2)))
         gates = make_gates(pc, Bg, seed = Be + Bg)
         inputs = dict(ev, sum_external_params = gates)
-        with cc.decoder(precision = "fp32", **inputs) as decoder:
+        with opened(cc, precision = "fp32", **inputs) as decoder:
             marg = decoder.marginal(data, m)
             cond = decoder.conditional(data, m)
         assert_close(marg, reference.marginal(cc, data, m, inputs), n)
@@ -246,7 +248,7 @@ def test_conditional_matches_the_reference(kind, shared, node_gate, build_pc, re
     inputs = dict(sum_external_params = gates)
     want = reference.conditional(cc, data, m, inputs = inputs)
     for storage in ("dense", "compact"):
-        with cc.decoder(storage = storage, precision = "fp32", **inputs) as decoder:
+        with opened(cc, storage = storage, precision = "fp32", **inputs) as decoder:
             got, lm = decoder.conditional(data, m, return_log_marginal = True)
             marg = decoder.marginal(data, m)
             cand = torch.randint(0, V + 2, (3, n, 4), device = DEV)
@@ -277,7 +279,7 @@ def test_wide_gates(latents, block, gate, node_gate, gate_sums, reference):
     for Bg in (3, 1):
         inputs_ = dict(sum_external_params = make_gates(pc, Bg, seed = Bg))
         for storage in ("dense", "compact"):
-            with cc.decoder(storage = storage, precision = "fp32", **inputs_) as decoder:
+            with opened(cc, storage = storage, precision = "fp32", **inputs_) as decoder:
                 assert_close(decoder.marginal(data, m), reference.marginal(cc, data, m, inputs_), n)
                 assert_rows_close(decoder.conditional(data, m), reference.conditional(cc, data, m, inputs = inputs_), n)
 
@@ -315,7 +317,7 @@ def test_gates_far_from_the_values(node_gate, child_gate):
     xs = torch.tensor([[0, v] for v in range(V)], device = DEV)
     lls = pc(xs, sum_external_params = {ns: lphi[1:].expand(V, -1, -1).to(DEV)}).view(1, V)
     for precision in ("fp32", "bf16"):
-        with cc.decoder(sum_external_params = gates, precision = precision) as decoder:
+        with opened(cc, sum_external_params = gates, precision = precision) as decoder:
             marg = decoder.marginal(data, m)
             cond = decoder.conditional(data, m)
         assert_close(marg, want, 2)
@@ -391,7 +393,7 @@ def test_a_gate_for_every_node_and_child(shared, gate_sums, reference):
     pc = juice.compile(ns, verbose = False).to(DEV)
     gates = make_gates(pc, 1 if shared else B)
     cc, (data, missing) = jc.compile(CONSTRAINTS["contains"](), pc), evidence(n, B)
-    with cc.decoder(sum_external_params = gates, precision = "fp32") as decoder:
+    with opened(cc, sum_external_params = gates, precision = "fp32") as decoder:
         ins = dict(sum_external_params = gates)
         assert_close(decoder.marginal(data, missing), reference.marginal(cc, data, missing, inputs = ins), n)
         assert_rows_close(decoder.conditional(data, missing), reference.conditional(cc, data, missing, inputs = ins), n)
@@ -426,7 +428,7 @@ def test_a_reset_session_reads_the_parameters_as_they_are(build_pc):
     n, B = 6, 3
     pc = gated_pc(build_pc, "hmm_untied")
     gates, (data, missing) = make_gates(pc, B), evidence(n, B)
-    with jc.compile(CONSTRAINTS["anything"](), pc).decoder(sum_external_params = gates) as decoder:
+    with opened(jc.compile(CONSTRAINTS["anything"](), pc), sum_external_params = gates) as decoder:
         for step in range(2):
             assert_close(decoder.marginal(data, missing), pc(data, missing_mask = missing, sum_external_params = gates), n)
             with torch.no_grad():
@@ -455,7 +457,7 @@ def test_children_in_another_order(reference):
     data, m = evidence(3, 3)
     gates = make_gates(pc, 3, scale = 3.0)
     inputs_ = dict(sum_external_params = gates)
-    with cc.decoder(precision = "fp32", **inputs_) as decoder:
+    with opened(cc, precision = "fp32", **inputs_) as decoder:
         assert_close(decoder.marginal(data, m), reference.marginal(cc, data, m, inputs_), 3)
         assert_rows_close(decoder.conditional(data, m), reference.conditional(cc, data, m, inputs = inputs_), 3)
 
@@ -473,7 +475,7 @@ def test_sessions_in_one_scope(build_pc):
         assert_close(cc.marginal(data, missing), brute_force(pc, c, data, missing, {}), n)
         for seed in (1, 2):
             gates = make_gates(pc, 1, seed = seed)
-            with cc.decoder(sum_external_params = gates) as decoder:
+            with opened(cc, sum_external_params = gates) as decoder:
                 assert_close(decoder.marginal(data, missing), brute_force(pc, c, data, missing, gates), n)
 
 
@@ -491,10 +493,10 @@ def test_a_session_reuses_only_what_its_rows_gates_allow(build_pc):
     query = lambda d, x, m: (d.marginal(x, m), d.conditional(x, m, targets = [min(n - 1, int(m[0].int().argmax()))]))
     for Bg in (4, 1):
         gates = make_gates(pc, Bg)
-        with cc.decoder(sum_external_params = gates) as decoder:
+        with opened(cc, sum_external_params = gates) as decoder:
             session = [query(decoder, x, m) for x, m in calls]
         for (x, m), (marg, cond) in zip(calls, session):
-            with cc.decoder(sum_external_params = gates) as decoder:
+            with opened(cc, sum_external_params = gates) as decoder:
                 fresh = query(decoder, x, m)
             assert_close(marg, fresh[0], n)
             assert_rows_close(cond, fresh[1], n)
@@ -519,7 +521,7 @@ def test_some_layers_gated(build_pc, reference):
     cc = jc.compile(CONSTRAINTS["contains"](), pc)
     for gates in (some, None):
         kw = {} if gates is None else dict(sum_external_params = gates)
-        with cc.decoder(precision = "fp32", **kw) as decoder:
+        with opened(cc, precision = "fp32", **kw) as decoder:
             marg = decoder.marginal(data, m)
             cond = decoder.conditional(data, m)
         assert_close(marg, brute_force(pc, CONSTRAINTS["contains"](), data, m, gates or {}), n)
@@ -537,16 +539,16 @@ def test_a_registered_group_and_tied_gates(build_pc):
     nodes = list(gates)
     pc.register_external_params_group("chain", nodes)
     cc = jc.compile(CONSTRAINTS["contains"](), pc)
-    with cc.decoder(sum_external_params = gates) as decoder:
+    with opened(cc, sum_external_params = gates) as decoder:
         per_node = decoder.marginal(data, m)
-    with cc.decoder(sum_external_params = {"chain": torch.cat([gates[ns] for ns in nodes], dim = 1)}) as decoder:
+    with opened(cc, sum_external_params = {"chain": torch.cat([gates[ns] for ns in nodes], dim = 1)}) as decoder:
         assert torch.equal(decoder.marginal(data, m), per_node)
 
     tied = gated_pc(build_pc, "hmm", tie_external = True)
     gates = make_gates(tied, 3, seed = 5)
     assert len(gates) < len(tied.external_params_nodes)                       # the copies read their source's
     cc = jc.compile(CONSTRAINTS["contains"](), tied)
-    with cc.decoder(sum_external_params = gates) as decoder:
+    with opened(cc, sum_external_params = gates) as decoder:
         got = decoder.marginal(data, m)
     assert_close(got, brute_force(tied, CONSTRAINTS["contains"](), data, m, gates), n)
 
@@ -574,7 +576,7 @@ def test_codpula_shape_gated(reference, gate_sums):
     data = torch.multinomial(E[0].exp(), 1).view(1, n)
     gates = make_gates(pc, 1)
     inputs = dict(categorical_evidence_logp = E, sum_external_params = gates)
-    with cc.decoder(**inputs) as decoder:
+    with opened(cc, **inputs) as decoder:
         for t in range(n):
             m = (torch.arange(n, device = DEV) >= t)[None, :]
             got = decoder.marginal(data, m)
@@ -594,23 +596,23 @@ def test_gates_checked_and_refused(build_pc):
     gates = make_gates(pc, 2)
     ns = next(iter(gates))
     with pytest.raises(ValueError, match = "shape"):
-        cc.decoder(sum_external_params = {**gates, ns: gates[ns][..., None]})
+        opened(cc, sum_external_params = {**gates, ns: gates[ns][..., None]}).__enter__()
     with pytest.raises(ValueError, match = "dict"):
-        cc.decoder(sum_external_params = [gates[ns]])
+        opened(cc, sum_external_params = [gates[ns]]).__enter__()
     plain = build_pc("pd", n, V)
     with pytest.raises(ValueError, match = "no external parameters"):
-        jc.compile(CONSTRAINTS["contains"](), plain).decoder(sum_external_params = {next(iter(plain.root_ns.chs)): gates[ns]})
+        opened(jc.compile(CONSTRAINTS["contains"](), plain), sum_external_params = {next(iter(plain.root_ns.chs)): gates[ns]}).__enter__()
     layer = next(layer for lg in pc.inner_layer_groups if lg.is_sum() for layer in lg.layers
                  if getattr(layer, "parameterization", None) is not None and len(layer.nodes) > 1)
     with pytest.raises(NotImplementedError, match = "all or none"):
-        cc.decoder(sum_external_params = {k: v for k, v in gates.items() if k is not layer.nodes[0]})
-    with cc.decoder(sum_external_params = gates) as decoder:
+        opened(cc, sum_external_params = {k: v for k, v in gates.items() if k is not layer.nodes[0]}).__enter__()
+    with opened(cc, sum_external_params = gates) as decoder:
         with pytest.raises(ValueError, match = "batch of 2"):
             decoder.marginal(data[:1], missing[:1])
     soft = build_pc("pd", n, V, gates = dict(), input_dist = dists.SoftEvidenceCategorical)
     with pytest.raises(ValueError, match = "batch"):                             # evidence of another batch
-        jc.compile(CONSTRAINTS["contains"](), soft).decoder(sum_external_params = make_gates(soft, 2),
-                                                           categorical_evidence_logp = torch.zeros(3, n, V, device = DEV))
+        opened(jc.compile(CONSTRAINTS["contains"](), soft), sum_external_params = make_gates(soft, 2),
+                                                           categorical_evidence_logp = torch.zeros(3, n, V, device = DEV)).__enter__()
 
 
 def test_unsupported_gates_refused_at_compile():

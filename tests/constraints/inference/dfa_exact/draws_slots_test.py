@@ -11,6 +11,7 @@ import pyjuice.constraints as jc
 from pyjuice.constraints.inference.dfa_exact.kernels.c import get_chain_module
 from pyjuice.constraints.inference.dfa_exact.queries import chain as chains
 
+from .conftest import opened
 from .chain_test import DEV, Chain, joint, random_automaton, reached, some_slots                          # noqa: F401 (reached: a fixture)
 from .sample_test import as_likely_as, every_string, frequencies
 
@@ -119,7 +120,7 @@ def test_every_string(seed, weights):
     cc, exact = satisfiable(lambda k: random_automaton(V, 2 + seed % 7, 2 + seed % 4, 100 * seed + k, dead = 0.2), chain, V, given, ids, B)
     assert cc.backend.chain is not None and not cc.backend.chain.wide
     x, g = exact.some(seed), torch.Generator().manual_seed(seed)
-    with cc.decoder(precision = "fp32", **inputs(given, ids)) as d:
+    with opened(cc, precision = "fp32", **inputs(given, ids)) as d:
         assert isinstance(d._external, chains.Session)
         for share in (1.0, 1.0, 0.5, 0.5, 0.8, 0.3):
             missing = torch.rand(B, n, generator = g) < share
@@ -152,7 +153,7 @@ def test_a_wide_automaton(seed, reached, weights):                              
     cc, exact = satisfiable(lambda k: random_automaton(V, 1200, V, 100 * seed + k, dead = 0.1), chain, V, given, ids, B)
     assert max(cc.backend.width_per_boundary.tolist()[:-1]) > chains.COLUMNS and cc.backend.chain.wide
     x = exact.some(seed)
-    with cc.decoder(precision = "fp32", **inputs(given, ids)) as d:
+    with opened(cc, precision = "fp32", **inputs(given, ids)) as d:
         for ends in ([0] * 3, [1] * 3, [0, 1, 2], [3, 2, 1], [0] * 3):
             missing = torch.arange(n)[None] >= torch.tensor(ends)[:, None]
             exact.check(d.sample(x, missing, num_samples = S), x, missing)
@@ -169,7 +170,7 @@ def test_some_variables_alone(targets, weights):
     cc, exact = satisfiable(lambda k: random_automaton(V, 6, 5, k, dead = 0.2), chain, V, given, ids, B)
     x, others = exact.some(1), [t for t in range(n) if t not in targets]
     of = (exact.code[:, None] // V ** torch.tensor(targets) % V * V ** torch.arange(m)).sum(1)
-    with cc.decoder(precision = "fp32", **inputs(given, ids)) as d:
+    with opened(cc, precision = "fp32", **inputs(given, ids)) as d:
         for observed in ([], [others[0]], [others[-1]]):
             missing = torch.ones(B, n, dtype = torch.bool)
             missing[:, observed] = False
@@ -194,7 +195,7 @@ def test_rows_of_all_kinds(weights):
     x[7, 1] = next(v for v in range(V) if v not in ids[7, 1].tolist())
     wanted = missing.clone()
     wanted[5] = False
-    with cc.decoder(precision = "fp32", **inputs(given, ids)) as d:
+    with opened(cc, precision = "fp32", **inputs(given, ids)) as d:
         for _ in range(2):
             out = d.sample(x, missing, targets = wanted, num_samples = S, mask_id = -7).cpu()
             for b in range(4):
@@ -230,7 +231,7 @@ def test_sums_that_lie_far_apart(gap, where, weights):
             A[:, ::2, 0] = 0.5
             D[:, 0, 1::2] = -gap * step[:, None]
     exact, g = Exact(chain, dfa, V, given, None, B), torch.Generator().manual_seed(1)
-    with jc.compile(dfa, chain.pc).decoder(precision = "fp32", **inputs(given, None)) as d:
+    with opened(jc.compile(dfa, chain.pc), precision = "fp32", **inputs(given, None)) as d:
         for share in (1.0, 0.6, 0.6):
             x, missing = exact.some(int(share * 10)), torch.rand(B, chain.n, generator = g) < share
             exact.check(d.sample(x, missing, num_samples = S), x, missing)
@@ -243,7 +244,7 @@ def test_many_slots(K, weights):
     V = 2 * K
     ids, given = some_slots(chain, B, V, 3), chain.tensors(B, 3)
     dfa = random_automaton(V, 9, 40, 0, dead = 0.3)
-    with jc.compile(dfa, chain.pc).decoder(precision = "fp32", **inputs(given, ids)) as d:
+    with opened(jc.compile(dfa, chain.pc), precision = "fp32", **inputs(given, ids)) as d:
         x = d.sample().cpu()
         assert accepted(dfa, x).all()
         for t in range(3):
@@ -265,7 +266,7 @@ def test_columns_of_hundreds_of_moves(K, V, states, reached, weights):          
     dfa = jc.DFA(V, torch.randperm(V, generator = g), delta, 0, (torch.rand(states, generator = g) < 0.6).nonzero()[:, 0].tolist())
     cc = jc.compile(dfa, chain.pc)
     assert cc.backend.chain.wide
-    with cc.decoder(precision = "fp32", **inputs(given, ids)) as d:
+    with opened(cc, precision = "fp32", **inputs(given, ids)) as d:
         x = d.sample().cpu()
         for t in range(3):
             missing = torch.arange(3)[None].expand(B, 3) >= t
@@ -285,7 +286,7 @@ def test_between_other_questions():
     x = exact.some(3)
     missing = torch.ones(B, n, dtype = torch.bool)
     missing[0, [1, 3]] = missing[1, 0] = False
-    with cc.decoder(precision = "fp32", **inputs(given, ids)) as d:
+    with opened(cc, precision = "fp32", **inputs(given, ids)) as d:
         for round_ in range(3):
             before = d.conditional(x, missing, targets = [2]).clone()
             random.seed(round_)
@@ -309,7 +310,7 @@ def test_the_same_strings_either_way():
     chain, B = Chain([64, 32, 64, 16, 64], [True, True, False, True, True], 40, ["prior", "rank", "plain", "terms", "prior"], ["terms"] * 5, seed = 11), 3
     ids, given = some_slots(chain, B, 60, 5), chain.tensors(B, 5)
     mod, x, missing = get_chain_module(), torch.zeros(B, 4, dtype = torch.long), torch.ones(B, 4, dtype = torch.bool)
-    with jc.compile(random_automaton(60, 9, 12, 1, dead = 0.2), chain.pc).decoder(precision = "fp32", **inputs(given, ids)) as d:
+    with opened(jc.compile(random_automaton(60, 9, 12, 1, dead = 0.2), chain.pc), precision = "fp32", **inputs(given, ids)) as d:
         for each in (1, 7, 1000):
             out = []
             for turn_from in (0, 1 << 40):
@@ -324,7 +325,7 @@ def test_what_a_call_holds():
     """The strings alone."""
     chain, B = Chain([64] * 6, [True] * 6, 64, ["prior"] * 6, ["terms"] * 6, seed = 9), 4
     ids, given = some_slots(chain, B, 90, 4), chain.tensors(B, 4)
-    with jc.compile(random_automaton(90, 9, 8, 0, dead = 0.2), chain.pc).decoder(precision = "fp32", **inputs(given, ids)) as d:
+    with opened(jc.compile(random_automaton(90, 9, 8, 0, dead = 0.2), chain.pc), precision = "fp32", **inputs(given, ids)) as d:
         d.sample(num_samples = None)
         torch.cuda.synchronize()
         held = torch.cuda.memory_allocated()

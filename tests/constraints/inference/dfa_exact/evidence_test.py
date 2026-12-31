@@ -9,6 +9,7 @@ import torch
 import pyjuice.constraints as jc
 import pyjuice.nodes.distributions as dists
 
+from .conftest import opened
 from .gated_draws_test import by_kernels, evidence, follow  # noqa: F401 (by_kernels: no other way serves)
 from .gated_sweep_test import gates_of
 from .prefix_test import DEV, INF, Plain, random_automaton, strings
@@ -118,7 +119,7 @@ def test_random_questions(circuit, kind, states, classes, own):
     dfa, given = random_automaton(V, states, classes, 3, dead = 0.3), weights_of(chain, B if own else 1, kind, 2, spread = [2.0, 5.0][states == 40], less = [0.0, 60.0][states == 5])
     gates = gates_of(chain, B if states == 5 else 1, 5) if "gated" in circuit else None
     truth, g = Rows(chain, dfa, given, gates), torch.Generator().manual_seed(1)
-    with jc.compile(dfa, chain.pc).decoder(precision = "fp32", **given, **({} if gates is None else dict(sum_external_params = gates))) as d:
+    with opened(jc.compile(dfa, chain.pc), precision = "fp32", **given, **({} if gates is None else dict(sum_external_params = gates))) as d:
         for k, (x, missing, targets) in enumerate(questions(dfa, chain.n, B, 9, states, others = not own and (gates is None or states != 5), strings = strings_under(chain, given))):
             few = torch.randint(-1, V + 3, [(9,), (x.size(0), chain.n, 13)][k % 2], generator = g)
             ask(d, truth, x, missing, targets, few = few)
@@ -135,7 +136,7 @@ def test_under_a_value_mask(kind, rows):
     dfa, given = random_automaton(V, 12, 9, 3, dead = 0.2), weights_of(chain, B, kind, 4)
     mask = torch.rand(rows, n, device = DEV, generator = torch.Generator(device = DEV).manual_seed(3)) < 0.6
     truth, free, x = Rows(chain, dfa, given, mask = mask), ~mask.cpu().expand(B, -1), strings_under(chain, given)(dfa, B, n, 5)
-    with jc.compile(dfa, chain.pc).decoder(precision = "fp32", **given, soft_evidence_value_mask = mask) as d:
+    with opened(jc.compile(dfa, chain.pc), precision = "fp32", **given, soft_evidence_value_mask = mask) as d:
         for order in (range(n), reversed(range(n))):
             missing = ~free                                              # (what is free is no missing position of the caller's)
             for p in order:
@@ -159,7 +160,7 @@ def test_weights_far_apart(H, spread):
     for kind in ("all", "named"):
         given = weights_of(chain, B, kind, 6, spread = spread, out = 0.1)
         truth = Rows(chain, dfa, given)
-        with jc.compile(dfa, chain.pc).decoder(precision = "fp32", **given) as d:
+        with opened(jc.compile(dfa, chain.pc), precision = "fp32", **given) as d:
             for q in questions(dfa, 5, B, 5, 7, others = False, strings = strings_under(chain, given)):
                 ask(d, truth, *q)
                 assert not d._passes
@@ -176,7 +177,7 @@ def test_automata_of_more_columns(circuit, kind, states):
     truth = Rows(chain, dfa, given, gates)
     cc = jc.compile(dfa, chain.pc)
     assert cc.backend.max_width > 256 and cc.backend.prefixes.lists(True) == "wide"
-    with cc.decoder(precision = "fp32", **given, **({} if gates is None else dict(sum_external_params = gates))) as d:
+    with opened(cc, precision = "fp32", **given, **({} if gates is None else dict(sum_external_params = gates))) as d:
         for q in questions(dfa, chain.n, B, 4, states, others = False, strings = strings_under(chain, given) if given else strings):
             ask(d, truth, *q)
             assert not d._passes
@@ -196,7 +197,7 @@ def test_strings(circuit, kind, own):
         given["categorical_evidence_logp"].nan_to_num_(posinf = -INF, neginf = -INF)
     truth, x = Rows(chain, dfa, given, gates), strings_under(chain, given)(dfa, B, chain.n, 4)
     S, missing = 150 if circuit != "tiles" else 24, evidence(chain.n, B)
-    with jc.compile(dfa, chain.pc).decoder(precision = "fp32", **given, **({} if gates is None else dict(sum_external_params = gates))) as d:
+    with opened(jc.compile(dfa, chain.pc), precision = "fp32", **given, **({} if gates is None else dict(sum_external_params = gates))) as d:
         follow(d, truth.truths, x, torch.ones(B, chain.n, dtype = torch.bool), S)
         follow(d, truth.truths, x, missing, S)
         if kind == "all" or circuit != "some variables":
@@ -224,7 +225,7 @@ def test_parameters_that_change():
     chain, B = chain_of([64] * 5, 16, 3, tied = False), 2
     dfa, given = random_automaton(V, 9, 8, 3, dead = 0.1), weights_of(chain, B, "all", 1)
     asked = list(questions(dfa, 5, B, 5, 6, others = False, strings = strings_under(chain, given)))
-    with jc.compile(dfa, chain.pc).decoder(precision = "fp32", **given) as d:
+    with opened(jc.compile(dfa, chain.pc), precision = "fp32", **given) as d:
         for _ in range(2):
             truth = Rows(chain, dfa, given)
             for q in asked:

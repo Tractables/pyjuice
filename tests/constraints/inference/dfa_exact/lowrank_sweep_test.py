@@ -10,6 +10,7 @@ import pyjuice.constraints as jc
 from pyjuice.constraints.inference.dfa_exact.queries import prefix
 from pyjuice.parameterizations import BlockScale, LowRank, LowRankTerm
 
+from .conftest import opened
 from .prefix_test import DEV, INF, Plain, random_automaton, strings
 from .sweep_test import Truth, ask, questions
 
@@ -63,7 +64,7 @@ def test_random_questions(sizes, block, states, form, own):
     truth, g = Weighed(chain, dfa, tensors), torch.Generator().manual_seed(0)
     cc = jc.compile(dfa, chain.pc)
     assert not cc.backend.translation.tables and cc.backend.prefixes is not None
-    with cc.decoder(precision = "fp32", sum_external_params = tensors) as d:
+    with opened(cc, precision = "fp32", sum_external_params = tensors) as d:
         for x, missing, targets in questions(dfa, chain.n, B, 9, states, others = not own):
             ask(d, truth, x, missing, targets, few = torch.randint(-1, 33, (x.size(0), chain.n, 7), generator = g))
             assert not d._passes
@@ -74,7 +75,7 @@ def test_of_many_latents(H, block):
     chain = low_rank([H] * 4, 30, block, seed = 1)
     dfa, tensors = random_automaton(30, 14, 9, 3, dead = 0.3), tensors_of(chain, 2, 2)
     truth = Weighed(chain, dfa, tensors)
-    with jc.compile(dfa, chain.pc).decoder(precision = "fp32", sum_external_params = tensors) as d:
+    with opened(jc.compile(dfa, chain.pc), precision = "fp32", sum_external_params = tensors) as d:
         for q in questions(dfa, 4, 2, 5, 1, others = False):
             ask(d, truth, *q)
 
@@ -96,7 +97,7 @@ def test_scores_far_apart(apart):
     dfa = random_automaton(V, 9, 6, 2, dead = 0.0)
     truth, x, at = Weighed(chain, dfa, tensors), torch.randint(0, 12, (B, n), generator = torch.Generator().manual_seed(0)), torch.arange(n)[None].expand(B, -1)
     x[0], x[1, ::2] = x[0] % 6, x[1, ::2] % 6                            # (all from the latents all but shut; some)
-    with jc.compile(dfa, chain.pc).decoder(precision = "fp32", sum_external_params = tensors) as d:
+    with opened(jc.compile(dfa, chain.pc), precision = "fp32", sum_external_params = tensors) as d:
         for order in (range(n), torch.randperm(n, generator = torch.Generator().manual_seed(1)).tolist()):
             missing = torch.ones(B, n, dtype = torch.bool)
             for p in order:
@@ -117,7 +118,7 @@ def test_tensors_for_some_sums():
     for some in (lambda t: True, lambda t: t == 3, None):
         tensors = {} if some is None else tensors_of(chain, 3, 2, some = some)
         truth = Weighed(chain, dfa, tensors)
-        with cc.decoder(precision = "fp32", **(dict(sum_external_params = tensors) if tensors else {})) as d:
+        with opened(cc, precision = "fp32", **(dict(sum_external_params = tensors) if tensors else {})) as d:
             for q in questions(dfa, 6, 3, 8, 6, others = False):
                 ask(d, truth, *q)
                 assert not d._passes
@@ -134,7 +135,7 @@ def test_the_parameters_as_they_are():
         for held in (False, True):
             with (juice.fast_inference() if held else torch.no_grad()):
                 assert float((cc.marginal(x, at >= 3).view(-1).double() - plain(x, at >= 3, [])[0]).abs().max()) < 1e-4
-                with cc.decoder(precision = "fp32", sum_external_params = tensors) as d:
+                with opened(cc, precision = "fp32", sum_external_params = tensors) as d:
                     for p in range(5):
                         ask(d, truth, x, at >= p, at == p)
                 with cc.decoder(precision = "fp32") as d:
@@ -149,7 +150,7 @@ def test_strings_drawn():
     chain, B, each = low_rank([16] * 4, 5, 4, seed = 3), 2, 20000
     dfa, tensors = random_automaton(5, 6, 4, 2, dead = 0.2), tensors_of(chain, 2, 5)
     truth, x, missing = Weighed(chain, dfa, tensors), strings(dfa, B, 4, 1), torch.tensor([[True] * 4, [False, True, True, True]])
-    with jc.compile(dfa, chain.pc).decoder(precision = "fp32", sum_external_params = tensors) as d:
+    with opened(jc.compile(dfa, chain.pc), precision = "fp32", sum_external_params = tensors) as d:
         got = d.sample(x, missing, num_samples = each).view(B, each, 4).cpu()
         assert all(dfa.accepts(s.tolist()) for s in got[:, :50].reshape(-1, 4)) and bool((got[1, :, 0] == x[1, 0]).all())
         _, want = truth(x, missing, [1, 2, 3])

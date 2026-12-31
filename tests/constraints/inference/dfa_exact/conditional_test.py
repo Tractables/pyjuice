@@ -31,6 +31,8 @@ from pyjuice.constraints.inference.dfa_exact.queries.backend import plans as QP
 from pyjuice.constraints.distributions import TokenClasses
 from pyjuice.constraints.evidence import candidate_tensor
 
+from .conftest import opened
+
 #: What a caller sees, whoever answers calls outside of a session (``one_off``: conftest.py)
 either = pytest.mark.parametrize("one_off", ["passes", "kernels"], indirect = True)
 
@@ -999,7 +1001,7 @@ def test_transitions_through_the_automaton_give_the_tables_rows(sweep, build_pc,
         inputs = dict(categorical_evidence_logp = (torch.randn(B, n, 2, generator = gi) * 2).to(dev),
                       soft_evidence_cat_ids = torch.argsort(torch.rand(B, n, V, generator = gi), dim = 2)[..., :2].to(dev))
         data, missing = evidence("mixed", n, B = B)
-        with cc.decoder(**inputs) as decoder:
+        with opened(cc, **inputs) as decoder:
             outs.append([decoder.conditional(data, missing), decoder.marginal(data, missing)])
     for a, b in zip(*outs):
         assert torch.equal(a, b)

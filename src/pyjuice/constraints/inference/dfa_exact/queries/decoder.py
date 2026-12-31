@@ -59,10 +59,11 @@ from ..kernels.compact import CompactLayout
 from ..kernels.live import Liveness
 from . import chain
 from .answers import Answers, held
-from .conditional import check, conditional, host_mask
+from .conditional import check, conditional, of_a_chain
 from .marginal import marginal
 from .sample import Strings, by_slots
 from . import weighed
+from .elsewhere import Elsewhere
 
 
 @njit(cache = True)
@@ -178,6 +179,7 @@ class DFAExactDecoder(Decoder):
         self._strings = Strings(self._answers)                          # ... and what draws its samples, by these
         self._scope_held = None                                         # the scope around the session whose answers these are, if any (:class:`~.answers.Held`)
         self._weighed = None                                            # ... or, under soft evidence, by its weights
+        self._after_text = None                                         # what answers the rows that a text comes before (`history`), once there are some
         self._passes = True                         # whether the passes over the layers answered the last call
 
     def __enter__(self) -> "DFAExactDecoder":
@@ -185,12 +187,10 @@ class DFAExactDecoder(Decoder):
         super().__enter__()
         try:
             if scope is not None:
-                mine = self._external is None and self._memory_budget is None and not scope.busy
+                mine = self._memory_budget is None and not scope.busy   # (until a call gives it inputs: `_change_inputs`)
                 self._scope_held, scope.busy = scope if mine else None, scope.busy or mine
                 self._answers = scope.answers if mine else Answers(self.cc.backend, self._memory_budget, scope.masses)
                 self._strings.answers = self._answers
-            if isinstance(self._external, chain.Session):
-                self._external.begin()
             self.cc.backend.state.bf16_tokens = self._bf16_tokens
             self.cc.backend.state.set_prior_budget(self._memory_budget)
         except BaseException:                                           # (no room to begin: it is not open, and another can be)
@@ -200,6 +200,8 @@ class DFAExactDecoder(Decoder):
 
     def __exit__(self, *exc) -> bool:
         self._forget()
+        if self._after_text is not None:
+            self._after_text.close()
         if self._scope_held is not None:
             self._scope_held.busy, self._scope_held = False, None
         if isinstance(self._external, chain.Session):
@@ -218,6 +220,85 @@ class DFAExactDecoder(Decoder):
             self._answers.rest()
         if self._weighed is not None:
             self._weighed.forget()
+        if self._after_text is not None:
+            self._after_text.reset()
+
+    def _change_inputs(self, external):
+        if isinstance(self._external, chain.Session):
+            self._external.close()
+        self._external, self._kept, self._layouts, self._weighed = external, None, {}, None
+        if self._scope_held is not None:                                # (the scope's answers are of sessions without inputs)
+            self._leave_the_scope()
+        else:
+            self._answers.others()
+        self._set_about(external)
+
+    def _set_about(self, external):
+        if isinstance(external, chain.Session):                         # (the device makes what follows from them while the host prepares the query)
+            external.begin()
+
+    def _leave_the_scope(self):
+        """The scope around the session has its answers back; what they read of the tokens stays shared."""
+        self._answers.rest()
+        self._answers = self._strings.answers = Answers(self.cc.backend, self._memory_budget, self._scope_held.masses)
+        self._scope_held.busy, self._scope_held = False, None
+
+    # Rows that go on from a text (`history`): at the states after it, by the kernels that are told where a row begins, of the backend of strings from any state (`DFAExactBackend.anywhere`), this session's from the
+    # first text on; what these do not take, and on every other circuit, by a session a state (`Elsewhere`)
+
+    def _backend_for(self, history: bool):
+        return self.cc.backend.anywhere or self.cc.backend if history else self.cc.backend
+
+    def _change_place(self, backend):
+        if self._scope_held is not None:
+            self._leave_the_scope()
+        self._answers = self._strings.answers = Answers(backend, self._memory_budget)
+        self._kept, self._layouts, self._weighed = None, {}, None
+        self._place = backend
+
+    def _elsewhere(self, query: str, data: torch.Tensor, missing: torch.Tensor, *args, **options):
+        states = self._history.states
+        if self._place.layout.anywhere:
+            out = self._from_anywhere(query, states, data, missing, *args, **options)
+            if out is not None:
+                return out
+        elif (states == self.cc.backend.automaton.initial).all():
+            return getattr(self, query)(data, missing, *args, **options)
+        if self._after_text is None:
+            self._after_text = Elsewhere(self)
+        self._passes = False                                            # (no call of this session's own to continue)
+        return self._after_text.ask(query, data, missing, args, options)
+
+    def _from_anywhere(self, query: str, states: np.ndarray, data: torch.Tensor, missing: torch.Tensor, *args, external = None, **options):
+        """The answer of the kernels that are told at which state each row begins, or None: they do not take the question."""
+        be, self._passes = self._place, False
+        chained = external if isinstance(external, chain.Session) else None if external is not None or be.chain is None else be.chain.plain()
+        if chained is not None:
+            chained.begin_at(states)
+        else:
+            self._answers.begins = states
+        if query == "_marginal":
+            return self._marginal_there(be, chained, data, missing, external, **options)
+        if query == "_conditional":
+            return self._conditional_there(be, chained, data, missing, external, *args, **options)
+        return self._sample_there(be, chained, data, missing, external, *args, **options)
+
+    def _marginal_there(self, be, chained, data, missing, external, precision: str = "fp32", storage: str = "auto"):
+        if chained is not None:
+            return of_a_chain(be, chained, data, missing, None, precision, storage, marginal = True)
+        found = self._answers.of(data, missing, None, precision, storage, external)
+        return None if found is None else found[0][:, None]
+
+    def _conditional_there(self, be, chained, data, missing, external, targets, return_log_marginal, candidates, precision: str = "bf16", storage: str = "auto"):
+        if chained is not None:
+            return of_a_chain(be, chained, data, missing, targets, precision, storage, return_log_marginal, candidates)
+        found = self._answers.of(data, missing, missing if targets is None else targets, precision, storage, external, candidates, return_log_marginal)
+        return None if found is None else (found[1], found[0]) if return_log_marginal else found[1]
+
+    def _sample_there(self, be, chained, data, missing, external, targets, each, mask_id, precision: str = "bf16", storage: str = "auto"):
+        check(be, data, precision, storage)
+        wanted = missing if targets is None else missing & targets.cpu()
+        return by_slots(chained, data, missing, wanted, each, mask_id) if chained is not None else self._strings.draw(data, missing, wanted, each, mask_id, external)
 
     @property
     def _sweep(self):
@@ -239,25 +320,28 @@ class DFAExactDecoder(Decoder):
         self._passes = out is None
         return out
 
-    def _chain(self, external, missing: torch.Tensor, targets: Optional[torch.Tensor]) -> tuple:
-        """``(session, inputs)`` of a query under ``external``: the session of a circuit and an automaton whose queries are a
-        chain's (:mod:`.chain`, which keep what they need of it themselves), if its kernels answer this one (``targets``: None
-        for a marginal), or None and the inputs for the passes over the layers."""
+    def _chain(self, external) -> Optional[chain.Session]:
+        """The session of a query under ``external`` whose circuit and automaton are a chain over slots (:mod:`.chain`), whose kernels keep what they need of it themselves; or None."""
         if external is None and self.cc.backend.chain is not None:
             external = self.cc.backend.chain.plain()
-        session = external if isinstance(external, chain.Session) else None
-        if session is not None and session.chain.wide and \
-                not session.serves(missing.numpy(), None if targets is None else host_mask(targets, *missing.shape, "targets")):
-            session, external = None, session.general()
-        self._passes = session is None
-        return session, external
+        return external if isinstance(external, chain.Session) else None
+
+    def _for_the_layers(self, session):
+        """A chain's ``session`` as the passes over the layers take it: at their first question they read the caller's tensors, where they are."""
+        if session._general is None:
+            self._refuse_written(self._seen)
+        return session.general()
 
     def _marginal(self, data: torch.Tensor, missing: torch.Tensor, precision: str = "fp32",
                   storage: str = "auto", external = None) -> torch.Tensor:
         be = self.cc.backend
-        session, external = self._chain(external, missing, None)
+        session = self._chain(external)
         if session is not None:
-            return marginal(be, data, missing, precision, storage = storage, external = session)
+            out = of_a_chain(be, session, data, missing, None, precision, storage, marginal = True)
+            if out is not None:
+                self._passes = False
+                return out
+            external = self._for_the_layers(session)
         found = self._by_kernels(data, missing, None, precision, storage, external)
         if found is not None:
             return found[0][:, None]
@@ -276,10 +360,13 @@ class DFAExactDecoder(Decoder):
                      return_log_marginal: bool, candidates: Optional[torch.Tensor], precision: str = "bf16",
                      storage: str = "auto", external = None):
         be = self.cc.backend
-        session, external = self._chain(external, missing, missing if targets is None else targets)
+        session = self._chain(external)
         if session is not None:
-            return conditional(be, data, missing, targets, precision, return_log_marginal = return_log_marginal,
-                               candidates = candidates, storage = storage, external = session)
+            out = of_a_chain(be, session, data, missing, targets, precision, storage, return_log_marginal, candidates)
+            if out is not None:
+                self._passes = False
+                return out
+            external = self._for_the_layers(session)
         found = self._by_kernels(data, missing, missing if targets is None else targets, precision, storage, external, candidates, return_log_marginal)
         if found is not None:
             return (found[1], found[0]) if return_log_marginal else found[1]

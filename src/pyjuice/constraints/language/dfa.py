@@ -29,8 +29,8 @@ from typing import Dict, Iterable, List, Mapping, Optional, Sequence
 import numpy as np
 import torch
 
-from .backend.dfa import _class_order, _column_classes, bfs_order, hopcroft, product_bfs, reached_moves, renumbered
-from .base import Constraint, Matcher, Tokens
+from .backend.dfa import _class_order, _column_classes, bfs_order, hopcroft, product_bfs, reached_moves, renumbered, states_after
+from .base import Constraint, Matcher, Tokens, _as_tokens
 
 
 class DFA(Constraint):
@@ -98,6 +98,12 @@ class DFA(Constraint):
         Constraint.__init__(out, vocab_size)
         out._token_class, out._table, out._initial, out._accept = token_class, delta, initial, accept
         out._live, out._accept_in, out._device_tables = None, None, {}
+        return out
+
+    def _from(self, state: int) -> "DFA":
+        """The strings it accepts from ``state`` on: the same tables, not looked at again."""
+        out = self._of_classes(self._vocab_size, self._token_class, self._table, state, self._accept)
+        out._live, out._accept_in, out._device_tables = self._live, self._accept_in, self._device_tables
         return out
 
     @classmethod
@@ -208,10 +214,18 @@ class DFA(Constraint):
 
     def run(self, tokens: Tokens, state: Optional[int] = None) -> int:
         """The state reached from ``state`` (default: the initial state) after reading ``tokens``."""
-        q = self._initial if state is None else int(state)
-        for t in self._check_tokens(tokens):
-            q = int(self._delta[q, self._token_class[t]])
-        return q
+        tokens, states = np.asarray(_as_tokens(tokens), dtype = np.int64), np.array([self._initial if state is None else int(state)], dtype = np.int64)
+        self._read(tokens, np.zeros(1, dtype = np.int64), np.array([tokens.size], dtype = np.int64), states)
+        return int(states[0])
+
+    def _read(self, tokens: np.ndarray, first: np.ndarray, last: np.ndarray, states: np.ndarray):
+        """Several texts among ``tokens`` (int64), text ``i`` from ``first[i]`` to ``last[i]``: in place of the state each begins at (``states``, int64) the one after it."""
+        if states.size and not 0 <= states.min() <= states.max() < self.num_states:
+            raise ValueError(f"States must lie in [0, {self.num_states}), got {states.min()} to {states.max()}.")
+        table, token_class = self._table, self._token_class.numpy()
+        bad = states_after(table.numpy(), token_class, tokens, first, last, states) if isinstance(table, torch.Tensor) else table.states_after(token_class, tokens, first, last, states)
+        if bad >= 0:
+            raise ValueError(f"Token id {tokens[bad]} is outside the vocabulary [0, {self._vocab_size}).")
 
     def accepts(self, tokens: Tokens) -> bool:
         return bool(self._accept[self.run(tokens)])

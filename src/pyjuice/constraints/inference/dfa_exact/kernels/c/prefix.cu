@@ -851,7 +851,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #if PJ_FREE
     m.def("free_steps_from", [](int columns) { std::swap(columns, FreeSteps::FROM); return columns; });   // (what it was; for tests)
 #endif
-    py::class_<Sweep>(m, "Sweep", local()).def("bind", &Sweep::bind).def("gate", &Sweep::gate).def("limit", &Sweep::limit).def("answer", &Sweep::answer).def_readwrite("once", &Sweep::once).def("forget", &Sweep::forget).def("rest", &Sweep::rest).def_readonly("launched", &Sweep::launched)
+    py::class_<Sweep>(m, "Sweep", local()).def("bind", &Sweep::bind).def("begin_at", &Sweep::begin_at).def("gate", &Sweep::gate).def("limit", &Sweep::limit).def("answer", &Sweep::answer).def_readwrite("once", &Sweep::once).def("forget", &Sweep::forget).def("rest", &Sweep::rest).def_readonly("launched", &Sweep::launched)
         .def_property_readonly("units", [](const Sweep& s) { return s.rooms.told(s.values); })          // (of the samples' values, rows: taken, of these nobody's any more, all there are)
 #if !PJ_CIRCUITS && !PJ_WIDE
         .def("tokens", [](Sweep& s, const DrawnTables& t) { s.drawing().take(t, s); }).def("draw", &Sweep::draw).def("weigh", &Sweep::weigh)
@@ -891,7 +891,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     py::class_<Table, std::shared_ptr<Table>>(m, "Table", local())
         .def(py::init<const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, const torch::Tensor&, torch::Device>())
         .def("session", [](std::shared_ptr<Table> t, std::shared_ptr<Chain> c) { Wide w; w.c = c; w.a = t; w.t = t; return w; });
-    py::class_<Wide>(m, "Wide", local()).def("bind", [](Wide& w, torch::Tensor a, std::vector<torch::Tensor> b, torch::Tensor c, std::vector<torch::Tensor> d, std::vector<int> e, double f, double g, double h) { w.bind(a, b, c, d, e, f, g, h); })
+    py::class_<Wide>(m, "Wide", local()).def("begin_at", &Wide::begin_at).def("bind", [](Wide& w, torch::Tensor a, std::vector<torch::Tensor> b, torch::Tensor c, std::vector<torch::Tensor> d, std::vector<int> e, double f, double g, double h) { w.bind(a, b, c, d, e, f, g, h); })
         .def("answer", &Wide::answer).def_readwrite("once", &Wide::once).def("forget", &Wide::forget).def("rest", [](Wide& w) { w.rest(); }).def_readonly("levels", &Wide::levels).def_readonly("steps", &Wide::steps).def_readonly("work", &Wide::work).def_property_readonly("launched", [](const Wide& w) { return w.launched; })
         .def_readonly("sums_ahead", &Wide::sums_ahead)
         .def_property_readonly("free", [](const Wide& w) { return std::array<int64_t, 2>{w.blank.defined() ? w.blank.numel() : 0, w.blank_above.defined() ? w.blank_above.numel() : 0}; })       // (floats, with nothing observed: below the levels, and above)

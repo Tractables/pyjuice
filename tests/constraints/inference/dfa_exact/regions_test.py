@@ -13,6 +13,7 @@ from pyjuice.constraints.inference.dfa_exact.kernels.c import get_prefix_module
 from pyjuice.constraints.inference.dfa_exact.queries import prefix, regions
 from pyjuice.nodes import inputs, multiply, summate
 
+from .conftest import opened
 from .prefix_test import DEV, INF, close, random_automaton, strings
 from .strong_check_test import Float64Reference
 from .sweep_test import questions
@@ -376,7 +377,7 @@ def test_what_the_passes_answer(monkeypatch):
     ref, asked = Float64Reference(pc, dfa, 6), list(questions(dfa, 6, 3, 10, 3))
     cc = jc.compile(dfa, pc)
     def session(by, turn = lambda k: None, **options):
-        with cc.decoder(precision = "fp32", **options) as d:
+        with opened(cc, precision = "fp32", **options) as d:
             for k, q in enumerate(asked):
                 turn(k)
                 ask(d, ref, *q)
@@ -432,7 +433,7 @@ def test_inputs_that_take_soft_evidence():
         for p in (0, 3, 1, 4, 2):
             missing = torch.arange(n)[None].expand(2, -1) >= p
             assert torch.allclose(d.conditional(x, missing).exp(), plain.conditional(x, missing).exp(), atol = 1e-5) and not d._passes
-    with jc.compile(dfa, pcs[1]).decoder(precision = "fp32", categorical_evidence_logp = given) as d:
+    with opened(jc.compile(dfa, pcs[1]), precision = "fp32", categorical_evidence_logp = given) as d:
         d.conditional(x, torch.ones(2, n, dtype = torch.bool))
         assert d._passes
 

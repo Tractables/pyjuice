@@ -20,6 +20,9 @@
 // `run` with the arguments the Python path passes it. Any other call it hands to the Python path, which binds,
 // compiles and caches as before; one raising an `Exception` on the way, to Triton's own launch, as the Python path
 // does (other exceptions propagate).
+//
+// `versions(entries)` reads the version counters of many tensors in one call (`pyjuice.layer.parameterized_sum_layer`'s
+// `tensor_versions`).
 
 #include <Python.h>
 
@@ -375,6 +378,42 @@ PyObject* launcher(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
     return reinterpret_cast<PyObject*>(L);
 }
 
+// versions(entries) -> list: `Tensor._version` of every tensor of the tuple `entries` -- an entry a tensor, or a tuple
+// or a list of tensors, one after the other --, None for one without a version counter (made under
+// `torch.inference_mode`). Or None, for the Python path to read them: a tensor that is not exactly a `Tensor` or a
+// `Parameter`, something that is no tensor, or a TorchFunctionMode.
+PyObject* versions(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 1 || !PyTuple_CheckExact(args[0])) {
+        PyErr_SetString(PyExc_TypeError, "versions(entries: tuple)");
+        return nullptr;
+    }
+    if (at::impl::torch_function_mode_enabled()) Py_RETURN_NONE;
+    Ref out(PyList_New(0));
+    if (out.p == nullptr) return nullptr;
+    const auto add = [&out](PyObject* v) -> Bound {
+        if (!THPVariable_CheckExact(v)) return DECLINED;
+        const at::Tensor& t = THPVariable_Unpack(v);
+        if (!t.defined()) return DECLINED;
+        Ref n(t.is_inference() ? (Py_INCREF(Py_None), Py_None) : PyLong_FromLong(static_cast<long>(t.unsafeGetTensorImpl()->version_counter().current_version())));
+        return n.p == nullptr || PyList_Append(out.p, n.p) < 0 ? FAILED : BOUND;
+    };
+    try {
+        for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(args[0]); ++i) {
+            PyObject* e = PyTuple_GET_ITEM(args[0], i);
+            const bool several = PyTuple_Check(e) || PyList_Check(e);
+            for (Py_ssize_t j = 0; j < (several ? PySequence_Fast_GET_SIZE(e) : 1); ++j) {
+                const Bound b = add(several ? PySequence_Fast_GET_ITEM(e, j) : e);
+                if (b == DECLINED) Py_RETURN_NONE;
+                if (b == FAILED) return nullptr;
+            }
+        }
+    } catch (const std::exception& e) {
+        PyErr_SetString(PyExc_RuntimeError, e.what());
+        return nullptr;
+    }
+    return out.release();
+}
+
 // set_note(address of the function, address of whether a recording is underway)
 PyObject* set_note(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
     if (nargs != 2) {
@@ -395,6 +434,8 @@ PyMethodDef methods[] = {
      "bind(dev, values, constexpr, meta) -> (values to run with, signature), or None (see launch_bind.cpp)"},
     {"launcher", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(launcher)), METH_FASTCALL,
      "launcher(state, grid) -> a callable launching the kernel over grid (see launch_bind.cpp)"},
+    {"versions", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(versions)), METH_FASTCALL,
+     "versions(entries) -> the version counters of their tensors, or None (see launch_bind.cpp)"},
     {nullptr, nullptr, 0, nullptr}};
 
 #define PJ_STR_(name) #name

@@ -14,6 +14,8 @@ from pyjuice.constraints.inference.dfa_exact.kernels.score import score_places, 
 from pyjuice.constraints.inference.dfa_exact.queries import conditional as QC
 from pyjuice.nodes import inputs, multiply, summate
 
+from .conftest import opened
+
 V, DEV = 3, torch.device("cuda:0")
 #: kinds of PCs (conftest.py) whose positions read parameters of their own, one row group each
 KINDS = {"hmm_untied": 6, "pd": 8, "pd_prod_dominated": 8, "pd_blockified": 8, "hand": 5, "hand_permuted": 5, "hand_unit": 4, "hand_left": 5, "hand_shared": 4, "hand_fold": 4,
@@ -90,7 +92,7 @@ def test_soft_evidence_in_one_round(kind, way, B, build_pc, rounds, by_the_passe
     cand = torch.randint(-1, V + 1, (B, n, 5), generator = g)
 
     def queries():
-        with cc.decoder(precision = "fp32", **given) as decoder:
+        with opened(cc, precision = "fp32", **given) as decoder:
             return [decoder.conditional(data, missing), decoder.conditional(data, missing, candidates = cand)]
     together = queries()
     assert rounds == [n, n]
@@ -171,7 +173,7 @@ def test_groups_of_different_sizes(latents, soft, reference, rounds, monkeypatch
     given = dict(categorical_evidence_logp = torch.randn(2, n, vocab, generator = torch.Generator().manual_seed(3)).to(DEV)) if soft else {}
 
     def query():
-        with cc.decoder(precision = "fp32", **given) as decoder:
+        with opened(cc, precision = "fp32", **given) as decoder:
             return decoder.conditional(data, missing)
     got = query()
     assert rounds == [n]

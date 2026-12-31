@@ -14,6 +14,7 @@ import pyjuice.constraints as jc
 from pyjuice.constraints.inference.dfa_exact.kernels.score import set_masses
 from pyjuice.constraints.inference.dfa_exact.queries import prefix, regions, wide
 
+from .conftest import opened
 from .gated_sweep_test import GATED, gates_of
 from .prefix_test import DEV, Plain, random_automaton, strings
 from .regions_test import ask as ask_any, halves, pd
@@ -120,7 +121,7 @@ def test_under_gates(filled):
         for s in range(4):
             gates = gates_of(chain, 2, seed = s) if s != 2 else None
             truth = Truth(chain, dfa, gates)
-            with cc.decoder(precision = "fp32", **({} if gates is None else dict(sum_external_params = gates))) as d:
+            with opened(cc, precision = "fp32", **({} if gates is None else dict(sum_external_params = gates))) as d:
                 for x, missing, targets in questions(dfa, n, 2, 4, seed = s, others = False):
                     ask(d, truth, x, missing, targets)
                     assert not d._passes

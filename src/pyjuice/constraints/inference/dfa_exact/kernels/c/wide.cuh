@@ -414,6 +414,7 @@ struct Wide : Sweep {
     // GATED: the samples that have blank ones of their own, and how far on the next one's are, floats; every way's gates of the first sample, here and there
     int64_t samples = 1, next = 0; std::vector<FreeGates> gated; torch::Tensor d_gated; int sums_ahead = -1;       // (the sums weighed before the last question's steps, for tests; -1: the steps did it)
     void forget() { Sweep::forget(); blank = blank_above = ways = d_gated = torch::Tensor(); size = 0; }
+    void begin_at(std::vector<int> columns) { if (columns == first_column) return; Sweep::begin_at(std::move(columns)); std::fill(highs.begin(), highs.end(), 0); }
     std::optional<Answer> answer(const torch::Tensor& data, const torch::Tensor& missing, const torch::Tensor& asked, const std::vector<torch::Tensor>& tokens, torch::Tensor cand, bool whole);
     std::optional<torch::Tensor> draw(const torch::Tensor& data, const torch::Tensor& missing, const torch::Tensor& wanted, int64_t each, uint64_t key, int64_t mask);              // (as `Sweep::draw`)
 
@@ -559,10 +560,11 @@ struct WideQuestion : Question {
             int a = 0, c = n - 1;
             if (z) { a = std::mismatch(y, y + n, z).first - y; while (c >= 0 && y[c] == z[c]) c--; }
             for (int l = 0; l < n; l++) if (y[l] >= 0) { seen0[b] = std::min(seen0[b], l); seen1[b] = l; }
+            if (!w.first_column.empty()) seen0[b] = 0;                   // (its first column is its own: so is all that stands above, as past a token)
             far[b] = std::max(far[b], seen1[b] + 1);
             // from the left: up to boundary `kept` it is what it was, and again where it comes to be behind the last change
             const int had = w.far[b], kept = z ? std::min(a, had) : -1; int there = std::max(kept, 0), changed = z ? c : n;
-            if (!z) w.front.put(at, Few::first());
+            if (!z) { const int k = w.first_of(b); const uint16_t q = k; w.front.put(at, k < 0 ? Few::none() : Few{1, &q}); }
             while (there < far[b]) {
                 if (const Few of = w.front[at + there]; there > seen1[b] && of.size == 1 && (B > 1 || there + 1 < far[b])) {                                        // (nothing is observed from here on)
                     const int64_t tail = (int64_t)tail_from(there, of.at[0], far[b]) * (n + 1);
@@ -621,7 +623,7 @@ struct WideQuestion : Question {
     }
     // Which columns of some values count, and whether these are packed: with nothing observed (all are there), as a sample's are made here, and as they were kept (of the columns they were made of, of which
     // some may not count any more: nothing comes of these)
-    Side side_of(int l, int64_t b, bool mine) { const int at = list_of(l, b); return {at, mine && at >= 0}; }
+    Side side_of(int l, int64_t b, bool mine) { const int at = list_of(l, b); return {at, (mine || !l) && at >= 0}; }                     // (the root's: one row)
     Side side_kept(int way1, int64_t b) {
         const Few q = (way1 >= n ? w.over : w.under)[boundary(way1 % n, b)];
         if (q.size < 0) return {list_of(way1 % n, b), 0};

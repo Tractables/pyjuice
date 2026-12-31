@@ -8,6 +8,7 @@ import torch
 import pyjuice.constraints as jc
 from pyjuice.constraints.inference.dfa_exact.queries import prefix
 
+from .conftest import opened
 from .gated_sweep_test import gated, gates_of
 from .prefix_test import DEV, Plain, random_automaton, strings
 from .sweep_test import (Truth, ask, questions, test_a_few_latents_have_it_all, test_a_part_far_behind, test_as_the_passes, test_candidates_of_an_automaton_that_tells_every_token, test_evidence_taken_back,  # noqa: F401
@@ -184,7 +185,7 @@ def test_what_the_passes_answer(monkeypatch):
     dfa = random_automaton(60, 400, 24, 6, dead = 0.0)
     truth, cc = Truth(chain, dfa), jc.compile(dfa, chain.pc)
     for cc1, options, large in ((more, {}, None), (cc, dict(memory_budget = 1 << 16), None), (cc, {}, 1.0), (cc, {}, None)):
-        with monkeypatch.context() as m, cc1.decoder(precision = "fp32", **options) as d:
+        with monkeypatch.context() as m, opened(cc1, precision = "fp32", **options) as d:
             if large is not None:
                 m.setattr(prefix, "WIDE_LARGE", large)
             if cc1 is cc:
@@ -201,7 +202,7 @@ def test_sums_weighed_before(H, states, B, own):
     chain, dfa = gated([H] * n, 40, 8, 32, 32, tied = False, seed = 3), random_automaton(40, states, 30, 7, dead = 0.2)
     gates = gates_of(chain, B if own else 1, 5)
     truth, x, at = Truth(chain, dfa, gates), strings(dfa, B, n, 2), torch.arange(n)[None].expand(B, -1)
-    with jc.compile(dfa, chain.pc).decoder(precision = "fp32", sum_external_params = gates) as d:
+    with opened(jc.compile(dfa, chain.pc), precision = "fp32", sum_external_params = gates) as d:
         ask(d, truth, x, at >= 0, at == 5)
         ask(d, truth, x, at != 5, at == 0)                               # (what stands below every variable's latents is the samples' own now, along five sums)
         assert not d._passes and d._sweep.sweep.sums_ahead == (-1 if H == 64 else 5 * (B if own else 1))
@@ -218,7 +219,7 @@ def test_no_room_to_weigh_sums_before():
     truth, x, at, how = Truth(chain, dfa, gates), strings(dfa, 2, n, 2), torch.arange(n)[None].expand(2, -1), set()
     cc = jc.compile(dfa, chain.pc)
     for budget in (1 << 30, *range(8 << 20, 48 << 20, 4 << 20)):
-        with cc.decoder(precision = "fp32", sum_external_params = gates, memory_budget = budget) as d:
+        with opened(cc, precision = "fp32", sum_external_params = gates, memory_budget = budget) as d:
             ask(d, truth, x, at >= 0, at == 5)
             first = d._passes
             ask(d, truth, x, at != 5, at == 0)

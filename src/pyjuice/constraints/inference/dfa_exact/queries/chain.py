@@ -187,7 +187,7 @@ class Chain:
         self.wide = "columns" in moves
         wide = [torch.from_numpy(moves[k]) for k in ("columns", "steps", "first", "classes", "to", "place")] if self.wide else []
         self.kernels = mod.Chain(circuit.up, circuit.emit, tables, wide, backend.token_classes.token_class, tr.num_values)
-        self.backend = weakref.proxy(backend)
+        self.backend, self.firsts = weakref.proxy(backend), backend.layout.first_columns if backend.layout.anywhere else None         # (firsts: where a string can begin, by the automaton's state)
         size = 4 * SMALL * int(moves["levels"][:, 1].sum())                                       # (bytes a sample, did its slots lead to every column)
         self.most_batch = int(SHARE * torch.cuda.get_device_properties(self.dev).total_memory) // size if self.wide else None
 
@@ -324,9 +324,9 @@ class Session:
         sample has a prefix and nothing after it, and no target but its first missing position."""
         if not self.chain.wide:
             return True
-        if (miss[:, :-1] & ~miss[:, 1:]).any():
+        if np.count_nonzero(miss[:, :-1] & ~miss[:, 1:]):
             return False
-        return targets is None or not (targets[:, 1:] & miss[:, :-1]).any()
+        return targets is None or not np.count_nonzero(targets[:, 1:] & miss[:, :-1])
 
     def general(self):
         """The session's inputs for the general passes (made at its first question that the kernels do not answer)."""
@@ -336,10 +336,18 @@ class Session:
             self._general = backend.general_inputs(self.inputs) if self.inputs else backend.no_inputs()
         return self._general
 
+    def begin_at(self, states: np.ndarray):
+        """The rows' strings begin at these ``states`` of the automaton (int64, one a row, or one for all), under a layout that has them begin anywhere."""
+        firsts = self.chain.firsts[states]
+        self.made.begin_at(firsts[:, 0].tolist(), firsts[:, 1].tolist())
+
     def begin(self):
         """Make the weights and the tables from the parameters as they are (else the first query does): while the device is at
         it the host prepares that query."""
-        self.made.begin(self.chain.translation.source.params)
+        try:
+            self.made.begin(self.chain.translation.source.params)
+        except torch.cuda.OutOfMemoryError:                             # (the query makes them anew, or says so)
+            self.made.forget()
 
     def forget(self):
         """Drop what was made with the parameters as they were: the next query makes it again."""
@@ -376,7 +384,7 @@ class Session:
                     candidates: Optional[torch.Tensor] = None):
         """As :func:`~.conditional.conditional`, of the missing positions ``targets`` (bool [batch, variables], on the
         host)."""
-        if not targets.any() or candidates is not None and candidates.size(2) == 0:
+        if not np.count_nonzero(targets) or candidates is not None and candidates.size(2) == 0:
             out = torch.empty((int(targets.sum()), self.chain.kernels.vocab if candidates is None else candidates.size(2)),
                               dtype = torch.float32, device = self.chain.dev)
             rows = torch.from_numpy(np.nonzero(targets)[0]).to(self.chain.dev)

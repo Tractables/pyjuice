@@ -24,6 +24,8 @@ from pyjuice.constraints.inference.dfa_exact.queries import chain
 from pyjuice.nodes import inputs, multiply, summate
 from pyjuice.parameterizations import BlockScale, LowRank, LowRankTerm
 
+from .conftest import opened
+
 V = 3
 KINDS = {"hmm": 6, "hmm_untied": 6, "hmm_block_sparse": 6, "left_linear": 6, "pd": 6, "pd_prod_dominated": 6,
          "pd_blockified": 6, "hand": 5, "hand_permuted": 5, "hand_unit": 4, "hand_left": 5, "hand_shared": 4,
@@ -111,7 +113,7 @@ def test_the_one_state_constraint_is_the_pcs_own_marginal(kind, form, shared, bu
     given = make_tensors(pc, 1 if shared else B)
     data, missing = evidence(n, B)
     want = pc(data, missing_mask = missing, sum_external_params = row_of(given, 0, B) if shared else given)
-    with jc.compile(jc.DFA.anything(V), pc).decoder(sum_external_params = given) as decoder:
+    with opened(jc.compile(jc.DFA.anything(V), pc), sum_external_params = given) as decoder:
         assert_close(decoder.marginal(data, missing), want, n)
 
 
@@ -137,7 +139,7 @@ def test_parameters_that_add_up_to_anything(kind, form, build_pc):
             want = pc(data, missing_mask = missing, **kw)
         except NotImplementedError:
             continue
-        with cc.decoder(**kw) as decoder:
+        with opened(cc, **kw) as decoder:
             assert_close(decoder.marginal(data, missing), want, n)
         compared += 1
     assert compared >= 2
@@ -162,7 +164,7 @@ def test_against_every_string(kind, form, constraint, build_pc):
         agree = ((every[None] == data[:, None]) | missing[:, None]).all(2)
         low = torch.where(agree, ll, -float("inf"))
         want = torch.logsumexp(low, 1)
-        with cc.decoder(precision = "fp32", **({} if tensors is None else dict(sum_external_params = given))) as decoder:
+        with opened(cc, precision = "fp32", **({} if tensors is None else dict(sum_external_params = given))) as decoder:
             assert_close(decoder.marginal(data, missing), want.float(), n)
             rows = decoder.conditional(data, missing)
         targets = missing.nonzero().tolist()
@@ -186,7 +188,7 @@ def test_conditional_matches_the_reference(kind, form, storage, build_pc, refere
     cc = jc.compile(CONSTRAINTS["contains_either_and_not"](), pc)
     data, missing = evidence(n, B, seed = 1)
     ins = dict(sum_external_params = given)
-    with cc.decoder(sum_external_params = given, storage = storage, precision = "fp32") as decoder:
+    with opened(cc, sum_external_params = given, storage = storage, precision = "fp32") as decoder:
         got = decoder.conditional(data, missing)
         assert_rows_close(got, reference.conditional(cc, data, missing, inputs = ins), n)
         assert_close(decoder.marginal(data, missing), reference.marginal(cc, data, missing, inputs = ins), n)
@@ -209,9 +211,9 @@ def test_a_low_rank_scale_that_is_a_gate(build_pc):
         gates[gn] = phi
         given[ns] = (phi.repeat_interleave(ns.block_size, dim = 1),
                      torch.eye(ns.num_ch_node_blocks, device = DEV).repeat_interleave(ns.ch_block_size, dim = 1).expand(B, -1, -1))
-    with jc.compile(c, gated).decoder(sum_external_params = gates, precision = "fp32") as decoder:
+    with opened(jc.compile(c, gated), sum_external_params = gates, precision = "fp32") as decoder:
         want = decoder.marginal(data, missing), decoder.conditional(data, missing)
-    with jc.compile(c, pc).decoder(sum_external_params = given, precision = "fp32") as decoder:
+    with opened(jc.compile(c, pc), sum_external_params = given, precision = "fp32") as decoder:
         got = decoder.marginal(data, missing), decoder.conditional(data, missing)
     assert_close(got[0], want[0], n)
     assert_rows_close(got[1], want[1], n)
@@ -273,7 +275,7 @@ def test_the_slots_are_the_tokens(certain, tied):
         every, ll = log_joint(pc, tensors, B, n, K)
         ll = ll.masked_fill(~torch.tensor([c.accepts(s) for s in every.tolist()], device = DEV), -float("inf"))
         low = torch.where(((every[None] == data[:, None]) | missing[:, None]).all(2), ll, -float("inf"))
-        with cc.decoder(precision = "fp32", **({} if tensors is None else dict(sum_external_params = given))) as decoder:
+        with opened(cc, precision = "fp32", **({} if tensors is None else dict(sum_external_params = given))) as decoder:
             assert_close(decoder.marginal(data, missing), torch.logsumexp(low, 1).float(), n)
             rows = decoder.conditional(data, missing)
         for row, (b, t) in zip(rows, missing.nonzero().tolist()):
@@ -307,7 +309,7 @@ def test_candidates_of_a_larger_vocabulary(own, some):
     low = torch.where(((token == data[:, None]) | missing[:, None]).all(2), ll, -float("inf"))
     want = torch.logsumexp(low, 1)
     ask = torch.randint(-1, W + 2, (B, n, 6), generator = g).to(DEV)
-    with cc.decoder(sum_external_params = given, soft_evidence_cat_ids = ids, precision = "fp32") as decoder:
+    with opened(cc, sum_external_params = given, soft_evidence_cat_ids = ids, precision = "fp32") as decoder:
         assert_close(decoder.marginal(data, missing), want.float(), n)
         rows, some_rows = decoder.conditional(data, missing), decoder.conditional(data, missing, candidates = ask)
         assert rows.shape == (int(missing.sum()), W)
@@ -330,7 +332,7 @@ def test_a_session_decodes_token_by_token(reference):
     given = make_tensors(pc, B, nodes = external(nodes))
     cc = jc.compile(jc.DFA.contains([[1, 2], [5, 3, 4]], K), pc)
     x, ask = torch.zeros(B, n, dtype = torch.long, device = DEV), torch.Generator(device = DEV).manual_seed(0)
-    with cc.decoder(sum_external_params = given, precision = "fp32") as decoder:
+    with opened(cc, sum_external_params = given, precision = "fp32") as decoder:
         for t in range(n):
             miss = torch.arange(n, device = DEV).expand(B, n) >= t
             row = decoder.conditional(x, miss, targets = [t])
@@ -362,7 +364,7 @@ def test_scores_that_lie_far_apart(gap, reference):
     every, ll = log_joint(pc, given, B, n, 2)
     low = torch.where(((every[None] == data[:, None]) | missing[:, None]).all(2), ll, -float("inf"))
     want = torch.logsumexp(low, 1)
-    with cc.decoder(sum_external_params = given, precision = "fp32") as decoder:
+    with opened(cc, sum_external_params = given, precision = "fp32") as decoder:
         got = decoder.marginal(data, missing)[:, 0].double()
         assert float(((got - want) / want.abs().clamp(min = 1.0)).abs().max()) < 1e-5
         for row, (b, t) in zip(decoder.conditional(data, missing), missing.nonzero().tolist()):
@@ -379,7 +381,7 @@ def test_the_parameters_as_they_are_now():
     pc, nodes = slot_chain(n, H, K, certain = False)
     given = make_tensors(pc, B, nodes = external(nodes))
     cc, (data, missing) = jc.compile(jc.DFA.anything(K), pc), evidence(n, B, V = K)
-    with cc.decoder(sum_external_params = given, precision = "fp32") as decoder:
+    with opened(cc, sum_external_params = given, precision = "fp32") as decoder:
         for step in range(3):
             want = pc(data, missing_mask = missing, sum_external_params = given)
             assert_close(decoder.marginal(data, missing), want, n)
@@ -418,7 +420,7 @@ def test_the_constraints_of_a_circuit_share_its_translation():
         fits = torch.tensor([dfas[k].accepts(s) for s in every.tolist()], device = DEV) & (missing[:, None] | (every[None] == data[:, None])).all(2)
         return torch.logsumexp(torch.where(fits, logp, float("-inf")), dim = 1).float()
     for step in range(2):
-        with ccs[0].decoder(sum_external_params = given[0], precision = "fp32") as a, ccs[1].decoder(sum_external_params = given[1], precision = "fp32") as b:
+        with opened(ccs[0], sum_external_params = given[0], precision = "fp32") as a, opened(ccs[1], sum_external_params = given[1], precision = "fp32") as b:
             for _ in range(2):
                 assert_close(a.marginal(data, missing), want(0, given[0]), n)
                 assert_close(b.marginal(data, missing), want(1, given[1]), n)
@@ -462,7 +464,7 @@ def test_tensors_for_some_sums_and_other_kinds():
     cc, (data, missing) = jc.compile(jc.DFA.anything(V), pc), evidence(n, B)
     for on in (low + gated, low, gated, low[:1]):
         given = {ns: every[ns] for ns in on}
-        with cc.decoder(sum_external_params = given) as decoder:
+        with opened(cc, sum_external_params = given) as decoder:
             assert_close(decoder.marginal(data, missing), pc(data, missing_mask = missing, sum_external_params = given), n)
 
 
@@ -476,17 +478,17 @@ def test_registered_groups_and_shared_tensors():
     grouped = {ns: ts for ns, ts in given.items() if ns not in ups}
     grouped["up"] = tuple(torch.cat([given[ns][k] for ns in ups], dim = 1) for k in range(3))
     cc, (data, missing) = jc.compile(jc.DFA.contains([[1, 2]], K), pc), evidence(n, B, V = K)
-    with cc.decoder(sum_external_params = given) as decoder:
+    with opened(cc, sum_external_params = given) as decoder:
         want = decoder.marginal(data, missing)
-    with cc.decoder(sum_external_params = grouped) as decoder:
+    with opened(cc, sum_external_params = grouped) as decoder:
         assert torch.equal(decoder.marginal(data, missing), want)
     one = {ns: tuple(t[:1] for t in ts) for ns, ts in given.items()}               # one row for every sample ...
     mixed = {ns: (ts[0], *(t[:1] for t in ts[1:])) for ns, ts in given.items()}    # ... or of some of the tensors
     for few in (one, mixed):
         full = {ns: tuple(t.expand(B, *t.shape[1:]).contiguous() for t in ts) for ns, ts in few.items()}
-        with cc.decoder(sum_external_params = few) as decoder, torch.no_grad():
+        with opened(cc, sum_external_params = few) as decoder, torch.no_grad():
             got = decoder.marginal(data, missing)
-        with cc.decoder(sum_external_params = full) as decoder:
+        with opened(cc, sum_external_params = full) as decoder:
             assert_close(got, decoder.marginal(data, missing), n)
 
 
@@ -497,9 +499,9 @@ def test_another_circuit_of_the_same_structure():
     other, theirs = slot_chain(n, H, K, certain = False)
     c, (data, missing) = jc.DFA.contains([[1, 2]], K), evidence(n, B, V = K)
     given = make_tensors(other, B, nodes = external(theirs))
-    with jc.compile(c, other).decoder(sum_external_params = given) as decoder:
+    with opened(jc.compile(c, other), sum_external_params = given) as decoder:
         want = decoder.marginal(data, missing)
-    with jc.compile(c, pc).with_pc(other).decoder(sum_external_params = given) as decoder:
+    with opened(jc.compile(c, pc).with_pc(other), sum_external_params = given) as decoder:
         assert torch.equal(decoder.marginal(data, missing), want)
 
 
@@ -513,17 +515,17 @@ def test_what_is_refused(build_pc):
     with pytest.raises(ValueError, match = "soft_evidence_cat_ids"):               # which tokens the slots are
         wide.marginal(data, missing)
     with pytest.raises(ValueError, match = "soft_evidence_cat_ids"):
-        wide.decoder(sum_external_params = given)
+        opened(wide, sum_external_params = given).__enter__()
     ids = torch.arange(K, device = DEV).expand(1, n, K).clone()
     for bad in (ids[:, 1:], ids[0], ids.float(), torch.where(ids == 1, 0, ids), ids + 4, ids.cpu()):
         with pytest.raises(ValueError, match = "soft_evidence_cat_ids"):
-            wide.decoder(sum_external_params = given, soft_evidence_cat_ids = bad)
+            opened(wide, sum_external_params = given, soft_evidence_cat_ids = bad).__enter__()
     em = nodes[0][0]
     for bad in ({}, {em: given[em][:2]}, {em: tuple(t[:, :-1] for t in given[em])}, {"none": given[em]},
                 {em: tuple(t[:2] if k else t for k, t in enumerate(given[em]))}):
         with pytest.raises(ValueError):
-            cc.decoder(sum_external_params = bad)
-    with cc.decoder(sum_external_params = given) as decoder, pytest.raises(ValueError, match = "batch"):
+            opened(cc, sum_external_params = bad).__enter__()
+    with opened(cc, sum_external_params = given) as decoder, pytest.raises(ValueError, match = "batch"):
         decoder.marginal(data[:2], missing[:2])
     torch.manual_seed(0)
     soft = lambda t: inputs(t, num_node_blocks = 2, dist = dists.SoftEvidenceCategorical(num_cats = V), parameterization = LowRank(rank = 2, top_k = 2))

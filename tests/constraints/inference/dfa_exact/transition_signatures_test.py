@@ -6,9 +6,6 @@ values) gives the per-column layout's results to the bit and the float64 referen
 budget that the per-column masses exceed and the signature ones do not switches the query to the grouped kernels,
 still within the bars; per-sample masses (Codpula's soft evidence) keep the per-column layout.
 """
-import importlib.util
-import os
-
 import pytest
 import torch
 
@@ -17,14 +14,9 @@ from pyjuice.constraints.inference.dfa_exact import backend as BE
 from pyjuice.constraints.inference.dfa_exact.kernels.transitions import host as H
 from pyjuice.constraints.inference.dfa_exact.kernels.transitions import signatures as TS
 
-pytestmark = pytest.mark.usefixtures("by_the_passes")               # (the passes' own kernels: a plain chain's sessions have others)
+from .strong_check_test import Float64Reference, check_against_reference, hmm_pc, keyword_dfa, run_session, schedule, small_case
 
-_spec = importlib.util.spec_from_file_location("strong_check_test", os.path.join(os.path.dirname(__file__), "strong_check_test.py"))
-strong = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(strong)
-Float64Reference, check_against_reference, run_session, schedule, small_case, hmm_pc, keyword_dfa = (
-    strong.Float64Reference, strong.check_against_reference, strong.run_session, strong.schedule, strong.small_case,
-    strong.hmm_pc, strong.keyword_dfa)
+pytestmark = pytest.mark.usefixtures("by_the_passes")               # (the passes' own kernels: a plain chain's sessions have others)
 
 cuda_only = pytest.mark.skipif(not torch.cuda.is_available(), reason = "needs a GPU")
 

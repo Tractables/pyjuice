@@ -28,6 +28,7 @@ from pyjuice.constraints.inference.dfa_exact.queries import decoder as QD, prefi
 from pyjuice.utils.fast_inference import is_active
 
 from .chain_test import random_automaton
+from .conftest import opened
 
 pytestmark = pytest.mark.usefixtures("by_the_passes")               # (what a session reuses, to the bit)
 
@@ -606,11 +607,11 @@ def test_a_call_without_room_to_move_its_held_values_starts_afresh(build_pc, mon
 
     monkeypatch.setattr(QC, "regather_into", no_room)
     options = dict(storage = "compact", precision = "fp32")
-    with cc.decoder(**options) as d:
+    with opened(cc, **options) as d:
         got = [d.conditional(data, m) for m in masks]
     assert raised, "the session moved nothing: this test tests nothing"
     for m, g in zip(masks, got):
-        with cc.decoder(**options) as d:
+        with opened(cc, **options) as d:
             assert torch.equal(d.conditional(data, m), g)
 
 
@@ -791,7 +792,7 @@ def test_the_bf16_token_table_option(option, build_pc, monkeypatch):
     for precision in ("fp32", "tf32"):
         want = cc.conditional(data[:, :2], precision = precision)
         kw = {} if option == "auto" else dict(bf16_token_table = option)
-        with cc.decoder(**kw) as decoder:
+        with opened(cc, **kw) as decoder:
             got = decoder.conditional(data[:, :2], precision = precision)
             dtypes = {t.dtype for t in cc.backend.state._token_tables.values()}
         bf16 = option is True or (option == "auto" and precision == "tf32")
@@ -851,7 +852,7 @@ def test_conditionals_default_to_bf16_and_marginals_to_fp32(build_pc, monkeypatc
     spy = Spy(monkeypatch)
     for options in ({}, dict(precision = "fp32")):
         spy.held.clear()
-        with cc.decoder(storage = "dense", **options) as decoder:
+        with opened(cc, storage = "dense", **options) as decoder:
             for t in range(4):
                 decoder.conditional(**steps[t])
             decoder.marginal(steps[4]["data"])

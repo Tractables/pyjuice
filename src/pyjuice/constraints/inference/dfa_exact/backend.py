@@ -76,7 +76,7 @@ class DFAExactBackend(Backend):
                  token_classes: Optional[distributions.TokenClasses] = None, translation = None):
         self.pc = pc
         self.translation = translation
-        self._chain = self._prefixes = self._regions = None         # (see `chain`, `prefixes`, `regions`)
+        self._chain = self._prefixes = self._regions = self._anywhere = None         # (see `chain`, `prefixes`, `regions`, `anywhere`)
         self._no_inputs = None                      # what a query without inputs reads on a translated PC (see `no_inputs`)
         self.held = None                            # what an open scope keeps of its answers (:func:`~.queries.answers.held`)
         self.device = pc.params.device
@@ -164,7 +164,8 @@ class DFAExactBackend(Backend):
 
     def to(self, device) -> None:
         device = torch.device(device)
-        self._chain = self._prefixes = self._regions = self._no_inputs = self.held = None
+        self._chain = self._prefixes = self._regions = self._anywhere = self._no_inputs = self.held = None
+        self.__dict__.pop("elsewhere", None)
         user = self.pc if self.translation is None else self.translation.source              # (which has moved already)
         if device != self.device:
             analyze_structure(user).forget(self.device)
@@ -349,11 +350,26 @@ class DFAExactBackend(Backend):
     def regions(self) -> Optional[regions.Circuit]:
         """The circuit and the automaton as regions, whose values a session's questions make in a few launches (:mod:`.queries.regions`), or None where they are a plain chain
         (:attr:`prefixes`) or not for these kernels (found out once, and again on another device)."""
-        if not (prefixes.ENABLED and regions.ENABLED) or self.prefixes is not None:
+        if not (prefixes.ENABLED and regions.ENABLED) or self.layout.anywhere or self.prefixes is not None:
             return None
         if self._regions is None:
             self._regions = (regions.Circuit.of(self),)
         return self._regions[0]
+
+    @property
+    def anywhere(self) -> Optional["DFAExactBackend"]:
+        """The same circuit under the strings that the automaton accepts from any of its states, where the kernels of a chain of latents answer its questions (:attr:`chain`, :attr:`prefixes`): they are told at which
+        state each row begins, the one after its ``history``. Found out once, and again on another device; None: no such kernels, or too large an automaton (:mod:`.queries.elsewhere` answers then)."""
+        if not chains.ENABLED or not prefixes.ENABLED:
+            return None
+        if self._anywhere is None:
+            layout, there = build_layout(self.automaton, self.n, device = self.device, anywhere = True) if self.device.type == "cuda" and not self.layout.anywhere else None, None
+            if layout is not None and layout.satisfiable:
+                there = DFAExactBackend(self.pc, self.constraint, self.structure, self.automaton, layout, translation = self.translation)
+                if there.chain is None and there.prefixes is None:
+                    there = None
+            self._anywhere = (there,)
+        return self._anywhere[0]
 
     @property
     def by_passes(self) -> bool:

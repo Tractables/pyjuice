@@ -10,6 +10,7 @@ import torch
 import pyjuice.constraints as jc
 from pyjuice.constraints.inference.dfa_exact.kernels.c import get_prefix_module
 
+from .conftest import opened
 from .blockscale_test import CHILD_GATES, NODE_GATES, make_gates
 from .prefix_test import DEV, INF, random_automaton, strings
 from .regions_test import around, four, halves, pd
@@ -166,7 +167,7 @@ def test_under_gates(kind, shared, child, node, build_pc, many):
     inputs = dict(sum_external_params = make_gates(pc, size))
     every = All(pc, c, n, inputs, size)
     good = every.x[every.ok][torch.randperm(int(every.ok.sum()), generator = torch.Generator().manual_seed(1))[:B]]
-    with jc.compile(c, pc).decoder(**inputs) as d:
+    with opened(jc.compile(c, pc), **inputs) as d:
         for observed in ([], [1], [0, n - 1], []):
             missing = torch.ones(B, n, dtype = torch.bool)
             missing[:, observed] = False
@@ -193,7 +194,7 @@ def test_between_other_questions():
             out = d.sample(x, missing, num_samples = S)
             exact.check(out[0], x[0], [1, 3])
             exact.check(out[1], x[1], [0])
-            exact.check(d.sample(num_samples = S))
+            exact.check(d.sample(x[:1], torch.ones(1, n, dtype = torch.bool), num_samples = S)[0])
             assert torch.equal(before, d.conditional(x, missing, targets = [2]))
             with torch.no_grad():
                 torch.manual_seed(round_)

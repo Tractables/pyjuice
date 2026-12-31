@@ -128,7 +128,7 @@ def length_of(missing: np.ndarray, targets: Optional[np.ndarray], candidates: Op
     else None."""
     n = missing.shape[1]
     p = int(n - missing[0].sum())
-    if p < least or missing[:, :p].any() or not missing[:, p:].all():
+    if p < least or np.count_nonzero(missing) != missing.shape[0] * (missing.shape[1] - p) or np.count_nonzero(missing[:, :p]):
         return None
     if targets is not None and (p == n or not targets[:, p].all() or int(targets.sum()) != len(targets)) or \
             candidates is not None and candidates.size(2) == 0:
@@ -211,7 +211,8 @@ class Chain:
         mod = get_prefix_module()
         circuit = None if mod is None else Levels.of(backend, mod.ROOM)
         moves = None if circuit is None else automaton.live_moves(layout)
-        return None if moves is None else Chain(backend, mod, circuit, moves)
+        chain = None if moves is None else Chain(backend, mod, circuit, moves)
+        return chain if not layout.anywhere or chain is None or chain.sweeps() else None                    # (a walk begins at the initial state)
 
     def __init__(self, backend, mod, circuit: Levels, moves: tuple):
         self.score, self.regions, self.intervals, self.scattered, self.gates = circuit.score, circuit.regions, circuit.intervals, circuit.scattered, circuit.gates

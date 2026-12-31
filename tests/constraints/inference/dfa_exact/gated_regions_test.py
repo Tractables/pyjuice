@@ -14,7 +14,7 @@ from pyjuice.constraints.inference.dfa_exact.queries import prefix, regions
 from pyjuice.nodes import multiply, summate
 
 from . import regions_test
-from .conftest import gate_sums
+from .conftest import gate_sums, opened
 from .prefix_test import DEV, INF, random_automaton, strings
 from .regions_test import CIRCUITS, ask, halves, leaf, pd
 from .strong_check_test import Float64Reference
@@ -166,7 +166,7 @@ def test_random_questions(circuit, seed, monkeypatch):
     n, gates = pc.num_vars, gates_of(pc, B if own else 1, seed, spread = [1.0, 3.0, 2.0, 8.0, 4.0][seed], shut = [0.0, 0.1, 0.0, 0.2, 0.1][seed])
     dfa = random_automaton(V, [5, 9, 12, 20, 14][seed], [4, 9, 16, 30, 8][seed], [17, 11, 12, 13, 14][seed], dead = [0.3, 0.1, 0.4, 0.2, 0.3][seed], initial = [0, 3, 0, 5, 0][seed])
     ref, g = Reference(pc, dfa, n, gates), torch.Generator().manual_seed(seed)
-    with jc.compile(dfa, pc).decoder(precision = "fp32", sum_external_params = gates) as d:
+    with opened(jc.compile(dfa, pc), precision = "fp32", sum_external_params = gates) as d:
         for q, (x, missing, targets) in enumerate(questions(dfa, n, B, 14, seed + 10, others = not own)):
             few = torch.randint(-1, V + 3, [(11,), (x.size(0), 5), (x.size(0), n, 37)][q % 3], generator = g)
             ask(d, ref, x, missing, targets, few = few)
@@ -195,7 +195,7 @@ def test_gates_far_apart(circuit, node, child, apart):
     dfa = random_automaton(10, 5, 5, 2, dead = 0.1)
     ref, x = Logs(pc, dfa, n, gates), torch.randint(0, 9, (B, n), generator = torch.Generator().manual_seed(0))
     x[0, -1] = x[1, n // 2] = x[2, 0] = 9
-    with jc.compile(dfa, pc).decoder(precision = "fp32", sum_external_params = gates) as d:
+    with opened(jc.compile(dfa, pc), precision = "fp32", sum_external_params = gates) as d:
         for order in (range(n), torch.randperm(n, generator = torch.Generator().manual_seed(1)).tolist()):
             missing = torch.ones(B, n, dtype = torch.bool)
             for p in order:
@@ -217,7 +217,7 @@ def test_small_parameters_and_gates(circuit, least):
             w[:, ::2, 1::2] = 0.0                                        # (every other node has such parameters alone, and of half of its children)
     gates, dfa = gates_of(pc, 3, 5, spread = 12.0), random_automaton(30, 8, 6, 3, dead = 0.1)
     ref = Reference(pc, dfa, pc.num_vars, gates)
-    with jc.compile(dfa, pc).decoder(precision = "fp32", sum_external_params = gates) as d:
+    with opened(jc.compile(dfa, pc), precision = "fp32", sum_external_params = gates) as d:
         for x, missing, targets in questions(dfa, pc.num_vars, 3, 12, 4, others = False):
             ask(d, ref, x, missing, targets)
             assert not d._passes
@@ -248,7 +248,7 @@ def test_products_that_are_no_numbers(make, node, child, behind, shut, least):
             v[:, second[0][:, None] & second[1][None]] -= shut * 0.6931
     ref, x = Reference(pc, dfa, n, gates), torch.randint(0, 7, (5, n), generator = torch.Generator().manual_seed(0))
     x[0, -1] = x[1, n // 2] = x[2, 0] = 7                                # (a token that the first kind lacks)
-    with jc.compile(dfa, pc).decoder(precision = "fp32", sum_external_params = gates) as d:
+    with opened(jc.compile(dfa, pc), precision = "fp32", sum_external_params = gates) as d:
         for order in (range(n), torch.randperm(n, generator = torch.Generator().manual_seed(0)).tolist()):
             missing = torch.ones(5, n, dtype = torch.bool)
             for p in order:
@@ -272,7 +272,7 @@ def test_nodes_without_an_open_gate(circuit):
                 v[b, :, (b + 2 * t) % v.size(2)] = -INF
     dfa = random_automaton(30, 8, 6, 3, dead = 0.1)
     ref = Reference(pc, dfa, pc.num_vars, gates)
-    with jc.compile(dfa, pc).decoder(precision = "fp32", sum_external_params = gates) as d:
+    with opened(jc.compile(dfa, pc), precision = "fp32", sum_external_params = gates) as d:
         for x, missing, targets in questions(dfa, pc.num_vars, 4, 12, 4, others = False):
             ask(d, ref, x, missing, targets)
             assert not d._passes
@@ -302,7 +302,7 @@ def test_sums_of_some_blocks(node, child):
         blocks[ns.edge_ids[0].cpu(), ns.edge_ids[1].cpu()] = True
         a, c = ns.parameterization.gate_counts(ns)
         v[:, ~blocks.repeat_interleave(a, 0).repeat_interleave(c, 1).to(DEV)] = 500.0
-    with jc.compile(dfa, pc).decoder(precision = "fp32", sum_external_params = gates) as d:
+    with opened(jc.compile(dfa, pc), precision = "fp32", sum_external_params = gates) as d:
         for x, missing, targets in questions(dfa, 4, 5, 16, 4, others = False):
             ask(d, ref, x, missing, targets)
             assert not d._passes
@@ -318,7 +318,7 @@ def test_exact_zeros(circuit):
             p[torch.rand(p.shape, device = DEV, generator = g) < 0.3] *= 2.0 ** -small
     dfa, gates = random_automaton(30, 8, 6, 9, dead = 0.1), gates_of(pc, 4, 1, spread = 6.0, shut = 0.1)
     ref = Reference(pc, dfa, pc.num_vars, gates)
-    with jc.compile(dfa, pc).decoder(precision = "fp32", sum_external_params = gates) as d:
+    with opened(jc.compile(dfa, pc), precision = "fp32", sum_external_params = gates) as d:
         for x, missing, targets in questions(dfa, pc.num_vars, 4, 12, 11, others = False):
             ask(d, ref, x, missing, targets)
             assert not d._passes
@@ -335,7 +335,7 @@ def test_as_the_passes(circuit, precision, batch, monkeypatch):
     cc, asked, out = jc.compile(dfa, pc), list(questions(dfa, n, 6, 12, 5, others = batch == 1)), []
     for on in (True, False):
         monkeypatch.setattr(regions, "ENABLED", on)
-        with cc.decoder(precision = precision, sum_external_params = gates) as d:
+        with opened(cc, precision = precision, sum_external_params = gates) as d:
             out.append([d.marginal(x, m) if t is None else d.conditional(x, m, targets = t, return_log_marginal = True) for x, m, t in asked])
             assert d._passes != on
     for a, b in zip(*out):
@@ -356,14 +356,14 @@ def test_some_sums_given_gates(circuit):
     for some in (lambda k, layer: k % 2 == 0, lambda k, layer: k % 2 == 1, lambda k, layer: k == 0, None):
         gates = None if some is None else gates_of(pc, 3, 2, some = some)
         ref = Reference(pc, dfa, n, gates)
-        with cc.decoder(precision = "fp32", **({} if gates is None else dict(sum_external_params = gates))) as d:
+        with opened(cc, precision = "fp32", **({} if gates is None else dict(sum_external_params = gates))) as d:
             for q in questions(dfa, n, 3, 8, 6, others = False):
                 ask(d, ref, *q)
                 assert not d._passes
     pc = gated(lambda: CIRCUITS[circuit](1), 4, 4, which = lambda ns: len(ns.scope) > 2)
     gates = gates_of(pc, 3, 2)
     ref = Reference(pc, dfa, n, gates)
-    with jc.compile(dfa, pc).decoder(precision = "fp32", sum_external_params = gates) as d:
+    with opened(jc.compile(dfa, pc), precision = "fp32", sum_external_params = gates) as d:
         for q in questions(dfa, n, 3, 8, 6, others = False):
             ask(d, ref, *q)
             assert not d._passes
@@ -384,7 +384,7 @@ def test_tied_sums(tie):
     gates, dfa = gates_of(pc, 3, 1, spread = 3.0), random_automaton(30, 9, 8, 3, dead = 0.1)
     assert len({v.data_ptr() for v in gates.values()}) == (3 if tie else 7)
     ref = Reference(pc, dfa, 8, gates)
-    with jc.compile(dfa, pc).decoder(precision = "fp32", sum_external_params = gates) as d:
+    with opened(jc.compile(dfa, pc), precision = "fp32", sum_external_params = gates) as d:
         for q in questions(dfa, 8, 3, 14, 6, others = False):
             ask(d, ref, *q)
             assert not d._passes
@@ -398,7 +398,7 @@ def test_what_is_every_samples():
     for rows in (1, B):
         gates = gates_of(pc, rows, 1)
         ref = Reference(pc, dfa, 8, gates)
-        with cc.decoder(precision = "fp32", sum_external_params = gates) as d:
+        with opened(cc, precision = "fp32", sum_external_params = gates) as d:
             ask(d, ref, x, none, one(2))
             works, made = d._sweep.sweep.made
             taken.append((works, made))
@@ -418,7 +418,7 @@ def test_samples_alike():
     pc, dfa, B, n = gated(lambda: halves(8, 16, 30), 4, 8), random_automaton(30, 14, 6, 4, dead = 0.1), 20, 8
     gates, x = gates_of(pc, B, 7, spread = 3.0), strings(dfa, 20, 8, 4)
     ref = Reference(pc, dfa, n, gates)
-    with jc.compile(dfa, pc).decoder(precision = "fp32", sum_external_params = gates) as d:
+    with opened(jc.compile(dfa, pc), precision = "fp32", sum_external_params = gates) as d:
         missing = torch.ones(B, n, dtype = torch.bool)
         for k, p in enumerate([3, 6, 0, 5, 1, 7, 2, 4]):
             ask(d, ref, x, missing, (torch.arange(n) == p)[None].expand(B, n))
@@ -433,7 +433,7 @@ def test_many_samples(own):
     pc = gated(lambda: halves(6, 16, 30), 4, 4)
     dfa, gates = random_automaton(30, 14, 12, 5, dead = 0.1), gates_of(pc, 120 if own else 1, 1)
     ref = Reference(pc, dfa, 6, gates)
-    with jc.compile(dfa, pc).decoder(precision = "fp32", sum_external_params = gates) as d:
+    with opened(jc.compile(dfa, pc), precision = "fp32", sum_external_params = gates) as d:
         for q in questions(dfa, 6, 120, 5, 3, others = False):
             ask(d, ref, *q)
             assert not d._passes
@@ -446,7 +446,7 @@ def test_many_columns(circuit, states, classes):
     pc = gated(lambda: CIRCUITS[circuit](1), 4, 4)
     n, dfa, gates = pc.num_vars, random_automaton(30, states, classes, states, dead = 0.05), gates_of(pc, 5, 1)
     ref = Reference(pc, dfa, n, gates)
-    with jc.compile(dfa, pc).decoder(precision = "fp32", sum_external_params = gates) as d:
+    with opened(jc.compile(dfa, pc), precision = "fp32", sum_external_params = gates) as d:
         for q in questions(dfa, n, 5, 8, states, others = False):
             ask(d, ref, *q)
             assert not d._passes
@@ -458,14 +458,14 @@ def test_sessions_of_their_own():
     dfa = random_automaton(30, 9, 8, 3, dead = 0.1)
     cc = jc.compile(dfa, pc)
     several = [gates_of(pc, B, 10 + k) for k, B in enumerate([2, 2, 1])]
-    refs, sessions = [Reference(pc, dfa, 6, g) for g in several], [cc.decoder(precision = "fp32", sum_external_params = g) for g in several]
+    refs, sessions = [Reference(pc, dfa, 6, g) for g in several], [opened(cc, precision = "fp32", sum_external_params = g) for g in several]
     asked = list(questions(dfa, 6, 2, 8, 6, others = False))
-    for d, ref in zip(sessions, refs):
-        with d:
+    for session, ref in zip(sessions, refs):
+        with session as d:
             for q in asked:
                 ask(d, ref, *q)
                 assert not d._passes
-    with cc.decoder(precision = "fp32", sum_external_params = several[0]) as d:
+    with opened(cc, precision = "fp32", sum_external_params = several[0]) as d:
         with pytest.raises(ValueError, match = "batch"):
             d.conditional(strings(dfa, 3, 6, 1), torch.ones(3, 6, dtype = torch.bool), targets = [0])
         ask(d, refs[0], *asked[0])
@@ -476,7 +476,7 @@ def test_parameters_that_change():
     pc = gated(lambda: regions_test.around(7, 16, 30), 4, 4)
     dfa, gates = random_automaton(30, 9, 8, 3, dead = 0.1), gates_of(pc, 2, 1)
     cc, asked = jc.compile(dfa, pc), list(questions(dfa, 7, 2, 5, 6, others = False))
-    with cc.decoder(precision = "fp32", sum_external_params = gates) as d:
+    with opened(cc, precision = "fp32", sum_external_params = gates) as d:
         for k in range(2):
             ref = Reference(pc, dfa, 7, gates)
             for q in asked:

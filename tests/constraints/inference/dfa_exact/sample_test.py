@@ -13,6 +13,7 @@ import pyjuice.constraints as jc
 import pyjuice.nodes.distributions as dists
 from pyjuice.constraints import draws
 
+from .conftest import opened
 from .blockscale_test import CHILD_GATES, NODE_GATES, make_gates
 from .lowrank_test import FORMS, make_tensors
 
@@ -112,12 +113,14 @@ def test_per_sample_inputs(kind, what, shared, build_pc):
     good = every.x[every.ok][:B]
     missing = torch.ones(B, n, dtype = torch.bool)
     missing[:, 1] = False
-    with jc.compile(c, pc).decoder(**inputs) as decoder:
+    with opened(jc.compile(c, pc), **inputs) as decoder:
         out = decoder.sample(good, missing, num_samples = S)
         for b in range(B):
             as_likely_as(frequencies(out[b], n, V), every.given(good[b], missing[b], 0 if shared else b))
+        assert decoder.sample(num_samples = 7).shape == (B, 7, n)        # (it goes on from the evidence it has)
+        decoder.reset()
         if shared:
-            assert decoder.sample(num_samples = 7).shape == (7, n)
+            assert decoder.sample(num_samples = 7).shape == (7, n) and decoder.sample().shape == (1, n)
         else:                                                           # (one under each)
             rows = torch.stack([decoder.sample() for _ in range(3)])
             assert rows.shape == (3, B, n) and decoder.sample(num_samples = B).shape == (B, n)
@@ -159,7 +162,11 @@ def test_what_it_takes_and_gives(kind, build_pc):
         dead = torch.cat([torch.tensor([[2] + [0] * (n - 1)]), good[:1]])
         out = sample(dead, torch.arange(n)[None] >= 2, num_samples = 3)
         assert torch.equal(out[0].cpu(), torch.tensor([[2, 0] + [-1] * (n - 2)] * 3)) and (out[1] >= 0).all()
-        assert sample(good[:0], missing[:0]).shape == (0, n) and sample(good, missing, num_samples = 0).shape == (3, 0, n) and sample(num_samples = 0).shape == (0, n)
+        assert sample(good[:0], missing[:0]).shape == (0, n) and sample(good, missing, num_samples = 0).shape == (3, 0, n)
+        if d is not None:                                               # (it goes on from that evidence, and after a reset from nothing)
+            assert sample(num_samples = 2).shape == (3, 2, n) and sample().shape == (3, n)
+            d.reset()
+        assert sample(num_samples = 0).shape == (0, n)
         for wrong, kinds, match in (((), dict(), "num_samples"), ((None, missing), dict(num_samples = 2), "without `data`"), ((), dict(num_samples = -1), "number of strings"), ((), dict(num_samples = 1.5), "number of strings"),
                                     ((good[0],), dict(), "must be \\[batch"), ((good, missing), dict(targets = [n]), "must be in"), ((), dict(num_samples = 2, precision = "fp8"), "precision")):
             with pytest.raises((TypeError, ValueError), match = match):

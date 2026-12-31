@@ -13,6 +13,7 @@ import pyjuice.nodes.distributions as dists
 from pyjuice.constraints.inference.dfa_exact import backend as backends
 from pyjuice.constraints.inference.dfa_exact.queries import prefix, weighed, wide
 
+from .conftest import opened
 from .prefix_test import DEV, random_automaton
 from .sample_test import KINDS, as_likely_as, every_string, frequencies
 
@@ -135,7 +136,7 @@ def test_along_a_chain(kind, weights, shared, told_by, single, build_pc, kernels
     cc, every = case(build_pc, kind, V, inputs, exact, size)
     assert (cc.backend.token_classes.num_enumerated > 0) == single and cc.backend.token_classes.num_stored > 0
     x = torch.stack([every.some(0 if shared else b, b) for b in range(B)])
-    with cc.decoder(**inputs) as d:
+    with opened(cc, **inputs) as d:
         for observed in ([], [1], [0, n - 1], list(range(n - 1)), []):
             missing = torch.ones(B, n, dtype = torch.bool)
             missing[:, observed] = False
@@ -149,7 +150,7 @@ def test_along_a_chain(kind, weights, shared, told_by, single, build_pc, kernels
         for observed in ([], [1], [0, n - 1]):
             mask = inputs["soft_evidence_value_mask"].clone()
             mask[:, observed] = True
-            with cc.decoder(**(inputs | dict(soft_evidence_value_mask = mask))) as d:
+            with opened(cc, **(inputs | dict(soft_evidence_value_mask = mask))) as d:
                 out = d.sample(x[:size], torch.zeros(size, n, dtype = torch.bool), num_samples = S)
                 for b in range(size):
                     every.check(out[b], b, x[b], ~mask[b].cpu())
@@ -163,7 +164,7 @@ def test_other_circuits(kind, weights, build_pc):
     inputs, exact = weights_of(weights, B, n, V, seed = 1)
     cc, every = case(build_pc, kind, V, inputs, exact, B, seed = 50)
     x = torch.stack([every.some(b, b) for b in range(B)])
-    with cc.decoder(**inputs) as d:
+    with opened(cc, **inputs) as d:
         for observed in ([], [2], [0, n - 1]):
             missing = torch.ones(B, n, dtype = torch.bool)
             missing[:, observed] = False
@@ -198,7 +199,7 @@ def test_classes_of_thousands_of_tokens(weights, told_by, single, build_pc, kern
         inputs = dict(categorical_evidence_logp = (torch.randn(1, n, V, generator = g) * 2).to(DEV))
     cc = jc.compile(dfa, pc)
     assert cc.backend.token_classes.num_enumerated == (2 if single else 0)
-    with cc.decoder(**inputs) as d:
+    with opened(cc, **inputs) as d:
         x = d.sample(num_samples = 1).cpu()
         assert dfa.accepts(x[0].tolist())
         for t in range(n):
@@ -220,7 +221,7 @@ def test_weights_that_lie_far_apart(told_by, build_pc, kernels_alone):
     with torch.no_grad():
         logp = pc(x.to(DEV), categorical_evidence_logp = E.to(DEV).expand(len(x), -1, -1).contiguous()).view(-1).double().cpu()
     p = torch.where(ok, (logp - logp[ok].max()).exp(), 0.0)
-    with jc.compile(c, pc).decoder(**inputs) as d:
+    with opened(jc.compile(c, pc), **inputs) as d:
         code = (x * V ** torch.arange(n)).sum(1)
         as_likely_as(frequencies(d.sample(num_samples = S), n, V), torch.zeros(V ** n, dtype = torch.double).index_add_(0, code, p))
 
@@ -239,7 +240,7 @@ def test_the_rows_of_a_call(told_by, build_pc, kernels_alone):
         every.given(5, torch.cat([torch.tensor([v]), x[5, 1:]]), missing[5]).sum() == 0 for v in range(V)) else None
     if bad is not None:
         x[5, 0] = bad
-    with cc.decoder(**inputs) as d:
+    with opened(cc, **inputs) as d:
         for _ in range(2):
             out = d.sample(x, missing, targets = wanted, num_samples = S, mask_id = -3).cpu()
             for b in range(3):
@@ -248,7 +249,7 @@ def test_the_rows_of_a_call(told_by, build_pc, kernels_alone):
             assert bad is None or (out[5] == torch.where(missing[5], -3, x[5])).all()
         assert d.sample().shape == (B, n)
     one = {k: v[:1] for k, v in inputs.items()}
-    with cc.decoder(**one) as d:                                        # (rows alike share what is made for one)
+    with opened(cc, **one) as d:                                        # (rows alike share what is made for one)
         x = x[[0, 1, 0, 1]]
         some = torch.ones(4, n, dtype = torch.bool)
         some[1, 2] = some[3, 2] = False
@@ -266,7 +267,7 @@ def test_many_rows(monkeypatch, build_pc, by_rows):
     cc, every = case(build_pc, "hmm", V, inputs, exact, B, seed = 90)
     monkeypatch.setattr(weighed, "TURN", 0.5)                           # (of 3 rows, not of one)
     x, missing = torch.zeros(B, n, dtype = torch.long), torch.ones(B, n, dtype = torch.bool)
-    with cc.decoder(**inputs) as d:
+    with opened(cc, **inputs) as d:
         out = torch.stack([d.sample(x, missing) for _ in range(S)], 1)
         assert not d._weighed.rows
         for b in range(B):
@@ -277,7 +278,7 @@ def test_many_rows(monkeypatch, build_pc, by_rows):
             every.check(out[b], b, x[b], missing[b])
     masked, exact = weights_of("a mask", B, n, V, seed = 6)
     cc, every = case(build_pc, "hmm", V, masked, exact, B, seed = 90)
-    with cc.decoder(**masked) as d:
+    with opened(cc, **masked) as d:
         out = d.sample(x, ~missing, num_samples = 20000)
         for b in range(B):
             every.check(out[b], b, x[b], missing[b])
@@ -294,7 +295,7 @@ def test_between_other_questions(told_by, build_pc, kernels_alone):
     cc, every = case(build_pc, "hmm", V, inputs, exact, 1, seed = 30)
     x, missing = every.some(0)[None], torch.ones(1, n, dtype = torch.bool)
     missing[0, 1] = False
-    with cc.decoder(**inputs) as d:
+    with opened(cc, **inputs) as d:
         for round_ in range(2):
             before = d.conditional(x, missing, targets = [2]).clone()
             random.seed(round_)
@@ -319,11 +320,11 @@ def test_what_a_session_keeps(build_pc, by_rows):
     n, V = KINDS["hmm"], 30
     inputs, _ = weights_of("every token", 8, n, V, seed = 8)
     cc = jc.compile(random_automaton(V, 9, 8, 2, dead = 0.1), build_pc("hmm", n, V, precision = "fp32", input_dist = dists.SoftEvidenceCategorical))
-    with cc.decoder(**inputs) as d:
+    with opened(cc, **inputs) as d:
         d.sample()
     torch.cuda.synchronize()
     held = torch.cuda.memory_allocated()
-    with cc.decoder(**inputs) as d:
+    with opened(cc, **inputs) as d:
         d.sample()
         most = torch.cuda.memory_allocated()
         assert len(d._weighed.rows) == 8
@@ -337,5 +338,5 @@ def test_what_a_session_keeps(build_pc, by_rows):
             assert (d.sample() >= 0).all()
         assert 1 < len(d._weighed.rows) <= 4
     assert each > 0 and torch.cuda.memory_allocated() == held
-    with cc.decoder(memory_budget = 1, **inputs) as d:                  # (no room for a row's: another way has to)
+    with opened(cc, memory_budget = 1, **inputs) as d:                  # (no room for a row's: another way has to)
         assert (d.sample() >= 0).all() and not d._weighed.rows and not d._weighed.weights.given

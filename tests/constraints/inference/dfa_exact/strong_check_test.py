@@ -44,6 +44,8 @@ import pyjuice.nodes.distributions as dists
 from pyjuice.parameterizations import BlockScale
 from pyjuice.nodes.distributions import Categorical, SoftEvidenceCategorical
 
+from .conftest import opened
+
 #: the largest |difference| from the reference (log space) per precision, of the marginals (and the conditional rows'
 #: log marginals) and of the conditionals. TF32 rounds both operands of every product to the nearest TF32 value (2^-11
 #: relative at most): the marginals err upward where a sum's children are nearly equal -- a chunk's maximum is 1, the
@@ -571,7 +573,7 @@ def run_session(cc, data, masks, inputs, storage = "auto", precision = "fp32"):
     wanted = {i for i, _ in masks}
     last = max(wanted)
     all_masks = dict(masks)
-    with cc.decoder(storage = storage, precision = precision, **(inputs or {})) as d:
+    with opened(cc, storage = storage, precision = precision, **(inputs or {})) as d:
         for i in range(last + 1):
             m = all_masks.get(i)
             if m is None:
@@ -689,7 +691,7 @@ def check_invariants(cc, data, masks, inputs, precision = "fp32"):
             v = int(torch.argmax(cond[r]))
             x2, m2 = data.clone(), m.clone()
             x2[b, t], m2[b, t] = v, False
-            with cc.decoder(precision = precision, **(inputs or {})) as d:
+            with opened(cc, precision = precision, **(inputs or {})) as d:
                 after = d.marginal(x2.to(DEV), m2.to(DEV)).double().view(-1)[b]
             worst = max(worst, compare(after.view(1), (marg[b] + cond[r, v]).view(1), tc, f"call {i} chain rule"))
     return worst

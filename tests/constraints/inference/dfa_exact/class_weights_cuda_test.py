@@ -6,9 +6,6 @@ step a destination, on compact values under evidence pruning): sessions with the
 against the same sessions on the Triton kernel (the walk-length rule off: every launch it applies to); what it declines
 (dense storage). Skipped where the extension cannot build.
 """
-import importlib.util
-import os
-
 import pytest
 import torch
 
@@ -16,13 +13,10 @@ import pyjuice.constraints as jc
 import pyjuice.constraints.inference.dfa_exact.kernels.score as score
 from pyjuice.constraints.inference.dfa_exact.kernels import c as dfa_c
 
-pytestmark = pytest.mark.usefixtures("by_the_passes")               # (the passes' own kernels: a plain chain's sessions have others)
+from . import strong_check_test as strong
+from .strong_check_test import Float64Reference, check_against_reference, run_session, schedule, small_case
 
-_spec = importlib.util.spec_from_file_location("strong_check_test", os.path.join(os.path.dirname(__file__), "strong_check_test.py"))
-strong = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(strong)
-Float64Reference, check_against_reference, run_session, schedule, small_case = (
-    strong.Float64Reference, strong.check_against_reference, strong.run_session, strong.schedule, strong.small_case)
+pytestmark = pytest.mark.usefixtures("by_the_passes")               # (the passes' own kernels: a plain chain's sessions have others)
 
 needs_kernel = pytest.mark.skipif(not torch.cuda.is_available() or dfa_c.get_class_weights_module() is None,
                                   reason = "needs the CUDA class weights (nvcc, sm_80+)")

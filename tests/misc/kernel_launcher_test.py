@@ -300,6 +300,51 @@ def _native(fast):
     return launch_bind() is not None and fast._native_state() is not None
 
 
+def test_version_counters_in_one_call():
+    """`tensor_versions` is `Tensor._version` of every tensor, by the C++ module or without it; the module leaves to Python what may
+    read otherwise there, and holds on to nothing."""
+    from pyjuice.layer.parameterized_sum_layer import tensor_version, tensor_versions
+    from pyjuice.utils.c import launch_bind
+
+    native = launch_bind()
+    if native is None:
+        pytest.skip("the C++ module does not build here")
+
+    class Own(torch.Tensor):
+        pass
+
+    class Mode(torch.overrides.TorchFunctionMode):
+        def __torch_function__(self, f, types, args = (), kwargs = None):
+            return f(*args, **(kwargs or {}))
+
+    a, b, p = torch.zeros(3), torch.zeros(3, device = "cuda" if torch.cuda.is_available() else "cpu"), torch.nn.Parameter(torch.zeros(2))
+    a.add_(1)
+    a[1:].mul_(2)                                                    # (by a view of it)
+    b.mul_(2)
+    own = torch.zeros(2).as_subclass(Own)
+    own.add_(1)
+    with torch.inference_mode():
+        untold = torch.zeros(2)
+
+    one_by_one = lambda entries: [tensor_version(t) if torch.is_tensor(t) else None
+                                  for e in entries for t in (e if isinstance(e, (tuple, list)) else (e,))]
+    for entries, taken in (((a, b, p, untold), True), (((a, b), [p], (), untold), True), ((), True), ((a, own), False),
+                           ((a, None), False), (("ab",), False), ((a, (b, (p,))), False)):
+        want = one_by_one(entries)
+        assert native.versions(entries) == (want if taken else None) and tensor_versions(entries) == want
+    assert tensor_versions({0: (a, b), 1: (p,)}.values()) == [2, 1, 0]
+    with Mode():
+        assert native.versions((a,)) is None and tensor_versions((a,)) == [2]
+    for wrong in ((), (a,), ([a],), ((a,), (b,))):
+        with pytest.raises(TypeError):
+            native.versions(*wrong)
+    held = sys.getrefcount(a)
+    for _ in range(100):
+        native.versions((a, (a, untold)))
+        native.versions((a, None))
+    assert sys.getrefcount(a) == held
+
+
 @pytest.mark.skipif(not (torch.cuda.is_available() and int(triton.__version__.split(".")[0]) >= 3),
                     reason="FastJITFunction3x targets triton >= 3 on CUDA")
 def test_cpp_launcher_launches_as_the_python_path():

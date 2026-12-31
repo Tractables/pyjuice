@@ -16,6 +16,13 @@ import torch
 ROWS, NUMBERS = 1 << 12, 1 << 27
 
 
+def number_of(num_samples: Optional[int]) -> int:
+    """How many strings to draw of a row (None: one)."""
+    if num_samples is not None and (isinstance(num_samples, bool) or int(num_samples) != num_samples or num_samples < 0):
+        raise ValueError(f"`num_samples` must be a number of strings, got {num_samples!r}.")
+    return 1 if num_samples is None else int(num_samples)
+
+
 def request(data, missing_mask, num_samples: Optional[int], mask_id: int, n: int, inputs: Optional[int] = None) -> Tuple:
     """
     ``(data, missing_mask, each, shape)`` of a call: the rows of its evidence as :func:`~pyjuice.constraints.evidence.evidence`
@@ -27,22 +34,21 @@ def request(data, missing_mask, num_samples: Optional[int], mask_id: int, n: int
     :param inputs: None, or the batch size of the per-sample inputs that hold for the session: without ``data`` one
         string is drawn under each
     """
-    if num_samples is not None and (isinstance(num_samples, bool) or int(num_samples) != num_samples or num_samples < 0):
-        raise ValueError(f"`num_samples` must be a number of strings, got {num_samples!r}.")
+    each = number_of(num_samples)
     if data is not None:
         rows = torch.as_tensor(data)
         B = rows.size(0) if rows.dim() == 2 else 0                      # (else the evidence says what is wrong)
-        return data, missing_mask, 1 if num_samples is None else int(num_samples), (B, n) if num_samples is None else (B, int(num_samples), n)
+        return data, missing_mask, each, (B, n) if num_samples is None else (B, each, n)
     if missing_mask is not None:
         raise TypeError("`missing_mask` without `data`: give the evidence to draw under, or neither.")
-    if inputs is not None and inputs > 1:
+    if inputs is not None and (inputs > 1 or num_samples is None):
         if num_samples not in (None, inputs):
             raise ValueError(f"The decoder's per-sample inputs are of {inputs} samples, one string is drawn under each: `num_samples` must be "
                              f"{inputs} or left out, got {num_samples}. For several under each give `data`: {inputs} rows of `mask_id`.")
         return torch.full((inputs, n), mask_id, dtype = torch.long), None, 1, (inputs, n)
     if num_samples is None:
         raise TypeError("`num_samples`: how many strings to draw (or give the evidence, `data`: one is drawn of every row).")
-    return torch.full((1, n), mask_id, dtype = torch.long), None, int(num_samples), (int(num_samples), n)
+    return torch.full((1, n), mask_id, dtype = torch.long), None, each, (each, n)
 
 
 def as_given(data: torch.Tensor, missing: torch.Tensor, each: int, mask_id: int) -> torch.Tensor:

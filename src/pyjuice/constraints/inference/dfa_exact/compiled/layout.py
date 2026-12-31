@@ -52,7 +52,10 @@ class BoundaryLayout:
     :ivar moves: their moves and their columns, on the host (:func:`_columns_of`'s); None where they are too many (:data:`MOVES`, :data:`PLACES`): then ``made`` has them
     :ivar made: None, or `on_device`
 
-    Boundary 0 holds only the initial state (column 0), and every active state at boundary ``n`` is
+    :ivar anywhere: whether strings may begin at any of the automaton's states rather than its initial one: a question says at which a row of its does (``history``). Then every state is active at boundary 0 that
+        some string of ``n`` tokens is accepted from. For kernels that are told where a row begins alone (:attr:`~..backend.DFAExactBackend.anywhere`)
+
+    Boundary 0 holds only the initial state (column 0; not ``anywhere``), and every active state at boundary ``n`` is
     accepting, so neither needs a separate table. The column-to-column transitions between boundaries are the
     automaton's through the two boundaries' column maps -- :meth:`next_col_at` gives one boundary's table; the table
     over every boundary, ``[n, W, C]``, is never kept (2.4e9 entries for a JSON schema's automaton over 1024
@@ -72,6 +75,14 @@ class BoundaryLayout:
     order: np.ndarray
     moves: Optional[tuple] = None
     made: Optional[tuple] = None
+    anywhere: bool = False
+
+    @cached_property
+    def first_columns(self) -> np.ndarray:
+        """int32 [K, 2], on the host: every state's column at boundary 0 (-1: nothing is accepted from there), and its number among the live ones (``S``: it is none)."""
+        out = np.full((self.num_states, 2), (-1, self.live.size), dtype = np.int32)
+        out[self.live, 0], out[self.live, 1] = self.moves[3][0, :-1].numpy(), np.arange(self.live.size, dtype = np.int32)
+        return out
 
     @cached_property
     def on_device(self) -> tuple:
@@ -204,7 +215,7 @@ _CACHE: "OrderedDict[tuple, Tuple[weakref.ref, BoundaryLayout]]" = OrderedDict()
 _CACHE_SIZE = 64
 
 
-def build_layout(automaton: DFA, n: int, device = None, report = None) -> BoundaryLayout:
+def build_layout(automaton: DFA, n: int, device = None, report = None, anywhere: bool = False) -> Optional[BoundaryLayout]:
     """
     The :class:`BoundaryLayout` of ``automaton`` over ``n`` positions (kept for the automaton object and ``n``; on the
     host).
@@ -217,17 +228,18 @@ def build_layout(automaton: DFA, n: int, device = None, report = None) -> Bounda
 
     :param device: where the sweeps over the automaton run (None: the host) -- the same layout either way
     :param report: None, or the compilation's progress (:class:`~...compiler.Progress`), told of the sweeps
+    :param anywhere: of the strings from any state on (:attr:`BoundaryLayout.anywhere`); None for an automaton too large for that (:data:`ANYWHERE`)
     """
     if not isinstance(automaton, DFA):
         raise TypeError(f"Expected a DFA, got {type(automaton).__name__}.")
     if n < 0:
         raise ValueError(f"`n` must be non-negative, got {n}.")
-    key = (id(automaton), int(n))
+    key = (id(automaton), int(n), anywhere)
     kept = _CACHE.get(key)
     if kept is not None and kept[0]() is automaton:                       # (an id is only unique among live objects)
         _CACHE.move_to_end(key)
         return kept[1]
-    layout = _build(automaton, int(n), device, report)
+    layout = _build(automaton, int(n), device, report) if not anywhere else _build_on_host(automaton, int(n), torch.device("cpu" if device is None else device), report, ANYWHERE, HOST_STEPS, True)
 
     def forget(ref):                                                      # (a dead automaton's layout: freed with it)
         kept = _CACHE.get(key)
@@ -304,7 +316,7 @@ def _and_all_earlier(bits, i):
 
 
 @njit(cache = True)
-def _columns_of(states, ptr, classes, to, accept, n, most):
+def _columns_of(states, ptr, classes, to, accept, n, most, anywhere):
     """
     The layout of an automaton over ``n`` positions, from the part of it that ``n`` tokens lead to (``states``, ``ptr``, ``classes``, ``to``: :func:`~.....language.backend.dfa.reached_moves`; ``accept``
     [R], which of them accept): ``(width int64 [n + 1], live int32 [S], order int32 [S], first int64 [S + 2], kinds int32, dst int32, place int32 [n + 1, S + 1], column int32 [n + 1, W])``.
@@ -315,7 +327,7 @@ def _columns_of(states, ptr, classes, to, accept, n, most):
 
     The boundaries a string can be in a state at are the bits of a row, all found together: a move hands them on, one boundary later, and so again where that is new to the state it leads to. States
     taken as the search found them, most have all of theirs when their turn comes; one that a token leaves as it is has every later one at once. Backward likewise, those from which the rest of the tokens
-    can be accepted. Every width is -1 where that, and a look at every state at every boundary, would take more than ``most`` steps.
+    can be accepted. Every width is -1 where that, and a look at every state at every boundary, would take more than ``most`` steps. ``anywhere``: a string begins at any state, not the first alone.
     """
     R, words, last = states.size, (n + 64) // 64, _ALL >> np.uint64(63 - n % 64)
     most -= (n + 1) * R
@@ -345,7 +357,9 @@ def _columns_of(states, ptr, classes, to, accept, n, most):
     # the boundaries a string can be in a state at, and those from which it can be accepted at the end
     reach, end, dirty = np.zeros((R, words), dtype = np.uint64), np.zeros((R, words), dtype = np.uint64), np.zeros(R, dtype = np.bool_)
     failed = (np.full(n + 1, -1, dtype = np.int64), stamp, stamp, begin, succ, succ, np.zeros((n + 1, 1), dtype = np.int32), np.zeros((n + 1, 1), dtype = np.int32))
-    reach[0, 0], dirty[0], again = 1, True, True
+    for i in range(R if anywhere else 1):
+        reach[i, 0], dirty[i] = 1, True
+    again = True
     while again:
         again = False
         for i in range(R):
@@ -488,6 +502,8 @@ HOST_READS, HOST_STEPS = 1 << 22, 1 << 24
 MOVES, PLACES, TABLE_STEPS = 1 << 25, 1 << 27, 1 << 28
 #: The entries of a table that the device looks through at once
 TABLE = 1 << 24
+#: The most moves of an automaton whose strings may begin at any state: all of its states are looked at, not those alone that ``n`` tokens lead to from one
+ANYWHERE = 1 << 22
 
 
 def _build(dfa: DFA, n: int, device = None, report = None) -> BoundaryLayout:
@@ -497,11 +513,12 @@ def _build(dfa: DFA, n: int, device = None, report = None) -> BoundaryLayout:
     return _build_on_device(dfa, n, dev, report) if layout is None else layout
 
 
-def _build_on_host(dfa: DFA, n: int, dev: torch.device, report, reads: int, steps: int) -> Optional[BoundaryLayout]:
-    """The layout, of the states alone that the initial one leads to in ``n`` tokens; nothing on the device until it is read there. None if it takes more than so many ``reads`` or ``steps``."""
+def _build_on_host(dfa: DFA, n: int, dev: torch.device, report, reads: int, steps: int, anywhere: bool = False) -> Optional[BoundaryLayout]:
+    """The layout, of the states alone that the initial one leads to in ``n`` tokens (``anywhere``: in any number, a string beginning at each); nothing on the device until it is read there. None if it takes more
+    than so many ``reads`` or ``steps``."""
     if report is not None:
         report.stage("layout: reachable states", 1)
-    reached = dfa._reached(n, reads)
+    reached = dfa._reached(dfa.num_states if anywhere else n, reads)
     if report is not None:
         report.advance()
     if reached is None:
@@ -509,12 +526,12 @@ def _build_on_host(dfa: DFA, n: int, dev: torch.device, report, reads: int, step
     if report is not None:
         report.stage("layout: columns", 1)
     states, ptr, classes, to = reached
-    width, live, order, *moves = _columns_of(states, ptr, classes, to, dfa._accept.numpy()[states], n, steps)
+    width, live, order, *moves = _columns_of(states, ptr, classes, to, dfa._accept.numpy()[states], n, steps, anywhere)
     if width[0] < 0:
         return None
     if report is not None:
         report.advance()
-    return _layout(dfa, n, dev, torch.from_numpy(width), moves[-1].shape[1], live, order, moves = tuple(torch.from_numpy(a) for a in moves))
+    return _layout(dfa, n, dev, torch.from_numpy(width), moves[-1].shape[1], live, order, moves = tuple(torch.from_numpy(a) for a in moves), anywhere = anywhere)
 
 
 def _layout(dfa: DFA, n: int, dev, width: torch.Tensor, W: int, live: np.ndarray, order: np.ndarray, **kept) -> BoundaryLayout:

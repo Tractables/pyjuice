@@ -83,6 +83,21 @@ def reached_moves(delta, accept, initial, n, most):
 
 
 @njit(cache = True)
+def states_after(delta, token_class, tokens, first, last, states):
+    """Every text's state after its tokens, in place of the one before them (``states`` int64 [texts]): text ``i``'s are ``tokens[first[i] .. last[i]]``. The place of the first that is no token
+    of the vocabulary, -1: they all are."""
+    V = token_class.size
+    for i in range(states.size):
+        q = states[i]
+        for k in range(first[i], last[i]):
+            if not 0 <= tokens[k] < V:
+                return k
+            q = delta[q, token_class[tokens[k]]]
+        states[i] = q
+    return -1
+
+
+@njit(cache = True)
 def _renumbered_rows(delta, order, remap, out, lo, hi):
     C = delta.shape[1]
     for i in range(lo, hi):

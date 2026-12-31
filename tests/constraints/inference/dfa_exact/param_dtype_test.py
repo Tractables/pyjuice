@@ -13,6 +13,8 @@ import pyjuice.constraints as jc
 from pyjuice.constraints.inference.dfa_exact.kernels import sum as lifted_sum
 from pyjuice.constraints.inference.dfa_exact.queries.backend import forward as F
 
+from .conftest import opened
+
 V = 3
 KINDS = {"hmm": 6, "pd": 8, "hand": 5}
 DEV = torch.device("cuda:0")
@@ -100,6 +102,6 @@ def test_blockscale_gated_queries_on_bf16_parameters(kind, sum_path, build_pc):
     for tag, pc in (("fp32", pc32), ("bf16", pc16)):
         cc = jc.compile(CONSTRAINT(), pc)
         gates = _gates(pc, 3, seed = 2)                  # (keyed by the circuit's own nodes: the same values for both)
-        with cc.decoder(sum_external_params = gates, storage = "dense") as decoder:
+        with opened(cc, sum_external_params = gates, storage = "dense") as decoder:
             out[tag] = decoder.marginal(data, missing)
     _close(out["bf16"], out["fp32"])
