@@ -6,6 +6,7 @@
 //   ROWS, PICKS   a target's vectors come less log Z (`Answer_`) and are scored as ever; then every token by its weight, and a row's sum is 1 again. Of weights that name their tokens these alone are scored, and SPREAD
 #pragma once
 #include "weighed.cuh"
+#include "slots.cuh"
 
 namespace {
 
@@ -80,11 +81,20 @@ __global__ void __launch_bounds__(NT) pf_weigh_picks_kernel(const WeighPicksArgs
 
 // -------------------------------------------------------------------------------------------------
 
+// What a session is told of its slots: [rows, or 1: every row's][variables][K][N], ..[N]; ids, tokens, spots: a row for each row of the evidence, or one for all (`SlotOf`)
+struct Slots {
+    torch::Tensor weigh, sum, ids, tokens, spots; int64_t rows = 1, lists = 1; int n = 0, K = 0, N = 0;
+    SlotOf of(int64_t b, int t) const {
+        const int64_t at = (rows > 1 ? b : 0) * n + t, list = (lists > 1 ? b : 0) * n + t;
+        return {rd<float>(weigh) + at * K * N, rd<float>(sum) + at * N, has(ids) ? rd<int>(ids) + list * K : nullptr, rd<int>(tokens) + list * (HASH + WINDOW), reinterpret_cast<const unsigned short*>(rd<int>(spots)) + list * (HASH + WINDOW), nullptr, -1, {}};
+    }
+};
 // What a session keeps of its weights: `rows` rows of the evidence have some of their own, or 1: all have the same
 struct Evidence {
     int64_t rows = 1, latents = 0, width = 0; torch::Tensor norm, row_of, less, logw, ids; std::vector<int64_t> at, weights; std::vector<bool> over; WeighedArgs sets{}; std::vector<torch::Tensor> keep;
     // log Z by row of the masses, natural logs; every latent's row of these [rows][latents], and its log Z, log2; log w [..][width], and the tokens; a variable's first latent among all; by row and variable the row of its weights
     // (-1: none); by variable whether an observed token's is over Z; what WEIGHED SETS were told, and WEIGHED TOKENS are; what that points at
+    std::shared_ptr<Slots> slots;                                        // or, in place of all but `rows`, `latents` and `at`: the tokens are slots' (`slots.cuh`)
     torch::Tensor given; std::vector<int64_t> tokens; int64_t K = 0;     // GIVEN: [rows of the evidence][n][K], and the tokens that it is there of (-1: none)
     WeightsOf of(int64_t b, int t) const { const int64_t r = weights[(rows > 1 ? b : 0) * at.size() + t]; return {r < 0 ? nullptr : rd<float>(logw) + r * width, r < 0 || !has(ids) ? nullptr : rd<int>(ids) + r * width, (int)width, {}}; }
 };
@@ -119,20 +129,66 @@ void Sweep::weigh_all(const torch::Tensor& norm, const torch::Tensor& row_of, co
     }
     evidence = std::move(e);
 }
+// SLOTS, and with them the sums' weights: `of_sums` {`open`, `norm`, `root`, as NORMS leaves them}, `masses1` [rows][variables][sets + signs][N], `of_slots` {`Slots`' weigh, sum, ids, tokens, spots}
+void Sweep::by_slots(const std::vector<torch::Tensor>& of_sums, const torch::Tensor& masses1, const std::vector<torch::Tensor>& of_slots, int K) {
+    const int n = c->n, count = a->sets + a->signs, N = c->levels[0].N; auto e = std::make_shared<Evidence>(); auto x = std::make_shared<Slots>();
+    TORCH_CHECK(of_sums.size() == 3 && of_slots.size() == 5, "a session's slots: what is told of them");
+    for (const Level& l : c->levels) TORCH_CHECK(l.N == N, "a session's slots: latents of one number");
+    open = gates = of_sums[0]; norm = of_sums[1]; root = of_sums[2]; on.assign(n, true);
+    x->weigh = of_slots[0]; x->sum = of_slots[1]; x->ids = of_slots[2]; x->tokens = of_slots[3]; x->spots = of_slots[4]; x->n = n; x->K = K; x->N = N;
+    x->rows = x->weigh.numel() / ((int64_t)n * K * N); x->lists = x->tokens.numel() / ((int64_t)n * (HASH + WINDOW));
+    const int64_t each = (int64_t)count * N, S = masses1.size(0);
+    TORCH_CHECK(masses1.scalar_type() == torch::kFloat && masses1.is_contiguous() && masses1.numel() == S * n * each && x->rows == S && x->sum.numel() == S * n * N && (!has(x->ids) || x->ids.numel() == x->lists * n * K) &&
+                root.size(1) >= N && open.size(0) == norm.size(0) && open.size(0) == root.size(0), "a session's slots: tables of other sizes");
+    e->rows = std::max(S, x->lists); e->latents = (int64_t)n * N; e->slots = std::move(x); e->keep = {masses1};
+    told_at.resize(n);
+    for (int t = 0; t < n; t++) { e->at.push_back((int64_t)t * N); told_at[t] = t * each; }
+    told = masses1; told_apart = S > 1 ? n * each : 0;
+    evidence = std::move(e);
+}
+bool Sweep::of_slots() const { return evidence && evidence->slots; }
+// The rows `out` of targets, as `by_weight`: of all tokens, or, `KC` a row, of candidates; `logs`, `row`, `map`, `total`: `SlotRowsArgs`
+torch::Tensor Sweep::slot_rows(const std::vector<std::pair<int64_t, int>>& targets, const float* logs, const int* row, const short* map, const float* total, const int* place, const long long* from, const torch::Tensor& cand) {
+    const Slots& x = *evidence->slots; const int64_t R = targets.size(); const int KC = has(cand) ? (int)cand.size(2) : c->V; std::vector<SlotOf> of;
+    const torch::Tensor out = has(cand) ? torch::empty({R, (int64_t)KC}, f32()) : torch::full({R, (int64_t)KC}, NEG, f32()), there = torch::empty({(int64_t)(sizeof(SlotOf) * R)}, f32().dtype(torch::kByte));
+    for (const auto& [b, t] : targets) of.push_back(x.of(b, t));
+    TORCH_CHECK(cudaMemcpyAsync(there.data_ptr(), of.data(), sizeof(SlotOf) * R, cudaMemcpyHostToDevice, at::cuda::getCurrentCUDAStream()) == cudaSuccess, "the targets' slots");
+    SlotRowsArgs A{static_cast<const SlotOf*>(there.const_data_ptr()), logs, row, map, rd<int>(c->token_class), total, out.data_ptr<float>(), place, from, nullptr, nullptr, 0, x.K, x.N, c->C, (int)c->V, KC, 0};
+    if (has(cand)) { A.stride = cand.stride(2); if (cand.scalar_type() == torch::kLong) A.wide = reinterpret_cast<const long long*>(rd<int64_t>(cand)); else A.tokens = rd<int>(cand); }
+    const unsigned tiles = ((has(cand) ? KC : x.K) + SOME_SLOTS - 1) / SOME_SLOTS;
+    for (int64_t r = 0; r < R; r += 65535) {
+        SlotRowsArgs some = A; some.of += r; some.row += 2 * r; some.total += r; if (from) some.from += r;
+        if (place) some.place += r; else some.out += r * KC;
+        launch(pf_slot_rows_kernel, 0, dim3(tiles, (unsigned)std::min<int64_t>(65535, R - r)), some);
+    }
+    return out;
+}
 // a drawer goes from a set to a token as they weigh
 void Sweep::draw_by_weight(Drawer& d) const { if (d.weighed) return; d.weighed = std::make_unique<Weighed>(); d.weighed->a = evidence->sets; d.tokens.ptr = evidence->sets.ptr; }
 int64_t Sweep::weighed_rows() const { return evidence ? evidence->rows : 0; }
-bool Sweep::names_tokens() const { return evidence && has(evidence->ids); }
+bool Sweep::names_tokens() const { return evidence && !evidence->slots && has(evidence->ids); }
 void Sweep::room_for_given(int64_t rows, int64_t K) {
     Evidence& e = *evidence; const int64_t all = rows * c->n;
     if ((int64_t)e.tokens.size() == all && e.K == K) return;
     e.K = K; e.tokens.assign(all, -1); e.given = torch::empty({all, K}, f32());
 }
 const float* Sweep::given_at(int t, int64_t b) const { return rd<float>(evidence->given) + (b * c->n + t) * evidence->K; }
-const float* Sweep::less_at(int t, int64_t b) const { return rd<float>(evidence->less) + (evidence->rows > 1 ? b : 0) * evidence->latents + evidence->at[t]; }
+const float* Sweep::less_at(int t, int64_t b) const { return evidence->slots ? nullptr : rd<float>(evidence->less) + (evidence->rows > 1 ? b : 0) * evidence->latents + evidence->at[t]; }
 // what the tokens x [rows][n] (-1: missing) weigh, there from here on
 void Sweep::give(const std::vector<int64_t>& x) {
     Evidence& e = *evidence; const int n = c->n; std::vector<GivenT> of; int most = 0;
+    if (e.slots) {
+        std::vector<SlotOf> its;
+        for (int64_t k = 0; k < (int64_t)x.size(); k++) if (x[k] >= 0 && e.tokens[k] != x[k]) {
+            SlotOf v = e.slots->of(k / n, k % n); v.token = (int)(e.tokens[k] = x[k]); v.out = const_cast<float*>(given_at(k % n, k / n)); its.push_back(v);
+        }
+        if (its.empty()) return;
+        const torch::Tensor there = torch::empty({(int64_t)(sizeof(SlotOf) * its.size())}, f32().dtype(torch::kByte));
+        TORCH_CHECK(cudaMemcpyAsync(there.data_ptr(), its.data(), sizeof(SlotOf) * its.size(), cudaMemcpyHostToDevice, at::cuda::getCurrentCUDAStream()) == cudaSuccess, "a row's tokens");
+        for (size_t from = 0; from < its.size(); from += 65535)
+            launch(pf_given_slots_kernel, 0, dim3((e.slots->N + NT - 1) / NT, (unsigned)std::min<size_t>(65535, its.size() - from)), GivenSlotsArgs{static_cast<const SlotOf*>(there.const_data_ptr()) + from, e.slots->K, e.slots->N});
+        return;
+    }
     for (int64_t k = 0; k < (int64_t)x.size(); k++) {
         if (x[k] < 0 || e.tokens[k] == x[k]) continue;
         const int64_t b = k / n; const int t = k % n; const Level& l = c->levels[t]; const WeightsOf w = e.of(b, t); e.tokens[k] = x[k]; most = std::max(most, l.N);

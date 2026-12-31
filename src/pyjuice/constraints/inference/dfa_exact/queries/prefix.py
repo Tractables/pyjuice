@@ -244,7 +244,7 @@ class Chain:
     def _by_columns(self, mod):
         """The automaton by its columns (:func:`by_columns`) as the kernels of ``mod`` hold it, or None: they are too many, or no such sweeps for the circuit."""
         if self._few is None:
-            self._few = (by_columns(*self._automaton, self._module.COLUMNS) if self._even else None,)
+            self._few = (by_columns(*self._automaton, mod.COLUMNS) if self._even else None,)
         return None if self._few[0] is None else mod.Columns(*self._few[0], self._device)
 
     def lies_evenly(self, t: int) -> bool:

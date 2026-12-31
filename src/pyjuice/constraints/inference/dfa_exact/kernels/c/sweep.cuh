@@ -820,6 +820,9 @@ struct Sweep {
     void weigh_all(const torch::Tensor& norm, const torch::Tensor& row_of, const torch::Tensor& less, const torch::Tensor& logw, const torch::Tensor& ids, const std::vector<int64_t>& weights, const torch::Tensor& alone, const std::vector<bool>& over,
                    const std::vector<torch::Tensor>& lists);
     std::shared_ptr<Evidence> evidence;
+    // ... or, of a session whose tokens at a variable are slots of a sample's own, what these are, and its sums' weights in place of gates (`slots.cuh`)
+    void by_slots(const std::vector<torch::Tensor>& of_sums, const torch::Tensor& masses1, const std::vector<torch::Tensor>& of_slots, int K); bool of_slots() const;
+    torch::Tensor slot_rows(const std::vector<std::pair<int64_t, int>>& targets, const float* logs, const int* row, const short* map, const float* total, const int* place, const long long* from, const torch::Tensor& cand);
     int64_t weighed_rows() const; int64_t weighed() const { if constexpr (EVIDENCE) return weighed_rows(); return 1; } bool names_tokens() const; void room_for_given(int64_t rows, int64_t K); void give(const std::vector<int64_t>& x); const float* given_at(int t, int64_t b) const; const float* less_at(int t, int64_t b) const;
     int64_t names_from(int t, int64_t b) const; const torch::Tensor& names() const;
     void draw_by_weight(Drawer& d) const;
@@ -884,6 +887,7 @@ struct Sweep {
     }
     // GATED: `open`, `norm` and `root`
     void norms(int K) {
+        if (norm.defined()) return;                                      // (told: `by_slots`)
         const Chain& h = *c; const int n = h.n; const int64_t B = gates.size(0), stride = (int64_t)n * (K + NORMS); int most = 1;
         std::vector<NormLevel> told(n); std::map<std::pair<const int*, int>, std::pair<torch::Tensor, torch::Tensor>> parts;                    // (by table, and the children of a gate)
         for (int l = 0; l < n; l++) {
@@ -1458,8 +1462,9 @@ struct Question {
         a_few = a_asked + (int64_t)count_of * aseg; a_row = a_few + (any_few ? (int64_t)only.size() : 0); a_place = a_row + 2 * R; a_from = (a_place + R + 1) & ~1ll; a_maps = a_from + 2 * (int64_t)from.size();
         // which rows are scored together, with which numbers (one group's read too often for SCORE: none)
         auto at_once = [&](const Group& now) { return has(cand) ? 1 : samples_at_once(now.count, now.N); };
-        int64_t rows_of = 0;
-        for (const auto& [g, now] : groups) { const int Q = at_once(now); rows_of += (now.count + Q - 1) / Q; handed = !has(cand) && groups.size() == 1 && (double)h.V * now.N * ((now.count + Q - 1) / Q - 1) > s.most; }
+        int64_t rows_of = 0; bool slots = false;
+        if constexpr (EVIDENCE) slots = s.of_slots();                    // (no table says what their tokens weigh: `slot_rows`)
+        if (!slots) for (const auto& [g, now] : groups) { const int Q = at_once(now); rows_of += (now.count + Q - 1) / Q; handed = !has(cand) && groups.size() == 1 && (double)h.V * now.N * ((now.count + Q - 1) / Q - 1) > s.most; }
         a_of = (a_maps + ((int64_t)maps.size() + 1) / 2 + 3) & ~3ll;
         ints = a_of + (handed ? 0 : (int64_t)sizeof(RowsOf) / 4 * rows_of);
         s.words.resize(ints);
@@ -1481,7 +1486,7 @@ struct Question {
         if (handed) { logs = pair.data_ptr<float>(); vec = logs + pair.numel() / 2; }
         float* const part = o + b_part;
         std::vector<RowsOf> all;
-        if (!handed) for (const auto& [g, now] : groups) {
+        if (!handed && !slots) for (const auto& [g, now] : groups) {
             const Level& v = h.levels[targets[g][0].t]; const Numbers n = numbers_of(tokens[g], s.probs[v.layer], v); const int Q = at_once(now);            // (the group's variables are of one)
             if (batches.empty() || (batches.back().of.apart > 0) != (n.apart > 0) || batches.back().of.half != n.half) batches.push_back({n, (int64_t)all.size(), 0, now.first, 0, 0, {}, -1});
             Batch& b = batches.back(); const int had = all.size();
@@ -1571,6 +1576,11 @@ struct Question {
     Sweep::Answer score() {
         if (!R) return {ln, {}, {}};
         if (handed) return vectors(groups[0].second);
+        if constexpr (EVIDENCE) if (s.of_slots()) {
+            std::vector<std::pair<int64_t, int>> of;
+            for (const auto& [g, ts] : targets) for (const Target& o : ts) of.push_back({o.b, o.t});
+            return {ln, s.slot_rows(of, logs, told + a_row, by_way() ? reinterpret_cast<const short*>(told + a_maps) : rd<short>(f.d_sign), total, in_order ? nullptr : told + a_place, reinterpret_cast<const long long*>(told + a_from), cand), {}};
+        }
         const torch::Tensor out = torch::empty({(int64_t)R, has(cand) ? cand.size(2) : (int64_t)h.V}, s.f32());
         for (const Batch& b : batches) score_rows(b.of, h, b.count, b.first, b.rows, [&](auto& P) {
             P.of = reinterpret_cast<const RowsOf*>(told + a_of) + b.from; P.map = by_way() ? reinterpret_cast<const short*>(told + a_maps) : rd<short>(f.d_sign); P.row = told + a_row; P.place = in_order ? nullptr : told + a_place;

@@ -58,8 +58,9 @@ def marginal(backend, data: torch.Tensor, missing_mask: Optional[torch.Tensor] =
                          f"same (or theirs 1), got {B}.")
     if isinstance(external, chain.Session):
         miss = host_mask(missing_mask, B, n)
-        if external.serves(miss):
-            return external.marginal(data, miss)
+        found = external.marginal(data.cpu(), miss)
+        if found is not None:
+            return found
         external = external.general()
     root_first, root_end = pc._root_node_range
     if not backend.satisfiable:

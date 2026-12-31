@@ -841,7 +841,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("quick_from", [](double times) { std::swap(times, NetDrawer::QUICK_FROM); return times; });
 #endif
 #endif
-    m.attr("COLUMNS") = (int)COLUMNS; m.attr("INPUTS") = (int)INPUTS;
+    m.attr("COLUMNS") = (int)COLUMNS; m.attr("INPUTS") = (int)INPUTS; m.attr("NORMS") = (int)NORMS;
 #if !PJ_CIRCUITS
     m.def("free_by", [](int way) { std::swap(way, FREE_BY); return way; });                               // (what it was; for tests)
 #endif
@@ -857,7 +857,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         .def("tokens", [](Sweep& s, const DrawnTables& t) { s.drawing().take(t, s); }).def("draw", &Sweep::draw).def("weigh", &Sweep::weigh)
 #endif
 #if PJ_GATED && !PJ_CIRCUITS && !PJ_WIDE
-        .def("weigh_all", &Sweep::weigh_all)
+        .def("weigh_all", &Sweep::weigh_all).def("by_slots", &Sweep::by_slots)
 #endif
         ;
 #if PJ_CIRCUITS
@@ -899,7 +899,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
 #if !PJ_CIRCUITS
         .def("tokens", [](Wide& s, const DrawnTables& t) { s.drawing().take(t, s); }).def("draw", &Wide::draw).def("weigh", &Wide::weigh)
 #if PJ_GATED
-        .def("gate", [](Wide& s, torch::Tensor gates, std::vector<bool> on) { s.gate(std::move(gates), std::move(on)); }).def("weigh_all", &Wide::weigh_all)
+        .def("gate", [](Wide& s, torch::Tensor gates, std::vector<bool> on) { s.gate(std::move(gates), std::move(on)); }).def("weigh_all", &Wide::weigh_all).def("by_slots", &Wide::by_slots)
 #endif
 #endif
         ;

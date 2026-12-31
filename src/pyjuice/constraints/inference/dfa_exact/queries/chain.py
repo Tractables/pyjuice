@@ -14,7 +14,8 @@ fp32 log-sums, whatever ``precision`` or ``storage`` a query asks for.
 Under an automaton at most :data:`COLUMNS` states wide at every boundary but the last (where the states that are left,
 accepted all, count for one) a sample's queries fit one block of the device each. A WIDER one (up to :data:`WIDE`) has what
 stands under the latents made a level a launch, by many blocks, and only the questions decoding asks: the first token past a
-decoded prefix, or the prefix's own probability (:meth:`Session.serves`). A session's other questions are the general passes'.
+decoded prefix, or the prefix's own probability (:meth:`Session.serves`). A session's other questions are those of the sweeps along other
+chains (:mod:`.slots`), up to :data:`.wide.COLUMNS` columns; of more, the general passes'.
 
 Everything else -- other structures, a mixture of rank-one scales, inputs that are no slots -- is the general passes', and the
 answers agree to float rounding.
@@ -190,6 +191,7 @@ class Chain:
         self.backend, self.firsts = weakref.proxy(backend), backend.layout.first_columns if backend.layout.anywhere else None         # (firsts: where a string can begin, by the automaton's state)
         size = 4 * SMALL * int(moves["levels"][:, 1].sum())                                       # (bytes a sample, did its slots lead to every column)
         self.most_batch = int(SHARE * torch.cuda.get_device_properties(self.dev).total_memory) // size if self.wide else None
+        self.others = None                                              # what the sweeps read of it (:class:`.slots.Circuit`), once a session asks
 
     def session(self, inputs: dict) -> Optional["Session"]:
         """The session of a decoder's ``inputs`` (keyword -> value), or None where the kernels cannot read them -- wrong ones
@@ -317,19 +319,28 @@ class Session:
 
     def __init__(self, chain: Chain, made, inputs: dict):
         self.chain, self.made, self.batch, self.inputs, self._general = chain, made, made.batch, inputs, None
+        self._others = self._begins = None                              # (the questions of the sweeps, once there is one: `_behind`; where the rows' strings begin)
 
     def serves(self, miss: np.ndarray, targets: Optional[np.ndarray] = None) -> bool:
         """Whether the kernels answer the question (bool [batch, variables], on the host: what is missing, and the conditional's
         targets, or None for a marginal): any, under an automaton of few columns; under a wide one what decoding asks -- every
-        sample has a prefix and nothing after it, and no target but its first missing position."""
+        sample has a prefix and nothing after it, and no target but its first missing position. (The others: :meth:`_behind`.)"""
         if not self.chain.wide:
             return True
         if np.count_nonzero(miss[:, :-1] & ~miss[:, 1:]):
             return False
         return targets is None or not np.count_nonzero(targets[:, 1:] & miss[:, :-1])
 
+    def _behind(self, data: torch.Tensor, miss: np.ndarray, targets: Optional[np.ndarray] = None, candidates: Optional[torch.Tensor] = None, whole: bool = True) -> Optional[tuple]:
+        """The answer to a question that :meth:`serves` leaves, as :meth:`.slots.Questions.answer`; None: the general passes'."""
+        if self._others is None:
+            from .slots import Circuit, Questions
+            circuit = Circuit.of(self.chain)
+            self._others = (None if circuit is None else Questions(self, circuit),)
+        return None if self._others[0] is None else self._others[0].answer(data, miss, targets, candidates, self._begins, whole)
+
     def general(self):
-        """The session's inputs for the general passes (made at its first question that the kernels do not answer)."""
+        """The session's inputs for the general passes (made at its first question that no kernels of a chain's answer)."""
         backend = self.chain.backend
         backend.translation.refresh()
         if self._general is None:
@@ -339,7 +350,8 @@ class Session:
     def begin_at(self, states: np.ndarray):
         """The rows' strings begin at these ``states`` of the automaton (int64, one a row, or one for all), under a layout that has them begin anywhere."""
         firsts = self.chain.firsts[states]
-        self.made.begin_at(firsts[:, 0].tolist(), firsts[:, 1].tolist())
+        self._begins = firsts[:, 0].tolist()
+        self.made.begin_at(self._begins, firsts[:, 1].tolist())
 
     def begin(self):
         """Make the weights and the tables from the parameters as they are (else the first query does): while the device is at
@@ -352,12 +364,14 @@ class Session:
     def forget(self):
         """Drop what was made with the parameters as they were: the next query makes it again."""
         self.made.forget()
+        if self._others is not None and self._others[0] is not None:
+            self._others[0].forget()
         if self._general is not None:
             self._general.forget()
 
     def close(self):
         """Drop everything: no query comes."""
-        self.made = self._general = self.inputs = None
+        self.made = self._general = self._others = self.inputs = None
 
     def _query(self, data: torch.Tensor, miss: np.ndarray, asked: np.ndarray, candidates: torch.Tensor = _NONE) -> tuple:
         try:
@@ -376,18 +390,25 @@ class Session:
             self.forget()
             raise
 
-    def marginal(self, data: torch.Tensor, miss: np.ndarray) -> torch.Tensor:
-        """``log p(evidence, constraint)`` [batch, 1] (``miss``: bool [batch, variables], on the host)."""
-        return self._query(data, miss, _NOWHERE)[0][:, None] * LN2
+    def marginal(self, data: torch.Tensor, miss: np.ndarray) -> Optional[torch.Tensor]:
+        """``log p(evidence, constraint)`` [batch, 1] (``miss``: bool [batch, variables], on the host), or None: the general passes' to answer."""
+        if self.serves(miss):
+            return self._query(data, miss, _NOWHERE)[0][:, None] * LN2
+        found = self._behind(data, miss)
+        return None if found is None else found[0][:, None]
 
     def conditional(self, data: torch.Tensor, miss: np.ndarray, targets: np.ndarray, return_log_marginal: bool = False,
                     candidates: Optional[torch.Tensor] = None):
         """As :func:`~.conditional.conditional`, of the missing positions ``targets`` (bool [batch, variables], on the
-        host)."""
+        host), or None: as :meth:`marginal`."""
         if not np.count_nonzero(targets) or candidates is not None and candidates.size(2) == 0:
             out = torch.empty((int(targets.sum()), self.chain.kernels.vocab if candidates is None else candidates.size(2)),
                               dtype = torch.float32, device = self.chain.dev)
             rows = torch.from_numpy(np.nonzero(targets)[0]).to(self.chain.dev)
-            return (out, self.marginal(data, miss)[:, 0][rows]) if return_log_marginal else out
+            total = self.marginal(data, miss) if return_log_marginal else None
+            return out if not return_log_marginal else None if total is None else (out, total[:, 0][rows])
+        if not self.serves(miss, targets):
+            found = self._behind(data, miss, targets, candidates, return_log_marginal)
+            return None if found is None else (found[1], found[0]) if return_log_marginal else found[1]
         total, out, rows = self._query(data, miss, targets, _NONE if candidates is None else candidates)
         return (out, total[rows.long()] * LN2) if return_log_marginal else out

@@ -260,9 +260,9 @@ def of_a_chain(backend, session, data: torch.Tensor, missing: torch.Tensor, targ
                          f"same (or theirs 1), got {data.size(0)}.")
     if marginal:
         miss = host_mask(missing, *data.shape)
-        return session.marginal(data, miss) if session.serves(miss) else None
+        return session.marginal(data, miss)
     miss, tgt = _masks(missing, targets, *data.shape)
-    return session.conditional(data, miss, tgt, return_log_marginal, candidates) if session.serves(miss, tgt) else None
+    return session.conditional(data, miss, tgt, return_log_marginal, candidates)
 
 
 def class_weights(backend, *args, **kwargs):
@@ -497,8 +497,9 @@ def conditional(backend, data: torch.Tensor, missing_mask: Optional[torch.Tensor
         missing_mask = torch.from_numpy(miss | external.free_host)
     miss, tgt = _masks(missing_mask, targets, B, n)                          # on the host: the query's one wait
     if isinstance(external, chain.Session):
-        if external.serves(miss, tgt):
-            return external.conditional(data, miss, tgt, return_log_marginal, candidates)
+        found = external.conditional(data.cpu(), miss, tgt, return_log_marginal, candidates)
+        if found is not None:
+            return found
         external = external.general()
     V = backend.token_classes.token_class.numel()
     width = V if candidates is None else candidates.size(2)

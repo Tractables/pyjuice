@@ -16,7 +16,7 @@ import pyjuice.constraints as jc
 import pyjuice.nodes.distributions as dists
 from pyjuice.constraints.inference.dfa_exact.compiled import layout as layouts
 from pyjuice.constraints.inference.dfa_exact.kernels.c import get_chain_module
-from pyjuice.constraints.inference.dfa_exact.queries import automaton, chain as chains
+from pyjuice.constraints.inference.dfa_exact.queries import automaton, chain as chains, slots
 from pyjuice.nodes import inputs, multiply, summate
 from pyjuice.parameterizations import LowRank, LowRankTerm
 
@@ -141,7 +141,7 @@ def joint(chain, given, dfa, ids, x, missing, of):
     a[:, 0, dfa.initial] = 0.0
     for up, table, t in chain.levels:
         W = chain.weights(up, given, B)
-        c = torch.stack([lse(a[:, :, None, s] + W[of], 1) for s in range(S)], dim = 2)                          # [Q, children, S]
+        c = torch.cat([lse(a[:, :, None, s:s + 32] + W[of][..., None], 1) for s in range(0, S, 32)], dim = 2)   # [Q, children, S]
         if table is None:
             a = c
             continue
@@ -411,7 +411,7 @@ def reached(request):
 @pytest.mark.parametrize("seed", range(12))
 def test_a_wide_automaton(seed, reached, monkeypatch):
     """More states at a position than a block of the device takes: what decoding asks a level a launch, other questions by the
-    layers' passes, in one session, in any order -- the exact answers."""
+    layers' passes (or by sweeps: ``slots_test.py``), in one session, in any order -- the exact answers."""
     g = torch.Generator().manual_seed(seed)
     pick = lambda xs: xs[int(torch.randint(len(xs), (), generator = g))]
     L, B = pick([4, 5, 6]), 3
@@ -428,6 +428,7 @@ def test_a_wide_automaton(seed, reached, monkeypatch):
     if seed % 2:
         x[1, 0] = (x[1, 0] + 1) % V                                                                     # (whatever: maybe of no string)
     passes = []
+    monkeypatch.setattr(slots, "ENABLED", False)
     real = chains.Session.general
     monkeypatch.setattr(chains.Session, "general", lambda session: passes.append(1) or real(session))
     args = dict(sum_external_params = given) | ({} if ids is None else dict(soft_evidence_cat_ids = ids))
