@@ -89,6 +89,15 @@ class Backend(ABC):
         the decoder adds to every query's missing positions."""
         raise NotImplementedError(f"The {self.name} backend does not take per-sample inputs ({', '.join(inputs)}).")
 
+    def begun_inputs(self, inputs: Dict[str, Any]):
+        """:meth:`external_inputs`, whose work on the device is under way: what they are is certain once :meth:`settled_inputs` has returned them. A decoder reads the rest of its call between the two."""
+        return self.external_inputs(inputs)
+
+    def settled_inputs(self, external, inputs: Dict[str, Any], states):
+        """What the queries take for ``external``, which :meth:`begun_inputs` has returned for ``inputs``: this, or another in its place. ``states``: of the automaton, where the rows' strings begin (int64, on the host; None: at its
+        initial one), as the call's query is about to say too."""
+        return external
+
     def decoder(self, cc, **options):
         """A decoding session over ``cc`` (see :meth:`~pyjuice.constraints.ConstrainedCircuit.decoder`): this one
         reuses nothing between queries; a backend that can returns its own

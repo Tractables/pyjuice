@@ -14,7 +14,7 @@ their evidence may differ in any way. The kernels (``kernels/c/chain.cu``) say h
 The columns are those of the PART of the automaton that the session's slots lead to from where its rows' strings begin, however
 large the automaton: a thousand slots a variable have some tens of classes of tokens, and these lead from a state to a few, of
 which those that no string of the slots tells apart count for one. The host finds them, some microseconds a sample
-(``kernels/c/reached.cuh``), before the session's first query, and a sample's queries fit one block of the device each where they
+(``kernels/c/reached.h``), before the session's first query, and a sample's queries fit one block of the device each where they
 are at most :data:`COLUMNS` at every boundary. Where they are MORE, the kernels are told of all of the automaton, up to
 :data:`WIDE` columns (:meth:`Chain.widened`): what stands under the latents is made a level a launch, by many blocks, and only the
 questions decoding asks are theirs: the first token past a decoded prefix, or the prefix's own probability
@@ -179,7 +179,7 @@ class Chain:
 
     def __init__(self, backend, circuit: Sums, mod):
         tr, dfa, self.dev = backend.translation, backend.automaton, backend.device
-        self.translation, self.leaves, self.place, self._plain = weakref.proxy(tr), circuit.leaves[0], circuit.place, None
+        self.translation, self.leaves, self.place, self._plain, self._leaves_known = weakref.proxy(tr), circuit.leaves[0], circuit.place, None, False
         rows = mod.StateRows(*dfa._by_rows())
         self.kernels = mod.Chain(circuit.up, circuit.emit, torch.from_numpy(_level_table(circuit)), circuit.leaves[1], torch.from_numpy(backend.token_classes.host()), rows, backend.token_classes.token_class, tr.num_values)
         self.backend, self.initial, self._circuit, self._widened, self.most_batch = weakref.proxy(backend), np.array([dfa.initial], dtype = np.int64), circuit, None, 0
@@ -201,19 +201,24 @@ class Chain:
     def session(self, inputs: dict) -> Optional["Session"]:
         """The session of a decoder's ``inputs`` (keyword -> value), or None where the kernels cannot read them -- wrong ones
         among them, which the general passes' checks then name."""
+        session = self.begin(inputs)
+        return session if session is not None and session.settle() else None
+
+    def begin(self, inputs: dict) -> Optional["Session"]:
+        """:meth:`session`, before the device has said whether the kernels can go by its tokens: that is :meth:`Session.settle`'s, which comes next. Meanwhile the weights are under way, and there is time for what the host has to do."""
         given, ids = inputs.get("sum_external_params"), inputs.get("soft_evidence_cat_ids")
         if len(inputs) > (given is not None) + (ids is not None) and any(v is not None for k, v in inputs.items() if k not in _READ) or \
                 given is not None and (not isinstance(given, dict) or not given) or \
                 ids is not None and (not torch.is_tensor(ids) or ids.numel() == 0):
             return None
-        rest = _NONE if ids is None else ids, self.leaves.params, self.translation.source.params
+        rest = _NONE if ids is None else ids, self.leaves.params, self.translation.source.params, self._leaves_known                       # (the input nodes are looked at once in a scope that fixes the parameters)
         try:
             made = self.kernels.open_from({} if given is None else given, self.place, *rest)
             if made is NotImplemented:                              # (registered groups among them, or no sums of the chain's)
                 made = self.kernels.open([(self.place[ns], t) for ns, t in self._expanded(given).items()], *rest)
         except (KeyError, TypeError, AttributeError, IndexError, AssertionError, NotImplementedError):   # (not such tensors, or nodes)
             return None
-        return None if made is None else Session(self, made, inputs)                                    # (the device is at its weights already)
+        return None if made is None else Session(self, made, inputs)
 
     def _expanded(self, given: dict) -> dict:
         """With every registered group's tensors as its nodes' slices of them."""
@@ -236,7 +241,7 @@ class Chain:
         return session
 
     def _release_fast_inference_params(self, poison: bool = False):
-        self._plain = None
+        self._plain, self._leaves_known = None, False
 
 
 def _slots(translation) -> Optional[tuple]:
@@ -351,6 +356,16 @@ class Session:
         if self._general is None:
             self._general = backend.general_inputs(self.inputs) if self.inputs else backend.no_inputs()
         return self._general
+
+    def settle(self, states: Optional[np.ndarray] = None) -> bool:
+        """Whether the kernels can go by the session's tokens, which a new one has to be asked first (:meth:`Chain.begin`). If so, the rows' strings begin at ``states`` (:meth:`begin_at`), and what every question from there needs of
+        the automaton and the slots is under way."""
+        self._states, self._begins = self.chain.initial if states is None else states, None
+        good = self._call(self.made.settle, self._states, COLUMNS)
+        if good and not self.chain._leaves_known and is_active():
+            self.chain._leaves_known = True
+            register_layer(self.chain)
+        return good
 
     def begin_at(self, states: Optional[np.ndarray]):
         """The rows' strings begin at these ``states`` of the automaton (int64, one a row, or one for all; None: at its initial one)."""

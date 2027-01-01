@@ -343,13 +343,17 @@ class Decoder:
         if place is not self._place and inputs is None and self._inputs:                                    # (another backend's: it reads the inputs in its own way)
             self._refuse_written(self._seen)
             inputs = self._inputs
-        external = self._external if inputs is None else place.external_inputs(inputs)
+        external = self._external if inputs is None else place.begun_inputs(inputs)                          # (the device is at them while the rest is read)
         told = self._told if data is None and history is None else None if data is None else self._evidence(data, missing_mask, mask_id)
         begins = self._history if history is None else self._read(history, mask_id)
         texts1, samples = 1 if begins is None else begins.states.size, 1 if external is None else external.batch
         B = max(texts1, samples) if told is None else told[0].size(0)
         if texts1 not in (1, B) or told is None and samples not in (1, B):                                  # (inputs of another batch than the evidence's: the query says so)
             raise ValueError(f"`history` has {texts1} rows, " + (f"the evidence {B}" if told is not None else f"the per-sample inputs are of {samples} samples") + ": it must have as many, or one for all.")
+        seen = None if inputs is None else {k: _Noted(v) if k in given and given[k] is not None else self._seen[k] for k, v in inputs.items()}
+        nought = nothing(B, self.cc.n, mask_id) if told is None else None                                    # (nothing is observed)
+        if inputs is not None:
+            external = place.settled_inputs(external, inputs, None if begins is None else begins.states)
         missing = None if told is None else self._free(told[1], external)
         # it is the session's from here on
         if place is not self._place:
@@ -357,14 +361,11 @@ class Decoder:
             self._change_place(place)
         if inputs is not None:
             self._change_inputs(external)
-            self._previous, self._inputs = None, inputs
-            self._seen = {k: _Noted(v) if k in given and given[k] is not None else self._seen[k] for k, v in inputs.items()}
+            self._previous, self._inputs, self._seen = None, inputs, seen
             self._watched = None                                        # (`_note` reads their versions, at the call's end)
         self._read_again = False
         self._told, self._history = told, begins
-        if told is None:                                                # (nothing is observed)
-            return *nothing(B, self.cc.n, mask_id), self._options(options)
-        return told[0], missing, self._options(options)
+        return (*nought, self._options(options)) if told is None else (told[0], missing, self._options(options))
 
     def _options(self, options: dict) -> dict:
         """The options of a query: the call's, the decoder's, and its per-sample inputs."""

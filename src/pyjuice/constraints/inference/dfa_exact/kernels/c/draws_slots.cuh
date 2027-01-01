@@ -174,13 +174,13 @@ template <bool WIDE> struct Walk : Racing<1, 2, 1> {
     }
 };
 // One of the slots of string i's variable t, by what WALK has picked for it; its token. A lane has 32 of the slots as they lie by class, and looks up whether each one's class is the move's (sM: [33] of a warp, a bit a class)
-template <bool TURNED> __device__ __forceinline__ void slot(const DrawArgs& S, int i, int t, int2 got, int lane, unsigned* sM) {
+template <bool TURNED> __device__ __forceinline__ void slot(const DrawArgs& S, int i, int t, int2 got, bool risen, int lane, unsigned* sM) {
     const ChainArgs& A = S.c; const Shape& s = A.s; const long b = i / S.each, list = A.list(b, t), at = A.table(b, t); constexpr int PAIRS = SLOTS / 64;
     const int z = got.x & 255, move = got.x >> 8; const Book m(S.book + list * s.book(), S.told + list * s.told(), s);
     unsigned kr[PAIRS], so[PAIRS];                                       // two slots' numbers a word
 #pragma unroll
     for (int u = 0; u < PAIRS; u++) { const int k = lane + 32 * u; const bool on = 2 * k < s.K; kr[u] = on ? __ldg(reinterpret_cast<const unsigned*>(m.kr) + k) : ~0u; so[u] = on ? __ldg(reinterpret_cast<const unsigned*>(m.so) + k) : 0u; }
-    const int e0 = __ldg(m.mp + move), e1 = __ldg(m.mp + move + 1); const float z1 = __ldg(A.Z + at * 64 + z);
+    const int e0 = __ldg(m.mp + move), e1 = __ldg(m.mp + move + 1); const float z1 = __ldg(A.Z + at * 64 + z), mass = risen ? __ldg(A.T + ((A.sT ? b * A.E : 0) + t * s.moves + move) * 64 + z) : __int_as_float(got.y);
     sM[lane] = 0u; if (lane == 0) sM[32] = 0u;
     __syncwarp();
 #pragma unroll 1
@@ -198,7 +198,7 @@ template <bool TURNED> __device__ __forceinline__ void slot(const DrawArgs& S, i
     for (int u = 0; u < 2 * PAIRS; u++) { const unsigned c = u & 1 ? kr[u >> 1] >> 16 : kr[u >> 1] & 0xffffu; const bool on = c != 0xffffu && sM[min(c, 1024u) >> 5] >> (c & 31u) & 1u; mine |= (unsigned)on << u; }
 #pragma unroll
     for (int u = 0; u < 2 * PAIRS; u++) { const int k = u & 1 ? so[u >> 1] >> 16 : so[u >> 1] & 0xffffu; x[u] = mine >> u & 1u ? __ldg(TURNED ? L + 2 * (lane + 32 * (u >> 1)) + (u & 1) : L + 64l * k) : NEG; }
-    const float all = __int_as_float(got.y) + z1;                        // log2 of what the move's slots weigh together
+    const float all = mass + z1;                        // log2 of what the move's slots weigh together
     const uint4 r = philox4(S.key, (unsigned)i, (unsigned)t << 8 | (unsigned)lane, 0x80000000u); float total = 0.f;
 #pragma unroll
     for (int u = 0; u < 2 * PAIRS; u++) x[u] = total += ex2(x[u] - all);
@@ -219,7 +219,7 @@ template <bool WIDE> __global__ void __launch_bounds__(NT) ch_draw_kernel(const 
     d.as_given();
     keep(d.seen);
 }
-struct SlotArgs { DrawArgs d; int first, many, warps; };                 // the variables from `first` on; warps a CTA
+struct SlotArgs { DrawArgs d; int first, many, warps, risen; };          // the variables from `first` on; warps a CTA; risen: the picks are UP's, of all variables, the moves' masses not with them
 __global__ void __launch_bounds__(NT) ch_turn_kernel(const SlotArgs P) {                                                      // CTA (64 slots, variable, row)
     const DrawArgs& S = P.d; const ChainArgs& A = S.c; const Shape& s = A.s; const int tid = threadIdx.x, t = P.first + blockIdx.y, i0 = 4 * (tid & 15), p0 = 64 * blockIdx.x + 4 * (tid >> 4); const long b = blockIdx.z;
     const u16* const so = S.book + A.list(b, t) * s.book() + 2 + p0; const float* const L = A.L + A.table(b, t) * s.K * 64 + i0; float* const to = S.turned + (((S.apart ? b * s.nv : 0) + t) * 64 + i0) * s.K + p0;
@@ -236,7 +236,7 @@ template <bool TURNED> __global__ void __launch_bounds__(NT, 2) ch_draw_slots_ke
     const DrawArgs& S = P.d; const int n = S.c.s.nv, w = threadIdx.x >> 5; const long k = (long)P.warps * blockIdx.x + w;
     if (k >= (long)S.strings * P.many) return;
     const int i = k / P.many, t = P.first + k % P.many; const int2 got = __ldg(S.picked + (long)i * n + t);
-    if (__ldg(S.x + (long)(i / S.each) * n + t) == -2 && got.x >= 0) slot<TURNED>(S, i, t, got, threadIdx.x & 31, sM[w]);
+    if (got.x >= 0 && (P.risen || __ldg(S.x + (long)(i / S.each) * n + t) == -2)) slot<TURNED>(S, i, t, got, P.risen, threadIdx.x & 31, sM[w]);
 }
 
 }  // namespace

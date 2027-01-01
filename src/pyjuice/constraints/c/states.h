@@ -1,4 +1,4 @@
-// An automaton as the host steps through it: `front.cpp`, to read texts, and the kernels of chains over a sample's slots (inference/dfa_exact/kernels/c/reached.cuh)
+// An automaton as the host steps through it: `front.cpp`, to read texts, and the kernels of chains over a sample's slots (inference/dfa_exact/kernels/c/reached.h)
 #pragma once
 #include <torch/extension.h>
 #include <algorithm>

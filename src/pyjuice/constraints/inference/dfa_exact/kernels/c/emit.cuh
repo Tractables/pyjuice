@@ -59,7 +59,7 @@ __host__ __device__ __forceinline__ constexpr int emit_words() { return 2 * FACT
 __global__ void __launch_bounds__(NE) ch_emit_kernel(const EmitArgs A) {
     extern __shared__ __align__(16) float raw[];
     static_assert(NE == NM);
-    if ((int)blockIdx.x >= A.tiles * A.step) { order_list(A.order, blockIdx.x - A.tiles * A.step, raw); return; }
+    if ((int)blockIdx.x >= A.tiles * A.step) { order_list<NE>(A.order, blockIdx.x - A.tiles * A.step, raw); return; }
     // a thread four nodes, from n0 on, by four slots, from j0 on; the two halves of a warp have neighbouring nodes, so that together they write whole sectors, and each has 64 slots of its nodes: half a tile
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, tile = blockIdx.x % A.tiles, it0 = blockIdx.x / A.tiles, half = w >> 3, n0 = 8 * (w & 7) + 4 * (lane >> 4), j0 = 64 * half + 4 * (lane & 15), c0 = tile * TILE;
     const Sum& s0 = A.s[0]; const int M = s0.M, N = s0.N, R = s0.R[1];   // (one shape for all of its variables)

@@ -194,7 +194,7 @@ def get_chain_module():
         return None
     from pyjuice.utils.cuda_ext import jit_load
     try:
-        _ch_module = jit_load("pyjuice_dfa_exact_chain_cuda", sources = [os.path.join(_THIS_DIR, "chain.cu")],
+        _ch_module = jit_load("pyjuice_dfa_exact_chain_cuda", sources = [os.path.join(_THIS_DIR, name) for name in ("chain.cu", "reached.cpp")], extra_cflags = ["-O3"],
                               extra_cuda_cflags = ["-O3", f"-arch=sm_{cc[0]}{cc[1]}", "-DNDEBUG"], verbose = False)
     except Exception as e:
         warnings.warn(f"pyjuice CUDA kernel 'pyjuice_dfa_exact_chain_cuda' failed to compile ({type(e).__name__}: {e}). "

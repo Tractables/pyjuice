@@ -1,5 +1,5 @@
 """
-The part of an automaton that a session's slots lead to (``kernels/c/reached.cuh``): what the questions of a chain over a sample's slots go by, in place of all of the automaton (:mod:`pyjuice.constraints.inference.dfa_exact.queries.chain`).
+The part of an automaton that a session's slots lead to (``kernels/c/reached.h``): what the questions of a chain over a sample's slots go by, in place of all of the automaton (:mod:`pyjuice.constraints.inference.dfa_exact.queries.chain`).
 As few columns at a boundary as tell the strings of the slots apart, counted here from their definition; the exact answers, whatever is asked in whatever order after whatever text, rows with no string among others; automata that are
 there as a table or as moves alone; automata too large for tables of all their states; and parts that are too large, which leave the questions to the other ways.
 """
@@ -47,8 +47,20 @@ def columns_of(dfa, kinds, states):
     return columns[::-1], [what.get(q) for q in states]
 
 
+@pytest.fixture(params = ["64 at a time", "class by class"])
+def search(request):
+    """How the host goes through the classes of a list."""
+    from pyjuice.constraints.inference.dfa_exact.kernels.c import get_chain_module
+    mod, fast = get_chain_module(), request.param == "64 at a time"
+    was = mod.vectors(fast)
+    if fast and not mod.vectors(True):
+        pytest.skip("the processor has no such vectors")
+    yield request.param
+    mod.vectors(was)
+
+
 @pytest.mark.parametrize("seed", range(40))
-def test_as_few_columns_as_tell_the_strings_apart(seed):
+def test_as_few_columns_as_tell_the_strings_apart(seed, search):
     """Of every sample's slots, or of all rows' together, from a state for all of them or one a row."""
     pick, B = picker(seed), 4
     own, n, K = seed % 2 == 0, pick([1, 2, 5, 9]), pick([4, 12, 40])
@@ -78,8 +90,53 @@ def test_as_few_columns_as_tell_the_strings_apart(seed):
                 assert [first.index(k) for k in first] == [begins.index(k) for k in begins]
 
 
+@pytest.mark.parametrize("seed", range(36))
+def test_either_way_of_the_search(seed):
+    """64 classes at a time or one by one: the same columns, moves and masses, and the bits of every answer; of lists of a class up to more than 64, or none, and of up to thousands of states. From seed 32 on: some 250 of them at a
+    boundary, which are four columns."""
+    from pyjuice.constraints.inference.dfa_exact.kernels.c import get_chain_module
+    mod, pick, B, n = get_chain_module(), picker(70 + seed), 3, 4
+    was = mod.vectors(True)
+    fast = mod.vectors(True)
+    chain = Chain([8] * n, [True] * n, 160, ["prior"] * n, ["rank"] * n, seed = seed)
+    many = seed >= 32
+    C, S = [50, 60, 33, 64][seed - 32] if many else [1, 2, 32, 33, 63, 64, 65, 150][seed % 8], 248 if many else [3, 40, 250, 3000][seed // 8]
+    V = chain.K + 40
+    g = torch.Generator().manual_seed(seed)
+    near = torch.randint(0, pick([1, 3, 9]), (S + 1, C), generator = g)                                 # (to a few states each, or anywhere)
+    delta = torch.where(torch.rand(S + 1, C, generator = g) < 0.9, (torch.arange(S + 1)[:, None] * 7 + near) % S, torch.randint(0, S + 1, (S + 1, C), generator = g))
+    accept = torch.randperm(S, generator = g)[:max(1, S // 2)].tolist()
+    if many:
+        delta[:S], accept = (torch.arange(S)[:, None] * 7 + torch.arange(C)) % S, [s for s in range(S) if s % 4 < 2]
+    delta[S] = S
+    dfa = jc.DFA(V, torch.cat([torch.arange(C), torch.randint(0, C, (V - C,), generator = g)])[torch.randperm(V, generator = g)], delta, 0, accept)
+    ids, given = some_slots(chain, B, V, seed, none = pick([0.0, 0.5]) if not many else 0.0), chain.tensors(B, seed)
+    if seed % 3 == 0:
+        ids[1, 2] = -1                                                                                  # (a list of no token)
+    cc, x, missing = jc.compile(dfa, chain.pc), torch.zeros(B, n, dtype = torch.long), torch.ones(B, n, dtype = torch.bool)
+    out = []
+    for way in (True, False):
+        mod.vectors(way)
+        with opened(cc, precision = "fp32", **told(given, ids)) as d:
+            answers = [d.marginal(history = [[int(v) for v in torch.randint(0, V, (b,), generator = torch.Generator().manual_seed(seed))] for b in range(B)]), d.conditional(x, missing)]
+            made, parts = d._external.made, []
+            if made.is_few(64):
+                masses, rows = (t.cpu() for t in made.weighed()[3:])
+                rows = rows.contiguous().view(torch.int16)
+                for k, row in enumerate(rows):                                                          # (a list's: where its columns' moves begin, these, and what the slots weigh of each; behind them nobody has written)
+                    moves = int(row[made.columns])
+                    parts += [row[:made.columns + 1 + moves], masses[k // n, k % n, :moves]]
+            out.append((made.is_few(64), made.columns, made.part(), parts, answers))
+    mod.vectors(was)
+    (a, b), same = out, lambda x, y: torch.equal(torch.nan_to_num(x, nan = 1e9), torch.nan_to_num(y, nan = 1e9))
+    assert a[:2] == b[:2] and (not a[0] or a[2] == b[2]) and all(same(x, y) for x, y in zip(a[3] + a[4], b[3] + b[4]))
+    assert not many or a[:2] == (True, 4)
+    if not fast:
+        pytest.skip("the processor has no such vectors")
+
+
 @pytest.mark.parametrize("K", [256, 300, 1024])
-def test_every_slot_counts(K):
+def test_every_slot_counts(K, search):
     """One token whose class leads elsewhere than the others', at any place among a sample's slots, or at none: a column more there, and its strings."""
     V, n, places = K + 5, 3, [None] + [p for p in (0, 31, 32, 255, 256, 299, 511, 512, 767, 768, 1023) if p < K]
     kinds = torch.cat([torch.zeros(V // 2, dtype = torch.long), torch.ones(V - V // 2 - 1, dtype = torch.long), torch.tensor([2])])               # (small tokens, large ones, the last one)
@@ -338,12 +395,14 @@ def test_what_is_made_once(monkeypatch):
                 ask()
                 torch.cuda.synchronize()
             names = [e.name for e in p.events()]
-            return tuple(sum(k in name for name in names) for k in ("ch_order", "ch_weights", "ch_masses", "ch_suffix"))
+            return tuple(sum(any(k in name for k in kinds) for name in names) for kinds in (["ch_order", "ch_begin"], ["ch_weights", "ch_begin"], ["ch_masses"], ["ch_suffix", "ch_up"]))
         d.marginal(history = [other], sum_external_params = given, soft_evidence_cat_ids = ids)
         launches(d.marginal)                                                                            # (the profiler's own first ones)
         assert launches(lambda: d.marginal(history = [one], soft_evidence_cat_ids = ids.clone())) == (1, 1, 1, 1)
-        assert launches(lambda: d.sample()) == (0, 0, 0, 1)                                             # (the one level more that strings begin at)
-        assert launches(lambda: (d.sample(), d.marginal(), d.conditional(torch.zeros(B, n, dtype = torch.long), torch.arange(n) > 1, targets = [2]))) == (0, 0, 0, 0)
+        assert launches(lambda: d.sample()) == (0, 0, 0, 1)                                             # (a string a row is drawn as they are summed up: each time)
+        assert launches(lambda: (d.marginal(), d.conditional(torch.zeros(B, n, dtype = torch.long), torch.arange(n) > 1, targets = [2]))) == (0, 0, 0, 0)
+        assert launches(lambda: d.sample(num_samples = 9)) == (0, 0, 0, 1)                              # (several by what the sums leave: once)
+        assert launches(lambda: (d.sample(num_samples = 9), d.marginal())) == (0, 0, 0, 0)
         assert launches(lambda: d.marginal(history = [list(one)])) == (0, 0, 0, 0)
         assert launches(lambda: d.sample(history = [other])) == (0, 0, 1, 1)
 
@@ -406,6 +465,38 @@ def test_along_a_string(seed):
             d.conditional(y, one >= t, targets = [t])
             assert d._external is None or d._external.made.start == (level[t - 1] if t > 1 else -1)
     assert went
+
+
+def test_input_nodes_that_change():
+    """The kernels read a token's weight where its input node, certain of it, is: looked at with a session's first inputs, and again after a ``reset``, which reads the parameters anew; nodes of other tokens are the other ways'."""
+    chain, B, V, n = Chain([8] * 3, [True] * 3, 12, ["prior"] * 3, ["rank"] * 3, seed = 2), 2, 12, 3
+    dfa, x, missing = random_automaton(V, 5, 4, 3, dead = 0.1), torch.zeros(B, n, dtype = torch.long), torch.ones(B, n, dtype = torch.bool)
+    cc, given, other = jc.compile(dfa, chain.pc), chain.tensors(B, 1), chain.tensors(B, 2)
+    leaves, slots_ = cc.backend.chain.leaves.params, torch.arange(V).expand(B, n, V).clone()
+    again = lambda: {ns: tuple(t.clone() for t in ts) for ns, ts in given.items()}                      # (the same values, which a session has not seen)
+    want = lambda ids: truth(chain, given, dfa, ids.to(DEV), x.to(DEV), missing.to(DEV), missing.to(DEV), V)
+    with opened(cc, precision = "fp32", sum_external_params = given) as d:
+        first = d.conditional(x, missing)
+        total, right = want(slots_)
+        assert_conditionals(first, right, total.repeat_interleave(n))
+        d.conditional(x, missing, sum_external_params = other)
+        assert isinstance(d._external, chains.Session)
+        swap = torch.arange(V)
+        swap[:2] = torch.tensor([1, 0])
+        with torch.no_grad():
+            leaves.copy_(leaves.view(V, V)[swap].reshape(leaves.shape))
+        try:
+            d.reset()
+            swapped = d.conditional(x, missing, sum_external_params = again())
+            assert not isinstance(d._external, chains.Session)
+            total, right = want(slots_[..., swap])
+            assert_conditionals(swapped, right, total.repeat_interleave(n))
+            assert not torch.allclose(swapped.exp(), first.exp(), atol = 1e-4)
+        finally:
+            with torch.no_grad():
+                leaves.copy_(leaves.view(V, V)[swap].reshape(leaves.shape))
+        d.reset()
+        assert torch.equal(d.conditional(x, missing, sum_external_params = again()), first) and isinstance(d._external, chains.Session)
 
 
 def test_what_may_not_be_asked_for():

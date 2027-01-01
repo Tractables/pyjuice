@@ -325,9 +325,14 @@ def test_what_a_call_holds():
     chain, B = Chain([64] * 6, [True] * 6, 64, ["prior"] * 6, ["terms"] * 6, seed = 9), 4
     ids, given = some_slots(chain, B, 90, 4), chain.tensors(B, 4)
     with opened(jc.compile(random_automaton(90, 9, 8, 0, dead = 0.2), chain.pc), precision = "fp32", **inputs(given, ids)) as d:
-        d.sample(num_samples = None)
         torch.cuda.synchronize()
+        some = d.sample(num_samples = None)
         held = torch.cuda.memory_allocated()
+        for _ in range(20):
+            some = d.sample(num_samples = None)                                                         # (one a row: these too)
+        assert torch.cuda.memory_allocated() == held
+        out = d.sample(torch.zeros(B, 6, dtype = torch.long), torch.ones(B, 6, dtype = torch.bool), num_samples = 500)                                                                       # (what several are drawn by: once)
+        held = torch.cuda.memory_allocated() - (out.numel() * 8 + 511) // 512 * 512
         for _ in range(20):
             out = d.sample(torch.zeros(B, 6, dtype = torch.long), torch.ones(B, 6, dtype = torch.bool), num_samples = 500)
         assert torch.cuda.memory_allocated() - held == out.numel() * 8 // 512 * 512 + (512 if out.numel() * 8 % 512 else 0)
