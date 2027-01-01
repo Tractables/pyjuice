@@ -124,7 +124,7 @@ class Sums:
         return analyze_structure(translation.pc).kept("chain of latents", device, make)
 
     def __init__(self, levels: list, leaves: tuple, device, mod):
-        self.levels, self.leaves, self.place, first = levels, leaves, {}, {}                 # (first: a set of parameters many sums read: its table once)
+        self.levels, self.leaves, self.place, first = levels, leaves, {}, {}                 # (first: a set of parameters many sums read: its table once; so the columns that the children of their terms share)
         self.up, self.emit = ([self._sum(mod, ns, first, device) for ns in group] for group in ([level.ns for level in levels], [level.table for level in levels if level.table is not None]))
         self.sizes = np.zeros((len(levels), 12), dtype = np.int32)
         for l, level in enumerate(levels):
@@ -145,8 +145,11 @@ class Sums:
         terms, holder = [], par.storage_owner(ns)
         for term in par.terms or (None,):
             shared = term is not None and term.child_columns is not None
-            terms.append((par.rank if term is None else term.rank, ns.num_ch_nodes if term is None else term.width(ns.num_ch_nodes),
-                          term.columns_on(device).to(torch.int32).contiguous() if shared else _NONE))
+            columns = _NONE
+            if shared:
+                columns = term.columns_on(device).to(torch.int32).contiguous()
+                columns = first.setdefault(columns.cpu().numpy().tobytes(), columns)
+            terms.append((par.rank if term is None else term.rank, ns.num_ch_nodes if term is None else term.width(ns.num_ch_nodes), columns))
         self.place[ns] = self.place.setdefault(holder, len(self.place))
         return mod.Sum(*where, terms, par.child_log_prior, ns.num_nodes, ns.num_ch_nodes, self.place[ns])
 

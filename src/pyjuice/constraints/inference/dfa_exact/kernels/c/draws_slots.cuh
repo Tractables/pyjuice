@@ -173,52 +173,41 @@ template <bool WIDE> struct Walk : Racing<1, 2, 1> {
         }
     }
 };
-// One of the slots of string i's variable t, by what WALK has picked for it; its token. sN, sB: [33], [32] of a warp
-template <bool TURNED> __device__ __forceinline__ void slot(const DrawArgs& S, int i, int t, int2 got, int lane, int* sN, int* sB) {
-    const ChainArgs& A = S.c; const Shape& s = A.s; const long b = i / S.each, list = A.list(b, t), at = A.table(b, t);
-    const int z = got.x & 255, move = got.x >> 8; const Book m(S.book + list * s.book(), S.told + list * s.told(), s); const int e0 = __ldg(m.mp + move), e1 = __ldg(m.mp + move + 1);
-    const float all = __int_as_float(got.y) + __ldg(A.Z + at * 64 + z);  // log2 of what the move's slots weigh together
-    const float* const L = TURNED ? S.turned + (((S.apart ? b * s.nv : 0) + t) * 64 + z) * s.K : A.L + at * s.K * 64 + z; float total = 0.f, hurry = 0.f; int mine = -1;
+// One of the slots of string i's variable t, by what WALK has picked for it; its token. A lane has 32 of the slots as they lie by class, and looks up whether each one's class is the move's (sM: [33] of a warp, a bit a class)
+template <bool TURNED> __device__ __forceinline__ void slot(const DrawArgs& S, int i, int t, int2 got, int lane, unsigned* sM) {
+    const ChainArgs& A = S.c; const Shape& s = A.s; const long b = i / S.each, list = A.list(b, t), at = A.table(b, t); constexpr int PAIRS = SLOTS / 64;
+    const int z = got.x & 255, move = got.x >> 8; const Book m(S.book + list * s.book(), S.told + list * s.told(), s);
+    unsigned kr[PAIRS], so[PAIRS];                                       // two slots' numbers a word
+#pragma unroll
+    for (int u = 0; u < PAIRS; u++) { const int k = lane + 32 * u; const bool on = 2 * k < s.K; kr[u] = on ? __ldg(reinterpret_cast<const unsigned*>(m.kr) + k) : ~0u; so[u] = on ? __ldg(reinterpret_cast<const unsigned*>(m.so) + k) : 0u; }
+    const int e0 = __ldg(m.mp + move), e1 = __ldg(m.mp + move + 1); const float z1 = __ldg(A.Z + at * 64 + z);
+    sM[lane] = 0u; if (lane == 0) sM[32] = 0u;
+    __syncwarp();
 #pragma unroll 1
-    for (int from = e0, round = 0; from < e1; from += 32) {              // 32 of its classes: the slots before every one's, and where they begin in the book
-        const bool on = from + lane < e1; const int c = on ? __ldg(m.mc + from + lane) : 0, p0 = __ldg(m.cr + c), p1 = __ldg(m.cr + c + 1); int before = on ? p1 - p0 : 0;
+    for (int from = e0 + lane; from < e1; from += 32 * 4) {
+        int c[4];
 #pragma unroll
-        for (int o = 1; o < 32; o *= 2) { const int y = __shfl_up_sync(FULL, before, o); before += lane >= o ? y : 0; }
-        sN[lane + 1] = before; sB[lane] = p0; if (lane == 0) sN[0] = 0;
-        const int many = __shfl_sync(FULL, before, 31);
-        __syncwarp();
-#pragma unroll 1
-        for (int f = 0; f < many; f += 32 * 8, round++) {
-            int p[8], so[8]; float x[8], sum = 0.f;
+        for (int u = 0; u < 4; u++) c[u] = from + 32 * u < e1 ? __ldg(m.mc + from + 32 * u) : -1;
 #pragma unroll
-            for (int u = 0; u < 8; u++) {
-                const int j = f + lane + 32 * u; int g = 0;
-#pragma unroll
-                for (int h = 16; h; h >>= 1) g += sN[g + h] <= j ? h : 0;                                                    // (whose class's slot number j is)
-                p[u] = j < many ? sB[g] + j - sN[g] : -1; so[u] = TURNED ? max(p[u], 0) : __ldg(m.so + max(p[u], 0));
-            }
-#pragma unroll
-            for (int u = 0; u < 8; u++) x[u] = __ldg(L + (TURNED ? 1l : 64l) * so[u]);
-#pragma unroll
-            for (int u = 0; u < 8; u++) x[u] = p[u] >= 0 ? x[u] : NEG;
-            const uint4 r = philox4(S.key, (unsigned)i, (unsigned)t << 8 | (unsigned)lane, 0x80000000u | (unsigned)round); hurry = hurry_of(r.y);
-#pragma unroll
-            for (int u = 0; u < 8; u++) x[u] = sum += ex2(x[u] - all);
-            total += sum;
-            const float goal = uniform_of(r.x) * total;                  // (the last ones have it with `sum` of all so far)
-            if (goal < sum) {
-                int u = 0;
-#pragma unroll
-                for (int a = 0; a < 7; a++) u += goal >= x[a];
-                mine = p[u];
-            }
-        }
-        __syncwarp();
+        for (int u = 0; u < 4; u++) if (c[u] >= 0) atomicOr(sM + (c[u] >> 5), 1u << (c[u] & 31));
     }
-    const unsigned best = __reduce_max_sync(FULL, (__float_as_uint(hurry * total) & ~31u) | lane);
-    if (best < 32u) return;
-    const int p = __shfl_sync(FULL, mine, best & 31);
-    if (lane == 0) S.out[(long)i * s.nv + t] = __ldg(S.names + (2 * list + 1) * s.K + p);
+    __syncwarp();
+    const float* const L = TURNED ? S.turned + (((S.apart ? b * s.nv : 0) + t) * 64 + z) * s.K : A.L + at * s.K * 64 + z;
+    float x[2 * PAIRS]; unsigned mine = 0u; static_assert(2 * PAIRS == 32);                                                                 // mine: the lane's slots that are the move's, a bit each
+#pragma unroll
+    for (int u = 0; u < 2 * PAIRS; u++) { const unsigned c = u & 1 ? kr[u >> 1] >> 16 : kr[u >> 1] & 0xffffu; const bool on = c != 0xffffu && sM[min(c, 1024u) >> 5] >> (c & 31u) & 1u; mine |= (unsigned)on << u; }
+#pragma unroll
+    for (int u = 0; u < 2 * PAIRS; u++) { const int k = u & 1 ? so[u >> 1] >> 16 : so[u >> 1] & 0xffffu; x[u] = mine >> u & 1u ? __ldg(TURNED ? L + 2 * (lane + 32 * (u >> 1)) + (u & 1) : L + 64l * k) : NEG; }
+    const float all = __int_as_float(got.y) + z1;                        // log2 of what the move's slots weigh together
+    const uint4 r = philox4(S.key, (unsigned)i, (unsigned)t << 8 | (unsigned)lane, 0x80000000u); float total = 0.f;
+#pragma unroll
+    for (int u = 0; u < 2 * PAIRS; u++) x[u] = total += ex2(x[u] - all);
+    const unsigned best = __reduce_max_sync(FULL, (__float_as_uint(hurry_of(r.y) * total) & ~31u) | lane);
+    if (best < 32u || lane != (int)(best & 31u)) return;
+    const float goal = uniform_of(r.x) * total; int u = 0;               // (less than all of it: one of the move's)
+#pragma unroll
+    for (int a = 0; a < 2 * PAIRS - 1; a++) u += goal >= x[a];
+    S.out[(long)i * s.nv + t] = __ldg(S.names + (2 * list + 1) * s.K + 2 * (lane + 32 * (u >> 1)) + (u & 1));
 }
 
 template <bool WIDE> __global__ void __launch_bounds__(NT) ch_draw_kernel(const DrawArgs S) {                               // CTA: a warp a string
@@ -243,11 +232,11 @@ __global__ void __launch_bounds__(NT) ch_turn_kernel(const SlotArgs P) {        
     *reinterpret_cast<float4*>(to + 2l * s.K) = make_float4(x[0].z, x[1].z, x[2].z, x[3].z); *reinterpret_cast<float4*>(to + 3l * s.K) = make_float4(x[0].w, x[1].w, x[2].w, x[3].w);
 }
 template <bool TURNED> __global__ void __launch_bounds__(NT, 2) ch_draw_slots_kernel(const SlotArgs P) {                    // CTA: a warp a (string, variable)
-    __shared__ int sN[NT / 32][33], sB[NT / 32][32];
+    __shared__ unsigned sM[NT / 32][33];
     const DrawArgs& S = P.d; const int n = S.c.s.nv, w = threadIdx.x >> 5; const long k = (long)P.warps * blockIdx.x + w;
     if (k >= (long)S.strings * P.many) return;
     const int i = k / P.many, t = P.first + k % P.many; const int2 got = __ldg(S.picked + (long)i * n + t);
-    if (__ldg(S.x + (long)(i / S.each) * n + t) == -2 && got.x >= 0) slot<TURNED>(S, i, t, got, threadIdx.x & 31, sN[w], sB[w]);
+    if (__ldg(S.x + (long)(i / S.each) * n + t) == -2 && got.x >= 0) slot<TURNED>(S, i, t, got, threadIdx.x & 31, sM[w]);
 }
 
 }  // namespace
