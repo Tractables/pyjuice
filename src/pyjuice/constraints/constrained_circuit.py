@@ -359,8 +359,9 @@ class ConstrainedCircuit:
                 logp_t = decoder.conditional(targets = [t])                            # log p(x_t = v | x_observed, C), under E still
 
         Of ``sum_external_params`` a call names the entries that change, all or some; the same tensors given again, not
-        written to since, change nothing. The gates' and factors' tensors are read when they are given; soft evidence is read
-        where it lies, and a session refuses to go on with one that was written to.
+        written to since, change nothing. Gates, and factors as a rule, are read when they are given. Soft evidence is read
+        where it lies, and so may a batch's factors be by later calls (the weights they make would be most of what a session
+        holds): keep them as they are until others are given. A session refuses to go on with one that was written to.
         Their batch is every query's (row ``b`` reads row ``b``) or 1 (every row reads the same). A token missing at a
         position with soft evidence takes the evidence's weights too: the constraint sees the same per-position
         distribution ``q(v) = p(v) w(v) / Z`` an observed token's value comes from; where a value mask is False, the

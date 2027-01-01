@@ -27,6 +27,7 @@ answers agree to float rounding.
 
 from __future__ import annotations
 
+import random
 import weakref
 from typing import Optional
 
@@ -204,14 +205,14 @@ class Chain:
         session = self.begin(inputs)
         return session if session is not None and session.settle() else None
 
-    def begin(self, inputs: dict) -> Optional["Session"]:
+    def begin(self, inputs: dict, tokens: bool = False, observes: bool = False) -> Optional["Session"]:
         """:meth:`session`, before the device has said whether the kernels can go by its tokens: that is :meth:`Session.settle`'s, which comes next. Meanwhile the weights are under way, and there is time for what the host has to do."""
         given, ids = inputs.get("sum_external_params"), inputs.get("soft_evidence_cat_ids")
         if len(inputs) > (given is not None) + (ids is not None) and any(v is not None for k, v in inputs.items() if k not in _READ) or \
                 given is not None and (not isinstance(given, dict) or not given) or \
                 ids is not None and (not torch.is_tensor(ids) or ids.numel() == 0):
             return None
-        rest = _NONE if ids is None else ids, self.leaves.params, self.translation.source.params, self._leaves_known                       # (the input nodes are looked at once in a scope that fixes the parameters)
+        rest = _NONE if ids is None else ids, self.leaves.params, self.translation.source.params, self._leaves_known, tokens, observes     # (the input nodes are looked at once in a scope that fixes the parameters)
         try:
             made = self.kernels.open_from({} if given is None else given, self.place, *rest)
             if made is NotImplemented:                              # (registered groups among them, or no sums of the chain's)
@@ -313,7 +314,7 @@ class Session:
 
     def __init__(self, chain: Chain, made, inputs: dict):
         self.chain, self.made, self.batch, self.inputs, self._general = chain, made, made.batch, inputs, None
-        self._states = chain.initial                                    # (where the rows' strings begin: `begin_at`)
+        self._states, self._key = chain.initial, None                   # (where the rows' strings begin: `begin_at`; the key of strings that are on their way: `key`)
         self._others = self._begins = None                              # (the questions of the sweeps, once there is one: `_behind`; the columns that the rows' strings begin at, in the tables of all of the automaton)
 
     def serves(self, miss: np.ndarray, targets: Optional[np.ndarray] = None) -> bool:
@@ -357,15 +358,26 @@ class Session:
             self._general = backend.general_inputs(self.inputs) if self.inputs else backend.no_inputs()
         return self._general
 
-    def settle(self, states: Optional[np.ndarray] = None) -> bool:
+    @property
+    def holds_all(self) -> bool:
+        """Whether no later question reads the sums' tensors again: of a batch, those about single tokens do, and drawing strings."""
+        return self.made.holds_all
+
+    def settle(self, states: Optional[np.ndarray] = None, tokens: bool = False, nothing: bool = False, strings: Optional[int] = None) -> bool:
         """Whether the kernels can go by the session's tokens, which a new one has to be asked first (:meth:`Chain.begin`). If so, the rows' strings begin at ``states`` (:meth:`begin_at`), and what every question from there needs of
-        the automaton and the slots is under way."""
+        the automaton and the slots is under way. ``nothing``, ``strings``: as :meth:`~...base.Backend.settled_inputs`': then also what stands under every level, or the strings, by the key that :meth:`key` has for them."""
         self._states, self._begins = self.chain.initial if states is None else states, None
-        good = self._call(self.made.settle, self._states, COLUMNS)
+        self._key = None if strings is None else random.getrandbits(64)
+        good = self._call(self.made.settle, self._states, COLUMNS, tokens, nothing, None if strings is None else (self._key, strings))
         if good and not self.chain._leaves_known and is_active():
             self.chain._leaves_known = True
             register_layer(self.chain)
         return good
+
+    def key(self) -> int:
+        """A draw's key: the one that :meth:`settle` has begun to draw by, once, else another."""
+        key, self._key = self._key, None
+        return random.getrandbits(64) if key is None else key
 
     def begin_at(self, states: Optional[np.ndarray]):
         """The rows' strings begin at these ``states`` of the automaton (int64, one a row, or one for all; None: at its initial one)."""

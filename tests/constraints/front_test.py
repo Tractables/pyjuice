@@ -175,6 +175,36 @@ def test_a_call_that_is_refused_leaves_the_texts(monkeypatch):
         assert got[0] == [[5, 6] + more, [7] + more] and got[2].tolist() == [dense.run([5, 6] + more), dense.run([7] + more)]
 
 
+def test_tensors_that_were_written_to(in_python):
+    """Whether one of many tensors was written to since their versions were noted: by itself, by a view or another tensor of its memory; what has no version to tell it by, and what is no plain tensor."""
+    def made():
+        with torch.inference_mode():
+            untold = torch.zeros(3)
+        one = torch.zeros(4, 2)
+        return {"a": (one, torch.ones(2)), "b": [torch.nn.Parameter(torch.zeros(2)), untold], "c": torch.zeros(5)}, untold
+    writes = {"nothing": lambda x, u: None, "one of a tuple": lambda x, u: x["a"][1].mul_(2), "one of a list": lambda x, u: torch.nn.init.ones_(x["b"][0]), "past torch": lambda x, u: x["b"][0].data.add_(1), "one alone": lambda x, u: x["c"].fill_(1), "by a view": lambda x, u: x["a"][0][1].zero_(),
+              "by another tensor of it": lambda x, u: x["a"][0].detach().add_(1), "a part": lambda x, u: x["c"].__setitem__(slice(1, 3), 2.0), "one that cannot tell": lambda x, u: u.numpy().fill(3)}
+    for name, write in writes.items():
+        x, untold = made()
+        noted = decoder._Noted(x)
+        assert noted.written() is False                                                                 # (not yet noted)
+        noted.note()
+        assert front().unwritten(noted.entries, noted.versions) is True and noted.written() is False and in_python(noted.written) is False, name
+        write(x, untold)
+        wrote = name not in ("nothing", "past torch", "one that cannot tell")
+        assert front().unwritten(noted.entries, noted.versions) is not wrote and noted.written() is wrote and in_python(noted.written) is wrote, name
+    class Mine(torch.Tensor):
+        pass
+    x = torch.zeros(2)
+    for entries, versions in (([x], [0]), ((x,), (0,)), ((x,), [0, 0]), ((x, x), [0]), ((x.as_subclass(Mine),), [0]), ((np.zeros(2),), [None])):
+        assert front().unwritten(entries, versions) is None
+    mine = decoder._Noted((x.as_subclass(Mine), x))                                                     # (these Python tells)
+    mine.note()
+    assert mine.written() is False
+    x.add_(1)
+    assert mine.written() is True
+
+
 def test_without_it(monkeypatch):
     """No compiler, or switched off: Python reads."""
     monkeypatch.setattr(c, "_module", None)

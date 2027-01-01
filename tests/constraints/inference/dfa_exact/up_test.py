@@ -127,12 +127,15 @@ def with_a_class_that_ends(dfa):
     return jc.DFA(dfa.vocab_size + 4, torch.cat([dfa.token_class, torch.full((4,), C)]), torch.cat([dfa.delta, torch.full((Q, 1), Q - 1)], dim = 1), dfa.initial, dfa.accept.nonzero()[:, 0].tolist())
 
 
-def through_what_weighs_little(chain, given, V, gaps, seed, spread = None):
+def through_what_weighs_little(chain, given, V, gaps, seed, spread = None, where = lambda level: True):
     """Half of every level's children weigh ``gaps`` [samples] nats less with any of the first ``V`` tokens than the others do, and all strings go through these, from the root on: every column's numbers are as large as the
-    others', which no string reaches, and the sums that count are far under them. ``spread``: a child up to this part of it more, or less, and no node of any level leads to the others."""
+    others', which no string reaches, and the sums that count are far under them. ``spread``: a child up to this part of it more, or less, and no node of any level leads to the others. ``where``: at which levels."""
     g, above = torch.Generator().manual_seed(seed), None
     of = lambda ns: -3 if ns.parameterization.child_log_prior else -2
-    for up, table, _ in chain.levels:
+    for level, (up, table, _) in enumerate(chain.levels):
+        if not where(level):
+            above = None
+            continue
         H = table.num_nodes
         little = torch.arange(H) < H // 2 if seed % 3 == 0 else torch.arange(H) >= H // 2 if seed % 3 == 1 else torch.randperm(H, generator = g) < H // 2
         A, D = given[table][of(table)], given[table][of(table) + 1]
@@ -157,16 +160,32 @@ def test_sums_that_plain_numbers_lose(seed, gap, way):
     assert total[0] < -0.9 * n * gap
 
 
-@pytest.mark.parametrize("gap", [110.0, 118.0, 127.0, 136.0])
+@pytest.mark.parametrize("spread", [0.06, 0.002])
 @pytest.mark.parametrize("seed", range(6))
-def test_sums_that_lose_some_of_their_terms(seed, gap, way):
-    """The children that all strings go through weigh around 2^-183 of the others, where a number times 2^56 is the last that fp32 has, some more and some less: what is left of a sum without these looks as sound as any."""
-    pick, n, V, B = picker(seed), 4, 16, 2
+def test_sums_that_lose_some_of_their_terms(seed, spread, way):
+    """The children that all strings go through weigh around 2^-183 of the others, where a number times 2^56 is the last that fp32 has -- a little less in one sample, a little more in the next --, and next to alike or not: a sum may
+    lose half of itself, and what is left of it looks as sound as any."""
+    pick, n, V, B = picker(seed), 4, 16, 24
     chain = Chain([64, 16, 64, 32], [True] * n, V + 4, ["prior", "terms", "rank", "prior"], ["terms", "rank", "prior", "terms"], seed = seed, tied = False)
-    dfa, given = with_a_class_that_ends(fan(pick([1, 3, 5, 9]), pick([2, 3, 5]), V)), chain.tensors(B, seed, scale = 0.3)
-    through_what_weighs_little(chain, given, V, torch.tensor([1.0, 0.97], device = DEV) * gap, seed, spread = 0.06)
+    dfa, given = with_a_class_that_ends(fan(pick([1, 3, 5, 9]), pick([2, 3, 5]), V)), chain.tensors(B, seed, scale = 0.1)
+    through_what_weighs_little(chain, given, V, torch.linspace(118.0, 134.0, B, device = DEV), seed, spread = spread)
     with opened(jc.compile(dfa, chain.pc), precision = "fp32", **inputs(given, None)) as d:
         every_question(d, chain, dfa, given, None, V + 4, B)
+
+
+@pytest.mark.parametrize("level", [1, 2, 3])
+@pytest.mark.parametrize("spread", [0.06, 0.002])
+@pytest.mark.parametrize("seed", range(3))
+def test_one_level_that_loses_some_of_its_terms(seed, spread, level, way):
+    """... at one level alone. The sums of the one before it are in no such straits, and would be taken as they are, whatever they were made of. (Many samples, a seventh of a nat from one to the next: few lose some and not all)"""
+    pick, n, V, B = picker(seed), 4, 16, 96
+    chain = Chain([64, 16, 64, 32], [True] * n, V + 4, ["prior", "terms", "rank", "prior"], ["terms", "rank", "prior", "terms"], seed = seed, tied = False)
+    dfa, given = with_a_class_that_ends(fan(pick([1, 3, 5, 9]), pick([2, 3, 5]), V)), chain.tensors(B, seed, scale = 0.1)
+    through_what_weighs_little(chain, given, V, torch.linspace(122.0, 136.0, B, device = DEV), seed, spread = spread, where = lambda l: l == level)
+    x, missing = torch.zeros(B, n, dtype = torch.long, device = DEV), torch.ones(B, n, dtype = torch.bool, device = DEV)
+    total, _ = truth(chain, given, dfa, None, x, missing, torch.zeros_like(missing), V + 4)
+    with opened(jc.compile(dfa, chain.pc), precision = "fp32", **inputs(given, None)) as d:
+        assert_marginals(d.marginal(x, missing), total, n)
 
 
 @pytest.mark.parametrize("gap", [40.0, 100.0, 300.0])

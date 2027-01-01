@@ -89,13 +89,15 @@ class Backend(ABC):
         the decoder adds to every query's missing positions."""
         raise NotImplementedError(f"The {self.name} backend does not take per-sample inputs ({', '.join(inputs)}).")
 
-    def begun_inputs(self, inputs: Dict[str, Any]):
-        """:meth:`external_inputs`, whose work on the device is under way: what they are is certain once :meth:`settled_inputs` has returned them. A decoder reads the rest of its call between the two."""
+    def begun_inputs(self, inputs: Dict[str, Any], tokens: bool = True, observes: bool = True):
+        """:meth:`external_inputs`, whose work on the device is under way: what they are is certain once :meth:`settled_inputs` has returned them. A decoder reads the rest of its call between the two.
+        ``tokens``: whether the call's query is about single tokens' probabilities; ``observes``: whether some may be observed."""
         return self.external_inputs(inputs)
 
-    def settled_inputs(self, external, inputs: Dict[str, Any], states):
+    def settled_inputs(self, external, inputs: Dict[str, Any], states, tokens: bool = True, nothing: bool = False, strings: Optional[int] = None):
         """What the queries take for ``external``, which :meth:`begun_inputs` has returned for ``inputs``: this, or another in its place. ``states``: of the automaton, where the rows' strings begin (int64, on the host; None: at its
-        initial one), as the call's query is about to say too."""
+        initial one), as the call's query is about to say too; ``tokens``: as :meth:`begun_inputs`'s; ``nothing``: whether it observes nothing; ``strings``: what stands for a missing token, if it draws a string of every row, else None.
+        What they ask for first may be begun here."""
         return external
 
     def decoder(self, cc, **options):

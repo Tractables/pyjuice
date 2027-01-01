@@ -57,7 +57,7 @@ class Strings:
 def by_slots(session, data: torch.Tensor, missing: torch.Tensor, wanted: torch.Tensor, each: int, mask_id: int) -> Optional[torch.Tensor]:
     """As :meth:`Strings.draw`, from a chain of low-rank sums over slots (``session``: a :class:`~.chain.Session`)."""
     if session.batch in (1, data.size(0)):
-        out = session.strings(data, missing, wanted, each, random.getrandbits(64), mask_id)
+        out = session.strings(data, missing, wanted, each, session.key(), mask_id)
         if out is not None:
             return out
     if not each or not wanted.any():

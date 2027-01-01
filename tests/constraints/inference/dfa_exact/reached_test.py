@@ -121,7 +121,7 @@ def test_either_way_of_the_search(seed):
             answers = [d.marginal(history = [[int(v) for v in torch.randint(0, V, (b,), generator = torch.Generator().manual_seed(seed))] for b in range(B)]), d.conditional(x, missing)]
             made, parts = d._external.made, []
             if made.is_few(64):
-                masses, rows = (t.cpu() for t in made.weighed()[3:])
+                masses, rows = (t.cpu() for t in made.weighed()[2:])
                 rows = rows.contiguous().view(torch.int16)
                 for k, row in enumerate(rows):                                                          # (a list's: where its columns' moves begin, these, and what the slots weigh of each; behind them nobody has written)
                     moves = int(row[made.columns])
@@ -467,7 +467,8 @@ def test_along_a_string(seed):
     assert went
 
 
-def test_input_nodes_that_change():
+@pytest.mark.parametrize("pair", [(1, 0), (6, 11), (10, 11)])
+def test_input_nodes_that_change(pair):
     """The kernels read a token's weight where its input node, certain of it, is: looked at with a session's first inputs, and again after a ``reset``, which reads the parameters anew; nodes of other tokens are the other ways'."""
     chain, B, V, n = Chain([8] * 3, [True] * 3, 12, ["prior"] * 3, ["rank"] * 3, seed = 2), 2, 12, 3
     dfa, x, missing = random_automaton(V, 5, 4, 3, dead = 0.1), torch.zeros(B, n, dtype = torch.long), torch.ones(B, n, dtype = torch.bool)
@@ -482,7 +483,7 @@ def test_input_nodes_that_change():
         d.conditional(x, missing, sum_external_params = other)
         assert isinstance(d._external, chains.Session)
         swap = torch.arange(V)
-        swap[:2] = torch.tensor([1, 0])
+        swap[list(pair)] = swap[list(pair[::-1])]
         with torch.no_grad():
             leaves.copy_(leaves.view(V, V)[swap].reshape(leaves.shape))
         try:

@@ -1,6 +1,7 @@
 """
-The slots' weights of a batch (``kernels/c/emit.cuh``): made by blocks of the device that go through many samples and variables one after another, and summed by class before anything of the automaton is known -- the answers by them
-against sums over latents and states in float64, whatever the shapes; group by group, or all at once; what they take, and what is left to the kernels for few samples; sums far apart, a NaN, automata of too many columns for one block.
+The slots of a batch (``kernels/c/emit.cuh``): blocks of the device go through many samples and variables one after another and leave what the slots weigh together by class, a tile of them at a time, before anything of the automaton is
+known -- the answers by the masses made of these against sums over latents and states in float64, whatever the shapes; the slots' own weights, which only questions about single tokens have made, at once or later; strings, whose slots are
+drawn by the rows of sums; what the kernels take, and what is left to those for few samples; sums far apart, a NaN, automata of too many columns for one block.
 """
 import random
 
@@ -9,13 +10,13 @@ import torch
 
 import pyjuice.constraints as jc
 from pyjuice.constraints.inference.dfa_exact.kernels.c import get_chain_module
-from pyjuice.constraints.inference.dfa_exact.queries import chain as chains
 from pyjuice.parameterizations import LowRank, LowRankTerm
 
 from . import chain_test
 from .chain_test import DEV, Chain, assert_conditionals, assert_marginals, random_automaton, some_slots, told as all_or_a_part, truth             # noqa: F401 (all_or_a_part: a fixture)
 from .conftest import opened
 from .reached_test import compare
+from .sample_test import as_likely_as
 from .slots_test import told
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason = "the kernels run on a GPU")
@@ -62,7 +63,7 @@ def test_a_batch(seed, all_or_a_part):                                          
     rank, few = pick([4, 8, 20, 32]), (pick([1, 3, 20, 32]), pick([1, 2, 65, 100, 128]))
     terms = pick([[(rank, None)], [few, (rank, None)], [few, (rank, None)], [(rank, None), few]])
     chain, V = a_chain(H, n, K, terms, pick([True, False]), seed, pick(["plain", "prior", "terms"])), K + (6 if own else 0)
-    dfa = random_automaton(V, 150, 40, seed, dead = 0.05) if all_or_a_part == "all of it" and seed % 2 else random_automaton(V, pick([2, 9, 30]), pick([3, 40]), seed, dead = 0.2)
+    dfa = random_automaton(V, 150, 40, seed, dead = 0.05) if all_or_a_part == "all of it" and seed % 2 else random_automaton(V, pick([2, 9, 30]), pick([3, 40, 200]), seed, dead = 0.2)
     ids, given = None if own == 0 else some_slots(chain, B if own == 2 else 1, V, seed), chain.tensors(B, seed)
     with opened(jc.compile(dfa, chain.pc), precision = "fp32", **told(given, ids)) as d:
         for k in range(2):
@@ -76,45 +77,226 @@ def test_a_batch(seed, all_or_a_part):                                          
 
 
 @pytest.mark.parametrize("own", [True, False], ids = ["own", "shared"])
-def test_group_by_group(own, all_or_a_part):                                                            # noqa: F811
-    """As many samples at once as the device's cache holds: the same bits, however many that are."""
+def test_weights_that_come_later(own, all_or_a_part):                                                   # noqa: F811
+    """What single tokens' answers need is made with a session's first question, if that is about some, or by a later one, and not for marginals of nothing observed or for strings: the same bits, and the same strings of a seed,
+    whatever was asked before."""
     B, n, K, V = 5, 3, 260, 300
-    chain, module = a_chain(32, n, K, [(4, 20), (8, None)], True, 1), get_chain_module()
+    chain = a_chain(32, n, K, [(4, 20), (8, None)], True, 1)
     dfa, ids, given, one = random_automaton(V, 12, 30, 2, dead = 0.1), some_slots(chain, B if own else 1, V, 2), chain.tensors(B, 2), torch.arange(n)
-    cc, said = jc.compile(dfa, chain.pc), []
-    kernels = cc.backend.chain.kernels
-    a_sample = 4 * n * ((320 + 8) * 64 + 320 * 9)                                                       # (its weights and its factors)
-    was = module.cache(kernels, 1)
-    for bytes in (1, 2 * a_sample, 3 * a_sample, 1 << 40):
-        module.cache(kernels, bytes)
+    cc, nothing, y = jc.compile(dfa, chain.pc), torch.zeros(B, n, dtype = torch.long), None
+    def strings(d):
+        random.seed(3)
+        return d.sample(nothing, one >= 0)
+    def more(d):
+        random.seed(4)
+        return d.sample(nothing, one >= 0, num_samples = 3)
+    questions = {"strings": strings, "three a row": more, "whole": lambda d: d.marginal(nothing, one >= 0), "first": lambda d: d.conditional(nothing, one >= 0, targets = [0]), "text": lambda d: d.marginal(y, one > 9),
+                 "next": lambda d: d.conditional(y, one > 0, targets = [1]), "between": lambda d: d.conditional(y, one != 1)}
+    singles, said = {"first", "next", "between"}, {}
+    for order in (["strings", "whole", "three a row", "first", "strings", "text", "next", "between", "three a row"], ["first", "text", "whole", "strings", "between", "three a row", "next"], ["text", "three a row", "strings", "next", "whole"],
+                  ["whole", "between", "strings", "first"]):
         with opened(cc, precision = "fp32", **told(given, ids)) as d:
-            random.seed(3)
-            y = d.sample(torch.zeros(B, n, dtype = torch.long), torch.ones(B, n, dtype = torch.bool))
-            assert by_them(d) and (y >= 0).all()
-            said.append((y, d.marginal(y, one > 9), d.conditional(y, one > 0, targets = [1]), d.conditional(y, one != 1)))
-    module.cache(kernels, was)
-    for other in said[1:]:
-        assert all(torch.equal(a, b) for a, b in zip(said[0], other))
+            if y is None:
+                y = strings(d).cpu()
+                assert (y >= 0).all()
+                d.reset()
+            about = False
+            for name in order:
+                got = questions[name](d)
+                about = about or name in singles
+                assert by_them(d) and d._external.holds_all == about and (d._external.made.weighed()[0] is not None) == about, name
+                assert torch.equal(said.setdefault(name, got), got), (name, order)
 
 
-@pytest.mark.parametrize("B, n, K, H", [(6, 4, 1000, 64), (20, 4, 1000, 32), (150, 2, 256, 16), (3, 40, 64, 8)], ids = ["a batch", "several items a block", "many samples", "more variables than a launch takes"])
-def test_the_same_as_for_few_samples(B, n, K, H):
-    """The weights, their sums over all slots, and the answers, as WEIGHTS and MASSES have them, to rounding."""
+@pytest.mark.parametrize("seed", range(6))
+def test_questions_in_any_order(seed, all_or_a_part):                                             # noqa: F811
+    """A session asked about one variable's tokens after another's, the same ones again, several at once, given ones, marginals and strings in between, in any order: the exact values, before the slots' weights
+    are there and after."""
+    g, B, n, K, V = torch.Generator().manual_seed(seed), 5, 6, 200, 230
+    chain = a_chain(16, n, K, [(4, 20), (8, None)], True, seed, ["plain", "terms"][seed % 2])
+    dfa, ids, given = random_automaton(V, 12, 30, seed, dead = 0.05), some_slots(chain, B if seed % 3 else 1, V, seed), chain.tensors(B, seed)
+    cc, one, about = jc.compile(dfa, chain.pc), torch.arange(n), False
+    with opened(cc, precision = "fp32", **told(given, ids)) as d:
+        y, t = d.sample().cpu(), 0
+        assert by_them(d) and (y >= 0).all()
+        for k in range(14):
+            t = [t, min(t + 1, n - 1), int(torch.randint(0, n, (1,), generator = g))][int(torch.randint(0, 3, (1,), generator = g))]                # (the same one, the next one, any)
+            missing, kind = (one >= t).expand(B, n), ("tokens", "tokens", "given ones", "several", "marginal", "strings")[int(torch.randint(0, 6, (1,), generator = g))]
+            if kind == "marginal":
+                got, want = d.marginal(y, missing)[:, 0], truth(chain, given, dfa, ids, y.to(DEV), missing.to(DEV), torch.zeros(B, n, dtype = torch.bool, device = DEV), V)[0]
+                assert_marginals(got, want, n)
+            elif kind == "strings":
+                random.seed(k)
+                got = d.sample(y, missing)
+                assert torch.equal(got[:, :t].cpu(), y[:, :t]) and all(dfa.accepts(x) for x in got.tolist())
+            else:
+                asked = [t] if kind != "several" else sorted({t, n - 1})
+                total, want = truth(chain, given, dfa, ids, y.to(DEV), missing.to(DEV), torch.isin(one, torch.tensor(asked)).expand(B, n).to(DEV), V)
+                if kind == "given ones":
+                    these = torch.randint(0, V, (B, n, 9), generator = g)
+                    want = want.view(B, 1, V).gather(2, these[:, [t]].to(DEV)).view(B, 9)
+                    got = d.conditional(y, missing, targets = asked, candidates = these)
+                else:
+                    got = d.conditional(y, missing, targets = asked)
+                assert_conditionals(got, want, total.repeat_interleave(len(asked)))
+            about = about or kind not in ("marginal", "strings")
+            assert by_them(d) and d._external.holds_all == about, (k, kind, t)
+
+
+def test_strings_from_the_start_after_a_walk(all_or_a_part):                                           # noqa: F811
+    """Strings whose first token is missing and whose second is given, after questions along other texts, of which the last went on from the one before: what is given counts as it does where nothing was asked before."""
+    B, n, K, V = 5, 6, 200, 230
+    chain = a_chain(16, n, K, [(4, 20), (8, None)], True, 9)
+    dfa, ids, given, one = random_automaton(V, 12, 30, 9, dead = 0.05), some_slots(chain, B, V, 9), chain.tensors(B, 9), torch.arange(n)
+    cc, out = jc.compile(dfa, chain.pc), []
+    def strings(d, x, seed):
+        random.seed(seed)
+        return d.sample(x, one != 1).cpu()
+    for asked_before in (True, False):
+        with opened(cc, precision = "fp32", **told(given, ids)) as d:
+            random.seed(1)
+            y, z = d.sample().cpu(), d.sample().cpu()
+            assert by_them(d) and (y[:, 1] != z[:, 1]).any()
+            if asked_before:
+                d.marginal(y, one > 3)
+                d.marginal(y, one > 4)
+                assert d._external.made.start > -1
+            out.append(torch.stack([strings(d, z, seed) for seed in range(4)]))
+            assert all(torch.equal(x[:, 1], z[:, 1]) and all(dfa.accepts(t) for t in x.tolist()) for x in out[-1])
+    assert torch.equal(*out)
+
+
+@pytest.mark.parametrize("start", [1, 1 << 30], ids = ["by rows", "by the weights"])
+@pytest.mark.parametrize("texts", [None, [[3], [1, 2], [], [5], [7]]], ids = ["from the start", "after texts"])
+def test_strings_that_are_begun_early(start, texts):
+    """A call that gives the inputs and draws a string of every row has them drawn before it has read all of itself: those that the same seed gives a later call, and as many random numbers taken."""
+    B, n, K, out = 5, 4, 300, []
+    chain = a_chain(32, n, K, [(4, 20), (8, None)], True, 5)
+    dfa, ids, given = random_automaton(K + 9, 7, 20, 5, dead = 0.1), some_slots(chain, B, K + 9, 5), chain.tensors(B, 5)
+    cc, words, was = jc.compile(dfa, chain.pc), {} if texts is None else dict(history = texts), get_chain_module().emit_from(start)
+    for first in ("sample", "marginal", "conditional", "sample twice") + (("as many",) if texts is None else ()):                    # (as many strings as samples: one under each, where there are no rows yet)
+        with cc.decoder(precision = "fp32") as d:
+            random.seed(9)
+            if first == "sample":
+                y = d.sample(**words, **told(given, ids))
+            elif first == "sample twice":
+                d.sample(**words, **told(given, ids))
+                random.seed(9)
+                y = d.sample()
+            elif first == "as many":
+                y = d.sample(num_samples = B, **words, **told(given, ids))
+            else:
+                getattr(d, first)(**words, **told(given, ids))
+                y = d.sample()
+            out.append((y, random.random()))
+            assert by_them(d) == (start == 1)
+    get_chain_module().emit_from(was)
+    assert all(torch.equal(y, out[0][0]) and u == out[0][1] for y, u in out)
+
+
+def test_tensors_that_are_read_again():
+    """Who writes to the sums' tensors after a marginal is told so by the next question; not after one about single tokens: then the session has all that the others need, and what it says is of what they held."""
+    B, n, K = 5, 3, 200
+    chain, x, missing, one = a_chain(16, n, K, [(4, 9), (8, None)], True, 3), torch.zeros(B, n, dtype = torch.long), torch.ones(B, n, dtype = torch.bool), torch.arange(n)
+    cc, given, said = jc.compile(random_automaton(K, 9, 30, 3, dead = 0.1), chain.pc), chain.tensors(B, 3), []
+    def ask(d):
+        random.seed(5)
+        y = d.sample().cpu()
+        return y, d.marginal(y.clamp(min = 0), one > 1), d.marginal(x, missing), d.conditional(y.clamp(min = 0), one > 0, targets = [1])
+    for write in (False, True):
+        mine = {ns: tuple(t.clone() for t in ts) for ns, ts in given.items()}
+        with opened(cc, precision = "fp32") as d:
+            d.conditional(x, missing, sum_external_params = mine)
+            assert by_them(d) and d._external.holds_all
+            d.marginal(x, missing)
+            if write:
+                for ts in mine.values():
+                    for t in ts:
+                        t.normal_()
+            said.append(ask(d))
+    assert all(torch.equal(a, b) for a, b in zip(*said))
+    for question in (lambda d: d.sample(), lambda d: d.marginal(x, one > 0), lambda d: d.conditional(x, missing), lambda d: d.marginal()):
+        mine = {ns: tuple(t.clone() for t in ts) for ns, ts in given.items()}
+        with opened(cc, precision = "fp32") as d:
+            d.marginal(sum_external_params = mine)
+            assert by_them(d) and not d._external.holds_all
+            question(d)
+        with opened(cc, precision = "fp32") as d:
+            d.marginal(sum_external_params = mine)
+            next(iter(mine.values()))[1].mul_(0.5)
+            with pytest.raises(RuntimeError, match = "written to in place"):
+                question(d)
+            d.marginal(sum_external_params = mine)                                                      # (given again: what they hold now)
+
+
+@pytest.mark.parametrize("K, classes, states", [(100, 30, 6), (300, 4, 3), (700, 60, 9), (1000, 2, 2), (256, 200, 5), (1000, 150, 5)])              # (the last: more rows than a block asks for at once)
+def test_strings_by_rows(K, classes, states):
+    """Slots drawn by the rows of sums -- a tile and a class of it, then one of its slots -- as often as they should be, whatever else of their variable."""
+    n, B, S, V = 2, 2, 2000, K + 9
+    chain = a_chain(16, n, K, [(4, 20), (8, None)], True, K)
+    dfa, ids, given = random_automaton(V, states, classes, K, dead = 0.3), some_slots(chain, B, V, K), chain.tensors(B, K, scale = 1.0)
+    missing = torch.ones(B, n, dtype = torch.bool, device = DEV)
+    _, want = truth(chain, given, dfa, ids, torch.zeros(B, n, dtype = torch.long, device = DEV), missing, missing, V)
+    random.seed(K)
+    many = lambda t: t.repeat_interleave(S, 0)
+    with opened(jc.compile(dfa, chain.pc), precision = "fp32", **told({ns: tuple(many(t) for t in ts) for ns, ts in given.items()}, many(ids))) as d:
+        whole = torch.stack([d.sample() for _ in range(12)], dim = 1).cpu().view(B, 12 * S, n)          # (the states by UP)
+        assert by_them(d) and not d._external.holds_all
+        after = torch.cat([d.sample(x.reshape(B * S, n), torch.arange(n) >= 1).cpu().view(B, S, n) for x in whole.split(S, 1)[:6]], dim = 1)      # (by WALK: the second token after the first)
+        assert not d._external.holds_all                                                                # (no single weights for these, either)
+    assert (whole >= 0).all() and (after >= 0).all()
+    for x in (whole, after):
+        for b in range(B):
+            for t in range(n):
+                as_likely_as(torch.bincount(x[b, :, t], minlength = V).double(), want.view(B, n, V)[b, t].exp().cpu())
+    # the pairs: which tokens may stand together is the automaton's to say
+    first, state = dfa.token_class[whole[..., 0]], dfa.delta[dfa.initial]
+    assert dfa.accept[dfa.delta[state[first], dfa.token_class[whole[..., 1]]]].all()
+
+
+@pytest.mark.parametrize("B, n, K, H, apart", [(6, 4, 1000, 64, 0), (20, 4, 1000, 32, 0), (150, 2, 256, 16, 0), (3, 40, 64, 8, 0), (60, 4, 1000, 32, 1)],
+                         ids = ["a batch", "several items a block", "many samples", "more variables than a launch takes", "every other sample in logs"])
+def test_the_same_as_for_few_samples(B, n, K, H, apart):
+    """The weights, their sums over all slots, the moves' masses and the answers, as of the weights that WEIGHTS makes, to rounding -- of a block's next items, too, once one has been made again in logs."""
     V, module, got, missing = K + 100, get_chain_module(), [], torch.ones(B, n, dtype = torch.bool)
     chain = a_chain(H, n, K, [(32, 65), (32, None)], True, 4)
     dfa, ids, given = random_automaton(V, 9, 60, 4, dead = 0.1), some_slots(chain, B, V, 4), chain.tensors(B, 4, scale = 0.7)
+    if apart:
+        given = {ns: tuple(torch.where((torch.arange(B, device = DEV) % 2 == 1).view(-1, *[1] * (t.dim() - 1)), 6.0 * t, t) for t in ts) for ns, ts in given.items()}
     for start in (1, 1 << 30):
         was = module.emit_from(start)
         with opened(jc.compile(dfa, chain.pc), precision = "fp32", **told(given, ids)) as d:
             rows, whole = d.conditional(torch.zeros(B, n, dtype = torch.long), missing, targets = [0, n - 1], return_log_marginal = True)
-            L, Z, part = (t.clone() for t in d._external.made.weighed()[:3])
-            random.seed(1)
-            got.append((rows, whole, L, Z, torch.logsumexp(part * 0.6931471805599453, 2)))
+            L, Z, T = (t.clone() for t in d._external.made.weighed()[:3])
+            T = [T[0, t, :int(a[d._external.made.columns])] for t, a in enumerate(d._external.made.weighed()[3].contiguous().view(torch.int16)[:n].cpu())] if d._external.made.columns >= 0 else [Z]
+            got.append((rows, whole, L, Z, *T))
             assert by_them(d) == (start == 1)
         module.emit_from(was)
     for a, b in zip(*got):
         fin = torch.isfinite(a)
-        assert torch.equal(torch.isinf(a), torch.isinf(b)) and fin.any() and torch.allclose(a[fin], b[fin], rtol = 3e-6, atol = 4e-5)
+        assert torch.equal(torch.isinf(a), torch.isinf(b)) and fin.any() and torch.allclose(a[fin], b[fin], rtol = 3e-6, atol = 4e-4 if apart else 4e-5)       # (apart: of sums of a thousand)
+
+
+@pytest.mark.parametrize("start", [1, 1 << 30], ids = ["by rows", "by the weights"])
+@pytest.mark.parametrize("B", [2, 120], ids = ["few lists", "more lists than multiprocessors"])
+def test_more_tokens_than_are_looked_at_at_a_time(B, start):
+    """A vocabulary past 2^19 tokens: the answers, and a list that has one of the last ones twice is refused -- checked beside the others' work, or by the block that puts it in order."""
+    V, n, K, g = 600_000, 2, 64, torch.Generator().manual_seed(14)
+    chain, dfa = a_chain(8, n, K, [(4, None)], True, 14), random_automaton(V, 5, 7, 14, dead = 0.1)
+    ids = torch.stack([torch.stack([torch.cat([torch.randperm(V - 1000, generator = g)[:K // 2], V - 1000 + torch.randperm(1000, generator = g)[:K // 2]]) for _ in range(n)]) for _ in range(B)]).to(DEV)
+    given, x, missing = chain.tensors(B, 14), torch.zeros(B, n, dtype = torch.long, device = DEV), torch.ones(B, n, dtype = torch.bool, device = DEV)
+    total, _ = truth(chain, given, dfa, ids, x, missing, torch.zeros_like(missing), V)
+    was, cc = get_chain_module().emit_from(start), jc.compile(dfa, chain.pc)
+    with opened(cc, precision = "fp32", **told(given, ids)) as d:
+        assert_marginals(d.marginal(x, missing), total, n)
+        y = d.sample().cpu()
+        assert by_them(d) == (start == 1) and all(dfa.accepts(s) for s in y.tolist()) and (y >= 524288).any()
+        assert all(bool((ids[b, t].cpu() == y[b, t]).any()) for b in range(B) for t in range(n))
+        ids = ids.clone()
+        ids[B - 1, 1, 3] = ids[B - 1, 1, K - 2]
+        with pytest.raises(ValueError, match = "distinct tokens"):                                      # (so says who reads what these kernels leave)
+            d.marginal(x, missing, **told(given, ids))
+    get_chain_module().emit_from(was)
 
 
 @pytest.mark.parametrize("what", ["these", "rank 6", "rank 36", "129 columns", "two terms with a column a slot", "tables apart", "some without tensors", "off by a number", "fewer samples than from where on", "one for all samples"])
@@ -140,10 +322,10 @@ def test_what_they_take(what):
     get_chain_module().emit_from(was)
 
 
-@pytest.mark.parametrize("scale", [30.0, 80.0])
-def test_sums_that_lie_far_apart(scale, all_or_a_part):                                                  # noqa: F811
-    """Slots, classes and latents hundreds of nats apart: what single precision's exponentials do not hold is summed in logs. (As near as terms of such a size are to each other)"""
-    B, n, K, V, one = 3, 3, 128, 134, torch.arange(3)
+@pytest.mark.parametrize("B, scale", [(3, 30.0), (3, 80.0), (40, 80.0), (40, 400.0)])
+def test_sums_that_lie_far_apart(B, scale, all_or_a_part):                                                  # noqa: F811
+    """Slots, classes and latents hundreds of nats apart: what single precision's exponentials do not hold is summed in logs, an item at the end of a block's or among them. (As near as terms of such a size are to each other)"""
+    n, K, V, one = 3, 200, 206, torch.arange(3)
     chain = a_chain(16, n, K, [(4, 9), (4, None)], True, 8)
     dfa, ids, given = random_automaton(V, 8, 40, 8, dead = 0.2), some_slots(chain, B, V, 8), chain.tensors(B, 8, scale = scale ** 0.5)
     x = torch.zeros(B, n, dtype = torch.long)
@@ -201,8 +383,30 @@ def test_a_session_that_is_reset(all_or_a_part):                                
             d.reset()
 
 
-def test_a_nan_stays_in_its_sample():
-    """What one sample's tensors hold is none of another's business."""
+@pytest.mark.parametrize("at", [0, 1], ids = ["at the start", "behind a missing one"])
+def test_tokens_that_no_slot_has(at, all_or_a_part):                                                     # noqa: F811
+    """A given token that a sample has no slot for, though it has some for others of its class: no string of that sample, whoever looks it up, and the others' as ever."""
+    B, n, K, V = 4, 3, 100, 130
+    chain = a_chain(16, n, K, [(4, 20), (8, None)], True, 10)
+    dfa, ids, given, one = random_automaton(V, 6, 5, 10, dead = 0.0), some_slots(chain, B, V, 10), chain.tensors(B, 10), torch.arange(n)
+    x, missing, here = torch.zeros(B, n, dtype = torch.long), (one != at).expand(B, n), ids[:, at].cpu()
+    for b in range(B):
+        kinds = set(dfa.token_class[here[b][here[b] >= 0]].tolist())
+        x[b, at] = next(v for v in range(V) if int(dfa.token_class[v]) in kinds and bool((here[b] == v).any()) == (b != 2))
+    total, want = truth(chain, given, dfa, ids, x.to(DEV), missing.to(DEV), missing.to(DEV), V)
+    assert torch.isfinite(total).tolist() == [True, True, False, True]
+    with opened(jc.compile(dfa, chain.pc), precision = "fp32", **told(given, ids)) as d:
+        for _ in range(2):                                                                              # (by itself; then among all the slots' weights, which the second question leaves)
+            assert_marginals(d.marginal(x, missing), total, n)
+            y = d.sample(x, missing).cpu()
+            assert torch.equal(y[:, at], x[:, at]) and (y[2, one != at] == -1).all() and all(dfa.accepts(y[b].tolist()) for b in (0, 1, 3))
+            assert_conditionals(d.conditional(x, missing), want, total.repeat_interleave(n - 1))
+        assert by_them(d) and d._external.holds_all
+
+
+@pytest.mark.parametrize("which, at", [(0, (2, 5, 1)), (1, (2, 1, 7))], ids = ["a node's", "a slot's"])
+def test_a_nan_stays_in_its_sample(which, at):
+    """What one sample's tensors hold is none of another's business; nor is it lost in its own, be it of one slot among many."""
     B, n, K = 4, 3, 256
     chain, x, missing = a_chain(32, n, K, [(8, None)], True, 9), torch.zeros(4, 3, dtype = torch.long), torch.ones(4, 3, dtype = torch.bool)
     dfa, given = random_automaton(K, 6, 9, 9, dead = 0.2), chain.tensors(B, 9)
@@ -210,7 +414,7 @@ def test_a_nan_stays_in_its_sample():
         good = d.marginal(x, missing)
         table = next(ns for _, ns, _ in chain.levels if ns is not None)
         given[table] = tuple(t.clone() for t in given[table])
-        given[table][0][2, 5, 1] = float("nan")
+        given[table][which][at] = float("nan")
         got = d.marginal(x, missing, sum_external_params = given)
         assert by_them(d) and torch.isnan(got[2]).all() and torch.equal(got[[0, 1, 3]], good[[0, 1, 3]])
 

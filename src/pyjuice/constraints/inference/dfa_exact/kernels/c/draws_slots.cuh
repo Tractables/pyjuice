@@ -12,6 +12,10 @@
 //
 //   TURN   a CTA 64 slots of a variable: L by state and slot, the slots in the order they are read in. (As it is, 32 bytes come for every 4)
 //
+// And of a batch's slots, whose weights nobody keeps (`emit.cuh`):
+//
+//   ROWS   in place of SLOTS: one of the rows of sums of the move's classes, a class in a tile; then one of its slots, whose weights under the state it makes from the sum's tensors, as EMIT does: a tile's, of the variable's eight
+//
 // Random numbers: by the call's key, the string, the level, the thread.
 #pragma once
 #include "racing.cuh"
@@ -25,7 +29,15 @@ struct DrawArgs {
     const int* x;                                                        // [rows][variables]: a token, -1: missing, -2: to be drawn
     int2* picked; long long* out;                                        // [strings][variables]: {the state | the variable's live move, or set, << 8 (-1: none), log2 of the move's mass there}; the strings
     unsigned long long key; long long mask; int strings, each, warps;    // what stands for a missing token; how many strings a row; warps a CTA
-    float* turned; int apart;                                            // [lists, or tables][64][slots in the book's order]: TURN's, if any; whether a row has its own
+};
+// What SLOTS is told: of `strings` strings, `each` a row, the variables from `first` on, `many`; picked as WALK's, or (risen) UP's, of all variables and without the moves' masses
+struct Picks {
+    Shape s; const float* L; const float* Z; const float* T; const u16* book; const u16* told; const int* names; const int* x; const int2* picked; long long* out;
+    float* turned;                                                       // [lists, or tables][64][slots in the book's order]: TURN's, if any (`apart`: a row has its own)
+    unsigned long long key; int E, sT, own, apart, strings, each, first, many, warps, risen;
+    __device__ __forceinline__ long table(long b, int t) const { return (sT ? b * s.nv : 0) + t; }
+    __device__ __forceinline__ long list(long b, int t) const { return (own ? b * s.nv : 0) + t; }
+    __device__ __forceinline__ float mass(long b, int t, int move, int z) const { return __ldg(T + ((sT ? b * E : 0) + t * s.moves + move) * 64 + z); }
 };
 
 // (One path for every level, whatever it has: a warp alone waits for every branch. What a level does not have is asked for all the same, somewhere it may read, and left out. And what does not depend on the choice before is worked out while
@@ -173,14 +185,8 @@ template <bool WIDE> struct Walk : Racing<1, 2, 1> {
         }
     }
 };
-// One of the slots of string i's variable t, by what WALK has picked for it; its token. A lane has 32 of the slots as they lie by class, and looks up whether each one's class is the move's (sM: [33] of a warp, a bit a class)
-template <bool TURNED> __device__ __forceinline__ void slot(const DrawArgs& S, int i, int t, int2 got, bool risen, int lane, unsigned* sM) {
-    const ChainArgs& A = S.c; const Shape& s = A.s; const long b = i / S.each, list = A.list(b, t), at = A.table(b, t); constexpr int PAIRS = SLOTS / 64;
-    const int z = got.x & 255, move = got.x >> 8; const Book m(S.book + list * s.book(), S.told + list * s.told(), s);
-    unsigned kr[PAIRS], so[PAIRS];                                       // two slots' numbers a word
-#pragma unroll
-    for (int u = 0; u < PAIRS; u++) { const int k = lane + 32 * u; const bool on = 2 * k < s.K; kr[u] = on ? __ldg(reinterpret_cast<const unsigned*>(m.kr) + k) : ~0u; so[u] = on ? __ldg(reinterpret_cast<const unsigned*>(m.so) + k) : 0u; }
-    const int e0 = __ldg(m.mp + move), e1 = __ldg(m.mp + move + 1); const float z1 = __ldg(A.Z + at * 64 + z), mass = risen ? __ldg(A.T + ((A.sT ? b * A.E : 0) + t * s.moves + move) * 64 + z) : __int_as_float(got.y);
+// The classes of a move (sM: [33] of a warp, a bit a class)
+__device__ __forceinline__ void classes_of(const Book& m, int e0, int e1, int lane, unsigned* sM) {
     sM[lane] = 0u; if (lane == 0) sM[32] = 0u;
     __syncwarp();
 #pragma unroll 1
@@ -192,14 +198,25 @@ template <bool TURNED> __device__ __forceinline__ void slot(const DrawArgs& S, i
         for (int u = 0; u < 4; u++) if (c[u] >= 0) atomicOr(sM + (c[u] >> 5), 1u << (c[u] & 31));
     }
     __syncwarp();
-    const float* const L = TURNED ? S.turned + (((S.apart ? b * s.nv : 0) + t) * 64 + z) * s.K : A.L + at * s.K * 64 + z;
+}
+__device__ __forceinline__ bool is_in(const unsigned* sM, unsigned c) { return sM[min(c, 1024u) >> 5] >> (c & 31u) & 1u; }
+// One of the slots of string i's variable t, by what WALK has picked for it; its token. A lane has 32 of the slots as they lie by class, and looks up whether each one's class is the move's
+template <bool TURNED> __device__ __forceinline__ void slot(const Picks& P, int i, int t, int2 got, int lane, unsigned* sM) {
+    const Shape& s = P.s; const long b = i / P.each, list = P.list(b, t), at = P.table(b, t); constexpr int PAIRS = SLOTS / 64;
+    const int z = got.x & 255, move = got.x >> 8; const Book m(P.book + list * s.book(), P.told + list * s.told(), s);
+    unsigned kr[PAIRS], so[PAIRS];                                       // two slots' numbers a word
+#pragma unroll
+    for (int u = 0; u < PAIRS; u++) { const int k = lane + 32 * u; const bool on = 2 * k < s.K; kr[u] = on ? __ldg(reinterpret_cast<const unsigned*>(m.kr) + k) : ~0u; so[u] = on ? __ldg(reinterpret_cast<const unsigned*>(m.so) + k) : 0u; }
+    const int e0 = __ldg(m.mp + move), e1 = __ldg(m.mp + move + 1); const float z1 = __ldg(P.Z + at * 64 + z), mass = P.risen ? P.mass(b, t, move, z) : __int_as_float(got.y);
+    classes_of(m, e0, e1, lane, sM);
+    const float* const L = TURNED ? P.turned + (((P.apart ? b * s.nv : 0) + t) * 64 + z) * s.K : P.L + at * s.K * 64 + z;
     float x[2 * PAIRS]; unsigned mine = 0u; static_assert(2 * PAIRS == 32);                                                                 // mine: the lane's slots that are the move's, a bit each
 #pragma unroll
-    for (int u = 0; u < 2 * PAIRS; u++) { const unsigned c = u & 1 ? kr[u >> 1] >> 16 : kr[u >> 1] & 0xffffu; const bool on = c != 0xffffu && sM[min(c, 1024u) >> 5] >> (c & 31u) & 1u; mine |= (unsigned)on << u; }
+    for (int u = 0; u < 2 * PAIRS; u++) { const unsigned c = u & 1 ? kr[u >> 1] >> 16 : kr[u >> 1] & 0xffffu; const bool on = c != 0xffffu && is_in(sM, c); mine |= (unsigned)on << u; }
 #pragma unroll
     for (int u = 0; u < 2 * PAIRS; u++) { const int k = u & 1 ? so[u >> 1] >> 16 : so[u >> 1] & 0xffffu; x[u] = mine >> u & 1u ? __ldg(TURNED ? L + 2 * (lane + 32 * (u >> 1)) + (u & 1) : L + 64l * k) : NEG; }
     const float all = mass + z1;                        // log2 of what the move's slots weigh together
-    const uint4 r = philox4(S.key, (unsigned)i, (unsigned)t << 8 | (unsigned)lane, 0x80000000u); float total = 0.f;
+    const uint4 r = philox4(P.key, (unsigned)i, (unsigned)t << 8 | (unsigned)lane, 0x80000000u); float total = 0.f;
 #pragma unroll
     for (int u = 0; u < 2 * PAIRS; u++) x[u] = total += ex2(x[u] - all);
     const unsigned best = __reduce_max_sync(FULL, (__float_as_uint(hurry_of(r.y) * total) & ~31u) | lane);
@@ -207,7 +224,7 @@ template <bool TURNED> __device__ __forceinline__ void slot(const DrawArgs& S, i
     const float goal = uniform_of(r.x) * total; int u = 0;               // (less than all of it: one of the move's)
 #pragma unroll
     for (int a = 0; a < 2 * PAIRS - 1; a++) u += goal >= x[a];
-    S.out[(long)i * s.nv + t] = __ldg(S.names + (2 * list + 1) * s.K + 2 * (lane + 32 * (u >> 1)) + (u & 1));
+    P.out[(long)i * s.nv + t] = __ldg(P.names + (2 * list + 1) * s.K + 2 * (lane + 32 * (u >> 1)) + (u & 1));
 }
 
 template <bool WIDE> __global__ void __launch_bounds__(NT) ch_draw_kernel(const DrawArgs S) {                               // CTA: a warp a string
@@ -219,10 +236,9 @@ template <bool WIDE> __global__ void __launch_bounds__(NT) ch_draw_kernel(const 
     d.as_given();
     keep(d.seen);
 }
-struct SlotArgs { DrawArgs d; int first, many, warps, risen; };          // the variables from `first` on; warps a CTA; risen: the picks are UP's, of all variables, the moves' masses not with them
-__global__ void __launch_bounds__(NT) ch_turn_kernel(const SlotArgs P) {                                                      // CTA (64 slots, variable, row)
-    const DrawArgs& S = P.d; const ChainArgs& A = S.c; const Shape& s = A.s; const int tid = threadIdx.x, t = P.first + blockIdx.y, i0 = 4 * (tid & 15), p0 = 64 * blockIdx.x + 4 * (tid >> 4); const long b = blockIdx.z;
-    const u16* const so = S.book + A.list(b, t) * s.book() + 2 + p0; const float* const L = A.L + A.table(b, t) * s.K * 64 + i0; float* const to = S.turned + (((S.apart ? b * s.nv : 0) + t) * 64 + i0) * s.K + p0;
+__global__ void __launch_bounds__(NT) ch_turn_kernel(const Picks P) {                                                         // CTA (64 slots, variable, row)
+    const Shape& s = P.s; const int tid = threadIdx.x, t = P.first + blockIdx.y, i0 = 4 * (tid & 15), p0 = 64 * blockIdx.x + 4 * (tid >> 4); const long b = blockIdx.z;
+    const u16* const so = P.book + P.list(b, t) * s.book() + 2 + p0; const float* const L = P.L + P.table(b, t) * s.K * 64 + i0; float* const to = P.turned + (((P.apart ? b * s.nv : 0) + t) * 64 + i0) * s.K + p0;
     int k[4]; float4 x[4];
 #pragma unroll
     for (int j = 0; j < 4; j++) k[j] = __ldg(so + j);
@@ -231,12 +247,99 @@ __global__ void __launch_bounds__(NT) ch_turn_kernel(const SlotArgs P) {        
     *reinterpret_cast<float4*>(to) = make_float4(x[0].x, x[1].x, x[2].x, x[3].x); *reinterpret_cast<float4*>(to + s.K) = make_float4(x[0].y, x[1].y, x[2].y, x[3].y);
     *reinterpret_cast<float4*>(to + 2l * s.K) = make_float4(x[0].z, x[1].z, x[2].z, x[3].z); *reinterpret_cast<float4*>(to + 3l * s.K) = make_float4(x[0].w, x[1].w, x[2].w, x[3].w);
 }
-template <bool TURNED> __global__ void __launch_bounds__(NT, 2) ch_draw_slots_kernel(const SlotArgs P) {                    // CTA: a warp a (string, variable)
-    __shared__ unsigned sM[NT / 32][33];
-    const DrawArgs& S = P.d; const int n = S.c.s.nv, w = threadIdx.x >> 5; const long k = (long)P.warps * blockIdx.x + w;
-    if (k >= (long)S.strings * P.many) return;
-    const int i = k / P.many, t = P.first + k % P.many; const int2 got = __ldg(S.picked + (long)i * n + t);
-    if (got.x >= 0 && (P.risen || __ldg(S.x + (long)(i / S.each) * n + t) == -2)) slot<TURNED>(S, i, t, got, P.risen, threadIdx.x & 31, sM[w]);
+// what a warp of SLOTS, or ROWS, is at: a string's variable, and what is picked for it. Whether a token is wanted
+__device__ __forceinline__ bool picks(const Picks& P, int& i, int& t, int2& got) {
+    const int n = P.s.nv, w = threadIdx.x >> 5; const long k = (long)P.warps * blockIdx.x + w;
+    if (k >= (long)P.strings * P.many) return false;
+    i = k / P.many; t = P.first + k % P.many; got = __ldg(P.picked + (long)i * n + t);
+    return got.x >= 0 && (P.risen || __ldg(P.x + (long)(i / P.each) * n + t) == -2);
+}
+template <bool TURNED> __global__ void __launch_bounds__(NT, 2) ch_draw_slots_kernel(const Picks P) {                        // CTA: a warp a (string, variable)
+    __shared__ unsigned sM[NT / 32][33]; int i, t; int2 got;
+    if (picks(P, i, t, got)) slot<TURNED>(P, i, t, got, threadIdx.x & 31, sM[threadIdx.x >> 5]);
+}
+
+// ROWS: rows [samples][variables][all][64] as EMIT leaves them; the sums of the variables from `from` on, in the form that it reads them in; ids: the slots' tokens (none: their numbers). Loads one behind the other, each asked
+// for as soon as what it goes by is there: what is picked; what goes by the state, of all rows; the move's classes -- a row --; its tile's slots; their parameters and the first term's factors; the second's
+struct RowPicks { Sum s[MOST_SUMS]; Picks p; const float* theta; const float* rows; const int* ids; int all, from; };
+static_assert(sizeof(RowPicks) <= 4096);
+__global__ void __launch_bounds__(NT, 1) ch_draw_rows_kernel(const RowPicks A) {                                              // CTA: a warp a (string, variable)
+    __shared__ unsigned sM_[NT / 32][33]; unsigned* const sM = sM_[threadIdx.x >> 5]; const Picks& P = A.p; const Shape& s = P.s; const int lane = threadIdx.x & 31; int i, t; int2 got;
+    if (!picks(P, i, t, got)) return;
+    const long b = i / P.each, list = P.list(b, t), at = P.table(b, t), b1 = P.sT ? b : 0; const int z = got.x & 255, move = got.x >> 8; const Book m(P.book + list * s.book(), P.told + list * s.told(), s);
+    const Sum& x = A.s[t - A.from]; const int R0 = x.R[0], R1 = x.R[1], N = x.N; constexpr int AHEAD = 12; const float* const rows = A.rows + at * A.all * 64 + z;
+    float4 a[FACTOR / 4]; int c[AHEAD]; float y[AHEAD], a0[FACTOR];
+#pragma unroll
+    for (int r = 0; r < FACTOR / 4; r++) a[r] = 4 * r < R1 ? __ldg(reinterpret_cast<const float4*>(x.A[1] + b1 * x.sA[1] + (long)z * R1) + r) : all4(0.f);
+    const int e0 = __ldg(m.mp + move), e1 = __ldg(m.mp + move + 1); const float z1 = __ldg(P.Z + at * 64 + z), mass = P.risen ? P.mass(b, t, move, z) : __int_as_float(got.y);
+#pragma unroll
+    for (int u = 0; u < AHEAD; u++) { const int k = lane + 32 * u; c[u] = k < A.all ? __ldg(m.cells + k) : 0xffff; y[u] = k < A.all ? __ldg(rows + 64l * k) : NEG; }
+#pragma unroll
+    for (int r = 0; r < FACTOR; r++) a0[r] = r < R0 ? __ldg(x.A[0] + b1 * x.sA[0] + (long)z * R0 + r) : 0.f;
+    classes_of(m, e0, e1, lane, sM);
+    // one of the lane's rows, as often as it is of all of them
+    const float together = mass + z1; const uint4 r = philox4(P.key, (unsigned)i, (unsigned)t << 8 | (unsigned)lane, 0x80000000u); int cell = -1; float total = 0.f, weight = NEG;
+#pragma unroll 1
+    for (int from = lane, round = 0;;) {
+        float upto[AHEAD], sum = 0.f;
+#pragma unroll
+        for (int u = 0; u < AHEAD; u++) { y[u] = c[u] != 0xffff && is_in(sM, c[u] >> IN_TILES) ? y[u] : NEG; upto[u] = sum += ex2(y[u] - together); }
+        const uint4 q = round ? philox4(P.key, (unsigned)i, (unsigned)t << 8 | (unsigned)lane, 0x80000000u | (unsigned)round) : r; total += sum;
+        if (sum > 0.f && (!round || uniform_of(q.z) * total < sum)) {
+            const float goal = uniform_of(q.x) * sum; cell = c[0]; weight = y[0];
+#pragma unroll
+            for (int k = 1; k < AHEAD; k++) { const bool past = goal >= upto[k - 1]; cell = past ? c[k] : cell; weight = past ? y[k] : weight; }             // (no index that is known at run time alone)
+        }
+        from += 32 * AHEAD; round++; if (from - lane >= A.all) break;    // (more rows are rare)
+#pragma unroll
+        for (int u = 0; u < AHEAD; u++) { const int k = from + 32 * u; c[u] = k < A.all ? __ldg(m.cells + k) : 0xffff; y[u] = k < A.all ? __ldg(rows + 64l * k) : NEG; }
+    }
+    unsigned best = __reduce_max_sync(FULL, (__float_as_uint(hurry_of(r.y) * total) & ~31u) | lane);
+    if (best < 32u) return;
+    cell = __shfl_sync(FULL, cell, best & 31u); weight = __shfl_sync(FULL, weight, best & 31u);
+    // the tile's slots, four a lane, and which of them have the row's class: what they weigh, where the weights are not kept with the bits that EMIT gives them -- a seed's strings are the same, whatever was asked before
+    const int c0 = (cell & (TILES - 1)) * TILE + 4 * lane, kind = cell >> IN_TILES; const bool there = c0 < N; int k[4], token[4]; float l[4];
+#pragma unroll
+    for (int j = 0; j < 4; j++) { const int c = c0 + j; k[j] = c < s.K ? __ldg(m.ks + c) : -1; token[j] = !A.ids ? c : c < s.K ? __ldg(A.ids + list * s.K + c) : -1; }
+    if (P.L) {
+#pragma unroll
+        for (int j = 0; j < 4; j++) l[j] = c0 + j < s.K ? __ldg(P.L + (at * s.K + c0 + j) * 64 + z) : NEG;
+    } else {
+        int g[4], col[4]; float q[4], f[FACTOR][4], w[4] = {0.f, 0.f, 0.f, 0.f};
+        const float4 prior = x.C && there ? __ldg(reinterpret_cast<const float4*>(x.C + b1 * x.sC + c0)) : all4(0.f);
+#pragma unroll
+        for (int j = 0; j < 4; j++) { const int c = c0 + j; g[j] = c < N ? __ldg(x.first + (z >> x.lb) * x.blocks + (c >> x.lc)) : -1; col[j] = R0 && c < N ? __ldg(x.map[0] + c) : 0; }
+#pragma unroll
+        for (int j = 0; j < 4; j++) { const int c = c0 + j; q[j] = g[j] < 0 ? 0.f : __ldg(A.theta + g[j] + ((c & ((1 << x.lc) - 1)) << x.lb) + (z & ((1 << x.lb) - 1))); }
+        {   // the first term: a column a slot, or one for all four
+            const bool one = col[1] == col[0] && col[2] == col[0] && col[3] == col[0]; const float* const from = x.B[0] + b1 * x.sB[0];
+#pragma unroll
+            for (int r = 0; r < FACTOR; r++)
+#pragma unroll
+                for (int j = 0; j < 4; j++) f[r][j] = r < R0 && (!j || !one) ? __ldg(from + (long)r * x.W[0] + col[j]) : 0.f;
+#pragma unroll
+            for (int r = 0; r < FACTOR; r++)
+#pragma unroll
+                for (int j = 0; j < 4; j++) w[j] = fmaf(a0[r], f[r][j], w[j]);
+#pragma unroll
+            for (int j = 1; j < 4; j++) w[j] = one ? w[0] : w[j];
+        }
+        float4 v = make_float4(w[0], w[1], w[2], w[3]), e[FACTOR]; const float4* const B = reinterpret_cast<const float4*>(x.B[1] + b1 * x.sB[1] + c0);
+#pragma unroll
+        for (int r = 0; r < FACTOR; r++) e[r] = r < R1 && there ? __ldg(B + (long)r * (N / 4)) : all4(0.f);
+#pragma unroll
+        for (int r = 0; r < FACTOR; r++) { const float4& y = a[r >> 2]; const float g = (r & 3) == 0 ? y.x : (r & 3) == 1 ? y.y : (r & 3) == 2 ? y.z : y.w; if (r < R1) v = make_float4(fmaf(g, e[r].x, v.x), fmaf(g, e[r].y, v.y), fmaf(g, e[r].z, v.z), fmaf(g, e[r].w, v.w)); }
+        const float u[4] = {v.x, v.y, v.z, v.w}, c[4] = {prior.x, prior.y, prior.z, prior.w};
+#pragma unroll
+        for (int j = 0; j < 4; j++) { const bool tiny = q[j] < 0x1p-126f; const float th = lg(tiny ? q[j] * 0x1p24f : q[j]) - (tiny ? 24.f : 0.f), y = fmaf(u[j] + c[j], LOG2E, th); l[j] = q[j] == 0.f ? NEG : y; }
+    }
+    float upto[4], sum = 0.f;
+#pragma unroll
+    for (int j = 0; j < 4; j++) upto[j] = sum += k[j] == kind && l[j] != NEG ? ex2(l[j] - weight) : 0.f;
+    best = __reduce_max_sync(FULL, (__float_as_uint(hurry_of(r.w) * sum) & ~31u) | lane);
+    if (best < 32u || lane != (int)(best & 31u)) return;
+    const float goal = uniform_of(r.z) * sum;
+    P.out[(long)i * s.nv + t] = goal < upto[0] ? token[0] : goal < upto[1] ? token[1] : goal < upto[2] ? token[2] : token[3];
 }
 
 }  // namespace

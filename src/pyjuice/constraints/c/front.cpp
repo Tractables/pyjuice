@@ -36,6 +36,23 @@ py::object evidence(const py::handle& data, const py::handle& mask, int64_t mask
     return py::make_tuple(out, missing);
 }
 
+// Whether none of the tensors of a tuple (an entry one, or a tuple or a list of them) was written to since `tensor_versions` (`pyjuice.layer.parameterized_sum_layer`) gave their `versions`, a list (None: of one that has none to
+// tell by); none: something among them is no plain tensor, or they are not as many
+py::object unwritten(const py::handle& entries, const py::handle& versions) {
+    if (!PyTuple_CheckExact(entries.ptr()) || !PyList_CheckExact(versions.ptr())) return py::none();
+    const Py_ssize_t all = PyList_GET_SIZE(versions.ptr()); Py_ssize_t k = 0; bool same = true;
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(entries.ptr()); i++) {
+        PyObject* const e = PyTuple_GET_ITEM(entries.ptr(), i); const bool several = PyTuple_CheckExact(e) || PyList_CheckExact(e);
+        for (Py_ssize_t j = 0; j < (several ? PySequence_Fast_GET_SIZE(e) : 1); j++) {
+            PyObject* const x = several ? PySequence_Fast_GET_ITEM(e, j) : e;
+            if (k >= all || !THPVariable_CheckExact(x)) return py::none();
+            PyObject* const was = PyList_GET_ITEM(versions.ptr(), k++); const at::Tensor& t = THPVariable_Unpack(x);
+            if (was != Py_None) same = same && !t.is_inference() && PyLong_AsLong(was) == (long)t.unsafeGetTensorImpl()->version_counter().current_version();
+        }
+    }
+    return k == all ? py::object(py::bool_(same)) : py::object(py::none());
+}
+
 // the evidence of nothing, of B rows
 py::tuple nothing(int64_t B, int64_t n, int64_t mask_id) {
     const at::Tensor out = room({B, n}, at::kLong), missing = room({B, n}, at::kBool);
@@ -122,7 +139,7 @@ struct Reader {
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("evidence", &evidence).def("nothing", &nothing).def("targets", &targets);
+    m.def("evidence", &evidence).def("nothing", &nothing).def("targets", &targets).def("unwritten", &unwritten);
     py::class_<Reader, std::shared_ptr<Reader>>(m, "Reader").def(py::init<std::vector<at::Tensor>, int64_t, int64_t, at::Tensor, int, int, at::Tensor>()).def("read", &Reader::read)
         .def("row", [](Reader& r, int state) {                           // (for tests: a state's row as it is written out, none where nothing is accepted from it; and class by class)
             const int* const x = r.rows.of(state); py::list each; for (int c = 0; c < r.rows.classes; c++) each.append(r.rows.after(state, c));
