@@ -60,8 +60,12 @@ class Reached {
 public:
     int n = 0, W = 0, kinds = 0, moves = 0, pairs = 0;                   // the variables; the most of any list: columns before or after it; classes; moves, a column and one next to it that some class leads to; the classes of all of them
 
-    // The classes among the slots of so many sets' lists: CHECK's bits [lists][words], on the host
-    void look(const unsigned* on, int64_t sets, int variables, int words);
+    // The classes among the slots of the lists of sets of so many `variables`: `listen`, then a list after the other `hear`, which says where its `many` classes go, in order (and two more that are none)
+    void listen(int64_t lists, int variables) { n = variables; kinds = 1; ptr.assign(1, 0); ptr.reserve(lists + 1); }
+    uint16_t* hear(int many) {
+        const size_t told = ptr.back(); if (classes.size() < told + many + 2) classes.resize(2 * (told + many + 512));                       // (more than there are: `ptr` says how many)
+        kinds = many > kinds ? many : kinds; ptr.push_back((int)told + many); return classes.data() + told;
+    }
     // Of every set: the rows' strings begin at `states`, a row's in its set (`own`; or one for all), or all in the only one. Whether no boundary of any has more than `most` columns, of 64
     bool find(Finder& f, const std::vector<int64_t>& states, bool own, int most);
     std::pair<std::vector<int>, std::vector<int>> found() const { return {columns, begins}; }

@@ -11,12 +11,11 @@ first missing variable -- a variable after the other is drawn from its condition
 
 from __future__ import annotations
 
-import random
 from typing import Optional
 
 import torch
 
-from ....draws import as_given
+from ....draws import KEYS, as_given
 from . import prefix
 from .answers import Answers, for_call
 
@@ -37,7 +36,7 @@ class Strings:
         chain = None if be.by_passes else be.prefixes or be.regions
         if chain is None:
             return None
-        key, data = random.getrandbits(64), data.long().contiguous()
+        key, data = KEYS.draw(), data.long().contiguous()
         missing, wanted = missing.contiguous(), wanted.contiguous()
         found = answers.under(external, chain, data.size(0), draws = True)
         if found is None:
@@ -65,7 +64,7 @@ def by_slots(session, data: torch.Tensor, missing: torch.Tensor, wanted: torch.T
     miss = missing.numpy()
     if session.batch not in (1, data.size(0)) or not session.serves(miss):
         return None
-    return session.draw(data, miss, wanted.numpy(), each, random.getrandbits(64), mask_id)
+    return session.draw(data, miss, wanted.numpy(), each, KEYS.draw(), mask_id)
 
 
 def sample(backend, data: torch.Tensor, missing: torch.Tensor, wanted: torch.Tensor, each: int, mask_id: int, precision: str, storage: str) -> Optional[torch.Tensor]:

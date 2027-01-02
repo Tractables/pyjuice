@@ -36,6 +36,31 @@ py::object evidence(const py::handle& data, const py::handle& mask, int64_t mask
     return py::make_tuple(out, missing);
 }
 
+// The versions that tensors had (-1: of one that has none to tell a write by), as `tensor_versions` (`pyjuice.layer.parameterized_sum_layer`) has them in a list: a call may give a hundred
+struct Versions { std::vector<int64_t> of; };
+template <class F> bool each_tensor(const py::handle& entries, F take) {                                                                 // (false: something among them is no plain tensor)
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(entries.ptr()); i++) {
+        PyObject* const e = PyTuple_GET_ITEM(entries.ptr(), i); const bool several = PyTuple_CheckExact(e) || PyList_CheckExact(e);
+        for (Py_ssize_t j = 0, n = several ? PySequence_Fast_GET_SIZE(e) : 1; j < n; j++) {
+            PyObject* const x = several ? PySequence_Fast_GET_ITEM(e, j) : e;
+            if (!THPVariable_CheckExact(x) || !take(THPVariable_Unpack(x))) return false;
+        }
+    }
+    return true;
+}
+int64_t version_of(const at::Tensor& t) { return t.is_inference() ? -1 : (int64_t)t.unsafeGetTensorImpl()->version_counter().current_version(); }
+py::object note(const py::handle& entries) {
+    if (!PyTuple_CheckExact(entries.ptr())) return py::none();
+    Versions v; v.of.reserve(5 * PyTuple_GET_SIZE(entries.ptr()));
+    return each_tensor(entries, [&](const at::Tensor& t) { v.of.push_back(version_of(t)); return true; }) ? py::cast(std::move(v)) : py::object(py::none());
+}
+// Whether none of the tensors of a tuple (an entry one, or a tuple or a list of them) was written to since they had these `versions`; none: something among them is no plain tensor, or they are not as many
+py::object unwritten_since(const py::handle& entries, const Versions& v) {
+    if (!PyTuple_CheckExact(entries.ptr())) return py::none();
+    size_t k = 0; bool same = true;
+    const bool good = each_tensor(entries, [&](const at::Tensor& t) { if (k >= v.of.size()) return false; const int64_t was = v.of[k++]; same = same && (was < 0 || version_of(t) == was); return true; });
+    return good && k == v.of.size() ? py::object(py::bool_(same)) : py::object(py::none());
+}
 // Whether none of the tensors of a tuple (an entry one, or a tuple or a list of them) was written to since `tensor_versions` (`pyjuice.layer.parameterized_sum_layer`) gave their `versions`, a list (None: of one that has none to
 // tell by); none: something among them is no plain tensor, or they are not as many
 py::object unwritten(const py::handle& entries, const py::handle& versions) {
@@ -139,7 +164,8 @@ struct Reader {
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-    m.def("evidence", &evidence).def("nothing", &nothing).def("targets", &targets).def("unwritten", &unwritten);
+    m.def("evidence", &evidence).def("nothing", &nothing).def("targets", &targets).def("unwritten", &unwritten_since).def("unwritten", &unwritten).def("note", &note);
+    py::class_<Versions>(m, "Versions").def("list", [](const Versions& v) { py::list out; for (const int64_t x : v.of) out.append(x < 0 ? py::object(py::none()) : py::object(py::int_(x))); return out; });
     py::class_<Reader, std::shared_ptr<Reader>>(m, "Reader").def(py::init<std::vector<at::Tensor>, int64_t, int64_t, at::Tensor, int, int, at::Tensor>()).def("read", &Reader::read)
         .def("row", [](Reader& r, int state) {                           // (for tests: a state's row as it is written out, none where nothing is accepted from it; and class by class)
             const int* const x = r.rows.of(state); py::list each; for (int c = 0; c < r.rows.classes; c++) each.append(r.rows.after(state, c));

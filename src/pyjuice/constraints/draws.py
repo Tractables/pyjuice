@@ -4,7 +4,7 @@ call asks for (:func:`request`), and strings drawn one variable after the other 
 (:func:`in_turn`), by any backend that has these.
 
 The random numbers follow from Python's ``random``, as those of :func:`pyjuice.queries.sample` do: ``random.seed(s)``
-before a call makes its draws again.
+before a call makes its draws again. A call of kernels goes by one number of it, its key (:data:`KEYS`).
 """
 
 import random
@@ -14,6 +14,31 @@ import torch
 
 #: the most rows of a question of :func:`in_turn`, and numbers of its answer (rows times the vocabulary)
 ROWS, NUMBERS = 1 << 12, 1 << 27
+
+
+class Keys:
+    """
+    The keys that calls draw by, 64 bits each, of Python's ``random``; and the next one before it is drawn (:meth:`next`), for strings that are begun before a call asks for them. A generator of our own foretells it, set to
+    where that one is, which stays there. Anyone may draw from that one meanwhile, or seed it: what was foretold counts once :meth:`draw` has said the same.
+    """
+
+    def __init__(self):
+        self._own, self._next = random.Random(), None                   # (None: to be set again)
+
+    def next(self) -> int:
+        if self._next is None:
+            self._own.setstate(random.getstate())                       # (5 us; once, where nobody else draws)
+            self._next = self._own.getrandbits(64)
+        return self._next
+
+    def draw(self) -> int:
+        key = random.getrandbits(64)
+        if self._next is not None:
+            self._next = self._own.getrandbits(64) if key == self._next else None
+        return key
+
+
+KEYS = Keys()
 
 
 def number_of(num_samples: Optional[int]) -> int:

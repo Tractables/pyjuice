@@ -27,28 +27,6 @@ bool vectors(bool use) { const bool was = allowed && has_vectors(); allowed = us
 // Class by class
 // -------------------------------------------------------------------------------------------------
 
-// (compiled for what the caller is)
-static inline __attribute__((always_inline)) int look_through(const unsigned* on, int64_t lists, int words, std::vector<u16>& classes, std::vector<int>& ptr) {
-    int64_t all = 0; int kinds = 1; ptr.resize(lists + 1); ptr[0] = 0;
-    for (int64_t w = 0; w < lists * words; w++) all += __builtin_popcount(on[w]);
-    classes.resize(all); u16* to = classes.data();
-    for (int64_t k = 0; k < lists; k++, on += words) {
-        for (int w = 0; w < words; w++) for (unsigned x = on[w]; x; x &= x - 1u) *to++ = (u16)(32 * w + __builtin_ctz(x));
-        ptr[k + 1] = (int)(to - classes.data()); kinds = std::max(kinds, ptr[k + 1] - ptr[k]);
-    }
-    return kinds;
-}
-#ifdef VECTORS
-V512 static int look_512(const unsigned* on, int64_t lists, int words, std::vector<u16>& classes, std::vector<int>& ptr) { return look_through(on, lists, words, classes, ptr); }
-#endif
-void Reached::look(const unsigned* on, int64_t sets, int variables, int words) {
-    n = variables;
-#ifdef VECTORS
-    if (has_vectors()) { kinds = look_512(on, sets * n, words, classes, ptr); return; }
-#endif
-    kinds = look_through(on, sets * n, words, classes, ptr);
-}
-
 bool Reached::find(Finder& f, const std::vector<int64_t>& states, bool own, int most) {
     W = moves = pairs = 1; begins.clear(); columns.clear(); at.clear(); step.clear(); next.clear(); bits.clear(); bits_at.clear(); f.begin();
     const bool fast = allowed && has_vectors() && kinds <= 64 && !f.stamps.empty();

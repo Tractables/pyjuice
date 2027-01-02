@@ -290,8 +290,8 @@ class DFAExactBackend(Backend):
         session = None if self.chain is None else self.chain.begin(inputs, tokens, observes)
         return self.general_inputs(inputs) if session is None else session
 
-    def settled_inputs(self, external: ExternalInputs, inputs: Dict[str, Any], states: Optional[np.ndarray], tokens: bool = True, nothing: bool = False, strings: Optional[int] = None) -> ExternalInputs:
-        return self.general_inputs(inputs) if isinstance(external, chains.Session) and not external.settle(states, tokens, nothing, strings) else external
+    def settled_inputs(self, external: ExternalInputs, inputs: Dict[str, Any], states: Optional[np.ndarray], query: Optional[str] = None, evidence = None, nothing: bool = False, args: tuple = ()) -> ExternalInputs:
+        return self.general_inputs(inputs) if isinstance(external, chains.Session) and not external.settle(states, query, evidence, nothing, args) else external
 
     def general_inputs(self, inputs: Dict[str, Any]) -> ExternalInputs:
         """:meth:`external_inputs` as the passes over the circuit's layers read them."""

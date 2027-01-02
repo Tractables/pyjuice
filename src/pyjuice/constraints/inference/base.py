@@ -94,10 +94,10 @@ class Backend(ABC):
         ``tokens``: whether the call's query is about single tokens' probabilities; ``observes``: whether some may be observed."""
         return self.external_inputs(inputs)
 
-    def settled_inputs(self, external, inputs: Dict[str, Any], states, tokens: bool = True, nothing: bool = False, strings: Optional[int] = None):
+    def settled_inputs(self, external, inputs: Dict[str, Any], states, query: Optional[str] = None, evidence = None, nothing: bool = False, args: tuple = ()):
         """What the queries take for ``external``, which :meth:`begun_inputs` has returned for ``inputs``: this, or another in its place. ``states``: of the automaton, where the rows' strings begin (int64, on the host; None: at its
-        initial one), as the call's query is about to say too; ``tokens``: as :meth:`begun_inputs`'s; ``nothing``: whether it observes nothing; ``strings``: what stands for a missing token, if it draws a string of every row, else None.
-        What they ask for first may be begun here."""
+        initial one), as the call's query is about to say too; ``query``: that one, the name of its method among those that a backend's decoder overrides (``"_marginal"``, ..; None: not known), with the ``evidence`` that it is given,
+        ``(data, missing)`` (``nothing``: nothing is observed), and its ``args`` after that. It may be begun here; whatever is wrong with it, it says itself."""
         return external
 
     def decoder(self, cc, **options):

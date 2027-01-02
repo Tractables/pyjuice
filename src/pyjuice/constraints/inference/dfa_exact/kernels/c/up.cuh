@@ -12,6 +12,8 @@
 // Numbers are plain ones, not logs, U and V 2^56 as large (`UP2`), a column's V relative to 2^z, z whole: no exponential, log or largest is on the way from one level to the next. They are made relative to the largest V of the
 // level under them, which is known in time. Sums that may have lost something (under `SAFE`) are made again in logs, and what comes of them (`again`).
 //
+// From the first level on they say what all strings weigh together (`ChainArgs::total`, if it is wanted).
+//
 // And, where whole strings are drawn, one a sample: one warp then goes down the levels, at each the row of its node's weights and what its column weighs under every child (kept on the way up), a race between 64 children. The
 // move there was drawn on the way up, one for every (column, child): the string comes by one of them, so that all of a level's go by the same random numbers.
 #pragma once
@@ -40,9 +42,6 @@ __device__ __forceinline__ Up up(float* raw, const Shape& s, int NL, bool draws,
     u.G = reinterpret_cast<unsigned char*>(u.N + s.nv + 2 + NL);
     return u;
 }
-// 16 bytes on their way to shared memory, past the trackers; until all of a thread's are there, and all else that it has asked for before (hence not behind weights that are not needed yet)
-__device__ __forceinline__ void send16(const float* to, const float* from) { asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"((unsigned)__cvta_generic_to_shared(to)), "l"(from) : "memory"); }
-__device__ __forceinline__ void all_sent() { asm volatile("cp.async.wait_all;" ::: "memory"); }
 // shared loads in the order that they are written in, one behind the other: left to itself the compiler waits for each in turn, to save registers
 __device__ __forceinline__ float4 in_order(const float4* p) {
     float4 x; asm volatile("ld.volatile.shared.v4.f32 {%0, %1, %2, %3}, [%4];" : "=f"(x.x), "=f"(x.y), "=f"(x.z), "=f"(x.w) : "r"((unsigned)__cvta_generic_to_shared(p)) : "memory"); return x;
@@ -51,11 +50,11 @@ __device__ __forceinline__ float4 in_order(const float4* p) {
 // a key that the compiler knows nothing of: what it works out from it ahead of a loop, for all who pass, stays where it is used (by few)
 __device__ __forceinline__ unsigned long long rarely(unsigned long long key) { asm volatile("" : "+l"(key)); return key; }
 
-template <bool DRAWS> __global__ void __launch_bounds__(NM) ch_up_kernel(const UpArgs P) {
-    extern __shared__ __align__(16) float raw[];
+// a sample's, by NM threads
+template <bool DRAWS> __device__ __forceinline__ void up_sample(const UpArgs& P, const long b, float* const raw) {
     const ChainArgs& A = P.c;
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, team = w >> 3, g = w & 7, W = A.s.W, NL = A.NL, nv = A.s.nv, hi = A.hi, lo = A.lo, rowed = A.s.row();
-    const long b = blockIdx.x, mine0 = A.sF ? b * NL : 0;
+    const long mine0 = A.sF ? b * NL : 0;
     const Up s = up(raw, A.s, NL, DRAWS, P.live, P.inside ? P.wide : 0);
     // the weights of a level, of the thread's two nodes by its warp's eight children
     struct Weights { float4 a0, b0, a1, b1; };
@@ -303,12 +302,14 @@ template <bool DRAWS> __global__ void __launch_bounds__(NM) ch_up_kernel(const U
         __syncthreads();
     }
 
+    if (!DRAWS && !A.total) return;
+    __syncthreads();
+    if constexpr (DRAWS) { if (w == 1) { for (int t = lane; t < nv; t += 32) P.out[b * nv + t] = P.mask; } }
+    if (w) return;
+    int q = s.N[nv + 1], i = 0; const float all_strings = q >= 0 ? fresh(A.below + ((mine0 + lo) * W + q) * 64) : NEG;                         // (lo: the first level)
+    if (A.total && !lane) { A.total[b] = all_strings; A.said[b] = all_strings * LN2; }
     if constexpr (DRAWS) {
-        __syncthreads();
-        if (w == 1) { for (int t = lane; t < nv; t += 32) P.out[b * nv + t] = P.mask; }
-        if (w) return;
-        int q = s.N[nv + 1], i = 0;
-        if (!(q >= 0 && fresh(A.below + ((mine0 + lo) * W + max(q, 0)) * 64) > NEG)) { for (int t = lane; t < nv; t += 32) P.picked[b * nv + t] = make_int2(-1, 0); return; }                // (a NaN: no string)
+        if (!(all_strings > NEG)) { for (int t = lane; t < nv; t += 32) P.picked[b * nv + t] = make_int2(-1, 0); return; }                // (a NaN: no string)
         const float* const D = A.D + A.weights(b, 0); const long rows_of = A.weights(0, 1); float* const row = s.V + lane;                        // (the row: in the place of V)
         auto send_row = [&](int l, int i) { if (lane < 16) send16(s.V + 4 * lane, D + l * rows_of + 64 * i + 4 * lane); };
         struct Here { int at, t, lost; float4 r; } h; auto here = [&](int l) { h.at = column_of(l); h.t = s.L[l].var; h.lost = s.F[l]; h.r = s.R[32 * l + lane]; };
@@ -338,5 +339,7 @@ template <bool DRAWS> __global__ void __launch_bounds__(NM) ch_up_kernel(const U
         }
     }
 }
+
+template <bool DRAWS> __global__ void __launch_bounds__(NM) ch_up_kernel(const UpArgs P) { extern __shared__ __align__(16) float raw[]; up_sample<DRAWS>(P, blockIdx.x, raw); }                             // CTA a sample
 
 }  // namespace

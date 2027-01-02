@@ -27,7 +27,6 @@ answers agree to float rounding.
 
 from __future__ import annotations
 
-import random
 import weakref
 from typing import Optional
 
@@ -36,6 +35,7 @@ import torch
 
 from pyjuice.utils.fast_inference import is_active, register_layer
 
+from ....draws import KEYS
 from ....structure import analyze_structure
 from ..external_params.low_rank import is_low_rank
 from . import automaton
@@ -206,7 +206,8 @@ class Chain:
         return session if session is not None and session.settle() else None
 
     def begin(self, inputs: dict, tokens: bool = False, observes: bool = False) -> Optional["Session"]:
-        """:meth:`session`, before the device has said whether the kernels can go by its tokens: that is :meth:`Session.settle`'s, which comes next. Meanwhile the weights are under way, and there is time for what the host has to do."""
+        """:meth:`session`, before the device has said whether the kernels can go by its tokens: that is :meth:`Session.settle`'s, which comes next. Meanwhile the weights are under way, and there is time for what the host has to do.
+        ``tokens``, ``observes``: as :meth:`~...base.Backend.begun_inputs`'s."""
         given, ids = inputs.get("sum_external_params"), inputs.get("soft_evidence_cat_ids")
         if len(inputs) > (given is not None) + (ids is not None) and any(v is not None for k, v in inputs.items() if k not in _READ) or \
                 given is not None and (not isinstance(given, dict) or not given) or \
@@ -308,6 +309,7 @@ class Session:
     A decoder's inputs in the kernels' hands (:meth:`Chain.session`), and the queries under them.
 
     :ivar batch: their batch size: every query's, or 1
+    :ivar after: the texts of a decoder's ``history`` that its rows' strings begin after (None: none), once that is known
     """
 
     free = free_host = None                                         # (as :class:`~..state.ExternalInputs`: they leave none free)
@@ -315,6 +317,7 @@ class Session:
     def __init__(self, chain: Chain, made, inputs: dict):
         self.chain, self.made, self.batch, self.inputs, self._general = chain, made, made.batch, inputs, None
         self._states, self._key = chain.initial, None                   # (where the rows' strings begin: `begin_at`; the key of strings that are on their way: `key`)
+        self._begun, self.after = "", False                             # (what was begun of a call's: `_next`)
         self._others = self._begins = None                              # (the questions of the sweeps, once there is one: `_behind`; the columns that the rows' strings begin at, in the tables of all of the automaton)
 
     def serves(self, miss: np.ndarray, targets: Optional[np.ndarray] = None) -> bool:
@@ -363,21 +366,44 @@ class Session:
         """Whether no later question reads the sums' tensors again: of a batch, those about single tokens do, and drawing strings."""
         return self.made.holds_all
 
-    def settle(self, states: Optional[np.ndarray] = None, tokens: bool = False, nothing: bool = False, strings: Optional[int] = None) -> bool:
+    def settle(self, states: Optional[np.ndarray] = None, query: Optional[str] = None, evidence = None, nothing: bool = False, args: tuple = ()) -> bool:
         """Whether the kernels can go by the session's tokens, which a new one has to be asked first (:meth:`Chain.begin`). If so, the rows' strings begin at ``states`` (:meth:`begin_at`), and what every question from there needs of
-        the automaton and the slots is under way. ``nothing``, ``strings``: as :meth:`~...base.Backend.settled_inputs`': then also what stands under every level, or the strings, by the key that :meth:`key` has for them."""
-        self._states, self._begins = self.chain.initial if states is None else states, None
-        self._key = None if strings is None else random.getrandbits(64)
-        good = self._call(self.made.settle, self._states, COLUMNS, tokens, nothing, None if strings is None else (self._key, strings))
+        the automaton and the slots is under way -- and so is the one that the call is about to ask (``query``, ..: as
+        :meth:`~...base.Backend.settled_inputs`'s), where the slots lead to few of the automaton's columns."""
+        self._states, self._begins, self._key = self.chain.initial if states is None else states, None, None
+        next = self._next(query, evidence, nothing, args)
+        self._begun = next[0]
+        good = self._call(self.made.settle, self._states, COLUMNS, query == "_conditional", *next)
         if good and not self.chain._leaves_known and is_active():
             self.chain._leaves_known = True
             register_layer(self.chain)
         return good
 
+    def _next(self, query: Optional[str], evidence, nothing: bool, args: tuple) -> tuple:
+        """A question that comes next as the kernels' ``settle`` is told of it. Of a marginal of nothing, the backward pass says it; and where strings were drawn after the last one of these, it draws a string of every row as well, by the
+        key that Python's ``random`` has next."""
+        if query is not None and self.batch in (1, evidence[0].size(0)):
+            data, missing = evidence
+            if query == "_marginal":
+                return ("total", data, missing, None, None, True, KEYS.next(), 0) if nothing else ("ask", data, missing, None, None, False, 0, 0)
+            if query == "_conditional":
+                return "ask", data, missing, missing if args[0] is None else args[0], args[2], nothing, 0, 0
+            if query == "_sample" and args[0] is None and args[1] == 1:
+                self._key = KEYS.draw()
+                return "strings", data, missing, None, None, nothing, self._key, args[2]
+        return "", _NONE, _NONE, None, None, False, 0, 0
+
+    def begun(self, whole: bool = False):
+        """The answer to what the call that gave the inputs asks, as its query returns it, where :meth:`settle` has begun it; else None. ``whole``: a conditional's log marginals too."""
+        out = self.made.begun_answer(self._begun, whole) if self._begun else None
+        if out is not None and self._begun == "strings":
+            self._key = None
+        return out
+
     def key(self) -> int:
         """A draw's key: the one that :meth:`settle` has begun to draw by, once, else another."""
         key, self._key = self._key, None
-        return random.getrandbits(64) if key is None else key
+        return KEYS.draw() if key is None else key
 
     def begin_at(self, states: Optional[np.ndarray]):
         """The rows' strings begin at these ``states`` of the automaton (int64, one a row, or one for all; None: at its initial one)."""

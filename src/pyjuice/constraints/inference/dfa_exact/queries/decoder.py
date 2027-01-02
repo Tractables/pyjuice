@@ -238,6 +238,43 @@ class DFAExactDecoder(Decoder):
         else:
             self._answers.others()
 
+    # What a chain's session (:class:`.chain.Session`) is asked again and again, under inputs that it has, by as few steps as may be: a question of its takes some 10 us
+
+    def _at_hand(self, data, options: dict) -> Optional[chain.Session]:
+        """The decoder's inputs, a chain's session, if its rows' strings begin after the decoder's ``history``, and a query's ``options`` are good; else None: the query's own way, which says what is wrong."""
+        session = self._external
+        if session.after is not self._history or session.batch not in (1, data.size(0)) or len(options) != 1 + ("precision" in options) + ("storage" in options):
+            return None
+        try:
+            check(self._place, data, options.get("precision", "fp32"), options.get("storage", "auto"))
+        except (ValueError, NotImplementedError):
+            return None
+        return session
+
+    def _begun(self, query, data, args, options):
+        if not isinstance(self._external, chain.Session):
+            return None
+        self._external.after = self._history                            # (it has just been settled)
+        session = self._at_hand(data, options)
+        out = None if session is None else session.begun(query == "_conditional" and bool(args[1]))
+        self._passes = self._passes and out is None
+        return out
+
+    def _ask(self, query: str, data: torch.Tensor, missing: torch.Tensor, *args, **options):
+        session = self._at_hand(data, options) if isinstance(self._external, chain.Session) else None
+        if session is not None:
+            if query == "_sample":
+                targets, each, mask_id = args
+                out = by_slots(session, data, missing, missing if targets is None else missing & targets.cpu(), each, mask_id)
+            else:
+                targets, whole, candidates = args or (None, False, None)
+                found = session.ask(data, missing, None if query == "_marginal" else missing if targets is None else targets, candidates, whole)
+                out = None if found is None else found[0] if query == "_marginal" else found[::-1] if whole else found[1]
+            if out is not None:
+                self._passes = False
+                return out
+        return super()._ask(query, data, missing, *args, **options)
+
     def _note(self):
         super()._note()
         if self._leaving is not None:
@@ -283,6 +320,7 @@ class DFAExactDecoder(Decoder):
         chained = external if isinstance(external, chain.Session) else None if external is not None or be.chain is None else be.chain.plain()
         if chained is not None:
             chained.begin_at(states)
+            chained.after = self._history
         elif not be.layout.anywhere:
             return None
         else:
@@ -337,6 +375,7 @@ class DFAExactDecoder(Decoder):
         if not isinstance(external, chain.Session):
             return None
         external.begin_at(None)                                         # (after no text)
+        external.after = None
         return external
 
     def _for_the_layers(self, session):

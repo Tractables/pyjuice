@@ -20,12 +20,15 @@ from numba import njit
 from .c import front
 
 
+_HERE = contextlib.nullcontext()
+
+
 def current_device(device):
     """A query's context on ``device``: Triton launches kernels on the CURRENT device, whatever device their tensors
     are on, and :meth:`TensorCircuit.to` does not change it -- a kernel launched there faults on the tensors of another
     GPU ("an illegal memory access", at a later launch, as the launches are asynchronous)."""
-    if device.type != "cuda":
-        return contextlib.nullcontext()
+    if device.type != "cuda" or device.index is not None and torch.cuda.current_device() == device.index:                    # (it is the current one already)
+        return _HERE
     return torch.cuda.device(device if device.index is None else device.index)          # (a number: nothing to look up)
 
 
@@ -138,8 +141,8 @@ def candidate_tensor(candidates, B: int, n: int) -> Optional[torch.Tensor]:
     (every target of sample ``b``) expanded as views, ``[B, n, k]`` (per sample and position) as given. Ids outside
     the vocabulary (-1) pad.
     """
-    if candidates is None:
-        return None
+    if candidates is None or type(candidates) is torch.Tensor and candidates.dtype in (torch.int32, torch.int64) and candidates.dim() == 3 and candidates.size(0) == B and candidates.size(1) == n:
+        return candidates                                               # (as it is to be, as a rule)
     c = torch.as_tensor(candidates)
     if c.dtype == torch.bool or c.is_floating_point() or c.is_complex():
         raise TypeError(f"`candidates` must be integer token ids, got {c.dtype}.")

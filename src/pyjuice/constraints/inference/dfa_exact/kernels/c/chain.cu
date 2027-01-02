@@ -22,6 +22,9 @@
 //   PREFIX   a CTA a sample, from the root down: the outsides of a level's children under the evidence above it, of the columns that
 //            some string reaches (along a decoded prefix: one), kept at the levels asked for; and log2 p(evidence, constraint)
 //   SCORES   a CTA 64 slots of a target: sum_z outside(z, q) W(z, slot) below(z, next(q, the slot's class)) / p(..)
+//   QUESTION UP, PREFIX and SCORES of a question of few samples in one launch, whose blocks wait for one another (`question.cuh`)
+//
+// The call that gives a session its tensors says what it is about to ask, and the host begins on that as soon as it can (`Session::expect`, ..): while the call comes to it, the device is at it.
 //
 // What they are told of the automaton is the part that a sample's slots lead to from the state its strings begin at, which the host finds in
 // some microseconds a sample (`reached.h`): a variable's LIVE MOVES, each a (column, next column) that some slot's class leads along, with
@@ -197,14 +200,41 @@ struct Book {
 constexpr int TILE = 128, TILES = SLOTS / TILE, IN_TILES = 3, HEAD = 8, SHEET = HEAD + 2 * TILE + TILE / 2;                                  // (of 16 bits)
 constexpr int RANGE = 1 << 19;           // tokens CHECK looks at at a time, a bit each
 __host__ __device__ __forceinline__ int check_quads(int V) { return ((V < RANGE ? V : RANGE) + 127) / 128; }
+// 16 bytes, or 4, on their way to shared memory, past the trackers; until all of a thread's are there, and all else that it has asked for before (hence not behind weights that are not needed yet)
+__device__ __forceinline__ void send16(const float* to, const float* from) { asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"((unsigned)__cvta_generic_to_shared(to)), "l"(from) : "memory"); }
+__device__ __forceinline__ void send4(const int* to, const int* from) { asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" :: "r"((unsigned)__cvta_generic_to_shared(to)), "l"(from) : "memory"); }
+__device__ __forceinline__ void all_sent() { asm volatile("cp.async.wait_all;" ::: "memory"); }
+// What blocks of one launch wait for (`question.cuh`): a word in the device's memory, which holds `turn` once others have written what it stands for (none: that was there before the launch). That is then read past what a cache may hold
+struct After { const int* word; int turn; };
+__device__ __forceinline__ void wait(const After& x) { if (x.word) { while (*const_cast<const volatile int*>(x.word) != x.turn) {} __threadfence(); } }
+template <bool HERE, class T> __device__ __forceinline__ T got(const T* p) { if constexpr (HERE) return *p; else return __ldg(p); }
+// .. or for what the words themselves say, 32 bits beside the turn: then nobody needs a fence, nor to read anything behind it. A lane's three: what PREFIX has for the scores of a sample's one target, its outsides at two latents and the total
+struct Note { float2 first; float total; };
+__device__ __forceinline__ void leave(long long* at, int lane, const Note& x, int turn) {
+    const auto word = [&](int k, float v) { *const_cast<volatile long long*>(at + 32 * k + lane) = (long long)(unsigned)__float_as_int(v) | (long long)turn << 32; }; word(0, x.first.x); word(1, x.first.y); word(2, x.total);
+}
+__device__ __forceinline__ Note find_note(const long long* at, int lane, int turn) {
+    long long x, y, z; const volatile long long* const p = at + lane;
+    do { x = p[0]; y = p[32]; z = p[64]; } while ((int)(x >> 32) != turn || (int)(y >> 32) != turn || (int)(z >> 32) != turn);
+    return {two(__int_as_float((int)x), __int_as_float((int)y)), __int_as_float((int)z)};
+}
+constexpr int NOTE = 2 * 96;             // words of 32 bits, a sample's
+
 // The lanes of a warp that have the same number as one's own; whether it is the first of them, and how many there are before it. (Of a word that only this warp writes to, or else by one lane for all of them: 32 that come to the
 // same word with an atomic each take turns)
 struct Alike { unsigned all; bool first; int before; };
 __device__ __forceinline__ Alike alike(int x, int lane) { const unsigned m = __match_any_sync(FULL, x), b = m & ((1u << lane) - 1u); return {m, !b, __popc(b)}; }
 
-// bad, and kinds [lists][C / 32], the classes among every list's slots, a bit each: on the host, as is done [lists + nodes, NODES input nodes each, of `leaves` in all]: 1 once the device has written what an item has to say, which the host need not wait for its launch for
-// (without an event, which is there once the launch is). rows [lists]: how many rows EMIT leaves of a list, one a class (or none) and tile (none: nobody asks; K of more classes than there is room to count them by)
-struct CheckArgs { const int* ids; const float* probs; const int* leaf; const int* token_class; int* bad; unsigned* kinds; int* done; int* rows; int K, V, N, lists, C, nodes, leaves; };
+// What CHECK has to say to the host, in words of 64 bits. The last 16 of each are the turn that it is of (`Said`: another one at every launch), so the host sees of every word by itself that it is there: a flag that says it of others
+// needs a fence before it and one behind, as far as the host's memory, which take 5 us, however small the launch (RTX PRO 6000). By list: how many classes its slots have | how many rows EMIT leaves of it, one a class (or none) and tile,
+// << 16 (`counts`: else 0; K of more classes than there is room to count them by) | BAD: a token comes twice, or is none of the vocabulary; then the classes, in order, three a word. By NODES input nodes, of `leaves` in all, a word: BAD:
+// one of them is not certain of its own number
+constexpr int A_WORD = 48; constexpr unsigned long long BAD = 1ull << 32, WORD = (1ull << A_WORD) - 1ull;
+__host__ __device__ __forceinline__ int list_words(int C) { return 1 + ((C < SLOTS ? C : SLOTS) + 2) / 3; }                              // (the most of a list)
+// where a list's k-th word is: the first 16 of all lists one list after another, as many as most have, and behind them the others. (What the device has written is in no cache of the host's: 100 ns a line, one after the other. So these lie close together,
+// and the host asks for the ones of the next lists ahead)
+__host__ __device__ __forceinline__ long list_word(int C, long lists, long list, int k) { const int all = list_words(C), near = all < 16 ? all : 16; return k < near ? list * near + k : lists * near + list * (all - near) + k - near; }
+struct CheckArgs { const int* ids; const float* probs; const int* leaf; const int* token_class; unsigned long long* said; unsigned long long turn; int counts, K, V, N, lists, C, nodes, leaves; };
 constexpr int NODES = 8;                 // as many input nodes a block: beside others' blocks there is room for few at a time
 // Every slot's token (-1: none) and class, N threads; whether some token is past the vocabulary, or comes twice (`bits`: of check_quads(V) quads)
 template <int EACH> struct Slots1 { int v[EACH], c[EACH]; };
@@ -252,8 +282,23 @@ template <int N, class Sync> __device__ __forceinline__ void count_rows(const Sl
     mine = __reduce_add_sync(FULL, mine);
     if (lane == 0) atomicAdd(all, fits ? mine : tid ? 0 : K);
 }
-// what an item has to say is written: by the calling threads, whose own words come first; the flag goes at once (else it waits for the block's end, or longer)
-__device__ __forceinline__ void say(int* done) { __threadfence_system(); __syncwarp(); if (!(threadIdx.x & 31)) { *done = 1; __threadfence_system(); } }
+// by a warp: a list's classes, `kinds` a bit each, and more of it (some: room for them, u16 [SLOTS])
+__device__ __forceinline__ void say(const CheckArgs& A, long list, const unsigned* kinds, int rows, bool bad, u16* some) {
+    const int lane = threadIdx.x & 31, words = (A.C + 31) / 32; int all = 0; const auto to = [&](int k) { return A.said + list_word(A.C, A.lists, list, k); };
+#pragma unroll 1
+    for (int from = lane; from < words + lane; from += 32) {             // (a lane a word of the bits)
+        unsigned on = from < words ? kinds[from] : 0u; const int mine = __popc(on), upto = Marks::up_to(mine, lane); int at = all + upto - mine;
+        for (; on; on &= on - 1u) some[at++] = (u16)(32 * from + __ffs(on) - 1);
+        all += __shfl_sync(FULL, upto, 31);
+    }
+    __syncwarp();
+    if (lane == 0) *to(0) = (unsigned)(all | rows << 16) | (bad ? BAD : 0ull) | A.turn << A_WORD;
+#pragma unroll 1
+    for (int k = lane; 3 * k < all; k += 32) {
+        const auto one = [&](int i) { return i < all ? (unsigned long long)some[i] : 0ull; };
+        *to(1 + k) = one(3 * k) | one(3 * k + 1) << 16 | one(3 * k + 2) << 32 | A.turn << A_WORD;
+    }
+}
 __device__ __forceinline__ void check_nodes(const CheckArgs& A, int i) {                                                                            // (NT threads)
     const int tid = threadIdx.x; int off = 0, at[NODES]; float p[NODES][SLOTS / NT]; if (tid >= NT) return;
 #pragma unroll
@@ -268,20 +313,19 @@ __device__ __forceinline__ void check_nodes(const CheckArgs& A, int i) {        
 #pragma unroll
         for (int j = 0; j < SLOTS / NT; j++) { const int k = tid + j * NT; off |= at[u] >= 0 && k < A.N && p[u][j] != (k == me ? 1.f : 0.f); }
     }
-    if (off) { A.bad[1] = 1; __threadfence_system(); }
-    __syncthreads();
-    if (tid < 32) say(A.done + A.lists + i);
+    off = __syncthreads_or(off);
+    if (!tid) A.said[(long)A.lists * list_words(A.C) + i] = (off ? BAD : 0ull) | A.turn << A_WORD;
 }
 __device__ __forceinline__ void check_list(const CheckArgs& A, int list, float* raw) {                                                              // (NT threads)
     const int tid = threadIdx.x, words = (A.C + 31) / 32; const auto x = slots_of<NT>(A.ids, A.token_class, list, A.K, A.V); unsigned* const word = reinterpret_cast<unsigned*>(raw);
-    if (twice<NT>(x, A.V, word, []() { __syncthreads(); })) { A.bad[0] = 1; __threadfence_system(); }
-    int* const rows = reinterpret_cast<int*>(word) + 4 * check_quads(A.V); if (!tid) *rows = 0;
-    if (A.rows) { count_rows<NT>(x, A.K, A.C, word, 4 * check_quads(A.V), rows, []() { __syncthreads(); }); __syncthreads(); }
+    int* const more = reinterpret_cast<int*>(word) + 4 * check_quads(A.V); if (!tid) more[0] = more[1] = 0;                                 // (the rows; whether it is bad)
+    if (twice<NT>(x, A.V, word, []() { __syncthreads(); })) more[1] = 1;
+    if (A.counts) { count_rows<NT>(x, A.K, A.C, word, 4 * check_quads(A.V), more, []() { __syncthreads(); }); __syncthreads(); }
     for (int k = tid; k < words; k += NT) word[k] = 0u;                  // (no more classes than tokens)
     __syncthreads();
     mark(x, word);
     __syncthreads();
-    if (tid < 32) { for (int k = tid; k < words; k += 32) A.kinds[(long)list * words + k] = word[k]; if (!tid && A.rows) A.rows[list] = *rows; say(A.done + list); }
+    if (tid < 32) say(A, list, word, more[0], more[1], reinterpret_cast<u16*>(more + 4));
 }
 __global__ void __launch_bounds__(NT) ch_check_kernel(const CheckArgs A) { extern __shared__ __align__(16) float raw[]; const int x = blockIdx.x; if (x < A.lists) check_list(A, x, raw); else check_nodes(A, x - A.lists); }
 
@@ -293,7 +337,7 @@ constexpr int FEW_KINDS = 64;            // the classes of a list, with that of 
 // (one room: for the masks that few classes are put in order by, or for the radix's second list and its bits; then, behind that list, for what the tiles are told by)
 constexpr int CELLS = TILES * (SLOTS + 1);
 __host__ __device__ constexpr int order_room() { const int a = 2 * 32 * FEW_KINDS + FEW_KINDS, b = SLOTS + 2 * Marks::words(CELLS) + 2 * 32 * TILES + SLOTS + 1; return a > b ? a : b; }
-__host__ __device__ __forceinline__ int order_words(const Shape& s, bool checks) { const int room = SLOTS + order_room(), bits = checks ? 4 * check_quads(s.V) : 0; return 2 * SLOTS + 4 + Marks::words(s.C) + (room > bits ? room : bits) + 3; }
+__host__ __device__ __forceinline__ int order_words(const Shape& s, bool checks) { const int room = SLOTS + order_room(), bits = checks ? 4 * check_quads(s.V) : 0; return 2 * SLOTS + 4 + Marks::words(s.C) + (room > bits ? room : bits) + 3 + (checks ? SLOTS / 2 : 0); }
 // (N threads, each of EACH slots; and, where it checks the list too, a warp more that tells the host while the others go on: they have a barrier of their own then)
 template <int N, bool CHECKS = false> __device__ __forceinline__ void order_list(const OrderArgs& A, long list, float* raw, const CheckArgs* C = nullptr) {
     constexpr int EACH = SLOTS / N, P32 = N / 32;
@@ -309,20 +353,18 @@ template <int N, bool CHECKS = false> __device__ __forceinline__ void order_list
     const Marks bits(some + SLOTS, SLOTS);
     if (CHECKS && tid >= N) {                                            // (once the classes are marked)
         __syncthreads();
-        for (int k = lane, words = (s.C + 31) / 32; k < words; k += 32) C->kinds[list * words + k] = kinds.word[k];
-        if (!lane && C->rows) C->rows[list] = *rows;
-        say(C->done + list);
+        say(*C, list, kinds.word, rows[0], rows[1], reinterpret_cast<u16*>(reinterpret_cast<int*>(raw) + order_words(s, true) - SLOTS / 2));
         return;
     }
     auto x = slots_of<N>(A.ids, A.token_class, list, K, s.V); int* const v = x.v; const int* const c = x.c;
     for (int k = tid; k <= s.C >> 5; k += N) kinds.word[k] = 0u;
-    if (!tid) *rows = 0;
-    if constexpr (CHECKS) { if (twice<N>(x, s.V, reinterpret_cast<unsigned*>(src), sync)) { C->bad[0] = 1; __threadfence_system(); } }
+    if (!tid) rows[0] = rows[1] = 0;                                     // (how many rows; whether the list is bad)
+    if constexpr (CHECKS) { if (twice<N>(x, s.V, reinterpret_cast<unsigned*>(src), sync)) rows[1] = 1; }
 #pragma unroll
     for (int u = 0; u < EACH; u++) { v[u] = v[u] >= 0 && v[u] < s.V ? v[u] : -1; sT[tid + u * N] = v[u]; sC[tid + u * N] = c[u]; }
     sync();
     mark(x, kinds.word);
-    if constexpr (CHECKS) { if (C->rows) count_rows<N>(x, K, s.C, reinterpret_cast<unsigned*>(src), SLOTS + order_room(), rows, sync); }
+    if constexpr (CHECKS) { if (C->counts) count_rows<N>(x, K, s.C, reinterpret_cast<unsigned*>(src), SLOTS + order_room(), rows, sync); }
     __syncthreads();                                                     // (of all: the warp that tells the host begins)
     for (int k = tid; k < 32 * FEW_KINDS; k += N) sM[k] = 0u;
     // the slots by class, each class's as they come
@@ -865,6 +907,7 @@ struct ChainArgs {
     const int* columns; const unsigned* steps;                           // a wide automaton's: a boundary's columns' first moves [variables][cols + 1]; the moves, next column << 16 | set
     const int2* marks; const int* firsts; int marked;                    // the columns a sample's slots lead to: {32 columns' bits, how many come before} [own][marked]; their levels' first rows in F [samples][levels + 1]. Or none: F has a row for every column, `marked` a sample
     const float* kept; float* keep; int start;                           // PREFIX: the outsides [samples][64] at the level `start`, which the walk along the first tokens goes on from (-1: from the root; whose: `PARENT`); where it leaves those at its end (none: nowhere)
+    int from;                                                            // PREFIX: the first variable whose token the walk reads
     int whole, hi, lo, blank, parts, kinds;                              // SUFFIX: whole: with nothing observed (`blank`: the record that says so), F from level `hi` to `lo`; else as the sample asks. parts: room for a product's sums in parts
     // the column that a token of a list's class number k (-1: of none) leads to from column q before it (-1: none that a string of the slots goes on from)
     __device__ __forceinline__ int next(long list, int q, int k) const { return k < 0 ? -1 : __ldg(nxt + (list * s.W + q) * kinds + k); }
@@ -911,14 +954,16 @@ constexpr int PARTS = 64;
 // column's largest [QS]; a product's sums in parts [PARTS][64]; then what they are told, in one load: the levels, the sample's record and every
 // variable's live moves; the slots of its tokens [variables]; and lists of columns: a level's, how many [levels] and which [levels][W], or four [QS]
 struct Shared { float* P; float* X; float* Y; float* E; float* M; float* G; Level* L; int* R; int* V; int* K; int* N; unsigned char* Q; int* A[4]; };
+// (the exponentials, the sums in parts and the largest; before, in their place, what the first tokens weigh [variables][64]: PREFIX)
+__host__ __device__ __forceinline__ int sums_words(const Shape& s, int QS, bool parts) { const int a = 64 * QS + QS + (parts ? PARTS * 64 : 0), b = 64 * s.nv; return a > b ? a : b; }
 __host__ __device__ __forceinline__ int message_words(const Shape& s, int QS, int NL, int words, bool parts, bool wide = false) {
     const int lists = wide ? 0 : NL + (NL * s.W + 3) / 4, four = 4 * QS;
-    return 64 * PAD + 3 * 64 * QS + QS + (parts ? PARTS * 64 : 0) + LEVEL * NL + words + (wide ? 0 : s.nv * s.row()) + s.nv + (lists > four ? lists : four);
+    return 64 * PAD + 2 * 64 * QS + sums_words(s, QS, parts) + LEVEL * NL + words + (wide ? 0 : s.nv * s.row()) + s.nv + (lists > four ? lists : four);
 }
 template <bool WIDE = false> __device__ __forceinline__ Shared shared(float* raw, const ChainArgs& A) {
     Shared s;
     s.P = raw; s.X = s.P + 64 * PAD; s.Y = s.X + 64 * A.QS; s.E = s.Y + 64 * A.QS; s.G = s.E + 64 * A.QS; s.M = s.G + (A.parts ? PARTS * 64 : 0);
-    s.L = reinterpret_cast<Level*>(s.M + A.QS); s.R = reinterpret_cast<int*>(s.L + A.NL); s.V = s.R + A.words; s.K = s.V + (WIDE ? 0 : A.s.nv * A.s.row()); s.N = s.K + A.s.nv;
+    s.L = reinterpret_cast<Level*>(s.E + sums_words(A.s, A.QS, A.parts)); s.R = reinterpret_cast<int*>(s.L + A.NL); s.V = s.R + A.words; s.K = s.V + (WIDE ? 0 : A.s.nv * A.s.row()); s.N = s.K + A.s.nv;
     s.Q = reinterpret_cast<unsigned char*>(s.N + A.NL); for (int i = 0; i < 4; i++) s.A[i] = s.N + i * A.QS;
     return s;
 }
@@ -928,9 +973,17 @@ template <bool WIDE = false> __device__ __forceinline__ void listen(const ChainA
     int* const to = reinterpret_cast<int*>(s.L);
     fetch<NM>(n, tid, [&](int k) { return k < a ? lv + k : k < c ? ask + k : rows + k; }, [&](int k, int v) { to[k] = v; });
 }
-// the slots a sample's tokens are at (-1: at none; of those that the walk has behind it: whatever)
-__device__ __forceinline__ void find_slots(const ChainArgs& A, long b, int tid, const Shared& s) {
-    for (int t = tid; t < A.s.nv; t += NM) { const int x = s.R[RECORD + t]; const long at = A.list(b, t) * (HASH + WINDOW); s.K[t] = x < 0 ? -1 : A.slot ? __ldg(A.slot + b * A.s.nv + t) : A.tokens ? slot_of(A.tokens + at, A.spots + at, x) : -1; }
+// .. where the sample's record is among the launch's arguments (`told`): the others are on their way, until `all_sent`
+__device__ __forceinline__ void listen_ahead(const ChainArgs& A, long b, const int* told, int tid, const Shared& s) {
+    const int a = LEVEL * A.NL, c = a + A.words, n = c + A.s.nv * A.s.row();
+    const int* const lv = reinterpret_cast<const int*>(A.lv); const int* const rows = A.rows + A.list(b, 0) * A.s.row() - c; int* const to = reinterpret_cast<int*>(s.L);
+#pragma unroll 1
+    for (int k = tid; k < n; k += NM) { if (k < a) send4(to + k, lv + k); else if (k < c) to[k] = told[k - a]; else send4(to + k, rows + k); }
+}
+// the slot that a sample's token of variable t is at (-1: at none, or there is no token)
+__device__ __forceinline__ int find_slot(const ChainArgs& A, long b, int t, int token) {
+    if (token < 0) return -1;
+    const long at = A.list(b, t) * (HASH + WINDOW); return A.slot ? __ldg(A.slot + b * A.s.nv + t) : A.tokens ? slot_of(A.tokens + at, A.spots + at, token) : -1;
 }
 // a variable's live moves, in shared memory: the first of a column's, a move's next column; every column's next ones
 struct Moves {
@@ -1041,7 +1094,7 @@ __global__ void __launch_bounds__(NM) ch_suffix_kernel(const ChainArgs A) {
     const int hi = A.whole ? A.hi : s.R[SEEN], lo = A.whole ? A.lo : s.R[FROM];
     if (hi < lo) return;
     const int* const seen = s.R + RECORD; const int* const kind = seen + A.s.nv; const int* const path = kind + A.s.nv;
-    if (!A.whole) { e = eight_up(A.U + A.weights(b, hi), tid); find_slots(A, b, tid, s); }
+    if (!A.whole) { e = eight_up(A.U + A.weights(b, hi), tid); for (int t = tid; t < A.s.nv; t += NM) s.K[t] = find_slot(A, b, t, s.R[RECORD + t]); }
     // the columns some string reaches, a level's in order. Along the tokens observed in a row: one
     const bool several = A.whole;                                        // (from wherever its samples' strings begin)
     const int from = several ? 0 : min(hi, s.R[WALK]), column = several ? 0 : path[s.L[from].at];
@@ -1351,76 +1404,82 @@ template <bool ALL> __global__ void __launch_bounds__(NM) ch_wide_kernel(const W
 
 // out[l] [columns][64], head[l] [1 + columns]: the outsides of level l's children, the columns some string reaches (their number, then
 // which), at the levels asked for; total[b]
-template <bool WIDE> __global__ void __launch_bounds__(NM) ch_prefix_kernel(const ChainArgs A) {
-    extern __shared__ __align__(16) float raw[];
+// (HERE: as some blocks of a launch: the samples' records `told`, among its arguments or there already; `under`: who makes F; note: where it leaves the sample's `Note`, where that is of its last level)
+struct Beside { const int* told; After under; long long* note; };
+template <bool WIDE, bool HERE = false> __device__ __forceinline__ void prefix_sample(const ChainArgs& A, const long b, float* const raw, const Beside& beside = {}) {                           // (NM threads)
+    const int* told = beside.told;
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, QS = A.QS, NL = A.NL;
-    const long b = blockIdx.x, stored = (long)A.outs * 64;
+    const long stored = (long)A.outs * 64;
     const Shared s = shared<WIDE>(raw, A);
-    // what the walk along the first tokens reads at a level: its weights by node, and its token
-    struct Next { Eight e; Token g; } q0{}, q1{};
-    const int start = A.start; const float2* const kept = reinterpret_cast<const float2*>(A.kept);                                      // (no later than where its own walk ends)
-    if (start + 1 < NL) q0.e = eight(A.D + A.weights(b, start + 1), tid);
-    if (start + 2 < NL) q1.e = eight(A.D + A.weights(b, start + 2), tid);
-    listen<WIDE>(A, b, b, tid, s);
+    // The walk along the first tokens, observed in a row, has one column, which the query knows. Its values are summed as exponentials relative to the largest (sE, their logs sY), up to the outsides sX of the first level past them. Two
+    // TEAMS of eight warps have the levels in turns, as UP's: the weights of one's next level, 16 KB, are on their way while the other sums by its own (a warp that waits for some of its loads waits for all). A level is two steps, a
+    // barrier after each: its team, a thread the sums over four nodes for four children; then a warp of the other: the sums of these, and what the level's token weighs. The tokens' weights sT are asked for at once, ahead
+    const int start = A.start, nv = A.s.nv, team = w >> 3, g = w & 7;    // (start: no later than where the sample's own walk ends)
+    struct Mine { float4 a, b, c, d; } mine{};                           // of the team's next level: the nodes from 8 g + 4 (lane / 16) on, their children from 4 (lane % 16) on
+    const float4* const first_weights = reinterpret_cast<const float4*>(A.D + A.weights(b, 0)) + 16 * (8 * g + 4 * (lane >> 4)) + (lane & 15); const long a_level = A.weights(0, 1) / 4;
+    auto weights = [&](int l) { const float4* const p = first_weights + l * a_level; mine.a = __ldg(p); mine.b = __ldg(p + 16); mine.c = __ldg(p + 32); mine.d = __ldg(p + 48); };
+    if (start + 1 + team < NL) weights(start + 1 + team);
+    if (told) listen_ahead(A, b, told += b * A.words, tid, s); else { listen<WIDE>(A, b, b, tid, s); __syncthreads(); }
+    const int* const record = told ? told : s.R; float2* const sT = reinterpret_cast<float2*>(s.E);                                         // (a lane's latents are 2 lane and 2 lane + 1)
+    const float2 before = start >= 0 && w == 0 && record[LAST] >= 0 ? __ldg(reinterpret_cast<const float2*>(A.kept) + (long)record[PARENT] * 32 + lane) : two(0.f, 0.f);
+#pragma unroll 1
+    for (int t = A.from + w; t < nv; t += WARPS) {                       // (a warp a token; those that the walk has behind it: none needs them)
+        const int x = record[RECORD + t], k = find_slot(A, b, t, x); const float2 y = x >= 0 ? token(A, b, t, k, lane).log() : two(0.f, 0.f);
+        if (!lane) s.K[t] = k;
+        sT[t * 32 + lane] = y;
+    }
+    if (told) all_sent();
     __syncthreads();
     const int seen = s.R[SEEN], last = s.R[LAST];
     if (last < 0) return;
-    const int* const observed = s.R + RECORD; const int* const kind = observed + A.s.nv; const int* const want = kind + 2 * A.s.nv + 1;
+    const int* const observed = s.R + RECORD; const int* const kind = observed + nv; const int* const want = kind + 2 * nv + 1;
     auto done = [&](float x) { A.total[b] = x; if (A.said) A.said[b] = x * LN2; };
     auto nothing = [&](int l) {                                          // no string: nothing is stored from level l on
         if (tid == 0) { for (int m = l; A.head && m <= last; m++) A.head[(b * NL + m) * (A.outs + 1)] = 0; done(NEG); }
         if (A.keep && tid < 64) A.keep[b * 64 + tid] = NEG;
+        if constexpr (HERE) { if (w == 0) leave(beside.note, lane, {two(NEG, NEG), NEG}, beside.under.turn); }
     };
     float* sX = s.X; float* sY = s.Y; int* sQ = s.A[0]; int* sQ2 = s.A[1]; int* const sA = s.A[2]; int* const sN = s.A[3]; float* const sF = s.M;
-    // Along the first tokens, observed in a row, there is one column, which the query knows. Its values are summed as exponentials relative to
-    // the largest (sE, their logs sY), a warp two nodes and the two 32 on, the weights asked for two levels ahead: up to the outsides sX of the
-    // first level past them
-    const int level = min(last, s.R[WALK]), column = (kind + A.s.nv)[s.L[level].at];
+    const int level = min(last, s.R[WALK]), column = (kind + nv)[s.L[level].at];
     if (column < 0) { nothing(0); return; }
-    find_slots(A, b, tid, s);
-    const float2 before = start >= 0 && w == 0 ? __ldg(kept + (long)s.R[PARENT] * 32 + lane) : two(0.f, 0.f);
-    __syncthreads();
     {
-        float* const sH = s.P; float* const sE = s.P + 64 * WARPS; float* const sTop = sE + 64; int* const sLow = reinterpret_cast<int*>(sE + 65);      // [warps][64], [64], [1], [1]
-        auto ask = [&](int l) {                                          // (warp 0: a level's token)
-            Token g{};
-            if (w == 0 && l < level && s.L[l].var >= 0) g = token(A, b, s.L[l].var, s.K[s.L[l].var], lane);
-            return g;
-        };
-        // (warp 0) the outsides x of level l, past its token, for the next one; the last one's as they are
-        auto past = [&](int l, float2 x, float2 g) {
+        float* const sH = s.P; float* const sE = s.P + 64 * 8; float* const sTop = sE + 64; int* const sLow = reinterpret_cast<int*>(sE + 65);      // [8][64], [64], [1], [1]
+        // (a warp) the outsides x of level l, past its token, for the next one; the last one's as they are
+        auto past = [&](int l, float2 x) {
             if (l == level) { reinterpret_cast<float2*>(sX)[lane] = x; return; }
-            const float2 y = two(x.x + g.x, x.y + g.y);
+            const int t = s.L[l].var; const float2 v = t < 0 ? two(0.f, 0.f) : sT[t * 32 + lane], y = two(x.x + v.x, x.y + v.y);
             const float m = wmax(fmaxf(y.x, y.y)), z = (m == NEG ? 0.f : m) - UP2;
             reinterpret_cast<float2*>(sY)[lane] = y; reinterpret_cast<float2*>(sE)[lane] = two(ex2(y.x - z), ex2(y.y - z));
             if (lane == 0) sTop[0] = m;
         };
-        // level l by what was asked for two levels ago, in whose place the one two levels on is; whether there is a string
-        auto step = [&](int l, Next& n) {
-            const Level v = s.L[l];
-            const float2 g = n.g.log();
+        if (start >= 0) { if (w == 0) past(start, before); }
+        else if (tid < 64) { sY[tid] = tid ? NEG : 0.f; sE[tid] = tid ? 0.f : 0x1p56f; if (tid == 0) sTop[0] = 0.f; }                            // (the root)
+        __syncthreads();
+#pragma unroll 1
+        for (int l = start + 1; l <= level; l++) {
+            const int turn = (l - start - 1) & 1; const float top = sTop[0];
+            if (team == turn) {
+                const float4 x = reinterpret_cast<const float4*>(sE)[2 * g + (lane >> 4)];
+                const auto sum = [&](float p, float q, float r, float s) { const float y = fmaf(x.w, s, fmaf(x.z, r, fmaf(x.y, q, x.x * p))); return y + shx(y, 16); };
+                const float4 y = make_float4(sum(mine.a.x, mine.b.x, mine.c.x, mine.d.x), sum(mine.a.y, mine.b.y, mine.c.y, mine.d.y), sum(mine.a.z, mine.b.z, mine.c.z, mine.d.z), sum(mine.a.w, mine.b.w, mine.c.w, mine.d.w));
+                if (lane < 16) reinterpret_cast<float4*>(sH)[16 * g + lane] = y;
+                if (l + 2 <= level) weights(l + 2);
+            }
             __syncthreads();
-            const float a = sE[tid >> 4], c = sE[32 + (tid >> 4)], top = sTop[0];
-            float4 x = make_float4(fmaf(a, n.e.a.x, c * n.e.b.x), fmaf(a, n.e.a.y, c * n.e.b.y), fmaf(a, n.e.a.z, c * n.e.b.z), fmaf(a, n.e.a.w, c * n.e.b.w));
-            if (l + 2 <= level) n.e = eight(A.D + A.weights(b, l + 2), tid);
-            n.g = ask(l + 2);
-            if (top == NEG) return false;
-            const float4 y = make_float4(shx(x.x, 16), shx(x.y, 16), shx(x.z, 16), shx(x.w, 16));
-            if (lane < 16) reinterpret_cast<float4*>(sH)[16 * w + lane] = add4(x, y);
-            __syncthreads();
-            if (w == 0) {
-                float2 h[WARPS];
+            if (top == NEG) { nothing(l); return; }                      // (there is no string)
+            if (w == 8 * (1 - turn)) {
+                float2 h[8];
 #pragma unroll
-                for (int i = 0; i < WARPS; i++) h[i] = reinterpret_cast<const float2*>(sH)[32 * i + lane];
+                for (int i = 0; i < 8; i++) h[i] = reinterpret_cast<const float2*>(sH)[32 * i + lane];
 #pragma unroll
-                for (int d = WARPS / 2; d; d >>= 1)
+                for (int d = 4; d; d >>= 1)
 #pragma unroll
                     for (int i = 0; i < d; i++) h[i] = two(h[i].x + h[i + d].x, h[i].y + h[i + d].y);
-                const unsigned fed = v.fed[lane >> 4] >> (2 * (lane & 15));
+                const unsigned fed = s.L[l].fed[lane >> 4] >> 2 * (lane & 15); const bool on0 = fed & 1u, on1 = fed & 2u;
                 const float z = top - 2.f * UP2, lx = lg(h[0].x) + z, ly = lg(h[0].y) + z;
-                const bool low = __any_sync(FULL, (fed & 1u && h[0].x < SURE) || (fed & 2u && h[0].y < SURE));
+                const bool low = __any_sync(FULL, (on0 && h[0].x < SURE) || (on1 && h[0].y < SURE));
                 if (lane == 0) sLow[0] = low;
-                if (!low) past(l, two(fed & 1u ? lx : NEG, fed & 2u ? ly : NEG), g);
+                if (!low) past(l, two(on0 ? lx : NEG, on1 ? ly : NEG));
             }
             __syncthreads();
             if (__builtin_expect(sLow[0], 0)) {                          // (one too small to be sure of: the level again, in logs)
@@ -1434,28 +1493,17 @@ template <bool WIDE> __global__ void __launch_bounds__(NM) ch_prefix_kernel(cons
                 }
                 if (lane == 0) *reinterpret_cast<float4*>(sH + 4 * w) = make_float4(r[0], r[1], r[2], r[3]);
                 __syncthreads();
-                if (w == 0) past(l, reinterpret_cast<const float2*>(sH)[lane], g);
+                if (w == 0) past(l, reinterpret_cast<const float2*>(sH)[lane]);
+                __syncthreads();
             }
-            return true;
-        };
-        if (start < 0) {
-            if (tid < 64) { sY[tid] = tid ? NEG : 0.f; sE[tid] = tid ? 0.f : 0x1p56f; }                                                 // (the root)
-            if (tid == 0) sTop[0] = 0.f;
-        } else if (w == 0) {
-            const Token g = ask(start);
-            past(start, before, start < level && s.L[start].var >= 0 ? g.log() : two(0.f, 0.f));
-        }
-        if (start < level) { q0.g = ask(start + 1); q1.g = ask(start + 2); } else __syncthreads();
-        for (int l = start + 1; l <= level; l += 2) {
-            if (!step(l, q0)) { nothing(l); return; }
-            if (l < level && !step(l + 1, q1)) { nothing(l + 1); return; }
         }
         if (A.keep && tid < 64) A.keep[b * 64 + tid] = sX[tid];
     }
+    const int own = s.L[level].var; const float2 mine1 = own >= 0 ? sT[own * 32 + lane] : two(0.f, 0.f);                                     // (what the last level's own token weighs, if it has one)
     if constexpr (WIDE) {                                                // the level is the last: what is asked of it, and p(evidence, constraint) over the column's moves
         const Level v = s.L[level];
         const int t = v.var, x = t >= 0 ? observed[t] : -1;
-        const float2 y = reinterpret_cast<const float2*>(sX)[lane], here = x >= 0 ? token(A, b, t, s.K[t], lane).log() : two(0.f, 0.f);
+        const float2 y = reinterpret_cast<const float2*>(sX)[lane], here = x >= 0 ? mine1 : two(0.f, 0.f);
         const float2* const T = A.move(b, v.move) + lane;
         const bool under = level + 1 < NL; const Rows<> f(A, b, level + 1, !under ? 0 : A.marks ? s.L[level + 1].word : s.L[level + 1].row);
         if (A.out && want[level]) {
@@ -1526,19 +1574,19 @@ template <bool WIDE> __global__ void __launch_bounds__(NM) ch_prefix_kernel(cons
             if (tid == 0) h[0] = nc;
         }
         const int t = v.var, x = t >= 0 ? observed[t] : -1;
-        const float2 here = x >= 0 ? token(A, b, t, s.K[t], lane).log() : two(0.f, 0.f);
+        const float2 here = x < 0 ? two(0.f, 0.f) : l == level ? mine1 : token(A, b, t, s.K[t], lane).log();
         const Moves m(s, A.s, max(t, 0));
         auto after = [&](int q) { return t < 0 ? q : s.K[t] < 0 ? -1 : A.next(A.list(b, t), q, kind[t]); };                                      // the column past no token, or an observed one (without a slot: none, and what F says of it was not written)
         const float2* const T = A.move(b, v.move) + lane;
         if (l == last) {                                                 // p(evidence, constraint), here: the outsides times what is under them
-            const float2* const f = A.under(b, l, seen);
+            const float2* const f = A.under(b, l, seen); if constexpr (HERE) wait(beside.under);
             Acc2 a; a.clear();
             for (int i = nc == 1 ? 0 : w; i < nc; i += WARPS) {          // (one column: its moves over the warps)
                 const float2 y = X[i * 32 + lane];
                 const int q = sQ[i], step = nc == 1 ? WARPS : 1, k1 = t < 0 || x >= 0 ? 0 : m.first[q + 1];
                 if (t < 0 || x >= 0) {
                     const int n = nc == 1 && w ? -1 : after(q);
-                    const float2 u = n < 0 ? two(NEG, NEG) : f ? __ldg(f + (long)n * 32 + lane) : two(0.f, 0.f);
+                    const float2 u = n < 0 ? two(NEG, NEG) : f ? got<HERE>(f + (long)n * 32 + lane) : two(0.f, 0.f);
                     a.x.add(y.x + u.x + here.x); a.y.add(y.y + u.y + here.y);
                 }
                 for (int k = k1 ? m.first[q] + (nc == 1 ? w : 0) : 0; k < k1; k += 4 * step) {
@@ -1547,7 +1595,7 @@ template <bool WIDE> __global__ void __launch_bounds__(NM) ch_prefix_kernel(cons
                     for (int j = 0; j < 4; j++) {
                         const int e = k + j * step; const bool on = e < k1;
                         const int n = on ? m.move[e] & 255 : 0;
-                        g[j] = on ? __ldg(T + (long)e * 32) : two(NEG, NEG); u[j] = on && f ? __ldg(f + (long)n * 32 + lane) : two(0.f, 0.f);
+                        g[j] = on ? __ldg(T + (long)e * 32) : two(NEG, NEG); u[j] = on && f ? got<HERE>(f + (long)n * 32 + lane) : two(0.f, 0.f);
                     }
 #pragma unroll
                     for (int j = 0; j < 4; j++) g[j] = two(y.x + u[j].x + g[j].x, y.y + u[j].y + g[j].y);
@@ -1561,6 +1609,7 @@ template <bool WIDE> __global__ void __launch_bounds__(NM) ch_prefix_kernel(cons
             if (w == 0) {                                                // (a lane a warp's)
                 Acc all; all.clear(); all.add(lane < WARPS ? sF[lane] : NEG);
                 const float y = lanes_log(all);
+                if constexpr (HERE) leave(beside.note, lane, {X[lane], y}, beside.under.turn);
                 if (lane == 0) done(y);
             }
             return;
@@ -1601,30 +1650,34 @@ template <bool WIDE> __global__ void __launch_bounds__(NM) ch_prefix_kernel(cons
     }
 }
 
+template <bool WIDE> __global__ void __launch_bounds__(NM) ch_prefix_kernel(const ChainArgs A) { extern __shared__ __align__(16) float raw[]; prefix_sample<WIDE>(A, blockIdx.x, raw); }
+
 // -------------------------------------------------------------------------------------------------
 
-// rows [targets][4]: the sample, the level, the variable, the last level with something observed. q [targets][V], or by candidate:
+// rows [targets][4]: the sample; the level | its column + 1 << 16, where there is one and the host knows it (0: else) | NOTED, where that is the last level that PREFIX goes to: its `Note` has what is needed; the variable; the last level
+// with something observed. q [targets][V], or by candidate:
 // cand (or wide, of 64 bits) + sample step[0] + variable step[1] + number step[2]
 // next [targets][classes]: under a wide automaton, the column after the target by its token's class (-1: none)
 // (a slot's class: its number among the list's; a wide automaton's: the class)
 struct ScoreArgs { ChainArgs c; const u16* book; const int* names; const int* token_class; const int* rows; const int* next; float* q; const int* cand; const long long* wide; long step[3]; int KC, tiles, listed; };
 
-template <bool WIDE> __global__ void __launch_bounds__(NT) ch_scores_kernel(const ScoreArgs S) {                                      // CTA tiles x target + SC slots or candidates
+constexpr int NOTED = 1 << 30;
+// SC slots or candidates of a target, `x` of `tiles` a target's one after the other, by NT threads (HERE: as some blocks of a launch: `rows` among its arguments or there already; who makes F, and the outsides, by sample; their notes)
+struct Behind { After under, above; const long long* notes; int unders; };
+template <bool WIDE, bool HERE = false> __device__ __forceinline__ void scores_tile(const ScoreArgs& S, const long x, const int tid, const int4* const rows, const Behind& here = {}) {
     const ChainArgs& A = S.c; const Shape& s = A.s;
-    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
+    const int lane = tid & 31, w = tid >> 5;
     constexpr int EACH = SC / (NT / 32);                                 // slots a warp
-    const long r = blockIdx.x / S.tiles;
-    const int4 row = __ldg(reinterpret_cast<const int4*>(S.rows) + r);
-    const long b = row.x; const int l = row.y, t = row.z;
+    const long r = x / S.tiles;
+    const int4 row = got<HERE>(rows + r);
+    const long b = row.x; const int l = row.y & 0xffff, near = (row.y >> 16 & 0xff) - 1, t = row.z;                                            // (near: its one column)
     const long at = A.table(b, t), list = A.list(b, t);
     const int* const h = A.head + (b * A.NL + l) * (A.outs + 1); const float2* const o = reinterpret_cast<const float2*>(A.out + (b * A.NL + l) * A.outs * 64) + lane;
     const float2* const f = WIDE ? nullptr : A.under(b, l, row.w); const bool under = WIDE ? row.w >= 0 : f != nullptr; const Rows<> F(A, b, WIDE && under ? l + 1 : l, WIDE && under ? row.w : 0);      // (row.w: the last level with something observed; WIDE: the next level's place)
     // a lane a slot (four the same): by class, so that one's neighbours mostly lead to the same column
-    const int p = SC * (blockIdx.x % S.tiles) + EACH * w + (lane & (EACH - 1));
+    const int p = SC * (int)(x % S.tiles) + EACH * w + (lane & (EACH - 1));
     const bool on = p < s.K, given = S.cand || S.wide;
-    const int nc = __ldg(h), q0 = __ldg(h + 1);
-    const float total = __ldg(A.total + b);
-    const float2 z = __ldg(reinterpret_cast<const float2*>(A.Z + at * 64) + lane), first = __ldg(o);                                    // (first: the outsides at the first column)
+    const float2 z = __ldg(reinterpret_cast<const float2*>(A.Z + at * 64) + lane);
     int slot = on ? __ldg(S.book + list * s.book() + 2 + p) : -1, cls = !on ? -1 : WIDE ? __ldg(S.names + 2 * list * s.K + p) : (int)__ldg(S.book + list * s.book() + 2 + s.K + p), token = on ? __ldg(S.names + (2 * list + 1) * s.K + p) : -1;
     if (!WIDE) cls = token < 0 ? -1 : cls;
     int to = S.listed ? slot : p;
@@ -1638,52 +1691,75 @@ template <bool WIDE> __global__ void __launch_bounds__(NT) ch_scores_kernel(cons
             cls = slot < 0 ? -1 : WIDE ? __ldg(S.token_class + v) : (int)__ldg(S.book + list * s.book() + s.sorted() + slot);
         }
     } else to = cls >= 0 ? token : -1;
-    const float* const L = A.L + at * s.K * 64;
-    const int col = nc == 1 && cls >= 0 ? (WIDE ? __ldg(S.next + r * s.C + cls) : A.next(list, q0, cls)) : -1;                       // (the target's one column: where the slot's token leads)
-    float2 d = two(NEG, NEG);                                            // the outsides times what is below, of the class at hand
-    int was = -1;
+    // the warp's slots: what each weighs under the lane's two states. All that does not go by what other blocks may be at is asked for before it is waited for
+    const float2* const L = reinterpret_cast<const float2*>(A.L + at * s.K * 64) + lane;
+    int c[EACH], where[EACH], n[EACH]; float2 g[EACH], u[EACH];
+#pragma unroll
+    for (int j = 0; j < EACH; j++) { c[j] = __shfl_sync(FULL, cls, j); const int k = __shfl_sync(FULL, slot, j); where[j] = __shfl_sync(FULL, to, j); g[j] = c[j] >= 0 ? __ldg(L + (long)k * 32) : two(NEG, NEG); }
+    // where the slot's token leads, of a target of one column, and what is below; the outsides there, and the total
+    const auto below = [&](int col) {
+#pragma unroll
+        for (int j = 0; j < EACH; j++) n[j] = __shfl_sync(FULL, col, j);
+#pragma unroll
+        for (int j = 0; j < EACH; j++) u[j] = n[j] < 0 ? two(NEG, NEG) : f ? got<HERE>(f + (long)n[j] * 32 + lane) : two(0.f, 0.f);
+    };
+    int nc = 1; float total; float2 first;
+    if (!WIDE && near >= 0) {
+        if constexpr (HERE) { if (f && here.under.word) wait({here.under.word + (here.unders > 1 ? b : 0), here.under.turn}); }
+        below(cls >= 0 ? A.next(list, near, cls) : -1);
+        if (HERE && row.y & NOTED) { const Note x = find_note(here.notes + b * (NOTE / 2), lane, here.above.turn); total = x.total; first = x.first; }
+        else { if constexpr (HERE) wait({here.above.word + b, here.above.turn}); total = got<HERE>(A.total + b); first = got<HERE>(o); }
+    } else {
+        if constexpr (HERE) wait({here.above.word + b, here.above.turn});
+        nc = got<HERE>(h); total = got<HERE>(A.total + b); first = got<HERE>(o); const int q0 = got<HERE>(h + 1);                               // (first: the outsides at the first column)
+        const int col = nc == 1 && cls >= 0 ? (WIDE ? __ldg(S.next + r * s.C + cls) : A.next(list, q0, cls)) : -1;
+        if (!WIDE) below(col);
+        else {
+#pragma unroll
+            for (int j = 0; j < EACH; j++) n[j] = __shfl_sync(FULL, col, j);
+        }
+    }
+    // the outsides times what is below, of every slot's class
+    if (WIDE && under) {
+#pragma unroll
+        for (int j0 = 0; j0 < EACH; j0 += 4) { const int q[4] = {n[j0], n[j0 + 1], n[j0 + 2], n[j0 + 3]}; float2 y[4]; F.read(q, lane, y); for (int j = 0; j < 4; j++) u[j0 + j] = y[j]; }
+    } else if (WIDE) {
+#pragma unroll
+        for (int j = 0; j < EACH; j++) u[j] = n[j] < 0 ? two(NEG, NEG) : two(0.f, 0.f);
+    }
+    if (!WIDE && nc > 1) {
+        float2 d = two(NEG, NEG); int was = -1;                          // of the class at hand. (Unrolled: an index known at run time alone puts the arrays on the stack, for the other way too)
+#pragma unroll
+        for (int j = 0; j < EACH; j++) {
+            if (c[j] >= 0 && c[j] != was) {
+                Acc2 r; r.clear();
+                was = c[j];
+#pragma unroll 1
+                for (int i0 = 0; i0 < nc; i0 += 4) {
+                    int q[4]; float2 y[4];
+#pragma unroll
+                    for (int i = 0; i < 4; i++) { q[i] = i0 + i < nc ? got<HERE>(h + 1 + i0 + i) : -1; y[i] = q[i] >= 0 ? got<HERE>(o + (long)(i0 + i) * 32) : two(NEG, NEG); }
+#pragma unroll
+                    for (int i = 0; i < 4; i++) if (q[i] >= 0) q[i] = A.next(list, q[i], was);
+#pragma unroll
+                    for (int i = 0; i < 4; i++) { const float2 e = q[i] < 0 ? two(NEG, NEG) : f ? got<HERE>(f + (long)q[i] * 32 + lane) : two(0.f, 0.f); y[i] = two(y[i].x + e.x, y[i].y + e.y); }
+                    r.add(y);
+                }
+                d = r.log();
+            }
+            u[j] = d;
+        }
+    }
+    const float2 above1 = nc == 1 ? first : two(0.f, 0.f);
 #pragma unroll
     for (int j0 = 0; j0 < EACH; j0 += 4) {
-        int c[4], k[4], n[4], where[4]; float2 x[4], u[4]; float m[4], a[4];
+        float m[4], a[4];
 #pragma unroll
-        for (int j = 0; j < 4; j++) { c[j] = __shfl_sync(FULL, cls, j0 + j); k[j] = __shfl_sync(FULL, slot, j0 + j); n[j] = __shfl_sync(FULL, col, j0 + j); where[j] = __shfl_sync(FULL, to, j0 + j); }
+        for (int j = 0; j < 4; j++) { float2& y = u[j0 + j]; const float2 v = g[j0 + j]; y = two(y.x + above1.x + v.x - z.x, y.y + above1.y + v.y - z.y); }
 #pragma unroll
-        for (int j = 0; j < 4; j++) {
-            x[j] = c[j] >= 0 ? __ldg(reinterpret_cast<const float2*>(L + (long)k[j] * 64) + lane) : two(NEG, NEG);
-            u[j] = n[j] < 0 ? two(NEG, NEG) : f ? __ldg(f + (long)n[j] * 32 + lane) : two(0.f, 0.f);
-        }
-        if (WIDE && under) F.read(n, lane, u);
-        if (!WIDE && nc > 1) {
+        for (int j = 0; j < 4; j++) { m[j] = wmax(fmaxf(u[j0 + j].x, u[j0 + j].y)); m[j] = m[j] == NEG ? 0.f : m[j]; }
 #pragma unroll
-            for (int j = 0; j < 4; j++) {
-                if (c[j] >= 0 && c[j] != was) {
-                    Acc2 r; r.clear();
-                    was = c[j];
-#pragma unroll 1
-                    for (int i0 = 0; i0 < nc; i0 += 4) {
-                        int q[4]; float2 y[4];
-#pragma unroll
-                        for (int i = 0; i < 4; i++) { q[i] = i0 + i < nc ? __ldg(h + 1 + i0 + i) : -1; y[i] = q[i] >= 0 ? __ldg(o + (long)(i0 + i) * 32) : two(NEG, NEG); }
-#pragma unroll
-                        for (int i = 0; i < 4; i++) if (q[i] >= 0) q[i] = A.next(list, q[i], was);
-#pragma unroll
-                        for (int i = 0; i < 4; i++) { const float2 e = q[i] < 0 ? two(NEG, NEG) : f ? __ldg(f + (long)q[i] * 32 + lane) : two(0.f, 0.f); y[i] = two(y[i].x + e.x, y[i].y + e.y); }
-                        r.add(y);
-                    }
-                    d = r.log();
-                }
-                u[j] = d;
-            }
-        }
-#pragma unroll
-        for (int j = 0; j < 4; j++) {
-            const float2 g = nc == 1 ? first : two(0.f, 0.f);
-            u[j] = two(u[j].x + g.x + x[j].x - z.x, u[j].y + g.y + x[j].y - z.y);
-        }
-#pragma unroll
-        for (int j = 0; j < 4; j++) { m[j] = wmax(fmaxf(u[j].x, u[j].y)); m[j] = m[j] == NEG ? 0.f : m[j]; }
-#pragma unroll
-        for (int j = 0; j < 4; j++) a[j] = ex2(u[j].x - m[j]) + ex2(u[j].y - m[j]);
+        for (int j = 0; j < 4; j++) a[j] = ex2(u[j0 + j].x - m[j]) + ex2(u[j0 + j].y - m[j]);
 #pragma unroll
         for (int i = 16; i; i >>= 1) {
             float y[4];
@@ -1695,14 +1771,16 @@ template <bool WIDE> __global__ void __launch_bounds__(NT) ch_scores_kernel(cons
 #pragma unroll
         for (int j = 0; j < 4; j++) {
             const float y = m[j] + lg(a[j]) - total;
-            if (lane == 0 && where[j] >= 0) S.q[r * (given ? S.KC : s.V) + where[j]] = c[j] < 0 || total == NEG || a[j] == 0.f ? NEG : y > 0.f ? 0.f : y * LN2;                // (a token that is the only one: rounding)
+            if (lane == 0 && where[j0 + j] >= 0) S.q[r * (given ? S.KC : s.V) + where[j0 + j]] = c[j0 + j] < 0 || total == NEG || a[j] == 0.f ? NEG : y > 0.f ? 0.f : y * LN2;      // (a token that is the only one: rounding)
         }
     }
 }
+template <bool WIDE> __global__ void __launch_bounds__(NT) ch_scores_kernel(const ScoreArgs S) { scores_tile<WIDE>(S, blockIdx.x, threadIdx.x, reinterpret_cast<const int4*>(S.rows)); }                                      // CTA tiles x target + SC slots or candidates
 
 }  // namespace
 #include "draws_slots.cuh"
 #include "up.cuh"
+#include "question.cuh"
 namespace {
 
 // -------------------------------------------------------------------------------------------------
@@ -1723,14 +1801,21 @@ template <class F, class A> void launch(F* k, int smem, dim3 grid, int threads, 
     const cudaError_t e = cudaGetLastError();
     TORCH_CHECK(e == cudaSuccess, "chain: ", cudaGetErrorString(e));
 }
+// .. of blocks that wait for one another: all of them are there at once
+template <class F, class A> void launch_at_once(F* k, int smem, int blocks, int threads, const A& args) {
+    allow(reinterpret_cast<const void*>(k), smem); void* at[] = {const_cast<A*>(&args)};
+    const cudaError_t e = cudaLaunchCooperativeKernel(reinterpret_cast<const void*>(k), dim3(blocks), dim3(threads), at, smem, at::cuda::getCurrentCUDAStream());
+    TORCH_CHECK(e == cudaSuccess, "chain: ", cudaGetErrorString(e));
+}
 int device_int(cudaDeviceAttr a) { int v = 0; cudaDeviceGetAttribute(&v, a, c10::cuda::current_device()); return v; }
 
 // a sum: where its parameters' blocks begin and their size, its terms (a rank, its B's columns, every child's or none), its nodes and children, and
 // which of the session's tensors are its (copies may share theirs)
 struct Spec { torch::Tensor first; int block, ch_block; std::vector<std::tuple<int, int, torch::Tensor>> terms; bool prior; int M, N, place; };
-using Tensors = std::vector<torch::Tensor>;
+// what a session is given: the tensors of all sums, one after the other; by entry whose they are (`Spec::place`), its first one and how many
+struct Given { struct Entry { int place, first, many; }; std::vector<torch::Tensor> all; std::vector<Entry> of; };
 
-int check_bytes(int V) { return 16 * check_quads(V) + 16; }
+int check_bytes(int V) { return 16 * check_quads(V) + 16 + 2 * SLOTS; }
 int column_stride(int W) { return std::max(16, ((W + 3) & ~3) + 4); }
 int mass_bytes(const Shape& s, int G, int kinds) { return 16 * (std::max(2 * stretches(G), kinds + 1) + kinds) * (G / 4) + 4 * 12 * G + 2 * (s.sorted() + s.told() + s.most() + 4); }                       // kinds: the most classes of a list's slots
 // `n` ints of the host's to the device, as they are at the call
@@ -1751,6 +1836,7 @@ int FEW_ROWS = 46000, FEW_EACH = 2300;
 int UP_FROM = WARPS; bool UP_INSIDE = true;                              // up to how many columns UP makes F; whether it may keep what it draws by in shared memory (tests: none, not)
 int EMIT_FROM = 5;                       // from how many samples with weights of their own on EMIT makes the slots'
 double APART = 1.;                       // from how many lists a multiprocessor on a launch of their own checks them and puts them in order
+int QUESTION = 1 << 30;                  // up to how many blocks a question's are one launch (and no more than the device has multiprocessors)
 int64_t TURN = 32;                       // from how many strings a row on the slots' weights are turned round for them: 64 states of 8 bytes, read and written, where a string saves 28
 
 // Lists of classes, the same ones for every variable, whose masses are asked for in place of the automaton's sets': as MOVES and MASSES are told of these
@@ -1764,10 +1850,32 @@ struct Wide {
     std::vector<int> word, columns_at, row;                              // a boundary's first word among a sample's marks (then: how many in all), its columns; a level's first row where F has one for every column (then: how many in all)
 };
 
+// The host's memory that CHECK writes its words to, and the turn that they are of: 1 to 2^16 - 1, all of them 0 before
+struct Said {
+    torch::Tensor words; uint64_t turn = 0; int64_t many = 0;
+    // room for so many words, and another turn
+    void next(int64_t n) {
+        const bool room = has(words) && words.numel() >= n;
+        if (!room) words = at::empty({n}, at::TensorOptions(at::kLong).pinned_memory(true));
+        if (!room || turn == (1u << 64 - A_WORD) - 1u) { std::fill_n(words.data_ptr<int64_t>(), words.numel(), 0); turn = 0; }
+        turn++; many = n;
+    }
+};
+
+// The device's words that a launch's blocks tell one another by (`After`), one turn a launch, all of them 0 before; of a stream, whose launches come one after the other
+struct Turns {
+    torch::Tensor words; int turn = 0; cudaStream_t of = nullptr;
+    int* next(int64_t n, const torch::TensorOptions& o) {
+        const cudaStream_t stream = at::cuda::getCurrentCUDAStream();
+        if (!has(words) || words.numel() < n || of != stream || turn == INT_MAX) { words = torch::zeros({n}, o.dtype(torch::kInt)); turn = 0; of = stream; }
+        turn++; return words.data_ptr<int>();
+    }
+};
+
 struct Session;
 struct Chain : std::enable_shared_from_this<Chain> {
     std::vector<Spec> levels, tables;
-    torch::Tensor token_class, leaf; mutable torch::Tensor flags;        // flags: what CHECK answers, on the host
+    torch::Tensor token_class, leaf; mutable Said said; mutable Turns turns;             // (what CHECK writes to, from one session to the next; what QUESTION's blocks wait for)
     cudaEvent_t counted = nullptr;                                       // (REACH's: what it has counted is there)
     ~Chain() { if (counted) cudaEventDestroy(counted); }
     std::vector<Level> lv;                                               // of the circuit alone
@@ -1775,6 +1883,7 @@ struct Chain : std::enable_shared_from_this<Chain> {
     std::shared_ptr<StateRows> rows; mutable Finder finder; std::unique_ptr<Wide> wide;                   // the automaton's rows; what a part of it is found with; its tables, once a session needs them
     Shape s;                                                             // of the slots alone
     int NL, given_K, places = 0, most, sms;
+    mutable bool followed = true;                                        // whether the last question of what all strings weigh, by a session's first call, had a draw of a string of every row behind it, by the key foretold
 
     void wait() const {
         cudaError_t e;
@@ -1784,17 +1893,22 @@ struct Chain : std::enable_shared_from_this<Chain> {
         }
         TORCH_CHECK(e == cudaSuccess, "chain: ", cudaGetErrorString(e));
     }
-    // until CHECK has said all: its flags `done`, or an error of the device's
-    static void wait(const volatile int* done, int64_t items) {
-        const auto all = [&] { for (int64_t k = 0; k < items; k++) if (!done[k]) return false; return true; };
-        if (all()) return;
-        const cudaStream_t stream = at::cuda::getCurrentCUDAStream(); cudaError_t e = cudaErrorNotReady; bool there = false;
-        {
-            pybind11::gil_scoped_release free;                           // (the device may be busy with other work first)
-            for (int64_t k = 1; !(there = all()); k++) if (!(k & 1023) && (e = cudaStreamQuery(stream)) != cudaErrorNotReady) { there = all(); break; }                                     // (through with everything, or with an error)
+    // CHECK's words, each as soon as it is there; or an error of the device's
+    struct Ears {
+        const volatile uint64_t* const at; const uint64_t turn; std::optional<pybind11::gil_scoped_release> free;                              // (once there is something to wait for: the device may be busy with other work first)
+        explicit Ears(const Said& s) : at(reinterpret_cast<const uint64_t*>(s.words.const_data_ptr<int64_t>())), turn(s.turn) {}
+        uint64_t word(int64_t k) {
+            uint64_t x = at[k];
+            if (__builtin_expect(x >> A_WORD != turn, 0)) {
+                if (!free) free.emplace();
+                cudaError_t e = cudaErrorNotReady;
+                for (int64_t looks = 1; x >> A_WORD != turn && e == cudaErrorNotReady; looks++) { if (!(looks & 1023)) e = cudaStreamQuery(at::cuda::getCurrentCUDAStream()); x = at[k]; }                // (through with everything, or with an error)
+                TORCH_CHECK(x >> A_WORD == turn, "chain: ", cudaGetErrorString(e));
+            }
+            return x & WORD;
         }
-        TORCH_CHECK(there, "chain: ", cudaGetErrorString(e));
-    }
+        void done() { const cudaError_t e = cudaStreamSynchronize(at::cuda::getCurrentCUDAStream()); TORCH_CHECK(e == cudaSuccess, "chain: ", cudaGetErrorString(e)); }                                          // until nobody writes any more
+    };
     // the nodes a CTA of MASSES takes: few where there is room for many of them, 0 where the device has no room for four
     static int group(const Shape& s, int most, bool few, int kinds) { for (int G : {64, 32, 16, 8, 4}) if ((!few || G <= 16) && mass_bytes(s, G, kinds) <= most) return G; return 0; }
     // whether the device's shared memory holds what the kernels need: of a circuit, whatever its slots lead to; of an automaton's part of few columns; of a wide one's sets
@@ -1809,10 +1923,10 @@ struct Chain : std::enable_shared_from_this<Chain> {
     }
 
     // a sum's tensors, or false where the kernels cannot read them in place
-    static bool sum(const Spec& s, const Tensors* t, int64_t batch, Sum& o) {
+    static bool sum(const Spec& s, const torch::Tensor* t, size_t many, int64_t batch, Sum& o) {
         o = Sum{}; o.M = s.M; o.N = s.N; o.first = rd<int>(s.first); o.blocks = s.first.size(1); o.lb = __builtin_ctz(s.block); o.lc = __builtin_ctz(s.ch_block);
         if (!t) return true;
-        if (t->size() != 2 * s.terms.size() + (s.prior ? 1 : 0)) return false;
+        if (many != 2 * s.terms.size() + (s.prior ? 1 : 0)) return false;
         o.norm = 1;
         const int device = s.first.get_device();
         auto good = [&](const torch::Tensor& x, std::initializer_list<int64_t> shape, int& step) {                       // (a sample's together)
@@ -1828,15 +1942,15 @@ struct Chain : std::enable_shared_from_this<Chain> {
         };
         for (size_t k = 0; k < s.terms.size(); k++) {
             const auto& [R, cols, map] = s.terms[k];
-            if (!good((*t)[2 * k], {s.M, R}, o.sA[k]) || !good((*t)[2 * k + 1], {R, cols}, o.sB[k])) return false;
-            o.A[k] = rd<float>((*t)[2 * k]); o.B[k] = rd<float>((*t)[2 * k + 1]); o.map[k] = rd<int>(map); o.R[k] = R; o.W[k] = cols;
+            if (!good(t[2 * k], {s.M, R}, o.sA[k]) || !good(t[2 * k + 1], {R, cols}, o.sB[k])) return false;
+            o.A[k] = rd<float>(t[2 * k]); o.B[k] = rd<float>(t[2 * k + 1]); o.map[k] = rd<int>(map); o.R[k] = R; o.W[k] = cols;
         }
-        if (s.prior) { if (!good(t->back(), {s.N}, o.sC)) return false; o.C = rd<float>(t->back()); }
+        if (s.prior) { if (!good(t[many - 1], {s.N}, o.sC)) return false; o.C = rd<float>(t[many - 1]); }
         o.wide = 1;
         for (int k = 0; k < 2; k++) o.wide = o.wide && !(o.R[k] & 3) && !(o.sA[k] & 3) && !(reinterpret_cast<uintptr_t>(o.A[k]) & 15);
         return true;
     }
-    std::shared_ptr<Session> open(std::vector<std::pair<int, Tensors>> given, torch::Tensor tokens, const torch::Tensor& probs, const torch::Tensor& theta, bool known, bool singles, bool observes) const;
+    std::shared_ptr<Session> open(Given given, torch::Tensor tokens, const torch::Tensor& probs, const torch::Tensor& theta, bool known, bool singles, bool observes) const;
 
     // From here on the kernels have all of the automaton (`..queries.chain._wide_moves`); false: no room for it
     bool widen(torch::Tensor levels1, torch::Tensor eoff, torch::Tensor cptr, torch::Tensor clist, std::vector<torch::Tensor> of) {
@@ -1864,15 +1978,15 @@ struct Chain : std::enable_shared_from_this<Chain> {
 
     // `open`, of the tensors of a dictionary: node group -> its tensors, a tuple or a list of them, whose places `place` has (node group -> number); Python's NotImplemented where it has not one of them, or they come in another form
     pybind11::object open_from(const pybind11::dict& given, const pybind11::dict& place, const torch::Tensor& tokens, const torch::Tensor& probs, const torch::Tensor& theta, bool known, bool singles, bool observes) const {
-        std::vector<std::pair<int, Tensors>> found; found.reserve(PyDict_Size(given.ptr()));
+        Given found; found.of.reserve(PyDict_Size(given.ptr())); found.all.reserve(5 * found.of.capacity());
         PyObject *key, *value; Py_ssize_t at = 0; const auto other = [] { return pybind11::reinterpret_borrow<pybind11::object>(Py_NotImplemented); };
         while (PyDict_Next(given.ptr(), &at, &key, &value)) {
             PyObject* const p = PyDict_GetItemWithError(place.ptr(), key);
             if (!p) { if (PyErr_Occurred()) throw pybind11::error_already_set(); return other(); }
             if (!PyTuple_Check(value) && !PyList_Check(value)) return other();
             const Py_ssize_t k = PySequence_Fast_GET_SIZE(value); PyObject** const items = PySequence_Fast_ITEMS(value);
-            found.emplace_back((int)PyLong_AsLong(p), Tensors()); Tensors& to = found.back().second; to.reserve(k);
-            for (Py_ssize_t i = 0; i < k; i++) { if (!THPVariable_Check(items[i])) return other(); to.push_back(THPVariable_Unpack(items[i])); }
+            found.of.push_back({(int)PyLong_AsLong(p), (int)found.all.size(), (int)k});
+            for (Py_ssize_t i = 0; i < k; i++) { if (!THPVariable_Check(items[i])) return other(); found.all.push_back(THPVariable_Unpack(items[i])); }
         }
         return pybind11::cast(open(std::move(found), tokens, probs, theta, known, singles, observes));                                                            // (not yet `settle`d)
     }
@@ -1899,7 +2013,7 @@ struct Chain : std::enable_shared_from_this<Chain> {
 // lead to (`Reached`), or all of a wide one's tables --, with the moves' masses; and what stands under the levels with nothing observed, from the lowest level that a question has asked about on
 struct Session {
     std::shared_ptr<const Chain> c;
-    std::vector<std::pair<int, Tensors>> given;
+    Given given;
     std::vector<Sum> sums;
     torch::Tensor ids; Piece found, made;                                // the slots' tokens; what ORDER writes; what the parameters make
     u16* book; int* names; int* tokens = nullptr; u16* spots = nullptr; Piece looked_up; bool looked = false;                                // (tokens, spots: TABLE's, once a question looks a token up: then it is launched)
@@ -1925,36 +2039,88 @@ struct Session {
     bool every = false, marked = false; int64_t held = 0;                // or F has a row for every column: few; how many it has
     std::vector<int> base;                                               // F is made under these tokens (-1: missing) of every sample (none: of nothing)
     // the walk along the first tokens of the last question's rows: the tokens [rows][variables], the level that it ended at (-1: there was none), whose outsides the kernels left in one of two places
-    std::vector<int> walked, ends; torch::Tensor outsides[2]; int side = 0, start = -1;                                                    // (start: the level that the last one went on from)
+    std::vector<int> walked, ends; torch::Tensor outsides[2]; int side = 0, start = -1, blocks = 0;                                        // (start: the level that the last one went on from; blocks: of its one launch, 0: its kernels came apart)
 
-    torch::Tensor ahead; std::pair<uint64_t, int64_t> ahead_of;          // strings that `settle` has begun to draw, if any; by which key, and what stands for a missing token
-    torch::Tensor say; int64_t checks = 0; bool settled = true;                              // what CHECK writes to, until it has (then the chain's again)
-    ~Session() { if (!settled) try { Chain::wait(said(), checks); } catch (...) {} }                                            // (the device may write to it still)
-    const int* said() const { return say.const_data_ptr<int>() + 2 + lists * ((c->s.C + 31) / 32); }
+    // What the call that gave the inputs is about to ask (`expect`, `expect_total`, `expect_strings`), under way before it comes to that: an answer, with the tensors that the question is made of; strings, by which key, with what
+    // for a missing token, and of which evidence (none: nothing is observed); the log of what all strings weigh together, and the key by which a draw of them all is thought to come next
+    // log p(evidence, constraint) [batch]; the targets' logs [targets, V or k]; what the kernels were told (`rows`: the targets, their samples first), or those samples on the host; whether every sample has one target
+    struct Answer {
+        torch::Tensor said, q, told; int64_t rows = 0, M = 0; bool one_each = false; std::vector<int> samples;
+        // the samples' logs, a target's each
+        torch::Tensor totals() const { return one_each ? said : said.index_select(0, which()); }
+        // the targets' samples [targets]
+        torch::Tensor which() const { return told.defined() ? told.narrow(0, rows, 4 * M).view({M, 4}).select(1, 0) : samples.empty() ? torch::Tensor() : torch::tensor(samples, torch::kInt).to(q.device()); }
+    };
+    struct Early { torch::Tensor data, missing, asked, cand; Answer answer; } early;
+    struct Draw { uint64_t key; int64_t mask; bool operator==(const Draw& x) const { return key == x.key && mask == x.mask; } };
+    struct Strung { torch::Tensor out, data, missing; Draw by; } strung;
+    torch::Tensor nought; std::optional<Draw> foretold;
+    Said say; bool settled = true;                                       // what CHECK writes to, until it has (then the chain's again)
+    ~Session() { if (!settled) try { Chain::Ears(say).done(); } catch (...) {} }                                     // (the device may write to it still)
     // Whether the kernels can go by the slots' tokens and the input nodes: waits for what CHECK says. If so, the part of the automaton that the slots lead to from `states` is found -- of so many columns at most --, and its moves' masses are
-    // made: what any question needs, launched while the call goes on. singles: whether the call asks for single slots' weights (`holds_all`); nothing: whether it observes
-    // nothing: then what stands under every level is next, or, where it draws a whole string of every row (by this key; what stands for a missing token), these: kept for `draw`
-    bool settle(const torch::Tensor& theta, const Host<int64_t>& states, int limit, bool singles, bool nothing, const std::optional<std::pair<uint64_t, int64_t>>& strings) {
+    // made: what any question needs, launched while the call goes on. singles: whether the call asks for single slots' weights (`holds_all`)
+    bool settle(const torch::Tensor& theta, const Host<int64_t>& states, int limit, bool singles) {
         if (!settled) {
-            Chain::wait(said(), checks);
-            const int* const w = say.const_data_ptr<int>(); const bool good = !w[0] && !w[1]; if (!items.empty()) { const int* const r = said() + checks; rows1 = *std::max_element(r, r + lists); }
-            if (good) part_of.look(reinterpret_cast<const unsigned*>(w + 2), lists / c->s.nv, c->s.nv, (c->s.C + 31) / 32);
-            settled = true; c->flags = std::move(say);
+            const int C = c->s.C; bool good = true; rows1 = 0; part_of.listen(lists, c->s.nv);
+            {
+                Chain::Ears ears(say); const int near = std::min(list_words(C), 16);
+                for (int64_t list = 0; list < lists; list++) {
+                    __builtin_prefetch(const_cast<const uint64_t*>(ears.at) + (list + 8) * near); __builtin_prefetch(const_cast<const uint64_t*>(ears.at) + (list + 8) * near + 8);
+                    const uint64_t x = ears.word(list * near); const int many = x & 0xffff; good = good && !(x & BAD); rows1 = std::max(rows1, (int)(x >> 16 & 0xffff));
+                    uint16_t* const to = part_of.hear(many); for (int k = 0; 3 * k < many; k++) { const uint64_t y = ears.word(1 + k < near ? list * near + 1 + k : list_word(C, lists, list, 1 + k)); to[3 * k] = y; to[3 * k + 1] = y >> 16; to[3 * k + 2] = y >> 32; }
+                }
+                for (int64_t k = lists * list_words(C); k < say.many; k++) good = good && !(ears.word(k) & BAD);
+            }
+            settled = true; c->said = std::exchange(say, {});
             if (!good) return false;
             try { if (begun) emit(theta, singles); } catch (const c10::OutOfMemoryError&) { forget(); }                                                                         // (the first question makes them, or says so)
         }
         begin_at(states);
-        ahead = torch::Tensor();
-        try {
-            c10::cuda::CUDAGuard guard(theta.device());
-            if (is_few(limit)) {
-                tell_part(theta);
-                if (nothing && strings) { ahead = rise(theta, BF, strings->first, strings->second); ahead_of = *strings; }
-                else if (nothing && rises(false)) { ChainArgs A = args(); reach(A, 1, false); }                                                // (that much all of them read)
-            }
-        } catch (const c10::OutOfMemoryError&) { forget(); }
+        try { if (is_few(limit)) { c10::cuda::CUDAGuard guard(theta.device()); tell_part(theta); } } catch (const c10::OutOfMemoryError&) { forget(); }
         return true;
     }
+    // After `settle`, where the slots lead to few columns: the question of `ask` with these tensors is next. Whatever there is to say against it, it says itself
+    void expect(const torch::Tensor& theta, const torch::Tensor& data, const torch::Tensor& missing, const std::optional<torch::Tensor>& asked, const std::optional<torch::Tensor>& cand) {
+        if (!few) return;
+        try {
+            Answer a; const torch::Tensor none;
+            if (answers(theta, data, missing, asked, cand, a)) early = {data, missing, asked ? *asked : none, cand ? *cand : none, a};
+        } catch (...) { forget(); }
+    }
+    // .. a string of every row of this evidence (none: nothing is observed), all that is missing, by this key
+    void expect_strings(const torch::Tensor& theta, const torch::Tensor& data, const torch::Tensor& missing, bool nothing, uint64_t key, int64_t mask) {
+        if (!few) return;
+        try {
+            const int64_t B = data.size(0); const Draw by{key, mask}; torch::Tensor out;
+            if (nothing) { if (rise(theta, B, by, nullptr, out)) strung = {out, torch::Tensor(), torch::Tensor(), by}; return; }
+            if (!on_host(data, at::kLong, B) || !on_host(missing, at::kBool, B)) return;
+            const bool* const miss = missing.const_data_ptr<bool>();
+            if (std::any_of(miss, miss + B * c->s.nv, [](bool x) { return x; })) strung = {draw(theta, B, data.const_data_ptr<int64_t>(), miss, miss, 1, key, mask), data, missing, by};
+        } catch (...) { forget(); }
+    }
+    // .. what all strings of every row weigh together (data: nothing but what stands for a missing token). With that come those that a draw by this key gives, if the last time such a one was next (`Chain::followed`): the key is
+    // thought to be the one that the next draw is by
+    void expect_total(const torch::Tensor& theta, const torch::Tensor& data, uint64_t key) {
+        const int64_t B = data.size(0); const bool draws = c->followed; c->followed = false; foretold = Draw{key, data.const_data_ptr<int64_t>()[0]};
+        if (!few) return;
+        try {
+            torch::Tensor out, total;
+            if (!(draws && rise(theta, B, foretold, &total, out)) && !rise(theta, B, std::nullopt, &total, out)) return;
+            nought = total; if (has(out)) strung = {out, torch::Tensor(), torch::Tensor(), *foretold};
+        } catch (...) { forget(); }
+    }
+    void unexpect() { early = {}; strung = {}; nought = torch::Tensor(); }
+    // What the call that `settle` was told of asks for, if it was begun, as its query returns it (`wanted`: a conditional's log marginals too): a marginal's [rows, 1], a conditional's, or strings; else none
+    pybind11::object begun_answer(const std::string& next, bool wanted) {
+        if (next == "total" && nought.defined()) return pybind11::cast(std::exchange(nought, torch::Tensor()).select(0, 1).unsqueeze(1));
+        if (next == "strings" && has(strung.out)) return pybind11::cast(std::exchange(strung, {}).out);
+        if (next != "ask" || !early.data.defined()) return pybind11::none();
+        const Early had = std::exchange(early, {}); const Answer& a = had.answer;
+        if (!had.asked.defined()) return pybind11::cast(a.said.unsqueeze(1));
+        return wanted ? pybind11::object(pybind11::make_tuple(a.q, a.totals())) : pybind11::cast(a.q);
+    }
+    // whether a tensor is one of evidence on the host as `front.cpp` makes it: [B][variables]
+    bool on_host(const torch::Tensor& x, at::ScalarType type, int64_t B) const { return x.device().is_cpu() && x.scalar_type() == type && x.dim() == 2 && x.size(0) == B && x.size(1) == c->s.nv && x.is_contiguous(); }
 
     // Whether the slots lead to no more than `limit` columns at any boundary from where the rows' strings begin; found by the host alone
     bool is_few(int limit) {
@@ -1981,7 +2147,7 @@ struct Session {
         launch(kernel, 4 * message_words(A.s, A.QS, A.NL, A.words, A.parts, !few), dim3(samples), NM, A);
     }
 
-    void begin_at(const Host<int64_t>& states) { if (states.size() != (int64_t)begins.size() || !std::equal(begins.begin(), begins.end(), states.data())) { begins.assign(states.data(), states.data() + states.size()); asked_of = -1; ends.clear(); } }
+    void begin_at(const Host<int64_t>& states) { if (states.size() != (int64_t)begins.size() || !std::equal(begins.begin(), begins.end(), states.data())) { begins.assign(states.data(), states.data() + states.size()); asked_of = -1; ends.clear(); unexpect(); } }
     void begin_in(std::vector<int> columns1, std::vector<int> states1) {
         if (columns1 == at_columns && states1 == at_states) return;
         at_columns = std::move(columns1); at_states = std::move(states1);
@@ -2191,7 +2357,7 @@ struct Session {
         const int64_t hashed1 = lists * (HASH + WINDOW); const torch::Tensor& looked1 = looked_up.all.defined() ? looked_up.all : found.all;
         return {open, norm, root, weighed, part_at(items.empty() ? made.all : single.all, L, BT * n * s.K * 64).view(torch::kFloat), part_at(made.all, Z, BT * n * 64).view(torch::kFloat), ids, part_at(looked1, tokens, hashed1), part_at(looked1, spots, (hashed1 + 1) / 2)};
     }
-    void forget() { begun = false; ends.clear(); holds = NOTHING; unmark(); made = tables = beneath = above = before = records = sums_of = single = Piece(); recorded = false; over = by = F = L = nullptr; }
+    void forget() { begun = false; ends.clear(); unexpect(); holds = NOTHING; unmark(); made = tables = beneath = above = before = records = sums_of = single = Piece(); recorded = false; over = by = F = L = nullptr; }
 
     // whether what is made serves a batch of these tokens [batch][variables]: they go on from those it was made after
     bool serves(const std::vector<int>& x) const {
@@ -2230,11 +2396,7 @@ struct Session {
         Piece work;                                                      // (of the launch alone)
         work.make(Piece::whole(2ll * sets * wide.cols) + Piece::whole((int64_t)sets * wide.pieces) + Piece::whole(sets), h.token_class.options());
         a.moves = reinterpret_cast<int2*>(work.take<int>(2ll * sets * wide.cols)); a.begins = work.take<int>((int64_t)sets * wide.pieces); a.totals = work.take<int>(sets); a.room = wide.pieces;
-        const int smem = 4 * reach_words(sets), blocks = h.sms;
-        TORCH_CHECK(cudaFuncSetAttribute(ch_reach_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, smem) == cudaSuccess, "chain: shared memory");
-        void* args[] = {&a};
-        const cudaError_t e = cudaLaunchCooperativeKernel(reinterpret_cast<const void*>(ch_reach_kernel), dim3(blocks), dim3(NM), args, smem, stream);
-        TORCH_CHECK(e == cudaSuccess, "chain: ", cudaGetErrorString(e));
+        launch_at_once(ch_reach_kernel, 4 * reach_words(sets), h.sms, NM, a);
         TORCH_CHECK(cudaEventRecord(h.counted, stream) == cudaSuccess, "chain: an event");
         marked = true; low = h.NL;
     }
@@ -2276,13 +2438,17 @@ struct Session {
         inside = strings && UP_INSIDE && fits(true); return few && s.W <= UP_FROM && live < 32768 && fits(inside);
     }
     // F from level `lo` on, on from where it is made; of `strings`, that beside `over`. `told` goes by it
-    void reach(ChainArgs& told, int lo, bool strings) {
+    // (up: in place of a launch of UP alone: what it is told, `live` of it if there is something to make)
+    void reach(ChainArgs& told, int lo, bool strings, UpArgs* up = nullptr) {
         const bool apart = strings && by; int& low = apart ? lowest : this->low; told.F = apart ? by : F;
         if (lo >= low) return;
         ChainArgs A = told;
         if (few) {                                                       // (`A.blank`: the record of nothing)
             A.below = apart ? by : F; A.over = by && !apart ? nullptr : over; A.whole = 1; A.hi = low - 1; A.lo = low = lo;
-            if (!A.over && rises(false)) launch(ch_up_kernel<false>, 4 * up_words(s, c->NL, false, live, wide, false), dim3(BF), NM, UpArgs{A, many, nullptr, nullptr, nullptr, 0, 0, live, wide, 0}); else messages(ch_suffix_kernel, A, BF);
+            if (!A.over && rises(false)) {
+                const UpArgs a{A, many, nullptr, nullptr, nullptr, 0, 0, live, wide, 0};
+                if (up) *up = a; else launch(ch_up_kernel<false>, 4 * up_words(s, c->NL, false, live, wide, false), dim3(BF), NM, a);
+            } else messages(ch_suffix_kernel, A, BF);
             return;
         }
         A.QS = column_stride(WARPS); A.parts = 1;                        // (every column of a boundary, a level a launch)
@@ -2299,7 +2465,6 @@ struct Session {
     // Strings [batch * each][variables] (`Session::draw`), a row a sample: from the root, or from the target of the sample, its first missing position; to the last level that something is wanted at (`DrawArgs::rows`: here the first two); which
     // variables `x` (`DrawArgs::x`)
     struct Strings { std::vector<int4> rows; std::vector<int> x; int64_t each; uint64_t key; int64_t mask; int first, many; torch::Tensor out; };
-    struct Answer { torch::Tensor said, q, which; };
     Answer query(const torch::Tensor& theta, const Host<int64_t>& data, const Host<bool>& missing, const Host<bool>& asked, torch::Tensor cand) { return query(theta, data.shape(0), data.data(), missing.data(), asked.size() ? asked.data() : nullptr, cand, nullptr); }
     // (ask: none for a marginal, or strings from the root alone)
     Answer query(const torch::Tensor& theta, const int64_t B, const int64_t* x, const bool* miss, const bool* ask, torch::Tensor cand, Strings* strings) {
@@ -2346,7 +2511,7 @@ struct Session {
                 if (some && ask[t]) {
                     const int l = h.level_of[t];
                     first = std::min(first, l); last = l; want[l] = 1;
-                    row[0] = b; row[1] = l; row[2] = t; row += 4;
+                    row[0] = b; row[1] = few && path[t] >= 0 ? l | (path[t] + 1) << 16 : l; row[2] = t; row += 4;
                     if (!few) {                                          // (its one column's)
                         std::fill(next, next + C, -1);
                         h.wide->automaton.each(state, t + 1, [&](int c, int q) { next[c] = q; });
@@ -2356,7 +2521,7 @@ struct Session {
             }
             if (!some) first = last = std::max(seen, 0);
             if (!few) { int t = 0; while (t < n && !miss[t]) t++; starts[b] = make_int2(t, path[t]); }
-            for (int* i = row - 4; some && i >= all + at && i[0] == b; i -= 4) i[3] = seen;
+            for (int* i = row - 4; some && i >= all + at && i[0] == b; i -= 4) { i[3] = seen; if (i[1] >> 16 && (i[1] & 0xffff) == last) i[1] |= NOTED; }
             while (walk < NL - 1 && (h.var_of[walk] < 0 || path[h.var_of[walk] + 1] >= -1)) walk++;                                                    // (the levels along the first tokens)
             int from = last < 0 ? NL + 1 : first + 1;                    // the first level whose `below`, or `over`, it reads
             if (strings) {
@@ -2376,7 +2541,24 @@ struct Session {
         blank[SEEN] = -1; blank[WALK] = h.level_of[0];
         std::fill(blank + RECORD, blank + RECORD + n, -1); std::fill(blank + RECORD + 2 * n + 1, blank + RECORD + 3 * n + 1, -2);
         const auto f = theta.options().dtype(torch::kFloat);
-        const torch::Tensor dev = torch::empty({room + (few ? 0 : 2 * std::max<int64_t>(B, lists / n))}, theta.options().dtype(torch::kInt));
+        // what SCORES are told of the candidates
+        ScoreArgs S{}; S.listed = 1; S.KC = h.s.K; const bool scored = some && !strings;
+        if (scored && has(cand)) {
+            if (cand.scalar_type() != torch::kInt && cand.scalar_type() != torch::kLong) cand = cand.to(torch::kInt);
+            cand = cand.to(theta.device());
+            S.cand = cand.scalar_type() == torch::kInt ? rd<int>(cand) : nullptr; S.wide = S.cand ? nullptr : reinterpret_cast<const long long*>(rd<int64_t>(cand));
+            for (int d = 0; d < 3; d++) S.step[d] = cand.stride(d);
+            S.KC = cand.size(2); S.listed = S.KC <= h.s.K && S.KC > h.s.K - 64;
+        }
+        S.tiles = ((S.listed ? h.s.K : S.KC) + SC - 1) / SC;
+        TORCH_CHECK(!scored || M * S.tiles < (1ll << 31), "chain: too many targets");
+        // all of a question of few samples in one launch? With UP's blocks, if F is not there yet from the level that is read, and is UP's to make
+        const bool more = few && need < low, up_s = more && (by || !over) && rises(false); const int64_t tiles = scored ? M * S.tiles : 0; int64_t ups = up_s ? BF : 0;
+        const auto as_one = [&] { return few && !strings && !below && ups + B + tiles < INT_MAX ? question_tiles((int)ups, (int)B, (int)tiles, std::min(QUESTION, h.sms)) : 0; };
+        int each = as_one(); if (!each && ups) { ups = 0; each = as_one(); }                                                                  // (or UP alone before it, where there is no room for both)
+        const bool one = each > 0;
+        blocks = one ? question_blocks((int)ups, (int)B, (int)tiles, each) : 0;
+        const torch::Tensor dev = one && !looks && size <= TOLD && (!more || up_s) ? torch::Tensor() : torch::empty({room + (few ? 0 : 2 * std::max<int64_t>(B, lists / n))}, theta.options().dtype(torch::kInt));
         if (!few) {
             tell_sets(theta, seen_tokens, starts, reinterpret_cast<const int2*>(rd<int>(dev) + room));
             for (int64_t k = 0; k < M; k++) { int* const i = all + at + 4 * k; i[3] = i[1] + 1 < NL ? place(i[1] + 1) : -1; }           // (where F has what is under a target)
@@ -2392,7 +2574,7 @@ struct Session {
                 ends_of.push_back(e - first);
             }
         }
-        send(dev.data_ptr<int>(), all, looks ? entries + 2 * ends_of.back() : entries);
+        if (has(dev)) send(dev.data_ptr<int>(), all, looks ? entries + 2 * ends_of.back() : entries);
         ChainArgs A = args(); Piece weighed;                             // (of the query alone)
         if (looks) {
             weighed.make(Piece::whole(B * n * 64) + Piece::whole(B * n), theta.options().dtype(torch::kInt)); SeenArgs g{}; g.theta = rd<float>(theta); g.ids = rd<int>(ids); g.to = weighed.take<float>(B * n * 64); g.slot = weighed.take<int>(B * n);
@@ -2403,9 +2585,9 @@ struct Session {
             }
             A.seen = g.to; A.slot = g.slot;
         }
-        A.ask = rd<int>(dev); A.words = words; A.blank = B;
-        reach(A, need, strings);
-        torch::Tensor total = torch::empty({2, B}, f), q, which; const torch::Tensor said = total.select(0, 1);
+        A.ask = rd<int>(dev); A.words = words; A.blank = B; UpArgs up{};
+        reach(A, need, strings, one && ups ? &up : nullptr);                                                                                 // (SUFFIX reads the records there)
+        torch::Tensor total = torch::empty({2, B}, f), q; const torch::Tensor said = total.select(0, 1);
         const int64_t columns = B * NL * A.outs * 64, heads = B * NL * (A.outs + 1);
         Piece work;                                                      // (of the query alone: freed as it returns, in the stream's order)
         if (below || some) work.make((below ? strings ? 2 * columns : columns : 0) + (some ? columns + Piece::whole(heads) : 0), f.dtype(torch::kInt));
@@ -2415,41 +2597,48 @@ struct Session {
         if (walks) {                                                     // (strings all from the root need none)
             torch::Tensor& to = outsides[side ^ 1];
             if (!has(to) || to.size(0) < B) to = torch::empty({B, 64}, f);
-            A.start = start; A.kept = start < 0 ? nullptr : rd<float>(outsides[side]); A.keep = to.data_ptr<float>(); side ^= 1;
-            messages(few ? ch_prefix_kernel<false> : ch_prefix_kernel<true>, A, B);
+            A.start = start; A.from = (int)(std::lower_bound(h.level_of.begin(), h.level_of.end(), start) - h.level_of.begin()); A.kept = start < 0 ? nullptr : rd<float>(outsides[side]); A.keep = to.data_ptr<float>(); side ^= 1;
+            if (!one) messages(few ? ch_prefix_kernel<false> : ch_prefix_kernel<true>, A, B);
             ends.resize(B); for (int64_t b = 0; b < B; b++) { const int* const r = all + b * words; ends[b] = r[LAST] < 0 ? -1 : std::min(r[LAST], r[WALK]); }
             walked = std::move(seen_tokens);
         }
-        if (strings) { walk(A, *strings, theta); return {said, q, which}; }
-        if (!some) return {said, q, which};
-        ScoreArgs S{A, book, names, rd<int>(h.token_class), rd<int>(dev) + at, rd<int>(dev) + at + 4 * M};
-        S.listed = 1; S.KC = h.s.K;
-        if (has(cand)) {
-            if (cand.scalar_type() != torch::kInt && cand.scalar_type() != torch::kLong) cand = cand.to(torch::kInt);
-            cand = cand.to(theta.device());
-            S.cand = cand.scalar_type() == torch::kInt ? rd<int>(cand) : nullptr; S.wide = S.cand ? nullptr : reinterpret_cast<const long long*>(rd<int64_t>(cand));
-            for (int d = 0; d < 3; d++) S.step[d] = cand.stride(d);
-            S.KC = cand.size(2); S.listed = S.KC <= h.s.K && S.KC > h.s.K - 64;
-            q = torch::empty({M, S.KC}, f);
-        } else q = torch::full({M, V}, NEG, f);
-        S.q = q.data_ptr<float>(); S.tiles = ((S.listed ? h.s.K : S.KC) + SC - 1) / SC;
-        TORCH_CHECK(M * S.tiles < (1ll << 31), "chain: too many targets");
-        launch(few ? ch_scores_kernel<false> : ch_scores_kernel<true>, 0, dim3(M * S.tiles), NT, S);
-        which = dev.narrow(0, at, 4 * M).view({M, 4}).select(1, 0);
-        return {said, q, which};
+        if (strings) walk(A, *strings, theta);
+        if (strings || (!some && !one)) return {said};
+        S.c = A; S.book = book; S.names = names; S.token_class = rd<int>(h.token_class);
+        if (scored) { q = S.cand || S.wide ? torch::empty({M, S.KC}, f) : torch::full({M, V}, NEG, f); S.q = q.data_ptr<float>(); }
+        if (!one) {
+            S.rows = rd<int>(dev) + at; S.next = S.rows + 4 * M;
+            launch(few ? ch_scores_kernel<false> : ch_scores_kernel<true>, 0, dim3(tiles), NT, S);
+            return {said, q, dev, at, M};
+        }
+        QuestionArgs Q; Q.s = S; Q.up = up; Q.ups = (int)ups; Q.rows = (int)B; Q.tiles = (int)tiles; Q.each = each; Q.first = (int)at; Q.brought = rd<int>(dev); if (!Q.brought) std::copy(all, all + size, Q.told);
+        Q.done = h.turns.next((int64_t)(2 + NOTE) * h.sms, theta.options()); Q.notes = reinterpret_cast<long long*>(Q.done + 2 * h.sms); Q.turn = h.turns.turn; Q.s.c.parts = 4 * message_words(A.s, A.QS, NL, words, true) <= h.most;
+        launch_at_once(ch_question_kernel, 4 * std::max(ups ? up_words(s, NL, false, live, wide, false) : 0, message_words(A.s, A.QS, NL, words, Q.s.c.parts)), blocks, NM, Q);
+        Answer a{said, q}; for (int64_t k = 0; k < M; k++) a.samples.push_back(all[at + 4 * k]);
+        return a;
     }
     // A question of tensors on the host as `front.cpp` makes them, tokens int64, what is missing and (none: a marginal) what is asked for bool, [rows][variables] each: (the log of p(evidence, constraint) of every row [rows, 1], or if it is
     // `wanted` of every target; the targets' rows); or none: the slots lead to more than `limit` columns, nothing is asked for, or something that is not missing, or it comes in another form
     pybind11::object ask(const torch::Tensor& theta, const torch::Tensor& data, const torch::Tensor& missing, const std::optional<torch::Tensor>& asked, const std::optional<torch::Tensor>& cand, bool wanted, int limit) {
+        if (!is_few(limit)) return pybind11::none();
+        const auto same = [](const torch::Tensor& x, const std::optional<torch::Tensor>& y) { return y ? x.is_same(*y) : !x.defined(); };
+        const Early had = std::exchange(early, {}); Answer a;           // (an answer is the caller's: once)
+        if (had.data.defined() && had.data.is_same(data) && had.missing.is_same(missing) && same(had.asked, asked) && same(had.cand, cand)) a = had.answer;
+        else if (!asked && nought.defined() && on_host(missing, at::kBool, nought.size(1)) && of_nothing(missing)) a.said = std::exchange(nought, torch::Tensor()).select(0, 1);
+        else if (!answers(theta, data, missing, asked, cand, a)) return pybind11::none();
+        if (!asked) return pybind11::make_tuple(a.said.unsqueeze(1), pybind11::none());
+        return pybind11::make_tuple(!wanted ? pybind11::none() : pybind11::cast(a.totals()), a.q);
+    }
+    static bool of_nothing(const torch::Tensor& missing) { const bool* const miss = missing.const_data_ptr<bool>(); return std::all_of(miss, miss + missing.numel(), [](bool x) { return x; }); }
+    // .. where the slots lead to few columns; false: it is none for `query`
+    bool answers(const torch::Tensor& theta, const torch::Tensor& data, const torch::Tensor& missing, const std::optional<torch::Tensor>& asked, const std::optional<torch::Tensor>& cand, Answer& a) {
         const int64_t n = c->s.nv, B = data.dim() == 2 ? data.size(0) : 0; int64_t M = 0; bool one_each = true;
-        const auto good = [&](const torch::Tensor& x, at::ScalarType type) { return x.device().is_cpu() && x.scalar_type() == type && x.dim() == 2 && x.size(0) == B && x.size(1) == n && x.is_contiguous(); };
-        if (!B || !good(data, at::kLong) || !good(missing, at::kBool) || (asked && !good(*asked, at::kBool)) || (cand && !cand->numel()) || !is_few(limit)) return pybind11::none();
+        if (!B || !on_host(data, at::kLong, B) || !on_host(missing, at::kBool, B) || (asked && !on_host(*asked, at::kBool, B)) || (cand && !cand->numel())) return false;
         const bool* const miss = missing.const_data_ptr<bool>(); const bool* const want = asked ? asked->const_data_ptr<bool>() : nullptr;
-        for (int64_t b = 0; want && b < B; b++) { int k = 0; for (int64_t t = 0; t < n; t++) { if (want[b * n + t] && !miss[b * n + t]) return pybind11::none(); k += want[b * n + t]; } M += k; one_each = one_each && k == 1; }
-        if (want && !M) return pybind11::none();
-        const Answer a = query(theta, B, data.const_data_ptr<int64_t>(), miss, want, cand ? *cand : torch::Tensor(), nullptr);
-        if (!want) return pybind11::make_tuple(a.said.unsqueeze(1), pybind11::none());
-        return pybind11::make_tuple(!wanted ? pybind11::none() : pybind11::cast(one_each ? a.said : a.said.index_select(0, a.which)), a.q);
+        for (int64_t b = 0; want && b < B; b++) { int k = 0; for (int64_t t = 0; t < n; t++) { if (want[b * n + t] && !miss[b * n + t]) return false; k += want[b * n + t]; } M += k; one_each = one_each && k == 1; }
+        if (want && !M) return false;
+        a = query(theta, B, data.const_data_ptr<int64_t>(), miss, want, cand ? *cand : torch::Tensor(), nullptr); a.one_each = one_each;
+        return true;
     }
     // the slots that `p` says: a batch's by the rows of sums, else by the weights, as they lie or turned round
     void draw_slots(Picks& p, const torch::Tensor& theta) const {
@@ -2487,35 +2676,38 @@ struct Session {
     torch::Tensor draw(const torch::Tensor& theta, const Host<int64_t>& data, const Host<bool>& missing, const Host<bool>& wanted, int64_t each, uint64_t key, int64_t mask) { return draw(theta, data.shape(0), data.data(), missing.data(), wanted.data(), each, key, mask); }
     // .. of tensors on the host as `ask`'s; or none, as there, or where nothing is wanted
     pybind11::object strings(const torch::Tensor& theta, const torch::Tensor& data, const torch::Tensor& missing, const std::optional<torch::Tensor>& wanted, int64_t each, uint64_t key, int64_t mask, int limit) {
-        const int64_t n = c->s.nv, B = data.dim() == 2 ? data.size(0) : 0;
-        const auto good = [&](const torch::Tensor& x, at::ScalarType type) { return x.device().is_cpu() && x.scalar_type() == type && x.dim() == 2 && x.size(0) == B && x.size(1) == n && x.is_contiguous(); };
-        if (!B || !each || !good(data, at::kLong) || !good(missing, at::kBool) || (wanted && !good(*wanted, at::kBool)) || !is_few(limit)) return pybind11::none();
+        const int64_t n = c->s.nv, B = data.dim() == 2 ? data.size(0) : 0; const Draw by{key, mask}; const std::optional<Draw> next = std::exchange(foretold, std::nullopt); const Strung had = std::exchange(strung, {});
+        if (!B || !each || !on_host(data, at::kLong, B) || !on_host(missing, at::kBool, B) || (wanted && !on_host(*wanted, at::kBool, B)) || !is_few(limit)) return pybind11::none();
         const bool* const miss = missing.const_data_ptr<bool>(); const bool* const want = wanted ? wanted->const_data_ptr<bool>() : miss; bool any = false;
+        if (each == 1 && (!wanted || wanted->is_same(missing))) {        // (perhaps what was begun)
+            const bool nothing = of_nothing(missing); if (nothing && next && *next == by) c->followed = true;
+            if (has(had.out) && had.by == by && had.out.size(0) == B && (had.data.defined() ? had.data.is_same(data) && had.missing.is_same(missing) : nothing)) return pybind11::cast(had.out);
+        }
         for (int64_t i = 0; i < B * n; i++) any = any || (miss[i] && want[i]);
         return any ? pybind11::cast(draw(theta, B, data.const_data_ptr<int64_t>(), miss, want, each, key, mask)) : pybind11::none();
     }
-    // .. where nothing is given and all is asked for, one string a sample: drawn as F is made, or none
-    torch::Tensor rise(const torch::Tensor& theta, int64_t B, uint64_t key, int64_t mask) {
-        if (!few) return {};
+    // F from its first level on, as UP makes it; with it, if they are wanted, what all strings of a sample weigh together (`total` [2][samples]: log2, and the natural log), and a string of every sample, all of it drawn `by` a key
+    // (`out`). False: it is not UP's to make, or the samples are not the rows
+    bool rise(const torch::Tensor& theta, int64_t B, const std::optional<Draw>& by, torch::Tensor* total, torch::Tensor& out) {
+        if (!few || BF != B || (!own && begins.size() > 1)) return false;                                                                    // (rows that share the slots and begin at states of their own)
         c10::cuda::CUDAGuard guard(theta.device());
         tell_part(theta);
-        if (!own && begins.size() > 1) return {};                        // (rows that share the slots and begin at states of their own)
-        if (!rises(true)) return {};
+        if (!rises(by.has_value())) return false;
         const Chain& h = *c; const int64_t n = h.s.nv; low = 0;
-        const int64_t kept = Piece::whole(2 * B * n); const torch::Tensor picked = torch::empty({kept + (inside ? 0 : B * wide * 64)}, theta.options().dtype(torch::kInt)), out = torch::empty({B, n}, theta.options().dtype(torch::kLong));
         ChainArgs A = args(); A.below = F; A.whole = 1; A.hi = h.NL - 1; A.lo = 0;
+        if (total) { *total = torch::empty({2, B}, theta.options().dtype(torch::kFloat)); A.total = total->data_ptr<float>(); A.said = A.total + B; }
+        if (!by) { launch(ch_up_kernel<false>, 4 * up_words(s, h.NL, false, live, wide, false), dim3(B), NM, UpArgs{A, many, nullptr, nullptr, nullptr, 0, 0, live, wide, 0}); return true; }
+        const int64_t kept = Piece::whole(2 * B * n); const torch::Tensor picked = torch::empty({kept + (inside ? 0 : B * wide * 64)}, theta.options().dtype(torch::kInt)); out = torch::empty({B, n}, theta.options().dtype(torch::kLong));
         int2* const at = reinterpret_cast<int2*>(const_cast<int*>(rd<int>(picked))); long long* const to = reinterpret_cast<long long*>(out.data_ptr<int64_t>());
-        launch(ch_up_kernel<true>, 4 * up_words(s, h.NL, true, live, wide, inside), dim3(B), NM, UpArgs{A, many, reinterpret_cast<float*>(at) + kept, at, to, key, mask, live, wide, inside});
-        Picks p{A.s, L, Z, T, book, moves, names, nullptr, at, to, nullptr, key, E, A.sT, own, 0, (int)B, 1, 0, (int)n, 0, 1};
+        launch(ch_up_kernel<true>, 4 * up_words(s, h.NL, true, live, wide, inside), dim3(B), NM, UpArgs{A, many, reinterpret_cast<float*>(at) + kept, at, to, by->key, by->mask, live, wide, inside});
+        Picks p{A.s, L, Z, T, book, moves, names, nullptr, at, to, nullptr, by->key, E, A.sT, own, 0, (int)B, 1, 0, (int)n, 0, 1};
         draw_slots(p, theta);
-        return out;
+        return true;
     }
     torch::Tensor draw(const torch::Tensor& theta, const int64_t B, const int64_t* const x, const bool* const miss, const bool* const wants, int64_t each, uint64_t key, int64_t mask) {
         const int64_t n = c->s.nv;
         if (each == 1 && BF == B && std::all_of(miss, miss + B * n, [](bool x) { return x; }) && std::all_of(wants, wants + B * n, [](bool x) { return x; })) {
-            torch::Tensor out = std::move(ahead); ahead = torch::Tensor();
-            if (!has(out) || ahead_of != std::make_pair(key, mask)) out = rise(theta, B, key, mask);
-            if (has(out)) return out;
+            torch::Tensor out; if (rise(theta, B, Draw{key, mask}, nullptr, out)) return out;
         }
         Strings w{std::vector<int4>(B, make_int4(0, -1, 0, -1)), std::vector<int>(B * n), each, key, mask, (int)n, 0, {}}; std::vector<uint8_t> asked(B * n, 0); bool* const ask = reinterpret_cast<bool*>(asked.data()); int last = -1;
         for (int64_t b = 0; b < B; b++) {
@@ -2538,20 +2730,18 @@ struct Session {
 // A session on `given` (a place: its tensors) and the slots' tokens [1 or batch, variables, slots] (none: the slots are the tokens), or none
 // where the kernels cannot read them: other shapes, types or layouts, tokens that are not distinct ones of the vocabulary, input nodes `probs`
 // that are not certain of their own numbers
-std::shared_ptr<Session> Chain::open(std::vector<std::pair<int, Tensors>> given, torch::Tensor tokens, const torch::Tensor& probs, const torch::Tensor& theta, bool known, bool singles, bool observes) const {
+std::shared_ptr<Session> Chain::open(Given given, torch::Tensor tokens, const torch::Tensor& probs, const torch::Tensor& theta, bool known, bool singles, bool observes) const {
     auto o = std::make_shared<Session>();
     o->c = shared_from_this(); o->given = std::move(given);
-    std::vector<const Tensors*> of(places, nullptr);
-    for (const auto& [p, t] : o->given) {
-        if (p < 0 || p >= places || of[p] || t.empty()) return nullptr;
-        of[p] = &t;
-        for (const auto& x : t) { if (x.dim() < 2) return nullptr; o->batch = std::max(o->batch, x.size(0)); }
-    }
+    std::vector<const Given::Entry*> of(places, nullptr);
+    for (const Given::Entry& e : o->given.of) { if (e.place < 0 || e.place >= places || of[e.place] || !e.many) return nullptr; of[e.place] = &e; }
+    for (const auto& x : o->given.all) { if (x.dim() < 2) return nullptr; o->batch = std::max(o->batch, x.size(0)); }
     o->sums.resize(levels.size() + tables.size());
     for (size_t k = 0; k < o->sums.size(); k++) {
         const bool level = k < levels.size();
         const Spec& spec = level ? levels[k] : tables[k - levels.size()];
-        if (!sum(spec, of[spec.place], o->batch, o->sums[k])) return nullptr;
+        const Given::Entry* const e = of[spec.place];
+        if (!sum(spec, e ? o->given.all.data() + e->first : nullptr, e ? e->many : 0, o->batch, o->sums[k])) return nullptr;
         o->sums[k].id = level ? (int)k : -1 - (int)(k - levels.size());
     }
     const auto dev = token_class.device();
@@ -2565,17 +2755,14 @@ std::shared_ptr<Session> Chain::open(std::vector<std::pair<int, Tensors>> given,
         o->own = tokens.size(0) > 1; o->lists = tokens.size(0) * s.nv;
     } else { if (s.V != given_K) return nullptr; o->lists = s.nv; }
     o->count(); o->low = NL; o->begins.assign(1, rows->initial);
-    const int64_t n = o->lists, each = (s.C + 31) / 32;
+    const int64_t n = o->lists;
     const bool looks = singles || (observes && o->items.empty());        // (whether it looks tokens up, now or soon)
     o->found.make(Piece::whole((n * s.book() + 1) / 2) + Piece::whole(n * 2 * s.K) + (looks ? Session::table_room(n) : 0), token_class.options());
     o->book = o->found.take<u16>(n * s.book()); o->names = o->found.take<int>(n * 2 * s.K); if (looks) o->place_table(o->found);
-    const int64_t nodes = known ? 0 : (leaf.numel() + NODES - 1) / NODES, told = 2 + n * each + n + nodes, ints = told + (o->items.empty() ? 0 : n);                 // (what comes twice or is none of the tokens; the lists' classes; who is done; the lists' rows)
-    o->checks = n + nodes;
-    o->say = std::move(flags);                                           // (another session's, until this one is settled, has its own)
-    if (!has(o->say) || o->say.numel() < ints) o->say = at::empty({ints}, at::TensorOptions(at::kInt).pinned_memory(true));
-    int* const bad = o->say.data_ptr<int>(); int* const done = bad + 2 + n * each;
-    bad[0] = bad[1] = 0; std::fill(done, done + n + nodes, 0); std::atomic_thread_fence(std::memory_order_seq_cst);
-    const CheckArgs a{rd<int>(o->ids), rd<float>(probs), rd<int>(leaf), rd<int>(token_class), bad, reinterpret_cast<unsigned*>(bad + 2), done, o->items.empty() ? nullptr : bad + told, s.K, s.V, given_K, (int)n, s.C, (int)nodes, (int)leaf.numel()};
+    const int64_t nodes = known ? 0 : (leaf.numel() + NODES - 1) / NODES;
+    o->say = std::exchange(said, {}); o->say.next(n * list_words(s.C) + nodes);                                                    // (another session, until this one is settled, has its own)
+    const CheckArgs a{rd<int>(o->ids), rd<float>(probs), rd<int>(leaf), rd<int>(token_class), reinterpret_cast<unsigned long long*>(o->say.words.data_ptr<int64_t>()), o->say.turn, !o->items.empty(), s.K, s.V, given_K, (int)n, s.C,
+                      (int)nodes, (int)leaf.numel()};
     bool room = true;
     try { o->weigh(theta, &a, looks); } catch (const c10::OutOfMemoryError&) { o->forget(); room = false; }                                      // (the first question makes them, or says so)
     if (!room) launch(ch_check_kernel, check_bytes(s.V), dim3(n + nodes), NT, a);
@@ -2595,13 +2782,24 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("up_inside", [](bool may) { const bool was = UP_INSIDE; UP_INSIDE = may; return was; });
     m.def("vectors", &pyjuice_reached::vectors);                             // (whether the host searches by vectors; from here on)
     m.def("emit_from", [](int samples) { const int was = EMIT_FROM; EMIT_FROM = samples; return was; });
+    m.def("question_to", [](int blocks) { const int was = QUESTION; QUESTION = blocks; return was; });
     m.def("turn_from", [](int64_t strings) { const int64_t was = TURN; TURN = strings; return was; });
     py::class_<Spec>(m, "Sum").def(py::init([](torch::Tensor first, int block, int ch_block, std::vector<std::tuple<int, int, torch::Tensor>> terms, bool prior, int M, int N, int place) { return Spec{first, block, ch_block, terms, prior, M, N, place}; }));
     py::class_<StateRows, std::shared_ptr<StateRows>>(m, "StateRows").def(py::init<std::vector<torch::Tensor>, int64_t, int64_t, torch::Tensor, int, int>());
-    py::class_<Session, std::shared_ptr<Session>>(m, "Session").def("begin", &Session::begin).def("begin_at", &Session::begin_at).def("begin_in", &Session::begin_in).def("is_few", &Session::is_few).def("settle", &Session::settle)
-        .def("query", [](Session& s, const torch::Tensor& theta, const Session::Host<int64_t>& data, const Session::Host<bool>& missing, const Session::Host<bool>& asked, torch::Tensor cand) { const auto a = s.query(theta, data, missing, asked, cand); return std::make_tuple(a.said, a.q, a.which); })
-        .def("ask", &Session::ask).def("strings", &Session::strings)
+    py::class_<Session, std::shared_ptr<Session>>(m, "Session").def("begin", &Session::begin).def("begin_at", &Session::begin_at).def("begin_in", &Session::begin_in).def("is_few", &Session::is_few)
+        // next: what comes after it ("": not known), a question of `ask`'s, strings of `strings`' or what all strings weigh together, each with what it takes
+        .def("settle", [](Session& s, const torch::Tensor& theta, const Session::Host<int64_t>& states, int limit, bool singles, const std::string& next, const torch::Tensor& data, const torch::Tensor& missing,
+                          const std::optional<torch::Tensor>& asked, const std::optional<torch::Tensor>& cand, bool nothing, uint64_t key, int64_t mask) {
+            if (!s.settle(theta, states, limit, singles)) return false;
+            if (next == "ask") s.expect(theta, data, missing, asked, cand); else if (next == "strings") s.expect_strings(theta, data, missing, nothing, key, mask); else if (next == "total") s.expect_total(theta, data, key);
+            return true;
+        })
+        .def("query", [](Session& s, const torch::Tensor& theta, const Session::Host<int64_t>& data, const Session::Host<bool>& missing, const Session::Host<bool>& asked, torch::Tensor cand) { const auto a = s.query(theta, data, missing, asked, cand); return std::make_tuple(a.said, a.q, a.which()); })
+        .def("begun_answer", &Session::begun_answer).def("ask", &Session::ask).def("strings", &Session::strings)
         .def("draw", [](Session& s, const torch::Tensor& theta, const Session::Host<int64_t>& data, const Session::Host<bool>& missing, const Session::Host<bool>& wanted, int64_t each, uint64_t key, int64_t mask) { return s.draw(theta, data, missing, wanted, each, key, mask); }).def("forget", &Session::forget).def("for_sweeps", &Session::for_sweeps)
+        // what was begun, and not yet asked for: an answer, strings, what all strings weigh together
+        .def_property_readonly("begun", [](const Session& s) { return std::map<std::string, bool>{{"answer", has(s.early.data)}, {"strings", has(s.strung.out)}, {"total", s.nought.defined()}}; })
+        .def_readonly("blocks", &Session::blocks)                        // (of the last question's launch, if it was one; 0: else)
         .def_readonly("start", &Session::start)                          // (the level that the last question's walk along its first tokens went on from; -1: from the root)
         // of the slots: their weights [samples][variables][slots][64] (None: no question has asked for single ones), their sums [samples][variables][64], the live moves' masses [samples][moves][64], and the lists' rows
         .def("weighed", [](const Session& o) {
@@ -2635,5 +2833,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
             TORCH_CHECK(cudaEventCreateWithFlags(&c->counted, cudaEventDisableTiming) == cudaSuccess, "chain: an event");
             return c;
         }))
-        .def("open", &Chain::open).def("open_from", &Chain::open_from).def("lists", &Chain::lists).def("widen", &Chain::widen).def_property_readonly("vocab", [](const Chain& c) { return c.s.V; });
+        .def("open", [](const Chain& c, const std::vector<std::pair<int, std::vector<torch::Tensor>>>& given, torch::Tensor tokens, const torch::Tensor& probs, const torch::Tensor& theta, bool known, bool singles, bool observes) {
+            Given g; for (const auto& [p, t] : given) { g.of.push_back({p, (int)g.all.size(), (int)t.size()}); g.all.insert(g.all.end(), t.begin(), t.end()); }
+            return c.open(std::move(g), std::move(tokens), probs, theta, known, singles, observes);
+        }).def("open_from", &Chain::open_from).def("lists", &Chain::lists).def("widen", &Chain::widen)
+        .def_readwrite("followed", &Chain::followed).def_property("turn", [](const Chain& c) { return c.said.turn; }, [](Chain& c, uint64_t turn) { c.said.turn = turn; })                // (for the tests)
+        .def_property("launches", [](const Chain& c) { return c.turns.turn; }, [](Chain& c, int turn) { c.turns.turn = turn; })
+        .def_property_readonly("vocab", [](const Chain& c) { return c.s.V; });
 }

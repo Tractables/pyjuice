@@ -25,7 +25,6 @@ of a call, which row of the previous call it continues and what it newly observe
 default, reuses nothing. :meth:`Decoder.reset` forgets what a session kept: the next call starts afresh.
 """
 
-from contextlib import ExitStack
 from typing import Optional
 
 import numpy as np
@@ -135,8 +134,7 @@ class Decoder:
         self._previous = None                       # (data, missing) of the last call, when it remembers
         self._told = None                           # the evidence given last: (data, missing), canonical, never the caller's tensors
         self._inputs, self._seen = {}, {}           # the per-sample inputs given last, and their tensors, with their versions then (`_Noted`)
-        self._watched = ()                          # ... of those that every query reads where they lie: (tensor, version)
-        self._sums = None                           # ... and of the sums', where a later query may read them there too (`_Noted`; None: nobody does)
+        self._watched = ()                          # ... the names of those that a later query may read where they lie (None: not yet known, `_note`)
         self._external = None                       # ... as the backend's queries take them
         self._read_again = False                    # ... whether the next call reads them anew (after a `reset`)
         self._place = cc.backend                    # the backend that answers (`_backend_for`)
@@ -175,7 +173,7 @@ class Decoder:
         if self._scope is None:
             raise RuntimeError("Use the decoder inside its `with` block: `with cc.decoder() as decoder: ...`.")
         if not keep_external_params and self._external is not None:
-            self._inputs, self._seen, self._watched, self._sums = {}, {}, (), None
+            self._inputs, self._seen, self._watched = {}, {}, ()
             self._change_inputs(None)
         self._forget()
         self._previous = self._told = self._history = None
@@ -185,10 +183,8 @@ class Decoder:
         finally:
             self._scope = self._open_scope()
 
-    def _open_scope(self) -> ExitStack:
-        scope = ExitStack()
-        scope.enter_context(fast_inference(**self._fast_inference))
-        return scope
+    def _open_scope(self) -> "_Scope":
+        return _Scope(self._fast_inference)
 
     # ---------------------------------------------------------------------------------------------
     # Queries
@@ -200,10 +196,11 @@ class Decoder:
         decoder's default, -1 unless it was made with another): that the circuit generates a string which agrees with the
         observed tokens and, after the ``history``, satisfies the constraint. ``data``, ``history`` and the per-sample inputs among
         the ``options``: the session's from here on (see the class); without ``data``, of the evidence it has."""
-        data, missing, options = self._take(data, missing_mask, history, mask_id, options)
+        data, missing, options, _, out = self._take(data, missing_mask, history, mask_id, options, "_marginal")
         try:
-            with current_device(self.cc._device):
-                out = self._ask("_marginal", data, missing, **options)
+            if out is None:
+                with current_device(self.cc._device):
+                    out = self._ask("_marginal", data, missing, **options)
         finally:
             self._note()
         self._remember(data, missing)
@@ -214,12 +211,13 @@ class Decoder:
                     mask_id: Optional[int] = None, candidates: Optional[torch.Tensor] = None, **options):
         """``log p(x_t = v | e, C)`` for every target, as :meth:`ConstrainedCircuit.conditional` (``mask_id``: None
         for the decoder's default, -1 unless it was made with another); what holds from here on: as :meth:`marginal`'s."""
-        data, missing, options = self._take(data, missing_mask, history, mask_id, options, tokens = True)
+        n = self.cc.n
+        data, missing, options, asked, out = self._take(data, missing_mask, history, mask_id, options, "_conditional",
+                                                        lambda B: (target_mask(targets, B, n), return_log_marginal, candidate_tensor(candidates, B, n)))
         try:
-            B, n = data.size(0), self.cc.n
-            with current_device(self.cc._device):
-                out = self._ask("_conditional", data, missing, target_mask(targets, B, n), return_log_marginal,
-                                candidate_tensor(candidates, B, n), **options)
+            if out is None:
+                with current_device(self.cc._device):
+                    out = self._ask("_conditional", data, missing, *asked, **options)
         finally:
             self._note()
         self._remember(data, missing)
@@ -243,9 +241,11 @@ class Decoder:
         under each sample of the session's per-sample inputs. What holds from here on: as :meth:`marginal`'s.
         """
         begins = data is None and history is None and self._told is None and self._history is None
-        data, missing, options = self._take(data, missing_mask, history, mask_id, options, strings = targets is None and num_samples is None)
+        mask_id = self._defaults.get("mask_id", -1) if mask_id is None else mask_id
+        data, missing, options, _, out = self._take(data, missing_mask, history, mask_id, options, "_sample" if targets is None and num_samples is None else None, lambda B: (None, 1, mask_id))
         try:
-            mask_id = self._defaults.get("mask_id", -1) if mask_id is None else mask_id
+            if out is not None:
+                return out
             if begins:
                 data, _, each, shape = request(None, None, num_samples, mask_id, self.cc.n, None if self._external is None else self._external.batch)
                 missing = torch.ones(data.shape, dtype = torch.bool)
@@ -256,7 +256,7 @@ class Decoder:
                 out = self._ask("_sample", data, missing, target_mask(targets, data.size(0), self.cc.n), each, mask_id, **options)
         finally:
             self._note()
-        return out.to(self.cc._device).view(shape)
+        return out if out.device == self.cc._device and out.shape == shape else out.to(self.cc._device).view(shape)
 
     # ---------------------------------------------------------------------------------------------
     # What a backend's decoder overrides
@@ -295,6 +295,9 @@ class Decoder:
         self._forget()
         self._external = external
 
+    def _begun(self, query: str, data: torch.Tensor, args: tuple, options: dict):
+        """The answer of a ``query`` about ``data`` with ``args`` and ``options``, if the backend has begun it with the session's inputs (:meth:`~.inference.base.Backend.settled_inputs`), or None: it is to be asked."""
+
     def _backend_for(self, history: bool):
         """The backend that answers the session's questions, and reads its per-sample inputs, after a ``history`` (False: without one)."""
         return self.cc.backend
@@ -316,12 +319,11 @@ class Decoder:
 
     # ---------------------------------------------------------------------------------------------
 
-    def _take(self, data, missing_mask, history, mask_id: Optional[int], options: dict, tokens: bool = False, strings: bool = False) -> tuple:
+    def _take(self, data, missing_mask, history, mask_id: Optional[int], options: dict, query: Optional[str] = None, args = lambda B: ()) -> tuple:
         """
-        ``(data, missing, options)`` of a call: the evidence it is about, canonical (:func:`~pyjuice.constraints.evidence.evidence`;
-        on the host if the decoder remembers it), and the ``options`` of its query, the decoder's among them. What it says is the
-        session's from here on: all of it, once all of it is checked. ``tokens``: whether its query is about single tokens' probabilities; ``strings``: whether
-        it draws a string of every row, all that is missing.
+        ``(data, missing, options, args, out)`` of a call: the evidence it is about, canonical (:func:`~pyjuice.constraints.evidence.evidence`;
+        on the host if the decoder remembers it), the ``options`` of its query, the decoder's among them, what this takes after the evidence, and its answer, if it was begun (:meth:`_begun`; else None). What it says is the
+        session's from here on: all of it, once all of it is checked. ``query``: the name of its method, which a backend may begin with while it takes the per-sample inputs (None: it is not to); ``args(B)``: what it takes, for evidence of B rows.
         """
         if self._scope is None:
             raise RuntimeError("Use the decoder inside its `with` block: `with cc.decoder() as decoder: ...`.")
@@ -329,25 +331,26 @@ class Decoder:
         self._note()                                                    # (nothing to note but after a call that was interrupted)
         mask_id = self._defaults.get("mask_id", -1) if mask_id is None else mask_id
         given = {k: options.pop(k) for k in EXTERNAL_INPUTS if k in options} if options else {}
-        if data is not None and history is None and self._history is None and not given and not self._read_again:                            # (another evidence and nothing else, as a rule)
+        if data is not None and history is None and not given and not self._read_again:                                                      # (another evidence and nothing else, as a rule)
             told = self._evidence(data, missing_mask, mask_id)
-            if any(t._version != version for t, version in self._watched) or self._sums is not None and self._sums.written():
-                self._refuse_written(self._in_place())
-            missing = self._free(told[1], self._external)
-            self._told = told
-            return told[0], missing, self._options(options)
+            B = told[0].size(0)
+            if self._history is None or self._history.states.size in (1, B):                                                                # (else: what is wrong is said below)
+                self._refuse_stale()
+                missing = self._free(told[1], self._external)
+                self._told = told
+                return told[0], missing, self._options(options), args(B), None
         if data is None and missing_mask is not None:
             raise TypeError("`missing_mask` without `data`: a call gives the whole evidence, or none (the session's holds).")
         inputs = self._others_than_before(given) if given else None
         if inputs is None and self._read_again:                         # (after a `reset`: all of them are read again)
             self._refuse_written(self._seen)
-        elif inputs is None and (any(t._version != version for t, version in self._watched) or self._sums is not None and self._sums.written()):
-            self._refuse_written(self._in_place())
+        elif inputs is None:
+            self._refuse_stale()
         place = self._backend_for(history is not None or self._history is not None)
         if place is not self._place and inputs is None and self._inputs:                                    # (another backend's: it reads the inputs in its own way)
             self._refuse_written(self._seen)
             inputs = self._inputs
-        external = self._external if inputs is None else place.begun_inputs(inputs, tokens, data is not None or history is None and self._told is not None)                                     # (the device is at them while the rest is read)
+        external = self._external if inputs is None else place.begun_inputs(inputs, query == "_conditional", data is not None or history is None and self._told is not None)                                     # (the device is at them while the rest is read)
         told = self._told if data is None and history is None else None if data is None else self._evidence(data, missing_mask, mask_id)
         begins = self._history if history is None else self._read(history, mask_id)
         texts1, samples = 1 if begins is None else begins.states.size, 1 if external is None else external.batch
@@ -355,10 +358,14 @@ class Decoder:
         if texts1 not in (1, B) or told is None and samples not in (1, B):                                  # (inputs of another batch than the evidence's: the query says so)
             raise ValueError(f"`history` has {texts1} rows, " + (f"the evidence {B}" if told is not None else f"the per-sample inputs are of {samples} samples") + ": it must have as many, or one for all.")
         seen = None if inputs is None else {k: _Noted(v) if k in given and given[k] is not None else self._seen[k] for k, v in inputs.items()}
-        nought = nothing(B, self.cc.n, mask_id) if told is None else None                                    # (nothing is observed)
+        about, asked, wrong = nothing(B, self.cc.n, mask_id) if told is None else told, None, None
+        try:
+            asked = args(B)
+        except Exception as e:                                          # (what the query is given else is no matter of the session's: it has the rest from here on)
+            wrong, query = e, None
         if inputs is not None:
-            external = place.settled_inputs(external, inputs, None if begins is None else begins.states, tokens, told is None, mask_id if strings else None)
-        missing = None if told is None else self._free(told[1], external)
+            external = place.settled_inputs(external, inputs, None if begins is None else begins.states, query, about, told is None, asked)
+        missing = about[1] if told is None else self._free(told[1], external)                                # (nothing is observed: nothing is marked twice)
         # it is the session's from here on
         if place is not self._place:
             self._previous = None
@@ -369,7 +376,11 @@ class Decoder:
             self._watched = None                                        # (`_note` reads their versions, at the call's end)
         self._read_again = False
         self._told, self._history = told, begins
-        return (*nought, self._options(options)) if told is None else (told[0], missing, self._options(options))
+        if wrong is not None:
+            self._note()
+            raise wrong
+        options = self._options(options)
+        return about[0], missing, options, asked, None if inputs is None or query is None else self._begun(query, about[0], asked, options)
 
     def _options(self, options: dict) -> dict:
         """The options of a query: the call's, the decoder's, and its per-sample inputs."""
@@ -439,7 +450,7 @@ class Decoder:
             return given
         if all(k in self._seen and self._seen[k].again(v) for k, v in given.items()):
             return None
-        if isinstance(was, dict) and isinstance(now, dict) and not was.keys() <= now.keys():
+        if isinstance(was, dict) and isinstance(now, dict) and list(was) != list(now) and not was.keys() <= now.keys():                       # (in the same order, as a rule)
             self._refuse_written(["sum_external_params"], but = now)
             given["sum_external_params"] = {**was, **now}
         self._refuse_written([k for k in self._seen if k not in given])
@@ -457,19 +468,39 @@ class Decoder:
                 raise RuntimeError(f"`{name}` was written to in place since the session was given it: it reads the tensors where they are, and what it keeps "
                                    f"was made with what they held. Give them again (`{name}` of a call), or give the session a copy.")
 
+    def _refuse_stale(self):
+        """:meth:`_refuse_written`, of what the query to come may read."""
+        for name in self._watched:
+            if self._seen[name].written():
+                return self._refuse_written(self._in_place())           # (by now it may not read it any more)
+
     def _note(self):
         """Note the versions of the tensors that a call gave, once its query is launched: they are those of the call's beginning, and
         the device is at work meanwhile."""
         if self._watched is None:
             for noted in self._seen.values():
                 noted.note()
-            self._watched = [note for k, noted in self._seen.items() if k != "sum_external_params" for note in zip(_tensors(noted.value), noted.versions) if note[1] is not None]
-            self._sums = self._seen.get("sum_external_params") if "sum_external_params" in self._in_place() else None
+            self._watched = self._in_place()
 
     def _remember(self, data: torch.Tensor, missing: torch.Tensor):
         """Keep the evidence of a call for the next one's rows: tensors of the session's own, which nobody writes to."""
         if self.remembers:
             self._previous = data.numpy(), missing.numpy()
+
+
+class _Scope:
+    """An open :func:`pyjuice.fast_inference` scope, until it is closed (once)."""
+    __slots__ = ("_of",)
+
+    def __init__(self, options: dict):
+        of = fast_inference(**options)
+        of.__enter__()
+        self._of = of
+
+    def close(self):
+        of, self._of = self._of, None
+        if of is not None:
+            of.__exit__(None, None, None)
 
 
 def _tensors(value) -> tuple:
@@ -488,16 +519,17 @@ class _Noted:
         """Read the versions, if they are not yet known."""
         if self.versions:
             return
-        self.entries = tuple(self.value.values()) if isinstance(self.value, dict) else (self.value,)
-        self.versions = tensor_versions(self.entries)
+        self.entries, native = tuple(self.value.values()) if isinstance(self.value, dict) else (self.value,), front()
+        versions = None if native is None else native.note(self.entries)
+        self.versions = tensor_versions(self.entries) if versions is None else versions
 
     def _notes(self, names = None, but = ()):
         """``(tensor, version)`` of the entries ``names`` (None: of all, ``but`` some)."""
-        at = 0
+        at, versions = 0, self.versions if isinstance(self.versions, (list, tuple)) else self.versions.list()
         for k, v in self.value.items() if isinstance(self.value, dict) else ((None, self.value),):
             ts = _tensors(v)
             if (names is None or k in names) and k not in but:
-                yield from zip(ts, self.versions[at:at + len(ts)])
+                yield from zip(ts, versions[at:at + len(ts)])
             at += len(ts)
 
     def again(self, value) -> bool:
@@ -520,7 +552,8 @@ class _Noted:
                 return False
             native = front()
             same = None if native is None else native.unwritten(self.entries, self.versions)
-            return tensor_versions(self.entries) != self.versions if same is None else not same
+            if same is not None:
+                return not same
         return any(version is not None and tensor_version(t) != version for t, version in self._notes(but = but))
 
 
