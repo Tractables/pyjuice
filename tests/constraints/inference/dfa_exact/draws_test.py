@@ -3,6 +3,7 @@ Strings drawn from a plain chain under a constraint by kernels of their own (``k
 more than sweeps take: small ones against the probability of every string there is; then the sweeps' own sessions, of chains of any latents and of numbers hundreds of bits apart, every drawn token against its own
 conditional given those before it, by float64 sums; the records that samples leave each other; what a session keeps.
 """
+import gc
 import itertools
 import math
 import random
@@ -345,6 +346,7 @@ def test_what_a_session_holds(kind):
     cc = jc.compile(dfa, chain.pc)
     cc.sample(num_samples = 4)
     torch.cuda.synchronize()
+    gc.collect()                                                        # (what other tests have left: it would go meanwhile)
     held = torch.cuda.memory_allocated()
     for _ in range(3):
         cc.sample(num_samples = 100)
