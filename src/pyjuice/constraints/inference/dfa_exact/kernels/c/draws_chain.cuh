@@ -286,7 +286,8 @@ template <int P, int F, int T, int BY> struct Drawing : Racing<P, F, T> {
         for (int k = 0; k < F; k++) lt[k] = 0.f;
         const bool some = make(L, M, at, lt, m, top, nullptr);
         if (some) write(g, at, m, top);
-        if (me == 0) *reinterpret_cast<int*>(record(g)) = some ? g : (int)NOTHING;                                              // (nothing else has cleared it)
+        // (Nothing has cleared it, and where nothing goes on both words say so: a sample can come there all the same, no string being possible. It claims the first and writes no other, and the next one is not to take what lies there for a record)
+        if (me == 0) *reinterpret_cast<int2*>(record(g)) = some ? make_int2(g, at.x) : make_int2((int)NOTHING, (int)NOTHING);
     }
 
     // ... made here (o: what is the sample's own, if something is; to: a row of what is below); NO_STEP: nothing goes on from there

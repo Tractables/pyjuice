@@ -55,6 +55,12 @@ def records(request, kind):
     mod.quick_from(was[1])
 
 
+def leave(value = 1.0):
+    """What is next found in memory that was let go: ordinary numbers. (A new process finds 0 there, and NaN says itself that nobody wrote it)"""
+    held = [torch.full((1 << k,), value, device = DEV) for k in range(7, 21) for _ in range(4)]
+    del held
+
+
 class Follow:
     """Every drawn token against its own conditional given the evidence and those drawn before it: how far the sums of some functions of the tokens are from what they should be, over all of a session -- eight
     of the token alone; what its conditional gives it; and what that would be without the tokens drawn before (an error that goes one way in one sample and another in the next shows by these)."""
@@ -72,6 +78,7 @@ class Follow:
         wanted = missing if targets is None else targets & missing
         if wanted.any():
             each = max(1, self.rows // x.size(0) // max(1, max(p.size(0) for p in truth.P) // 128))
+            leave()
             self(truth, x, missing, wanted, d.sample(x, missing, targets = wanted, num_samples = each))
 
     def __call__(self, truth, x, missing, wanted, out):
