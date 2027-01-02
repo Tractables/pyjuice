@@ -1,5 +1,5 @@
 """
-A question of few samples in one launch (``kernels/c/question.cuh``): blocks of three sorts, which wait for one another -- what stands under the levels, the walk along the observed tokens, the scores of the targets' slots. Every answer
+A question of few samples in one launch (``kernels/c/question.cuh``): blocks of some sorts, which wait for one another -- what stands under the levels, what the observed tokens weigh, the walk along them, the scores of the targets' slots. Every answer
 against sums over latents and states in float64, whatever is observed and asked for, however the blocks are laid out; and bit for bit that of the same kernels one after another, whose arithmetic it is, over hundreds of questions: a
 block that did not wait for what it reads would say something else now and then. The walk's two teams, whose sums are made again in logs where a level's lie too far apart (``chain_test.py``, here by the kernels apart too).
 """
@@ -43,7 +43,7 @@ def picker(seed):
 def test_questions_of_all_kinds(seed, most):
     """Prefixes of any length, a row's its own, everything or nothing observed, holes; one target of a row or many, of every token or of some."""
     g, pick = torch.Generator().manual_seed(seed), picker(300 + seed)
-    chain, B, own = random_chain(seed), pick([1, 2, 3, 5]), seed % 3
+    chain, B, own = random_chain(seed), pick([1, 2, 3, 5, 7, 12]), seed % 3
     V = chain.K + (5 if own else 0)
     dfa = random_automaton(V, pick([2, 6, 20]), pick([3, 9, 40]), seed, dead = 0.25)
     ids, given, one = None if own == 0 else some_slots(chain, B if own == 2 else 1, V, seed), chain.tensors(B, seed), torch.arange(chain.n)
@@ -61,6 +61,37 @@ def test_questions_of_all_kinds(seed, most):
                 assert whole.shape == rows.shape[:1] and torch.allclose(whole, d.marginal(x, missing)[:, 0][targets.nonzero()[:, 0]], rtol = 1e-5, atol = 1e-5)
     assert used == {0} if most == 0 else max(used) <= most
     assert most != MANY or d.cc.backend.chain.kernels is None or max(used) > 0 or not dfa.accept.any()
+
+
+@pytest.mark.parametrize("most", [0, 40, MANY], ids = ["apart", "few blocks", "a tile a block"])
+@pytest.mark.parametrize("H, n, K, B, S", [(64, 15, 1024, 6, 4), (32, 20, 500, 5, 9), (64, 3, 132, 40, 3), (16, 11, 64, 9, 2), (8, 3, 1024, 90, 3), (16, 36, 64, 9, 3), (16, 5, 200, 7, 40)])
+def test_targets_by_the_factors(H, n, K, B, S, most):
+    """Of a batch that keeps no slot's weights: the next token after any prefix, a row's its own or none at all, has the bits that it has of a session that keeps them all -- which a question with something observed behind its target has made --; so do
+    the marginals of any prefix, whose tokens the walk weighs itself, or others beside it or before. With the first terms at hand, or after a question that they were gone with."""
+    chain, V, one, g = a_chain(H, n, K, [(4, 16), (8, None)], True, H + n), K + 40, torch.arange(n), torch.Generator().manual_seed(n)
+    dfa = random_automaton(V, S, 30, n, dead = 0.02)
+    cc, keeps = jc.compile(dfa, chain.pc), jc.compile(dfa, chain.pc)
+    ids, given = some_slots(chain, B, V, n, none = 0.02), chain.tensors(B, n)
+    x = torch.stack([torch.stack([row[row >= 0][torch.randint(int((row >= 0).sum()), (), generator = g)] for row in of]) for of in ids.cpu()]); x[0, n - 1] = V - 1
+    hole = (one >= 1).expand(B, n).clone(); hole[:, n - 1] = False
+    with at_most(0), opened(keeps, precision = "fp32", **told(given, ids)) as kept, at_most(most):
+        kept.conditional(x, hole, targets = [1])
+        assert kept._external.holds_all
+        for first in ("a token", "a marginal"):
+            with opened(cc, precision = "fp32", **told(given, ids)) as d:
+                if first == "a marginal":
+                    d.marginal(x, (one >= 1).expand(B, n))
+                for k in range(2 * n + 2):
+                    ends = torch.full((B, 1), k % (n + 1)) if k < n else torch.randint(0, n + 1, (B, 1), generator = g)
+                    missing = one >= ends; asked = (missing & (one == ends)) & ((torch.rand(B, 1, generator = g) < 0.8) | (k < n))
+                    def answers(d):
+                        yield d.marginal(x, missing)
+                        if asked.any():
+                            yield from d.conditional(x, missing, targets = asked, candidates = ids, return_log_marginal = True)
+                            yield d.conditional(x, missing, targets = asked)
+                    for i, (a, b) in enumerate(zip(answers(d), answers(kept))):
+                        assert torch.equal(a.nan_to_num(nan = 7.0), b.nan_to_num(nan = 7.0)), (first, k, i)
+                assert not d._external.holds_all
 
 
 @pytest.mark.parametrize("most", [0, MANY], ids = ["apart", "together"])
@@ -83,7 +114,7 @@ def questions(cc, chain, V, B, seed, rounds):
         for k in range(rounds):
             ids, given = some_slots(chain, B, V, 10 * seed + k % 3, none = 0.02), chain.tensors(B, 10 * seed + k % 3)
             x = torch.stack([torch.stack([row[row >= 0][torch.randint(int((row >= 0).sum()), (), generator = g)] for row in of]) for of in ids.cpu()])
-            t0 = int(torch.randint(0, n - 1, (), generator = g))
+            t0 = int(torch.randint(0, n - 1, (), generator = g)) if k else n - 2                         # (at first as much as there can be to tell)
             out.append(d.conditional(x, (one >= t0).expand(B, n), targets = [t0], candidates = ids, return_log_marginal = True, **told(given, ids)))
             blocks.append(d._external.made.blocks)
             for t in range(t0 + 1, min(t0 + 4, n)):

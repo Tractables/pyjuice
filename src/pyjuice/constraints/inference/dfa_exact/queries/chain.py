@@ -139,8 +139,9 @@ class Sums:
         """A sum as the kernels read it: where the user's circuit keeps the blocks of its weights, its low-rank terms."""
         owner, par = ns.get_source_ns(), getattr(ns, "parameterization", None)
         if owner not in first:
-            first[owner] = torch.from_numpy(_first_places(owner)).to(device)
-        where = first[owner], owner.block_size, owner.ch_block_size
+            places = _first_places(owner)
+            first[owner] = torch.from_numpy(places).to(device), owner.block_size % 4 == 0 and not (places[places >= 0] % 4).any()                                           # (whether four nodes' are one read)
+        where = *first[owner], owner.block_size, owner.ch_block_size
         if par is None:
             return mod.Sum(*where, [], False, ns.num_nodes, ns.num_ch_nodes, self.place.setdefault(ns, len(self.place)))
         terms, holder = [], par.storage_owner(ns)
@@ -148,7 +149,7 @@ class Sums:
             shared = term is not None and term.child_columns is not None
             columns = _NONE
             if shared:
-                columns = term.columns_on(device).to(torch.int32).contiguous()
+                columns = term.columns_on(device).to(torch.int32).contiguous().clone()                               # (of its own, so that the kernels may read it by fours)
                 columns = first.setdefault(columns.cpu().numpy().tobytes(), columns)
             terms.append((par.rank if term is None else term.rank, ns.num_ch_nodes if term is None else term.width(ns.num_ch_nodes), columns))
         self.place[ns] = self.place.setdefault(holder, len(self.place))

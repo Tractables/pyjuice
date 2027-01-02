@@ -14,7 +14,7 @@ from pyjuice.constraints.inference.dfa_exact.queries import chain as chains, els
 from pyjuice.constraints.language.backend import token_lift
 
 from ...language.counters_test import LONG_TOKENS, vocabulary_of
-from .chain_test import DEV, INF, Chain, assert_conditionals, assert_marginals, random_automaton, some_slots, truth
+from .chain_test import DEV, INF, Chain, assert_conditionals, assert_marginals, joint, random_automaton, some_slots, truth
 from .conftest import opened
 from .slots_test import told
 
@@ -154,6 +154,23 @@ def test_every_slot_counts(K, search):
         assert_conditionals(d.conditional(x, missing), want, total.repeat_interleave(n))
         y = d.sample(num_samples = 200)
         assert all(dfa.accepts(row) for rows in y.tolist() for row in rows)
+
+
+@pytest.mark.parametrize("K, own", [(64, True), (64, False), (1024, True)])
+def test_more_classes_than_the_slots_have(K, own):
+    """Every token a class of its own, thousands of them: a list's are some here and there, in words of the device's far apart, and as many as it has slots."""
+    V, n, B, g = 3500, 3, 2, torch.Generator().manual_seed(K)
+    token = torch.arange(V)
+    dfa = jc.DFA(V, token, torch.cat([token[None] // 6 ** torch.arange(5)[:, None] % 6, torch.full((1, V), 5)]), 0, [0, 2, 3])                      # (a token's digits say where it leads from every state: no two alike; from the last one none)
+    chain, given = Chain([8] * n, [True] * n, K, ["prior"] * n, ["rank"] * n, seed = K), None
+    ids, given = some_slots(chain, B if own else 1, V, 5), chain.tensors(B, 1)
+    with opened(jc.compile(dfa, chain.pc), precision = "fp32", **told(given, ids)) as d:
+        for share in (1.0, 0.5, 0.0):
+            x = d.sample(torch.zeros(B, n, dtype = torch.long), torch.ones(B, n, dtype = torch.bool)).cpu()
+            assert all(dfa.accepts(row) for row in x.tolist())
+            missing = torch.rand(B, n, generator = g) < share
+            assert_marginals(d.marginal(x, missing), joint(chain, given, dfa, ids, x.to(DEV), missing.to(DEV), torch.arange(B, device = DEV)), n)
+    assert int(dfa.token_class[ids[ids >= 0].cpu()].max()) > 2048
 
 
 def rows_truth(chain, given, dfa, states, ids, x, missing, targets, V):

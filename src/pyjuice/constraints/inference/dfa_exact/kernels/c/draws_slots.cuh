@@ -261,7 +261,7 @@ template <bool TURNED> __global__ void __launch_bounds__(NT, 2) ch_draw_slots_ke
 
 // ROWS: rows [samples][variables][all][64] as EMIT leaves them; the sums of the variables from `from` on, in the form that it reads them in; ids: the slots' tokens (none: their numbers). Loads one behind the other, each asked
 // for as soon as what it goes by is there: what is picked; what goes by the state, of all rows; the move's classes -- a row --; its tile's slots; their parameters and the first term's factors; the second's
-struct RowPicks { Sum s[MOST_SUMS]; Picks p; const float* theta; const float* rows; const int* ids; int all, from; };
+struct RowPicks { Sum s[MOST_SUMS]; Picks p; const float* logs; const float* rows; const int* ids; int all, from; };
 static_assert(sizeof(RowPicks) <= 4096);
 __global__ void __launch_bounds__(NT, 1) ch_draw_rows_kernel(const RowPicks A) {                                              // CTA: a warp a (string, variable)
     __shared__ unsigned sM_[NT / 32][33]; unsigned* const sM = sM_[threadIdx.x >> 5]; const Picks& P = A.p; const Shape& s = P.s; const int lane = threadIdx.x & 31; int i, t; int2 got;
@@ -305,12 +305,10 @@ __global__ void __launch_bounds__(NT, 1) ch_draw_rows_kernel(const RowPicks A) {
 #pragma unroll
         for (int j = 0; j < 4; j++) l[j] = c0 + j < s.K ? __ldg(P.L + (at * s.K + c0 + j) * 64 + z) : NEG;
     } else {
-        int g[4], col[4]; float q[4], f[FACTOR][4], w[4] = {0.f, 0.f, 0.f, 0.f};
+        int col[4]; float q[4], f[FACTOR][4], w[4] = {0.f, 0.f, 0.f, 0.f};
         const float4 prior = x.C && there ? __ldg(reinterpret_cast<const float4*>(x.C + b1 * x.sC + c0)) : all4(0.f);
 #pragma unroll
-        for (int j = 0; j < 4; j++) { const int c = c0 + j; g[j] = c < N ? __ldg(x.first + (z >> x.lb) * x.blocks + (c >> x.lc)) : -1; col[j] = R0 && c < N ? __ldg(x.map[0] + c) : 0; }
-#pragma unroll
-        for (int j = 0; j < 4; j++) { const int c = c0 + j; q[j] = g[j] < 0 ? 0.f : __ldg(A.theta + g[j] + ((c & ((1 << x.lc) - 1)) << x.lb) + (z & ((1 << x.lb) - 1))); }
+        for (int j = 0; j < 4; j++) { const int c = c0 + j; col[j] = R0 && c < N ? __ldg(x.map[0] + c) : 0; q[j] = __ldg(A.logs + (long)c * 64 + z); }
         {   // the first term: a column a slot, or one for all four
             const bool one = col[1] == col[0] && col[2] == col[0] && col[3] == col[0]; const float* const from = x.B[0] + b1 * x.sB[0];
 #pragma unroll
@@ -331,7 +329,7 @@ __global__ void __launch_bounds__(NT, 1) ch_draw_rows_kernel(const RowPicks A) {
         for (int r = 0; r < FACTOR; r++) { const float4& y = a[r >> 2]; const float g = (r & 3) == 0 ? y.x : (r & 3) == 1 ? y.y : (r & 3) == 2 ? y.z : y.w; if (r < R1) v = make_float4(fmaf(g, e[r].x, v.x), fmaf(g, e[r].y, v.y), fmaf(g, e[r].z, v.z), fmaf(g, e[r].w, v.w)); }
         const float u[4] = {v.x, v.y, v.z, v.w}, c[4] = {prior.x, prior.y, prior.z, prior.w};
 #pragma unroll
-        for (int j = 0; j < 4; j++) { const bool tiny = q[j] < 0x1p-126f; const float th = lg(tiny ? q[j] * 0x1p24f : q[j]) - (tiny ? 24.f : 0.f), y = fmaf(u[j] + c[j], LOG2E, th); l[j] = q[j] == 0.f ? NEG : y; }
+        for (int j = 0; j < 4; j++) { const float y = fmaf(u[j] + c[j], LOG2E, q[j]); l[j] = q[j] == NEG ? NEG : y; }
     }
     float upto[4], sum = 0.f;
 #pragma unroll
